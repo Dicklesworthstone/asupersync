@@ -18,6 +18,7 @@ use crate::http::h1::stream::{
 };
 use crate::http::h3::NativeH3SessionError;
 use crate::net::quic_core::{ConnectionId, TransportParameters};
+use crate::net::quic_native::managed_endpoint::StatelessResetKey;
 use crate::net::quic_native::{ManagedEndpointConfig, ManagedEndpointError, ManagedQuicEndpoint};
 use crate::runtime::TaskHandle;
 use crate::types::{CancelReason, Outcome};
@@ -36,6 +37,14 @@ use crate::web::request_region::ServerRequestDeadline;
 pub struct NativeH3ListenerConfig {
     /// Managed UDP/QUIC limits. `bind` always selects the server role.
     pub endpoint: ManagedEndpointConfig,
+    /// Key with which a restarted listener tells the clients of its earlier
+    /// life that their connections are gone. They learn it within one round
+    /// trip instead of waiting for their idle timeout. `None`, the default,
+    /// does not tell them.
+    ///
+    /// Load the same random secret at every start; see
+    /// [`ManagedQuicEndpoint::set_stateless_reset_key`] for its limits.
+    pub stateless_reset_key: Option<StatelessResetKey>,
     /// Per-connection request assembly and dispatch limits.
     pub router: NativeH3RouterConfig,
     /// Optional uncompressed size limit for each incoming HTTP/3 field section.
@@ -218,6 +227,7 @@ impl Default for NativeH3ListenerConfig {
                 max_connections: 64,
                 ..ManagedEndpointConfig::default()
             },
+            stateless_reset_key: None,
             router: NativeH3RouterConfig::default()
                 .max_pending_requests(16)
                 .max_in_flight_dispatches(16),
@@ -513,6 +523,7 @@ impl NativeH3Listener {
                 .max_pending_handshakes
                 .min(config.endpoint.max_connections),
         )?;
+        endpoint.set_stateless_reset_key(config.stateless_reset_key.take());
         endpoint.configure_authenticated_server(cx, tls, transport_parameters, b"h3")?;
         Ok(Self {
             endpoint,

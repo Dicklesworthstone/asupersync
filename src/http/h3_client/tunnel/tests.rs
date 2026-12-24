@@ -712,3 +712,24 @@ fn owner_cancellation_wakes_a_foreign_poller_and_constructor_restriction_persist
         )))
     ));
 }
+
+/// The session only knows that the connection is closed. The owner of a tunnel
+/// learns that the server has lost it.
+#[test]
+fn a_stateless_reset_under_an_open_tunnel_is_named() {
+    let (cx, mut connection, mut core, _, _) = established(NativeH3ClientConfig::default());
+    let server = "192.0.2.1:443".parse().unwrap();
+    let token = [0xa7; 16];
+    let mut reset = [0x5d; 42];
+    reset[26..].copy_from_slice(&token);
+    let inner = connection.inner_mut();
+    inner.track_peer_address(server);
+    inner.set_peer_stateless_reset_token(token);
+    assert!(inner.take_stateless_reset(server, &reset, 1));
+    assert!(matches!(
+        poll(&mut core, &cx, &mut connection),
+        Poll::Ready(Err(NativeH3TunnelError::Client(
+            NativeH3ClientError::ConnectionReset
+        )))
+    ));
+}

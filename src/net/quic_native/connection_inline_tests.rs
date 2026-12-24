@@ -5069,3 +5069,63 @@ fn a_close_packet_keeps_the_limit_of_an_address_on_trial() {
     assert_eq!(conn.close_destination(60), Some(new), "90 bytes allowed");
     assert_eq!(conn.close_destination(60), Some(old), "30 bytes left");
 }
+
+#[cfg(feature = "tls")]
+#[test]
+fn a_stateless_reset_needs_the_token_the_peers_address_and_21_bytes() {
+    let cx = test_cx();
+    let (peer, stranger) = (at("192.0.2.1:443"), at("192.0.2.2:443"));
+    let token = [0xa7; STATELESS_RESET_TOKEN_LEN];
+    let reset = |len: usize| {
+        let mut datagram = vec![0x5d; len - token.len()];
+        datagram.extend_from_slice(&token);
+        datagram
+    };
+    let mut wrong_first = reset(42);
+    wrong_first[42 - token.len()] ^= 1;
+    let mut wrong_last = reset(42);
+    wrong_last[41] ^= 0x80;
+
+    let mut conn = established_conn();
+    conn.track_peer_address(peer);
+    assert!(
+        !conn.take_stateless_reset(peer, &reset(42), 1),
+        "the peer has sent no token"
+    );
+    conn.set_peer_stateless_reset_token(token);
+    assert!(
+        format!("{conn:?}").contains("Some(StatelessResetToken(..))"),
+        "the token is never printed"
+    );
+    for (src, datagram) in [
+        (peer, wrong_first),
+        (peer, wrong_last),
+        (peer, reset(20)),
+        (peer, token[..15].to_vec()),
+        (peer, Vec::new()),
+        (stranger, reset(42)),
+    ] {
+        let taken = conn.take_stateless_reset(src, &datagram, 1);
+        assert!(!taken, "{datagram:?}");
+        assert_eq!(conn.state(), QuicConnectionState::Established);
+        assert!(!conn.close_was_peer_initiated() && !conn.was_stateless_reset());
+    }
+    assert!(conn.take_stateless_reset(peer, &reset(21), 1));
+    assert_eq!(conn.state(), QuicConnectionState::Draining);
+    assert!(conn.close_was_peer_initiated() && conn.was_stateless_reset());
+    // The peer has no state to close, and a second reset extends nothing.
+    conn.begin_close(&cx, 2, 0x10c).expect("already draining");
+    let drained = 1 + NativeQuicConnectionConfig::default().drain_timeout_micros;
+    assert!(conn.take_stateless_reset(peer, &reset(42), drained - 1));
+    conn.poll(&cx, drained).expect("drain timer");
+    assert_eq!(conn.state(), QuicConnectionState::Closed);
+    assert!(conn.close_was_peer_initiated() && conn.was_stateless_reset());
+
+    // A connection that is closing anyway stays closed by this side.
+    let mut conn = established_conn();
+    conn.track_peer_address(peer);
+    conn.set_peer_stateless_reset_token(token);
+    conn.begin_close(&cx, 1, 0x10c).expect("local close");
+    assert!(conn.take_stateless_reset(peer, &reset(42), 2));
+    assert!(!conn.close_was_peer_initiated() && !conn.was_stateless_reset());
+}

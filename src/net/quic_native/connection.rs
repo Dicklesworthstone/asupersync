@@ -651,6 +651,22 @@ fn path_datagram(
     Some((frames, small + padding))
 }
 
+/// RFC 9000 section 10.3.
+#[cfg(feature = "tls")]
+pub(crate) const STATELESS_RESET_TOKEN_LEN: usize = 16;
+
+/// Whoever knows the token can end the connection, so it is never printed.
+#[cfg(feature = "tls")]
+#[derive(Clone)]
+struct StatelessResetToken([u8; STATELESS_RESET_TOKEN_LEN]);
+
+#[cfg(feature = "tls")]
+impl fmt::Debug for StatelessResetToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StatelessResetToken(..)")
+    }
+}
+
 /// RFC 9000 section 9.1: a packet with nothing else is a probe and moves
 /// nothing.
 fn is_probing_frame(frame: &QuicFrame) -> bool {
@@ -691,10 +707,16 @@ pub struct NativeQuicConnection {
     migration_events: u64,
     drain_timeout_micros: u64,
     negotiated_idle_timeout_micros: Option<u64>,
-    /// True only when the peer's CONNECTION_CLOSE frame initiated the current
-    /// draining/closed state. Local shutdown paths leave this false so upper
-    /// protocol adapters never misreport operator cleanup as a client abort.
+    /// True only when the peer's CONNECTION_CLOSE frame or Stateless Reset
+    /// initiated the current draining/closed state. Local shutdown paths leave
+    /// this false so upper protocol adapters never misreport operator cleanup
+    /// as a client abort.
     peer_close_observed: bool,
+    /// Whether it was a Stateless Reset.
+    stateless_reset_observed: bool,
+    /// The token for the server's connection ID, from its transport parameters.
+    #[cfg(feature = "tls")]
+    peer_stateless_reset_token: Option<StatelessResetToken>,
     /// Frame type of the peer frame that broke a transport rule, when that
     /// violation started the current close. The local CONNECTION_CLOSE is then
     /// the transport variant (0x1c) carrying it (RFC 9000 section 19.19).
@@ -894,6 +916,9 @@ impl NativeQuicConnection {
             drain_timeout_micros: config.drain_timeout_micros,
             negotiated_idle_timeout_micros: None,
             peer_close_observed: false,
+            stateless_reset_observed: false,
+            #[cfg(feature = "tls")]
+            peer_stateless_reset_token: None,
             local_close_frame_type: None,
             peer_address_validated: config.role == StreamRole::Client,
             server_identity_verified: false,
@@ -977,7 +1002,8 @@ impl NativeQuicConnection {
         self.transport.state()
     }
 
-    /// Whether the peer's CONNECTION_CLOSE frame initiated the current close.
+    /// Whether the peer's CONNECTION_CLOSE frame initiated the current close,
+    /// or its Stateless Reset, which [`Self::was_stateless_reset`] tells apart.
     #[must_use]
     pub fn close_was_peer_initiated(&self) -> bool {
         self.peer_close_observed
@@ -985,6 +1011,15 @@ impl NativeQuicConnection {
                 self.transport.state(),
                 QuicConnectionState::Draining | QuicConnectionState::Closed
             )
+    }
+
+    /// Whether the peer ended this connection with a Stateless Reset (RFC 9000
+    /// section 10.3): it has lost the connection, mostly because it restarted.
+    /// It never read what it had not acknowledged. A new connection may work at
+    /// once.
+    #[must_use]
+    pub fn was_stateless_reset(&self) -> bool {
+        self.stateless_reset_observed
     }
 
     /// The frame type the local CONNECTION_CLOSE reports. `Some` when a peer
@@ -2105,6 +2140,55 @@ impl NativeQuicConnection {
         self.transport.close_immediately(app_error_code);
         self.wake_connection_waiters();
         Ok(())
+    }
+
+    /// Keep the token that the server sent for its connection ID.
+    #[cfg(feature = "tls")]
+    pub(crate) fn set_peer_stateless_reset_token(
+        &mut self,
+        token: [u8; STATELESS_RESET_TOKEN_LEN],
+    ) {
+        self.peer_stateless_reset_token = Some(StatelessResetToken(token));
+    }
+
+    /// Whether `datagram` is the peer's Stateless Reset (RFC 9000 section
+    /// 10.3.1): it ends with the token. The connection then drains and sends
+    /// nothing more. Compare every datagram from the peer before reading it,
+    /// because a reset looks like any packet that cannot be decrypted.
+    #[cfg(feature = "tls")]
+    pub(crate) fn take_stateless_reset(
+        &mut self,
+        src_addr: SocketAddr,
+        datagram: &[u8],
+        now_micros: u64,
+    ) -> bool {
+        use subtle::ConstantTimeEq;
+        let Some(StatelessResetToken(token)) = &self.peer_stateless_reset_token else {
+            return false;
+        };
+        // The first five bytes hold the header form and 38 random bits.
+        let Some(tail) = datagram.last_chunk::<STATELESS_RESET_TOKEN_LEN>() else {
+            return false;
+        };
+        if datagram.len() < 5 + STATELESS_RESET_TOKEN_LEN
+            || self.validated_peer_address() != Some(src_addr)
+            || !bool::from(tail.ct_eq(token))
+        {
+            return false;
+        }
+        if !matches!(
+            self.transport.state(),
+            QuicConnectionState::Draining | QuicConnectionState::Closed
+        ) && self
+            .transport
+            .start_draining(now_micros, self.drain_timeout_micros)
+            .is_ok()
+        {
+            self.peer_close_observed = true;
+            self.stateless_reset_observed = true;
+            self.wake_connection_waiters();
+        }
+        true
     }
 
     /// RFC 9000 section 10.2: a peer frame that breaks a transport rule closes

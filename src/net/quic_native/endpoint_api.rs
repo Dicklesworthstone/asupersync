@@ -171,10 +171,19 @@ impl QuicConnection {
     }
 
     /// Whether the peer's CONNECTION_CLOSE frame initiated this connection's
-    /// current draining/closed state.
+    /// current draining/closed state, or its Stateless Reset, which
+    /// [`Self::was_stateless_reset`] tells apart.
     #[must_use]
     pub fn close_was_peer_initiated(&self) -> bool {
         self.inner.close_was_peer_initiated()
+    }
+
+    /// Whether the peer ended this connection with a Stateless Reset (RFC 9000
+    /// section 10.3): it has lost the connection, mostly because it restarted.
+    /// A new connection may work at once.
+    #[must_use]
+    pub fn was_stateless_reset(&self) -> bool {
+        self.inner.was_stateless_reset()
     }
 
     /// Whether application (1-RTT) data may be sent right now (handshake is

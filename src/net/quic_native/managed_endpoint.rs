@@ -28,6 +28,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Instant;
 
 #[cfg(feature = "tls")]
+use super::connection::STATELESS_RESET_TOKEN_LEN;
+#[cfg(feature = "tls")]
 use super::handshake_driver::{HandshakeLevel, QuicHandshakeDriver};
 #[cfg(feature = "tls")]
 use crate::net::quic_core::{
@@ -58,6 +60,19 @@ const RETRY_TOKEN_MAC_LEN: usize = 16;
 /// batch. Each is smaller than the Initial that caused it.
 #[cfg(feature = "tls")]
 const RETRY_QUEUE_SLACK: usize = 64;
+/// How many stateless answers (Version Negotiation, Stateless Reset) may leave at once. After
+/// that, one more may leave per [`STATELESS_ANSWER_INTERVAL`].
+#[cfg(feature = "tls")]
+const STATELESS_ANSWER_BURST: u32 = 64;
+#[cfg(feature = "tls")]
+const STATELESS_ANSWER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
+/// The shortest 1-RTT packet to an ID of automatic admission: first byte, ID, four bytes of
+/// packet number and payload (RFC 9001 section 5.4.2) and the AEAD tag.
+#[cfg(feature = "tls")]
+const STATELESS_RESET_MIN_TRIGGER: usize = 1 + ConnectionId::MAX_LEN + 4 + 16;
+/// The length from which a reset cannot be told from another short packet (RFC 9000 section 10.3).
+#[cfg(feature = "tls")]
+const STATELESS_RESET_MAX_BYTES: usize = 42;
 
 /// When automatic admission answers a client Initial with a stateless Retry
 /// (RFC 9000 section 8.1.2) instead of creating handshake state.
@@ -89,6 +104,62 @@ struct RetrySecret([u8; 32]);
 impl std::fmt::Debug for RetrySecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RetrySecret(..)")
+    }
+}
+
+/// The operator's key for Stateless Resets (RFC 9000 section 10.3), never
+/// printed. See [`ManagedQuicEndpoint::set_stateless_reset_key`].
+#[cfg(feature = "tls")]
+#[derive(Clone)]
+pub struct StatelessResetKey([u8; 32]);
+
+#[cfg(feature = "tls")]
+impl std::fmt::Debug for StatelessResetKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StatelessResetKey(..)")
+    }
+}
+
+#[cfg(feature = "tls")]
+impl StatelessResetKey {
+    /// Use 32 random bytes that the server gets again after every restart.
+    #[must_use]
+    pub const fn new(key: [u8; 32]) -> Self {
+        Self(key)
+    }
+
+    /// The token with which this endpoint can end the connection `id`.
+    fn token(&self, id: ConnectionId) -> [u8; STATELESS_RESET_TOKEN_LEN] {
+        use hmac::{KeyInit, Mac};
+        let mut mac = <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&self.0)
+            .expect("HMAC accepts any key length");
+        mac.update(b"asupersync QUIC stateless reset 1");
+        mac.update(id.as_bytes());
+        let mut token = [0; STATELESS_RESET_TOKEN_LEN];
+        token.copy_from_slice(&mac.finalize().into_bytes()[..STATELESS_RESET_TOKEN_LEN]);
+        token
+    }
+}
+
+/// Limits how fast stateless answers leave, whatever asks for them.
+#[cfg(feature = "tls")]
+#[derive(Debug, Default)]
+struct StatelessAnswerBudget {
+    /// Until when the answers so far have used up the rate.
+    used_until: Option<Instant>,
+}
+
+#[cfg(feature = "tls")]
+impl StatelessAnswerBudget {
+    fn take(&mut self, now: Instant) -> bool {
+        let used_until =
+            self.used_until.map_or(now, |until| until.max(now)) + STATELESS_ANSWER_INTERVAL;
+        let allowed = used_until.saturating_duration_since(now)
+            <= STATELESS_ANSWER_INTERVAL * STATELESS_ANSWER_BURST;
+        if allowed {
+            self.used_until = Some(used_until);
+        }
+        allowed
     }
 }
 
@@ -675,6 +746,14 @@ pub struct ManagedQuicEndpoint {
     /// `retry_secret` was drawn.
     #[cfg(feature = "tls")]
     retry_epoch: Option<Instant>,
+    /// Without a key no reset leaves and no token is advertised.
+    #[cfg(feature = "tls")]
+    stateless_reset_key: Option<StatelessResetKey>,
+    #[cfg(feature = "tls")]
+    stateless_answers: StatelessAnswerBudget,
+    /// Test hold: resets as long as the packets that cause them.
+    #[cfg(all(feature = "tls", any(test, feature = "test-internals")))]
+    stateless_reset_size_rule_off: bool,
     /// Alternate ready read/write batches; timers and cancellation always get a turn.
     prefer_send: bool,
     /// A send-side resource shortage parks sends until this deadline, while
@@ -1004,6 +1083,12 @@ impl ManagedQuicEndpoint {
             retry_secret: RetrySecret([0; 32]),
             #[cfg(feature = "tls")]
             retry_epoch: None,
+            #[cfg(feature = "tls")]
+            stateless_reset_key: None,
+            #[cfg(feature = "tls")]
+            stateless_answers: StatelessAnswerBudget::default(),
+            #[cfg(all(feature = "tls", any(test, feature = "test-internals")))]
+            stateless_reset_size_rule_off: false,
             prefer_send: true,
             send_backoff_until: None,
             send_backoff_streak: 0,
@@ -1093,9 +1178,11 @@ impl ManagedQuicEndpoint {
     /// original-destination and initial-source CID fields are replaced for each
     /// admission. Template Retry-source, shared stateless-reset token and
     /// preferred-address parameters are refused; the endpoint sets the Retry
-    /// source CID itself after a Retry (see [`Self::set_retry_policy`]). Server
-    /// IDs and the Retry token key use the driving Cx's explicit entropy source,
-    /// with bounded collision retries for IDs, never a peer ID.
+    /// source CID itself after a Retry (see [`Self::set_retry_policy`]), and a
+    /// reset token of its own for each connection when it has a key (see
+    /// [`Self::set_stateless_reset_key`]). Server IDs and the Retry token key
+    /// use the driving Cx's explicit entropy source, with bounded collision
+    /// retries for IDs, never a peer ID.
     ///
     /// Configuration requires no pending admission or unread receipt. An active
     /// endpoint may be reconfigured only if it already has authenticated-only
@@ -1146,8 +1233,8 @@ impl ManagedQuicEndpoint {
                 "required ALPN must contain 1..=255 bytes and be advertised by the server",
             ));
         }
-        // Reserve room for two maximum-length per-connection CID parameters.
-        if transport_parameters.len() > ACCEPT_MAX_BYTES - 64 {
+        // Reserve room for three maximum-length CID parameters and a reset token.
+        if transport_parameters.len() > ACCEPT_MAX_BYTES - 128 {
             return Err(accept_error(
                 "server transport parameter template exceeds admission byte bound",
             ));
@@ -1198,6 +1285,36 @@ impl ManagedQuicEndpoint {
     #[cfg(feature = "tls")]
     pub fn set_retry_policy(&mut self, policy: RetryPolicy) {
         self.retry_policy = policy;
+    }
+
+    /// Answer packets of connections that this server does not know with a
+    /// Stateless Reset (RFC 9000 section 10.3). A client of a restarted server
+    /// then learns within one round trip that its connection is gone, instead
+    /// of waiting for its idle timeout. `None`, the default, sends no reset.
+    ///
+    /// Each connection that automatic admission accepts from now on gets a
+    /// token derived from `key` and its connection ID. A client believes a
+    /// reset only with that token, so the server needs the same key after the
+    /// restart: load it, do not draw it at start. Losing the key only loses
+    /// the feature. Whoever has it can end connections: store it like a secret.
+    /// Servers may share a key only if every packet of a connection reaches
+    /// the one that has the connection. Any other would answer a copied packet
+    /// with a valid reset.
+    ///
+    /// A reset is always shorter than the packet that caused it and has at most
+    /// 42 bytes. Resets and Version Negotiation packets together leave at no
+    /// more than 1,000 per second after a burst of 64.
+    #[cfg(feature = "tls")]
+    pub fn set_stateless_reset_key(&mut self, key: Option<StatelessResetKey>) {
+        self.stateless_reset_key = key;
+    }
+
+    /// Break RFC 9000 section 10.3.3 for a test: resets get as long as the
+    /// packets that cause them, so two servers can answer each other forever.
+    #[cfg(all(feature = "tls", any(test, feature = "test-internals")))]
+    #[doc(hidden)]
+    pub fn hold_stateless_reset_size_rule(&mut self) {
+        self.stateless_reset_size_rule_off = true;
     }
 
     #[cfg(feature = "tls")]
@@ -1367,28 +1484,91 @@ impl ManagedQuicEndpoint {
         });
     }
 
-    /// Queue a stateless Version Negotiation packet (RFC 9000 §6), unless the send queue is full.
+    /// Whether one more stateless answer may be queued. It counts as sent.
     #[cfg(feature = "tls")]
-    fn queue_version_negotiation(&mut self, client_dcid: &[u8], data: Vec<u8>, peer: SocketAddr) {
-        if self.pending_outgoing.len()
-            >= self
-                .config
-                .packet_batch_size
-                .saturating_add(RETRY_QUEUE_SLACK)
-        {
-            return;
-        }
+    fn take_stateless_answer(&mut self, now: Instant) -> bool {
+        let bound = self
+            .config
+            .packet_batch_size
+            .saturating_add(RETRY_QUEUE_SLACK);
+        self.pending_outgoing.len() < bound && self.stateless_answers.take(now)
+    }
+
+    /// Queue an answer that [`Self::take_stateless_answer`] has allowed.
+    #[cfg(feature = "tls")]
+    fn queue_stateless_answer(
+        &mut self,
+        cx: &Cx,
+        kind: &str,
+        client_dcid: &[u8],
+        cause: &ReceivedPacket,
+        data: Vec<u8>,
+    ) {
+        cx.trace(&format!(
+            "QUIC {kind} to {}: connection ID {:02x?}.., {} bytes for {}",
+            cause.src_addr,
+            &client_dcid[..client_dcid.len().min(4)],
+            data.len(),
+            cause.data.len()
+        ));
         self.pending_outgoing.push_back(RoutedOutgoingPacket {
             // An ID that is too long for version 1 belongs to no connection here.
             connection_id: ConnectionId::new(client_dcid).unwrap_or_default(),
             packet: OutgoingPacket {
-                dst_addr: peer,
+                dst_addr: cause.src_addr,
                 data,
                 send_time: None,
             },
             final_handshake_flight: false,
             ack_eliciting: false,
         });
+    }
+
+    /// Tell the sender of a 1-RTT packet that no connection here has its ID
+    /// (RFC 9000 section 10.3). The packet does not say how long its ID is, so
+    /// this reads the length that automatic admission always uses.
+    #[cfg(feature = "tls")]
+    fn queue_stateless_reset(&mut self, cx: &Cx, packet: &ReceivedPacket) {
+        let received = packet.data.len();
+        if self.stateless_reset_key.is_none()
+            || !self.config.is_server
+            || !(STATELESS_RESET_MIN_TRIGGER..=self.config.udp_config.max_packet_size)
+                .contains(&received)
+            || packet.data[0] & 0xc0 != 0x40
+        {
+            return;
+        }
+        let ids = &packet.data[1..];
+        // RFC 9000 section 21.11: the token of a connection that exists must
+        // not leave. A stranger can send its ID, and a handshake that is still
+        // pending is not in the router yet.
+        if self
+            .pending_authenticated_accept
+            .iter()
+            .any(|pending| ids.starts_with(pending.local_cid.as_bytes()))
+            || self.connection_router.knows_short_packet(&packet.data)
+            || !self.take_stateless_answer(packet.receive_time)
+        {
+            return;
+        }
+        let (Some(key), Ok(id)) = (
+            &self.stateless_reset_key,
+            ConnectionId::new(&ids[..ConnectionId::MAX_LEN]),
+        ) else {
+            return;
+        };
+        let token = key.token(id);
+        // Shorter than its cause, so that two servers never answer each other
+        // forever (RFC 9000 section 10.3.3).
+        let longest = received - 1;
+        #[cfg(any(test, feature = "test-internals"))]
+        let longest = longest + usize::from(self.stateless_reset_size_rule_off);
+        let mut data = vec![0; longest.min(STATELESS_RESET_MAX_BYTES)];
+        let token_at = data.len() - STATELESS_RESET_TOKEN_LEN;
+        cx.random_bytes(&mut data[..token_at]);
+        data[0] = 0x40 | (data[0] & 0x3f);
+        data[token_at..].copy_from_slice(&token);
+        self.queue_stateless_answer(cx, "Stateless Reset", id.as_bytes(), packet, data);
     }
 
     /// Permanently stop authenticated admission while established peers drain.
@@ -1633,8 +1813,9 @@ impl ManagedQuicEndpoint {
         {
             if packet.data.len() <= self.config.udp_config.max_packet_size
                 && let Some(answer) = version_negotiation_answer(&packet.data)
+                && self.take_stateless_answer(packet.receive_time)
             {
-                self.queue_version_negotiation(client_dcid, answer, packet.src_addr);
+                self.queue_stateless_answer(cx, "Version Negotiation", client_dcid, packet, answer);
             }
             return Ok(true);
         }
@@ -1771,6 +1952,14 @@ impl ManagedQuicEndpoint {
                 .push(crate::net::quic_core::UnknownTransportParameter {
                     id,
                     value: cid.as_bytes().to_vec(),
+                });
+        }
+        if let Some(key) = &self.stateless_reset_key {
+            parameters
+                .unknown
+                .push(crate::net::quic_core::UnknownTransportParameter {
+                    id: 0x02,
+                    value: key.token(local_cid).to_vec(),
                 });
         }
         let mut encoded = Vec::new();
@@ -2168,6 +2357,12 @@ impl ManagedQuicEndpoint {
             retry_secret: RetrySecret([0; 32]),
             #[cfg(feature = "tls")]
             retry_epoch: None,
+            #[cfg(feature = "tls")]
+            stateless_reset_key: None,
+            #[cfg(feature = "tls")]
+            stateless_answers: StatelessAnswerBudget::default(),
+            #[cfg(all(feature = "tls", any(test, feature = "test-internals")))]
+            stateless_reset_size_rule_off: false,
             prefer_send: true,
             send_backoff_until: None,
             send_backoff_streak: 0,
@@ -2854,6 +3049,17 @@ impl ManagedQuicEndpoint {
                 continue;
             }
             #[cfg(feature = "tls")]
+            if !self.config.is_server
+                && let Some(connection_id) = self.connection_router.take_stateless_reset(&packet)
+            {
+                self.pending_incoming.pop_front();
+                cx.trace(&format!(
+                    "QUIC peer {} no longer knows connection {connection_id:?}",
+                    packet.src_addr
+                ));
+                continue;
+            }
+            #[cfg(feature = "tls")]
             if self.try_automatic_authenticated_accept(cx, &packet)? {
                 self.pending_incoming.pop_front();
                 cx.checkpoint()
@@ -2877,7 +3083,8 @@ impl ManagedQuicEndpoint {
                     continue;
                 }
             };
-            self.pending_incoming.pop_front();
+            #[cfg_attr(not(feature = "tls"), allow(unused_variables))]
+            let retired = self.pending_incoming.pop_front();
             match routed {
                 RoutingResult::Routed {
                     connection_id,
@@ -2941,6 +3148,10 @@ impl ManagedQuicEndpoint {
                 }
                 RoutingResult::Drop { reason } => {
                     cx.trace(&format!("Dropped packet: {reason}"));
+                    #[cfg(feature = "tls")]
+                    if let Some(retired) = retired {
+                        self.queue_stateless_reset(cx, &retired.packet);
+                    }
                 }
             }
             // An authenticated packet commits synchronously once its replay

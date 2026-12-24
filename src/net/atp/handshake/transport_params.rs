@@ -225,18 +225,11 @@ impl TransportParameters {
     }
 
     /// Create default server transport parameters
+    ///
+    /// They have no stateless reset token: a server that does not keep the key
+    /// of its tokens across a restart cannot send a reset.
     pub fn server_defaults() -> Self {
-        let mut params = Self::client_defaults();
-
-        let mut stateless_reset_token = [0_u8; 16];
-        getrandom::fill(&mut stateless_reset_token)
-            .expect("OS entropy is required for QUIC stateless reset tokens");
-        params.set_bytes(
-            TransportParamId::StatelessResetToken,
-            Bytes::copy_from_slice(&stateless_reset_token),
-        );
-
-        params
+        Self::client_defaults()
     }
 
     /// Set integer parameter

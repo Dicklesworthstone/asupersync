@@ -50,7 +50,9 @@ use crate::net::quic_native::PacketProtectionSpace;
 use crate::time::timeout;
 use crate::tracing_compat::{debug, warn};
 
-use super::connection::{NativeQuicConnectionConfig, NativeQuicConnectionError};
+use super::connection::{
+    NativeQuicConnectionConfig, NativeQuicConnectionError, STATELESS_RESET_TOKEN_LEN,
+};
 use super::connection_manager::{
     ConnectionRouterError, PROTECTED_1RTT_MAX_PACKET_BYTES, RoutedOutgoingPacket,
     assemble_protected_1rtt_packet_inner, generate_congestion_admitted_1rtt_frames,
@@ -743,6 +745,7 @@ impl NativeQuicUdpConnection {
                 "accepted a QUIC client without initial_source_connection_id (0x0f)"
             );
         }
+        let reset_token = peer_reset_token(role, &peer_parameters)?;
         let bound =
             bind_transport_parameters(connection_config, &local_parameters, &peer_parameters);
 
@@ -750,6 +753,9 @@ impl NativeQuicUdpConnection {
             StreamRole::Client => QuicConnection::client(bound.config),
             StreamRole::Server => QuicConnection::server(bound.config),
         };
+        if let Some(token) = reset_token {
+            connection.inner_mut().set_peer_stateless_reset_token(token);
+        }
         connection
             .inner_mut()
             .apply_peer_transport_parameters_with_datagram_cap(
@@ -1410,6 +1416,15 @@ impl NativeQuicUdpConnection {
                 progress.receive_timed_out = true;
                 return Ok(progress);
             }
+            let now_micros = self.instant_micros(packet.receive_time);
+            if self.connection.inner_mut().take_stateless_reset(
+                packet.src_addr,
+                &packet.data,
+                now_micros,
+            ) {
+                progress.packets_dropped = progress.packets_dropped.saturating_add(1);
+                continue;
+            }
             let one_rtt = packet.data.first().is_some_and(|byte| byte & 0x80 == 0);
             if !self
                 .connection
@@ -1541,7 +1556,6 @@ impl NativeQuicUdpConnection {
             self.connection
                 .inner_mut()
                 .on_datagram_received(cx, packet.data.len() as u64)?;
-            let now_micros = self.instant_micros(packet.receive_time);
             if let Err(error) = self.connection.inner_mut().process_packet_payload(
                 cx,
                 PacketNumberSpace::ApplicationData,
@@ -1818,6 +1832,27 @@ struct BoundTransportParameters {
     /// Per-type initial receive windows: this endpoint's
     /// `initial_max_stream_data_*` values capped by `config.recv_window`.
     recv_windows: StreamWindows,
+}
+
+/// The server's stateless_reset_token (RFC 9000 section 18.2). Only a server
+/// may send one, so a server reads none.
+fn peer_reset_token(
+    role: StreamRole,
+    peer_parameters: &TransportParameters,
+) -> Result<Option<[u8; STATELESS_RESET_TOKEN_LEN]>, NativeQuicUdpConnectionError> {
+    peer_parameters
+        .unknown
+        .iter()
+        .find(|parameter| role == StreamRole::Client && parameter.id == 0x02)
+        .map(|parameter| {
+            parameter.value.as_slice().try_into().map_err(|_| {
+                NativeQuicUdpConnectionError::TransportParameters(format!(
+                    "peer stateless_reset_token has {} bytes, not {STATELESS_RESET_TOKEN_LEN}",
+                    parameter.value.len()
+                ))
+            })
+        })
+        .transpose()
 }
 
 /// Bind both endpoints' transport parameters onto the connection configuration.

@@ -18,6 +18,18 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Clients of a restarted QUIC server (`asupersync-bi2462.255`)**: such a
+    client waited for its idle timeout or its own deadline, because the new
+    process did not answer packets of connections that it does not know. Give
+    the server a key that it loads again at every start
+    (`NativeH3ListenerConfig::stateless_reset_key` or
+    `ManagedQuicEndpoint::set_stateless_reset_key`), and it answers them with a
+    Stateless Reset (RFC 9000 section 10.3). Without a key nothing changes.
+    Clients end the connection at once when they get a valid reset, also from
+    other servers. `was_stateless_reset` says so, and `NativeH3Client` returns
+    the new error `ConnectionReset`. The ATP builder
+    `TransportParameters::server_defaults` no longer sends a random token that
+    no server could use.
   - **Region replication that counts acknowledgements
     (`asupersync-bi2462.249`)**: `RegionBridge::sync` has no transport. It sends
     nothing and still answers `Synced`; that answer is unchanged, and its

@@ -16,22 +16,29 @@
 
 use asupersync::Cx;
 use asupersync::bytes::Bytes;
+use asupersync::http::h3::{NativeH3Client, NativeH3ClientConfig, NativeH3ClientError};
+use asupersync::http::h3_native::{H3PseudoHeaders, H3RequestHead};
 use asupersync::net::quic_core::{ConnectionId, TransportParameters};
 use asupersync::net::quic_native::handshake_driver::{
     QuicHandshakeDriver, client_config, server_config,
 };
+use asupersync::net::quic_native::managed_endpoint::StatelessResetKey;
 use asupersync::net::quic_native::{
     ManagedEndpointConfig, ManagedQuicEndpoint, NativeQuicConnectionConfig,
     NativeQuicConnectionError, NativeQuicUdpConnection, PathValidationStats, QuicConnection,
     QuicConnectionState, QuicUdpEndpoint, QuicUdpEndpointConfig, StreamId, StreamTableError,
 };
 use asupersync::time::{sleep, timeout};
+use asupersync::web::{
+    FnHandler, NativeH3Listener, NativeH3ListenerConfig, Response, Router, StatusCode, get,
+};
 use futures_lite::future::zip;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use std::collections::VecDeque;
 use std::future::Future;
-use std::io::ErrorKind;
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::net::{SocketAddr, UdpSocket};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -397,9 +404,25 @@ fn certificate() -> CertificateDer<'static> {
     CertificateDer::from_pem_slice(include_bytes!("fixtures/tls/server.crt")).unwrap()
 }
 
-fn server_tls() -> Arc<rustls::ServerConfig> {
+fn server_tls(alpn: &[u8]) -> Arc<rustls::ServerConfig> {
     let key = PrivateKeyDer::from_pem_slice(include_bytes!("fixtures/tls/server.key")).unwrap();
-    server_config(vec![certificate()], key, vec![ALPN.to_vec()]).unwrap()
+    server_config(vec![certificate()], key, vec![alpn.to_vec()]).unwrap()
+}
+
+async fn managed_server(cx: &Cx, idle: Option<Duration>) -> ManagedQuicEndpoint {
+    let config = ManagedEndpointConfig {
+        is_server: true,
+        connection_config: connection_config(),
+        ..ManagedEndpointConfig::default()
+    };
+    let address = "127.0.0.1:0".parse().unwrap();
+    let mut endpoint = ManagedQuicEndpoint::bind(cx, address, config)
+        .await
+        .unwrap();
+    endpoint
+        .configure_authenticated_server(cx, server_tls(ALPN), parameters(idle), ALPN)
+        .unwrap();
+    endpoint
 }
 
 async fn bind(cx: &Cx) -> QuicUdpEndpoint {
@@ -455,21 +478,7 @@ impl Listener {
     async fn bind(cx: &Cx, kind: Kind, idle: Option<Duration>) -> Self {
         match kind {
             Kind::Single => Self::Single(bind(cx).await),
-            Kind::Managed => {
-                let config = ManagedEndpointConfig {
-                    is_server: true,
-                    connection_config: connection_config(),
-                    ..ManagedEndpointConfig::default()
-                };
-                let address = "127.0.0.1:0".parse().unwrap();
-                let mut endpoint = ManagedQuicEndpoint::bind(cx, address, config)
-                    .await
-                    .unwrap();
-                endpoint
-                    .configure_authenticated_server(cx, server_tls(), parameters(idle), ALPN)
-                    .unwrap();
-                Self::Managed(Box::new(endpoint))
-            }
+            Kind::Managed => Self::Managed(Box::new(managed_server(cx, idle).await)),
         }
     }
 
@@ -486,7 +495,7 @@ impl Listener {
                 NativeQuicUdpConnection::accept(
                     cx,
                     socket,
-                    QuicHandshakeDriver::server(server_tls(), parameters(idle)).unwrap(),
+                    QuicHandshakeDriver::server(server_tls(ALPN), parameters(idle)).unwrap(),
                     initial_cid(),
                     ConnectionId::new(b"wire-server").unwrap(),
                     connection_config(),
@@ -914,4 +923,369 @@ fn e2e_quic_03_single_server_returns_from_an_address_that_never_answers() {
 #[test]
 fn e2e_quic_03_managed_server_returns_from_an_address_that_never_answers() {
     run(|cx| new_address_never_answers(cx, Kind::Managed));
+}
+
+// ---------------------------------------------------------------------------
+// Stateless Reset (asupersync-bi2462.255)
+// ---------------------------------------------------------------------------
+
+/// Stands before each line that the server process has for the test.
+const CHILD_SAYS: &str = "RESET-SERVER ";
+/// Far less than any timeout here, far more than a round trip on loopback.
+const AT_ONCE: Duration = Duration::from_secs(1);
+
+/// The shipped HTTP/3 listener as a process that can be killed.
+struct ServerProcess {
+    child: Child,
+    address: SocketAddr,
+    /// The process ends itself when this closes, so none outlives the test.
+    _stdin: ChildStdin,
+}
+
+impl ServerProcess {
+    fn start(address: SocketAddr, key: u8) -> Self {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "reset_server_process", "--ignored"])
+            .args(["--nocapture", "--test-threads=1"])
+            .env("ASUP_RESET_ADDRESS", address.to_string())
+            .env("ASUP_RESET_KEY", key.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the server process");
+        let address = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| line.split_once(CHILD_SAYS)?.1.parse().ok())
+            .expect("the server process says where it listens");
+        Self {
+            _stdin: child.stdin.take().unwrap(),
+            child,
+            address,
+        }
+    }
+
+    /// SIGKILL: the server cannot tell anyone that it ends.
+    fn kill(&mut self) {
+        self.child.kill().unwrap();
+        assert!(!self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// Ignored on purpose: E2E-QUIC-07 starts it as a process of its own.
+#[test]
+#[ignore = "started by E2E-QUIC-07 as a process of its own"]
+fn reset_server_process() {
+    let variable = |name| std::env::var(name).expect("the scenario sets it");
+    let address = variable("ASUP_RESET_ADDRESS").parse().unwrap();
+    let key = variable("ASUP_RESET_KEY").parse().unwrap();
+    std::thread::spawn(|| {
+        let _ = std::io::stdin().read(&mut [0]);
+        std::process::exit(0);
+    });
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+        .build()
+        .unwrap();
+    runtime.block_on(runtime.handle().spawn(async move {
+        let cx = Cx::current().unwrap();
+        let mut config = NativeH3ListenerConfig::default();
+        config.stateless_reset_key = Some(StatelessResetKey::new([key; 32]));
+        config.endpoint.connection_config = connection_config();
+        let router = Router::new().route(
+            "/hello",
+            get(FnHandler::new(|| {
+                Response::new(StatusCode::OK, b"hello".to_vec())
+            })),
+        );
+        let tls = server_tls(b"h3");
+        let listener =
+            NativeH3Listener::bind(&cx, address, router, tls, parameters(Some(IDLE)), config)
+                .await
+                .unwrap();
+        println!("{CHILD_SAYS}{}", listener.local_addr());
+        listener.serve(&cx).await.unwrap();
+    }));
+}
+
+async fn connect_h3(cx: &Cx, server: SocketAddr) -> NativeQuicUdpConnection {
+    let mut random = [0; 16];
+    cx.random_bytes(&mut random);
+    let client_id = ConnectionId::new(&random[..8]).unwrap();
+    let transport = TransportParameters::decode(&parameters(Some(IDLE))).unwrap();
+    let driver = QuicHandshakeDriver::client_for_connection_id(
+        client_config(vec![certificate()], vec![b"h3".to_vec()]).unwrap(),
+        ServerName::try_from("localhost").unwrap(),
+        transport,
+        client_id,
+    )
+    .unwrap();
+    NativeQuicUdpConnection::connect(
+        cx,
+        bind(cx).await,
+        server,
+        driver,
+        ConnectionId::new(&random[8..]).unwrap(),
+        client_id,
+        connection_config(),
+        b"h3",
+    )
+    .await
+    .expect("client handshake through the relay")
+}
+
+/// `GET /hello` with the shipped client, and how long it took.
+async fn hello(
+    cx: &Cx,
+    connection: NativeQuicUdpConnection,
+    limit: Duration,
+) -> (Result<Bytes, NativeH3ClientError>, Duration) {
+    let config = NativeH3ClientConfig {
+        timeout: limit,
+        ..NativeH3ClientConfig::default()
+    };
+    let request = H3RequestHead::new(
+        H3PseudoHeaders {
+            method: Some("GET".to_owned()),
+            scheme: Some("https".to_owned()),
+            authority: Some("localhost".to_owned()),
+            path: Some("/hello".to_owned()),
+            ..H3PseudoHeaders::default()
+        },
+        Vec::new(),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let answer = NativeH3Client::new(connection, config)
+        .unwrap()
+        .execute(cx, request, Bytes::new())
+        .await;
+    let answer = answer.map(|response| {
+        assert_eq!(response.head.status, 200);
+        response.body
+    });
+    (answer, started.elapsed())
+}
+
+/// A server process dies without a word and starts again on its port. Clients
+/// that were connected before learn from their next packet that the connection
+/// is gone, and a new connection works at once. With another key the server's
+/// resets prove nothing, so the client goes on until its own timeout.
+#[test]
+fn e2e_quic_07_clients_of_a_restarted_server_learn_at_once_that_it_lost_them() {
+    const ID: &str = "E2E-QUIC-07";
+    const KEY: u8 = 0x6b;
+    run(|cx| async move {
+        let mut server = ServerProcess::start("127.0.0.1:0".parse().unwrap(), KEY);
+        let address = server.address;
+        // A relay serves one client and counts what each side sends.
+        let relays = [(); 3].map(|()| Relay::start(address));
+        let http = connect_h3(&cx, relays[0].front).await;
+        let plain = connect_h3(&cx, relays[1].front).await;
+        let control = connect_h3(&cx, relays[2].front).await;
+        let before = hello(&cx, connect_h3(&cx, address).await, SCENARIO_LIMIT).await;
+        server.kill();
+        let mut server = ServerProcess::start(address, KEY);
+        assert_eq!(server.address, address);
+
+        let from_server = relays.each_ref().map(|relay| relay.traffic().leg.received);
+        let (reset, reset_after) = hello(&cx, http, SCENARIO_LIMIT).await;
+        let started = Instant::now();
+        let mut plain = Owner::Single(Box::new(plain));
+        let plain_end = plain
+            .drive(&cx, |cx, connection| {
+                if connection.inner().streams().is_empty() {
+                    request(cx, connection);
+                }
+                None::<()>
+            })
+            .await;
+        let plain_after = started.elapsed();
+        let plain_reset =
+            matches!(&plain, Owner::Single(owner) if owner.connection().was_stateless_reset());
+        let again = hello(&cx, connect_h3(&cx, address).await, SCENARIO_LIMIT).await;
+
+        server.kill();
+        let _server = ServerProcess::start(address, KEY ^ 1);
+        let limit = 2 * AT_ONCE;
+        let (unproven, unproven_after) = hello(&cx, control, limit).await;
+
+        let answered = |index: usize| relays[index].traffic().leg.received - from_server[index];
+        let is_hello =
+            |answer: &Result<Bytes, _>| matches!(answer, Ok(body) if body[..] == *b"hello");
+        let http_ok =
+            matches!(reset, Err(NativeH3ClientError::ConnectionReset)) && reset_after < AT_ONCE;
+        let plain_ok = plain_end.is_err() && plain_reset && plain_after < AT_ONCE;
+        // The server did answer, so the client had something not to believe.
+        let control_ok = matches!(unproven, Err(NativeH3ClientError::TimedOut))
+            && unproven_after >= limit
+            && answered(2) > 0;
+        let row = |step, expected, passed, after: Duration, index: usize| {
+            let seen = serde_json::json!({
+                "ended_after_ms": u64::try_from(after.as_millis()).unwrap(),
+                "bytes_from_restarted_server": answered(index),
+                "idle_timeout_ms": u64::try_from(IDLE.as_millis()).unwrap(),
+            });
+            reset_row(ID, step, expected, passed, seen);
+        };
+        row(
+            "HTTP/3 request",
+            "connection reset within 1 s",
+            http_ok,
+            reset_after,
+            0,
+        );
+        row(
+            "plain connection",
+            "connection reset within 1 s",
+            plain_ok,
+            plain_after,
+            1,
+        );
+        row(
+            "another reset key",
+            "no early end",
+            control_ok,
+            unproven_after,
+            2,
+        );
+        let reconnected = is_hello(&before.0) && is_hello(&again.0);
+        reset_row(
+            ID,
+            "new connection",
+            "200",
+            reconnected,
+            serde_json::json!({}),
+        );
+        assert!(http_ok, "{reset:?} after {reset_after:?}");
+        assert!(
+            plain_ok,
+            "{plain_end:?} after {plain_after:?}, reset: {plain_reset}"
+        );
+        assert!(control_ok, "{unproven:?} after {unproven_after:?}");
+        assert!(reconnected, "{:?}, then {:?}", before.0, again.0);
+    });
+}
+
+fn reset_row(scenario: &str, step: &str, expected: &str, passed: bool, seen: serde_json::Value) {
+    println!(
+        "E2E_ROW {}",
+        serde_json::json!({
+            "schema_version": 1,
+            "bead_id": "asupersync-bi2462.255",
+            "scenario_id": scenario,
+            "step": step,
+            "commit": std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned()),
+            "seen": seen,
+            "expected_outcome": expected,
+            "observed_outcome": if passed { "passed" } else { "failed" },
+        })
+    );
+}
+
+/// Every datagram that two endpoints sent each other: its sender and length.
+type Exchange = Vec<(usize, usize)>;
+
+/// Two servers get each other's datagrams for a second, beginning with one that
+/// belongs to no connection.
+async fn two_servers_without_state(cx: &Cx, hold_size_rule: bool) -> (Exchange, bool) {
+    let mut first = managed_server(cx, None).await;
+    let mut second = managed_server(cx, None).await;
+    for (endpoint, key) in [(&mut first, 0x11), (&mut second, 0x22)] {
+        endpoint.set_stateless_reset_key(Some(StatelessResetKey::new([key; 32])));
+        if hold_size_rule {
+            endpoint.hold_stateless_reset_size_rule();
+        }
+    }
+    let addresses = [first.local_addr(), second.local_addr()];
+    // `sockets[0]` is the second server as the first one sees it.
+    let sockets = [(); 2].map(|()| {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+    });
+    let done = AtomicBool::new(false);
+    let relay = async {
+        let mut exchange = Exchange::new();
+        let mut last = Instant::now();
+        let mut buffer = [0; 2048];
+        let started = Instant::now();
+        sockets[0].send_to(&[0x5a; 1_200], addresses[0]).unwrap();
+        while started.elapsed() < AT_ONCE {
+            for sender in 0..2 {
+                while let Some((length, _)) = receive(&sockets[sender], &mut buffer) {
+                    exchange.push((sender, length));
+                    last = Instant::now();
+                    let other = 1 - sender;
+                    sockets[other]
+                        .send_to(&buffer[..length], addresses[other])
+                        .unwrap();
+                }
+            }
+            sleep(cx.now(), Duration::from_millis(1)).await;
+        }
+        done.store(true, Ordering::Release);
+        (exchange, last.elapsed() < AT_ONCE / 2)
+    };
+    let servers = zip(
+        run_until(cx, &mut first, &done),
+        run_until(cx, &mut second, &done),
+    );
+    zip(relay, servers).await.0
+}
+
+async fn run_until(cx: &Cx, endpoint: &mut ManagedQuicEndpoint, done: &AtomicBool) {
+    let mut tick = Box::pin(sleep(cx.now(), TICK));
+    endpoint
+        .run_event_loop_with_application(cx, |cx, _, task| {
+            while tick.as_mut().poll(task).is_ready() {
+                tick = Box::pin(sleep(cx.now(), TICK));
+            }
+            if done.load(Ordering::Acquire) {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+        .unwrap();
+}
+
+/// Neither endpoint has any state, so each reset is itself a packet of an
+/// unknown connection. The control shows that only the size rule ends this.
+#[test]
+fn e2e_quic_09_resets_of_two_servers_without_state_die_out() {
+    const ID: &str = "E2E-QUIC-09";
+    run(|cx| async move {
+        let (exchange, speaking) = two_servers_without_state(&cx, false).await;
+        let (control, control_speaking) = two_servers_without_state(&cx, true).await;
+        // The first server got 1,200 bytes that no server sent.
+        let sent = |by: usize| -> usize {
+            let lengths = exchange.iter().filter(|(sender, _)| *sender == by);
+            lengths.map(|(_, length)| length).sum()
+        };
+        let bounded = sent(0) <= 1_200 + sent(1) && sent(1) <= sent(0);
+        let silent = !speaking && exchange == [(0, 42), (1, 41), (0, 40)];
+        let endless = control_speaking && control.len() > 3 * exchange.len();
+        let seen = |exchange: &Exchange| serde_json::json!({ "datagrams": exchange.len() });
+        reset_row(ID, "exchange", "silent within 1 s", silent, seen(&exchange));
+        reset_row(ID, "bytes", "out never above in", bounded, seen(&exchange));
+        reset_row(
+            ID,
+            "no size rule",
+            "still speaking after 1 s",
+            endless,
+            seen(&control),
+        );
+        assert!(silent, "still speaking: {speaking}, {exchange:?}");
+        assert!(bounded, "{exchange:?}");
+        assert!(endless, "still speaking: {control_speaking}, {control:?}");
+    });
 }

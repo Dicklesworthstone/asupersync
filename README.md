@@ -702,6 +702,14 @@ its spawn gateway through transport completion. Request timeout/reset cancels
 that request, and awaited service exit joins admitted request regions and
 checks their cleanup outcomes.
 
+A listener that restarts has lost its connections, and its clients wait for
+their idle timeout or their own deadline unless it can tell them. Set
+`NativeH3ListenerConfig::stateless_reset_key` to 32 random bytes that the
+listener loads again at every start. It then answers packets of its earlier
+connections with a Stateless Reset, and a client learns within one round trip
+to connect again. Store the key like a secret: whoever has it can end
+connections.
+
 An HTTP/3 client is a `NativeH3Client` over `NativeQuicUdpConnection::connect`.
 For a standard server, create the handshake with
 `QuicHandshakeDriver::client_for_connection_id`: it adds the transport parameter

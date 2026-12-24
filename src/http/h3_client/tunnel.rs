@@ -5,8 +5,8 @@ use super::{
     ManagedEndpointConfig, ManagedEndpointError, ManagedQuicEndpoint, NativeH3Client,
     NativeH3ClientConfig, NativeH3ClientError, NativeH3Event, NativeH3RequestWriter,
     NativeH3Session, NativeH3SessionError, NativeQuicConnectionError, NativeQuicUdpConnection,
-    POLL_STEPS, Pin, Poll, QuicConnection, StreamId, add_field_size, check_limit,
-    content_length, fields_size, fmt, validate_request_head_with_settings, validate_response_head,
+    POLL_STEPS, Pin, Poll, QuicConnection, StreamId, add_field_size, check_limit, content_length,
+    fields_size, fmt, session_failure, validate_request_head_with_settings, validate_response_head,
 };
 use crate::cx::CancelWakerToken;
 use crate::http::h3_native::H3Frame;
@@ -567,7 +567,9 @@ impl TunnelCore {
             for step in 0..POLL_STEPS {
                 let event = match self.session.poll_event(cx, connection, task) {
                     Poll::Pending => break,
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into())),
+                    Poll::Ready(Err(error)) => {
+                        return Poll::Ready(Err(session_failure(connection, error).into()));
+                    }
                     Poll::Ready(Ok(event)) => event,
                 };
                 if let Some(progress) = self.accept(cx, connection, event)? {

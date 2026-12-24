@@ -2059,6 +2059,38 @@ impl ConnectionRouter {
         Ok(PacketRoutingInfo::from_prefix(&prefix))
     }
 
+    /// Whether the ID of a connection here follows the first byte of `data`.
+    #[cfg(feature = "tls")]
+    pub(crate) fn knows_short_packet(&self, data: &[u8]) -> bool {
+        self.known_connection_id_lengths()
+            .into_iter()
+            .filter_map(|length| ConnectionId::new(data.get(1..=length)?).ok())
+            .any(|id| self.connections.contains_key(&id))
+    }
+
+    /// The connection that `packet` ends, if it is the Stateless Reset of that
+    /// connection's peer (RFC 9000 section 10.3.1). Its ID bytes are random, so
+    /// this asks the connections and not the route. Nothing leaves afterwards.
+    #[cfg(feature = "tls")]
+    pub(crate) fn take_stateless_reset(&mut self, packet: &ReceivedPacket) -> Option<ConnectionId> {
+        let origin = self.clock_origin;
+        let connection_id = self.connections.iter_mut().find_map(|(id, handle)| {
+            let origin = handle.clock_origin.unwrap_or(origin);
+            let now_micros = instant_micros_from(origin, packet.receive_time);
+            if !handle
+                .connection
+                .take_stateless_reset(packet.src_addr, &packet.data, now_micros)
+            {
+                return None;
+            }
+            handle.deferred_spaces = [false; 3];
+            handle.next_timer_deadline = None;
+            Some(*id)
+        })?;
+        self.purge_retained_output(connection_id);
+        Some(connection_id)
+    }
+
     fn known_connection_id_lengths(&self) -> Vec<usize> {
         let mut lengths = self
             .connections

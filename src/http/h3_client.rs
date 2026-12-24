@@ -199,6 +199,10 @@ pub enum NativeH3ClientError {
     Session(NativeH3SessionError),
     /// Owned UDP driver or connection-routing failure.
     Transport(ManagedEndpointError),
+    /// The server no longer knows this connection, mostly because it has
+    /// restarted (Stateless Reset, RFC 9000 section 10.3). A new connection may
+    /// work at once. The server may have handled the request before that.
+    ConnectionReset,
     /// The response sink failed to write or flush accepted DATA.
     Sink(io::Error),
     /// The request body producer failed. Its diagnostic is captured only after
@@ -247,6 +251,9 @@ impl fmt::Display for NativeH3ClientError {
             }
             Self::Session(error) => error.fmt(f),
             Self::Transport(error) => error.fmt(f),
+            Self::ConnectionReset => {
+                f.write_str("the HTTP/3 server no longer knows this connection (stateless reset)")
+            }
             Self::Sink(error) => write!(f, "HTTP/3 response sink failed: {error}"),
             Self::Source(error) => write!(f, "HTTP/3 request body failed: {error}"),
             Self::Cancelled => f.write_str("HTTP/3 exchange cancelled"),
@@ -1191,6 +1198,19 @@ fn request_trailers(
     Ok(fields)
 }
 
+/// The session only sees a connection that is closed; say so when the server
+/// has lost it.
+fn session_failure(
+    connection: &QuicConnection,
+    error: NativeH3SessionError,
+) -> NativeH3ClientError {
+    if connection.was_stateless_reset() {
+        NativeH3ClientError::ConnectionReset
+    } else {
+        error.into()
+    }
+}
+
 enum ExchangeError {
     Client(NativeH3ClientError),
     Source,
@@ -1284,7 +1304,9 @@ impl<'a> Exchange<'a> {
                 let event = match self.session.poll_event(cx, connection, task) {
                     Poll::Pending => break,
                     Poll::Ready(Err(error)) => {
-                        return Poll::Ready(Err(ExchangeError::Client(error.into())));
+                        return Poll::Ready(Err(ExchangeError::Client(session_failure(
+                            connection, error,
+                        ))));
                     }
                     Poll::Ready(Ok(event)) => event,
                 };

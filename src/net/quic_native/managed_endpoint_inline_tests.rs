@@ -2436,6 +2436,266 @@ mod authenticated_accept_tests {
         }));
     }
 
+    const RESET_KEY: [u8; 32] = [0x6b; 32];
+
+    /// A datagram from `src` that starts with `first` and `next`.
+    fn datagram(first: u8, next: &[u8], len: usize, src: SocketAddr) -> ReceivedPacket {
+        let mut data = vec![first];
+        data.extend_from_slice(next);
+        data.resize(len, 0x99);
+        ReceivedPacket {
+            src_addr: src,
+            data,
+            receive_time: Instant::now(),
+            transmit_time: None,
+        }
+    }
+
+    /// What the endpoint sends when `packet` arrives.
+    async fn answer(
+        cx: &Cx,
+        endpoint: &mut ManagedQuicEndpoint,
+        packet: ReceivedPacket,
+    ) -> Option<OutgoingPacket> {
+        endpoint
+            .process_packet_batch(cx, vec![packet])
+            .await
+            .unwrap();
+        let sent = endpoint.pending_outgoing.pop_front();
+        assert!(endpoint.pending_outgoing.is_empty());
+        sent.map(|sent| sent.packet)
+    }
+
+    /// A server that admits clients and has the reset key, without a connection.
+    async fn server_with_reset_key(
+        owner: &Cx,
+    ) -> (Cx, Arc<crate::time::VirtualClock>, ManagedQuicEndpoint) {
+        let (cx, clock, _, mut endpoint, _, existing) = selection_fixture(owner).await;
+        endpoint.remove_connection(&cx, existing).unwrap();
+        endpoint.config.is_server = true;
+        endpoint
+            .configure_authenticated_server(&cx, server_policy(None), Vec::new(), b"atp/1")
+            .unwrap();
+        endpoint.set_stateless_reset_key(Some(StatelessResetKey::new(RESET_KEY)));
+        (cx, clock, endpoint)
+    }
+
+    #[test]
+    fn a_packet_of_a_lost_connection_gets_a_shorter_stateless_reset() {
+        let runtime = crate::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(runtime.handle().spawn(async {
+            let (cx, _, mut endpoint) = server_with_reset_key(&Cx::current().unwrap()).await;
+            let peer = "127.0.0.1:9".parse().unwrap();
+            let id = ConnectionId::new(&[0xe7; ConnectionId::MAX_LEN]).unwrap();
+            let token = StatelessResetKey::new(RESET_KEY).token(id);
+            let too_long = endpoint.config.udp_config.max_packet_size + 1;
+            let mut before_token = std::collections::BTreeSet::new();
+            for (first, len, expected) in [
+                (0x41, 1_200, Some(42)),
+                (0x7f, 1_200, Some(42)),
+                (0x41, 43, Some(42)),
+                (0x41, 42, Some(41)),
+                (0x41, 41, Some(40)),
+                (0x41, 40, None),
+                (0x41, 1, None),
+                (0x41, too_long, None),
+                // Without the fixed bit it is no QUIC packet.
+                (0x01, 1_200, None),
+            ] {
+                let packet = datagram(first, id.as_bytes(), len, peer);
+                let sent = answer(&cx, &mut endpoint, packet).await;
+                let seen = sent.as_ref().map(|sent| sent.data.len());
+                assert_eq!(seen, expected, "{len} bytes that start with {first:#x}");
+                let Some(sent) = sent else { continue };
+                assert_eq!(sent.dst_addr, peer);
+                assert_eq!(sent.data[0] & 0xc0, 0x40, "looks like a 1-RTT packet");
+                let (random, last) = sent.data.split_at(sent.data.len() - token.len());
+                assert_eq!(last, token);
+                assert!(before_token.insert(random.to_vec()), "random bytes repeat");
+            }
+            let handshake = [&[0, 0, 0, 1, 20][..], id.as_bytes()].concat();
+            let packet = datagram(0xe1, &handshake, 1_200, peer);
+            assert!(answer(&cx, &mut endpoint, packet).await.is_none());
+            assert_eq!(endpoint.connection_stats().active_connections, 0);
+
+            let packet = datagram(0x41, id.as_bytes(), 1_200, peer);
+            endpoint.config.is_server = false;
+            let from_client = answer(&cx, &mut endpoint, packet.clone()).await;
+            assert!(from_client.is_none(), "a client has sent no token");
+            endpoint.config.is_server = true;
+            endpoint.set_stateless_reset_key(None);
+            assert!(answer(&cx, &mut endpoint, packet).await.is_none());
+            endpoint.shutdown(&cx).await.unwrap();
+        }));
+    }
+
+    /// RFC 9000 section 21.11: whoever gets the token of a connection that
+    /// exists can end it. A stranger who has seen its ID must not get it.
+    #[test]
+    fn a_stateless_reset_never_names_a_connection_that_exists() {
+        let runtime = crate::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(runtime.handle().spawn(async {
+            let owner = Cx::current().unwrap();
+            let stranger = "127.0.0.1:1".parse().unwrap();
+            let (cx, _, _, mut endpoint, peer, existing) = selection_fixture(&owner).await;
+            endpoint.config.is_server = true;
+            endpoint.set_stateless_reset_key(Some(StatelessResetKey::new(RESET_KEY)));
+            let mut packet = datagram(0x41, existing.as_bytes(), 1_200, stranger);
+            packet.receive_time = endpoint.timer_scheduler.now(&cx).unwrap();
+            endpoint.queue_stateless_reset(&cx, &packet);
+            assert!(endpoint.pending_outgoing.is_empty(), "open");
+            endpoint
+                .connection_router
+                .connection_mut_for_testing(&cx, existing)
+                .unwrap()
+                .begin_close(&cx, 0, 0)
+                .unwrap();
+            endpoint.queue_stateless_reset(&cx, &packet);
+            assert!(endpoint.pending_outgoing.is_empty(), "draining");
+            endpoint.remove_connection(&cx, existing).unwrap();
+            endpoint.queue_stateless_reset(&cx, &packet);
+            assert!(endpoint.pending_outgoing.pop_front().is_some(), "gone");
+            endpoint.shutdown(&cx).await.unwrap();
+
+            let (cx, _, mut endpoint) = server_with_reset_key(&owner).await;
+            let now = endpoint.timer_scheduler.now(&cx).unwrap();
+            let peer = peer.local_addr().unwrap();
+            let initial = initial_packet(peer, ConnectionId::new(&[0xe1; 8]).unwrap(), now);
+            assert!(
+                endpoint
+                    .try_automatic_authenticated_accept(&cx, &initial)
+                    .unwrap()
+            );
+            let pending = endpoint.pending_authenticated_accept.front().unwrap();
+            let mut packet = datagram(0x41, pending.local_cid.as_bytes(), 1_200, stranger);
+            packet.receive_time = now;
+            endpoint.queue_stateless_reset(&cx, &packet);
+            assert!(endpoint.pending_outgoing.is_empty(), "in its handshake");
+            assert_eq!(endpoint.stop_authenticated_accepts(), 1);
+            endpoint.queue_stateless_reset(&cx, &packet);
+            assert!(endpoint.pending_outgoing.pop_front().is_some(), "given up");
+            endpoint.shutdown(&cx).await.unwrap();
+        }));
+    }
+
+    #[test]
+    fn each_admission_advertises_its_own_reset_token_only_with_a_key() {
+        let runtime = crate::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(runtime.handle().spawn(async {
+            let (cx, _, mut endpoint) = server_with_reset_key(&Cx::current().unwrap()).await;
+            let now = endpoint.timer_scheduler.now(&cx).unwrap();
+            let key = StatelessResetKey::new(RESET_KEY);
+            let printed = format!("{key:?} {:?}", endpoint.stateless_reset_key);
+            assert_eq!(printed, "StatelessResetKey(..) Some(StatelessResetKey(..))");
+            // The default takes one handshake at a time, and a queue that is
+            // half full answers with a Retry.
+            endpoint.set_authenticated_accept_limit(8).unwrap();
+            for port in 1_u8..=3 {
+                if port == 3 {
+                    endpoint.set_stateless_reset_key(None);
+                }
+                let peer = SocketAddr::from(([127, 0, 0, 1], u16::from(port)));
+                let initial = ConnectionId::new(&[0xe0 + port; 8]).unwrap();
+                assert!(
+                    endpoint
+                        .try_automatic_authenticated_accept(
+                            &cx,
+                            &initial_packet(peer, initial, now)
+                        )
+                        .unwrap()
+                );
+                let pending = endpoint.pending_authenticated_accept.back().unwrap();
+                assert_eq!(pending.peer, peer);
+                let parameters = crate::net::quic_core::TransportParameters::decode(
+                    pending.driver.local_transport_parameters(),
+                )
+                .unwrap();
+                let advertised: Vec<_> = parameters
+                    .unknown
+                    .into_iter()
+                    .filter(|parameter| parameter.id == 0x02)
+                    .map(|parameter| parameter.value)
+                    .collect();
+                if port == 3 {
+                    assert!(advertised.is_empty(), "no key, no token");
+                } else {
+                    // The IDs differ, so the tokens do.
+                    assert_eq!(advertised, [key.token(pending.local_cid).to_vec()]);
+                }
+            }
+            endpoint.stop_authenticated_accepts();
+            endpoint.shutdown(&cx).await.unwrap();
+        }));
+    }
+
+    #[test]
+    fn stateless_answers_of_both_kinds_share_one_rate() {
+        let runtime = crate::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(runtime.handle().spawn(async {
+            let (cx, clock, mut endpoint) = server_with_reset_key(&Cx::current().unwrap()).await;
+            let peer = "127.0.0.1:9".parse().unwrap();
+            let lost = datagram(0x41, &[0xe7; ConnectionId::MAX_LEN], 1_200, peer);
+            // A version 2 Initial (RFC 9369) with IDs of 8 and 4 bytes.
+            let mut version_2 = vec![0x6b, 0x33, 0x43, 0xcf, 8];
+            version_2.extend_from_slice(&[0xd5; 8]);
+            version_2.extend_from_slice(&[4, 0x5c, 0x5c, 0x5c, 0x5c]);
+            let version_2 = datagram(0xd0, &version_2, 1_200, peer);
+            for (after, answered) in [
+                (std::time::Duration::ZERO, 64),
+                (std::time::Duration::from_millis(1), 1),
+                (std::time::Duration::from_millis(10), 10),
+                // A quiet minute saves up one burst and no more.
+                (std::time::Duration::from_secs(60), 64),
+            ] {
+                clock.advance(u64::try_from(after.as_nanos()).unwrap());
+                let mut answers = 0;
+                for turn in 0..100 {
+                    let packet = if turn % 2 == 0 { &lost } else { &version_2 };
+                    let sent = answer(&cx, &mut endpoint, packet.clone()).await;
+                    answers += usize::from(sent.is_some());
+                }
+                assert_eq!(answers, answered, "after {after:?}");
+            }
+            endpoint.shutdown(&cx).await.unwrap();
+        }));
+    }
+
+    /// RFC 9000 section 10.3.3: two servers without state get each other's
+    /// resets. Each is shorter than its cause, so they fall silent.
+    #[test]
+    fn stateless_resets_do_not_answer_each_other_forever() {
+        let runtime = crate::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(runtime.handle().spawn(async {
+            let (cx, _, mut endpoint) = server_with_reset_key(&Cx::current().unwrap()).await;
+            let peer = "127.0.0.1:9".parse().unwrap();
+            for expected in [vec![42, 41, 40], vec![42; 10]] {
+                let mut packet = datagram(0x41, &[0xe7; ConnectionId::MAX_LEN], 1_200, peer);
+                let mut lengths = Vec::new();
+                while lengths.len() < 10 {
+                    let Some(sent) = answer(&cx, &mut endpoint, packet.clone()).await else {
+                        break;
+                    };
+                    lengths.push(sent.data.len());
+                    packet.data = sent.data;
+                }
+                assert_eq!(lengths, expected);
+                // The second round shows what the size rule prevents.
+                endpoint.hold_stateless_reset_size_rule();
+            }
+            endpoint.shutdown(&cx).await.unwrap();
+        }));
+    }
+
     #[test]
     fn managed_accept_automatic_cancellation_before_publication_retains_no_owner() {
         let runtime = crate::runtime::RuntimeBuilder::current_thread()

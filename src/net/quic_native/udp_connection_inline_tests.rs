@@ -2,6 +2,7 @@ use super::*;
 use crate::bytes::Bytes;
 use crate::net::atp::protocol::quic_frames::QuicFrame;
 use crate::net::atp::protocol::varint::VarInt;
+use crate::net::quic_core::UnknownTransportParameter;
 use crate::net::quic_native::connection::NativeQuicConnection;
 use crate::net::quic_native::connection_manager::{
     ConnectionRouter, RoutingResult, assemble_protected_1rtt_packet, unprotect_1rtt_packet,
@@ -1664,4 +1665,153 @@ fn reassembly_backpressure_recovers_in_udp_owner_and_authenticated_router() {
             }
         }
     });
+}
+
+#[test]
+fn only_a_client_reads_a_reset_token_and_only_one_of_16_bytes() {
+    let sent = |len: usize| TransportParameters {
+        unknown: vec![UnknownTransportParameter {
+            id: 0x02,
+            value: vec![0xa7; len],
+        }],
+        ..TransportParameters::default()
+    };
+    let client = StreamRole::Client;
+    for (role, parameters, token) in [
+        (client, sent(16), Some([0xa7; 16])),
+        (client, TransportParameters::default(), None),
+        (StreamRole::Server, sent(16), None),
+        (StreamRole::Server, sent(15), None),
+    ] {
+        assert_eq!(peer_reset_token(role, &parameters).unwrap(), token);
+    }
+    for len in [0, 15, 17] {
+        assert!(matches!(
+            peer_reset_token(client, &sent(len)),
+            Err(NativeQuicUdpConnectionError::TransportParameters(_))
+        ));
+    }
+}
+
+/// RFC 9000 section 10.3.1: the token from the server's transport parameters
+/// ends the connection of either owner, and nothing leaves afterwards. The
+/// datagrams arrive through the buffer of early packets, which both owners feed
+/// into their ordinary receive path, so output is certainly due before them.
+#[test]
+fn a_stateless_reset_ends_a_client_connection_without_another_packet() {
+    async fn drain(cx: &Cx, socket: &mut QuicUdpEndpoint) -> usize {
+        let mut packets = 0;
+        while let Ok(received) = timeout(
+            cx.now(),
+            Duration::from_millis(100),
+            socket.receive_batch(cx, 8),
+        )
+        .await
+        {
+            packets += received.unwrap().len();
+        }
+        packets
+    }
+
+    for managed in [false, true] {
+        let runtime = crate::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(crate::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        runtime.block_on(runtime.handle().spawn(async move {
+            let cx = Cx::current().expect("native reset test runtime");
+            let token = [0xa7; STATELESS_RESET_TOKEN_LEN];
+            let config = NativeQuicConnectionConfig::default();
+            let (mut client, mut server) = authenticated_udp_pair_with_parameters(
+                config,
+                config,
+                &TransportParameters::default(),
+                &TransportParameters {
+                    unknown: vec![UnknownTransportParameter {
+                        id: 0x02,
+                        value: token.to_vec(),
+                    }],
+                    ..TransportParameters::default()
+                },
+            )
+            .await;
+            let peer = client.peer_addr;
+            let mut reset = vec![0x5d; 42 - token.len()];
+            reset.extend_from_slice(&token);
+            let mut forged = reset.clone();
+            *forged.last_mut().unwrap() ^= 1;
+            let arrival = |src_addr, data: &[u8]| ReceivedPacket {
+                src_addr,
+                data: data.to_vec(),
+                receive_time: Instant::now(),
+                transmit_time: None,
+            };
+            client.early_one_rtt_packets.extend([
+                arrival(peer, &forged),
+                arrival("127.0.0.1:1".parse().unwrap(), &reset),
+            ]);
+            client.connection.inner_mut().queue_ping(&cx).unwrap();
+            let refused = client
+                .drive_io_once(&cx, Duration::from_millis(100))
+                .await
+                .unwrap();
+            assert_eq!((refused.packets_received, refused.packets_dropped), (0, 2));
+            assert!(client.connection.can_send_app_data());
+            assert!(
+                drain(&cx, &mut server.endpoint).await > 0,
+                "an open connection sends its PING"
+            );
+
+            client.connection.inner_mut().queue_ping(&cx).unwrap();
+            client.early_one_rtt_packets.push(arrival(peer, &reset));
+            let ended = |connection: &QuicConnection| {
+                assert_eq!(connection.state(), QuicConnectionState::Draining);
+                assert!(connection.close_was_peer_initiated());
+                assert!(connection.was_stateless_reset());
+            };
+            if managed {
+                let id = client.local_cid;
+                let config = ManagedEndpointConfig {
+                    is_server: false,
+                    ..ManagedEndpointConfig::default()
+                };
+                let mut endpoint = client.into_managed(&cx, config).unwrap();
+                let mut ticks = 0;
+                let mut tick = Box::pin(crate::time::sleep(cx.now(), Duration::ZERO));
+                endpoint
+                    .run_event_loop_with_application(&cx, |cx, _, task| {
+                        while tick.as_mut().poll(task).is_ready() {
+                            ticks += 1;
+                            if ticks == 10 {
+                                return Poll::Ready(Ok(()));
+                            }
+                            tick =
+                                Box::pin(crate::time::sleep(cx.now(), Duration::from_millis(10)));
+                        }
+                        Poll::Pending
+                    })
+                    .await
+                    .unwrap();
+                endpoint
+                    .with_connection_mut(&cx, id, |held| ended(held))
+                    .expect("the application can still read why it ended");
+                endpoint.shutdown(&cx).await.unwrap();
+            } else {
+                for (dropped, wait) in [(1, 100), (0, 10)] {
+                    let progress = client
+                        .drive_io_once(&cx, Duration::from_millis(wait))
+                        .await
+                        .unwrap();
+                    assert_eq!(progress.packets_dropped, dropped);
+                    assert_eq!(progress.packets_sent, 0);
+                    ended(&client.connection);
+                }
+            }
+            assert_eq!(
+                drain(&cx, &mut server.endpoint).await,
+                0,
+                "the server no longer knows the connection"
+            );
+        }));
+    }
 }
