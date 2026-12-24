@@ -281,6 +281,99 @@ gate_02() {
             --target alpha --target beta
 }
 
+# lane_step NAME INPUT EXIT TEXT [ARGUMENT...]: runs scripts/ci/lanes/run_lane.sh with stand-ins
+# for RCH and Cargo in which every test passes, unless STEP_ENV says otherwise. It has to end
+# with EXIT and to print TEXT.
+lane_step() {
+    local name="$1" input="$2" want_exit="$3" text="$4"
+    local folder="${ARTIFACT_DIR}/lanes" got_exit=0 error="" began=$SECONDS
+    shift 4
+    : > "${folder}/bin/calls.txt"
+    OUTPUT="$(cd "$folder" && run_in_time env -u E2E_OVERLAY_PATHS "PATH=${folder}/bin:${PATH}" \
+        "E2E_BASE=${SUITE_COMMIT}" "${STEP_ENV[@]}" \
+        bash scripts/ci/lanes/run_lane.sh --mode smoke "$@" 2>&1)" || got_exit=$?
+    if [[ "$got_exit" -ne "$want_exit" ]]; then
+        error="exit code ${got_exit} instead of ${want_exit}"
+    elif [[ "$OUTPUT" != *"$text"* ]]; then
+        error="does not print: ${text}"
+    fi
+    record "$name" "$input" "$got_exit" "$text" "$error" $((SECONDS - began))
+}
+
+gate_02_lanes() {
+    BEAD=asupersync-bi2462.234 SCENARIO=E2E-GATE-02 GATE="scripts/ci/lanes/run_lane.sh"
+    local folder="${ARTIFACT_DIR}/lanes"
+    local -a STEP_ENV=()
+    mkdir -p "${folder}/bin"
+    from_commit "$folder" scripts/ci/lanes/run_lane.sh scripts/main_watchdog.py scripts/e2e_suite_lib.sh
+    cat > "${folder}/bin/rch" << 'END'
+#!/usr/bin/env bash
+# As `rch` and as `cargo`: prints a green run of each test target that the command names.
+# STAND_IN_EMPTY: this target runs no test. STAND_IN_RED: one of its tests fails.
+# STAND_IN_FILTERED: a name filter leaves some of its tests out. STAND_IN_REFUSED: RCH has no worker.
+set -u
+printf '%s\n' "$*" >> "$(dirname "$0")/calls.txt"
+if [ -n "${STAND_IN_REFUSED:-}" ]; then echo "[RCH] refused: no_free_slots"; exit 103; fi
+if [ "$(basename "$0")" = rch ] && [ "${RCH_REQUIRE_REMOTE:-}" != 1 ]; then echo "[RCH] local"; exit 0; fi
+targets=() code=0
+while [ $# -gt 0 ]; do
+    if [ "$1" = --test ]; then targets+=("$2"); fi
+    shift
+done
+for target in "${targets[@]:-lib}"; do
+    passed=3 failed=0 filtered=0 result=ok name="tests/${target}.rs (/t/debug/deps/${target}-0123456789abcdef)"
+    if [ "$target" = lib ]; then name="unittests src/lib.rs (/t/debug/deps/asupersync-0123456789abcdef)"; fi
+    if [ "${STAND_IN_EMPTY:-}" = "$target" ]; then passed=0; fi
+    if [ "${STAND_IN_RED:-}" = "$target" ]; then failed=1 code=101 result=FAILED; fi
+    if [ "${STAND_IN_FILTERED:-}" = "$target" ]; then filtered=9; fi
+    printf '     Running %s\n\nrunning %s tests\n' "$name" $((passed + failed))
+    for ((i = 1; i <= passed; i++)); do echo "test case_$i ... ok"; done
+    if [ "$failed" = 1 ]; then printf 'test case_red ... FAILED\n\nfailures:\n    case_red\n'; fi
+    printf '\ntest result: %s. %s passed; %s failed; 0 ignored; 0 measured; %s filtered out; finished in 0.01s\n' \
+        "$result" "$passed" "$failed" "$filtered"
+done
+if [ "$(basename "$0")" = rch ]; then
+    echo "  2026-01-01T00:00:00Z  INFO rch::hook: Remote command finished: exit=$code in 1000ms"
+fi
+exit "$code"
+END
+    cp "${folder}/bin/rch" "${folder}/bin/cargo"
+    chmod 755 "${folder}/bin/rch" "${folder}/bin/cargo"
+
+    STEP_ENV=(STAND_IN_FILTERED=atp_e2e_proof_suite)
+    lane_step "a lane with a filter is green" good 0 "Lane atp_fuzz completed successfully" \
+        --lane atp_fuzz --platform linux
+    check "Cargo ran on the commit under test" \
+        "$(grep -c -- "exec --base ${SUITE_COMMIT} --clean-overlay --no-overlay -- env" "${folder}/bin/calls.txt")" 2
+    check "the lane keeps commit and counts" \
+        "$(jq -r '[.commit, (.tests[].targets[] | .target, .passed)] | join(" ")' \
+            "${folder}/artifacts/atp_fuzz/metadata.json")" \
+        "${SUITE_COMMIT} quic_frame_decode_robustness 3 atp_e2e_proof_suite 3"
+    STEP_ENV=(STAND_IN_EMPTY=atp_e2e_proof_suite STAND_IN_FILTERED=atp_e2e_proof_suite)
+    lane_step "the filter of a lane matches nothing" planted 1 "atp_e2e_proof_suite (0 selected" \
+        --lane atp_fuzz --platform linux
+    STEP_ENV=(STAND_IN_EMPTY=atpd_live_cli)
+    lane_step "the security lane runs no test" planted 1 "atpd_live_cli (0 selected" \
+        --lane atp_security --platform linux
+    STEP_ENV=(STAND_IN_EMPTY=atpd_sender_journal)
+    lane_step "the last of several targets runs no test" planted 1 "atpd_sender_journal (0 selected" \
+        --lane atp_e2e --platform linux
+    STEP_ENV=(STAND_IN_RED=atp_e2e_proof_suite)
+    lane_step "one of two commands fails" planted 1 "1 required commands failed" \
+        --lane atp_conformance --platform linux
+    check "the other command still counts" \
+        "$(jq -r '[.tests[] | .verdict] | join(" ")' "${folder}/artifacts/atp_conformance/metadata.json")" "fail pass"
+    STEP_ENV=(STAND_IN_REFUSED=1)
+    lane_step "RCH has no worker" planted 1 "admission refused" --lane atp_fuzz --platform linux
+    STEP_ENV=()
+    lane_step "a platform without a worker" planted 1 "RCH has no worker for the platform windows" \
+        --lane platform_caps --platform windows
+    lane_step "macOS runs on a Mac" good 0 "Lane platform_caps completed successfully" \
+        --lane platform_caps --platform macos
+    check "the target chooses the worker" \
+        "$(grep -c -- "--target aarch64-apple-darwin" "${folder}/bin/calls.txt")" 1
+}
+
 # ---------------------------------------------------------------------------
 # E2E-GATE-04
 # ---------------------------------------------------------------------------
@@ -614,7 +707,7 @@ manifest() {
 }
 
 # Each part has folders of its own, so all of them run at the same time.
-PARTS=(gate_02 gate_04 gate_03_names gate_03_refused gate_03_groups gate_03_limits gate_03_several gate_03_scripts)
+PARTS=(gate_02 gate_02_lanes gate_04 gate_03_names gate_03_refused gate_03_groups gate_03_limits gate_03_several gate_03_scripts)
 gate_exit=0
 pids=()
 for part in "${PARTS[@]}"; do

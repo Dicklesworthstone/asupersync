@@ -30,7 +30,8 @@ ATP-M5 implements dependency audit gates to enforce ATP's architectural constrai
 ### Proof Lanes
 
 - **`dependency_audit`** - Full dependency audit with banned deps check
-- **`atp_core_deps`** - ATP-specific core dependency validation
+
+`scripts/ci/check_atp_core_deps.sh` has no lane of its own. Run it directly, as shown below.
 
 ### Banned Dependencies
 
@@ -63,9 +64,6 @@ Dependencies banned in core are permitted in:
 ```bash
 # Run dependency audit lane
 scripts/ci/lanes/run_lane.sh --lane dependency_audit --platform linux --mode smoke
-
-# Run ATP core validation
-scripts/ci/lanes/run_lane.sh --lane atp_core_deps --platform linux --mode smoke
 ```
 
 ### Local Development

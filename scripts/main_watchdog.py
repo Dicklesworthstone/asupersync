@@ -2752,8 +2752,27 @@ class Periodic(NamedTuple):
         return self.every + dt.timedelta(days=1)
 
 
+ATP_PROOF_SUITES = (
+    "atp_checkpoint_recovery", "atp_receiver_journal", "atp_sender_final_proof", "atpd_live_cli", "atpd_receiver_journal",
+    "atpd_sender_checkpoint", "atpd_sender_journal", "audit106_atp_relay_mailbox_swarm", "quic_frame_decode_robustness",
+)
+
 PERIODIC_LANES = (
     Periodic("suite[gate-controls]", ("scripts/run_all_e2e.sh", "--suite", "gate-controls"), dt.timedelta(days=1)),
+    # The suites of scripts/ci/lanes/run_lane.sh that test ATP itself: real processes with kills, resumes and
+    # refused peers, and the frame decoder. Its other suites test models of their own (bi2462.234).
+    Periodic(
+        "atp-proof",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "-p", "asupersync", "--no-fail-fast",
+            "--features", "atp-cli,cli,test-internals,tls", *(part for suite in ATP_PROOF_SUITES for part in ("--test", suite)),
+            "--", "--test-threads=2",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=ATP_PROOF_SUITES,
+        min_passed=150,
+    ),
 )
 
 BROWSER_PROFILES = ("wasm-browser-dev", "wasm-browser-prod", "wasm-browser-deterministic", "wasm-browser-minimal")

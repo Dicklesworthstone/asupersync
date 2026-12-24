@@ -1,7 +1,13 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ATP-N7: Proof Lane Runner
 #
 # Executes individual ATP proof lanes with timeout, logging, and artifact collection
+#
+# Cargo runs on an RCH worker, on the commit E2E_BASE (default: HEAD), never on this host
+# and never on unfinished edits. A test command passes only if every target it names passed
+# all of its selected tests, at least one (scripts/main_watchdog.py tests-ran). Cargo alone
+# ends with 0 for a filter that matches nothing. metadata.json holds the commit and the counts.
+# --timeout limits each command, the wait for a worker included.
 
 set -euo pipefail
 
@@ -9,9 +15,12 @@ set -euo pipefail
 LANE_ID=""
 MODE="smoke"
 PLATFORM=""
-TIMEOUT="10m"
+TIMEOUT="3h"
 ARTIFACTS_DIR="artifacts"
 ENABLE_EXTENDED_LOGGING=false
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+source "$REPO_ROOT/scripts/e2e_suite_lib.sh"
 
 # Track required command failures
 REQUIRED_FAILURES=0
@@ -27,6 +36,53 @@ run_required() {
         echo "✗ Required command failed: $cmd" | tee -a "$LANE_LOG"
         REQUIRED_FAILURES=$((REQUIRED_FAILURES + 1))
     fi
+}
+
+# remote COMMAND [ARGUMENT...]: on a worker. Its output goes into the lane's log, and into a
+# file of its own, CARGO_LOG, because tests-ran judges one command at a time.
+CARGO_RUNS=0
+CARGO_LOG=""
+remote() {
+    CARGO_RUNS=$((CARGO_RUNS + 1))
+    CARGO_LOG="${LANE_ARTIFACTS_DIR}/cargo-${CARGO_RUNS}.log"
+    RCH_REQUIRE_REMOTE=1 timeout "$TIMEOUT" rch exec "${SUITE_SOURCE[@]}" -- "$@" 2>&1 |
+        tee "$CARGO_LOG" | tee -a "$LANE_LOG"
+}
+
+cargo_on_platform() {
+    local command="$1"
+    shift
+    remote env CARGO_TARGET_DIR="$RCH_CARGO_TARGET_DIR" cargo "$command" "${CARGO_PLATFORM[@]}" "$@"
+}
+
+# run_tests FEATURES TARGETS FILTER [LIBTEST_ARGUMENT...]: required. Each target (`lib` for
+# unit tests) has to pass every test that FILTER selects, or simply every test without one.
+TEST_REPORTS="[]"
+run_tests() {
+    local features="$1" filter="$3" target code=0 report
+    local -a targets command declared=()
+    read -r -a targets <<< "$2"
+    shift 3
+    command=(--no-fail-fast ${features:+--features "$features"})
+    for target in "${targets[@]}"; do
+        if [[ "$target" == lib ]]; then command+=(--lib); else command+=(--test "$target"); fi
+        declared+=(--target "$target")
+    done
+    if [[ -n "$filter" ]]; then
+        declared+=(--filter "$filter")
+        set -- "$filter" "$@"
+    fi
+    echo "Running required: cargo test ${command[*]} -- $*" | tee -a "$LANE_LOG"
+    cargo_on_platform test "${command[@]}" -- "$@" || code=$?
+    if report="$(python3 "$REPO_ROOT/scripts/main_watchdog.py" tests-ran \
+        --log "$CARGO_LOG" --exit-code "$code" "${declared[@]}")"; then
+        echo "✓ Tests passed: $report" | tee -a "$LANE_LOG"
+    else
+        report="${report:-null}"
+        echo "✗ Not proven: $report" | tee -a "$LANE_LOG"
+        REQUIRED_FAILURES=$((REQUIRED_FAILURES + 1))
+    fi
+    TEST_REPORTS="$(jq -c --argjson report "$report" '. + [$report]' <<< "$TEST_REPORTS")"
 }
 
 # Function to run optional command
@@ -87,6 +143,22 @@ if [[ -z "$PLATFORM" ]]; then
     exit 1
 fi
 
+# RCH picks a worker that can build for the target, so the target decides where tests run.
+case "$PLATFORM" in
+    linux | ubuntu-*) CARGO_PLATFORM=() ;;
+    macos | macos-*) CARGO_PLATFORM=(--target aarch64-apple-darwin) ;;
+    *)
+        echo "Error: RCH has no worker for the platform $PLATFORM"
+        exit 1
+        ;;
+esac
+RCH_CARGO_TARGET_DIR="${RCH_TARGET_BASE:-${TMPDIR:-/tmp}}/rch_target_atp_proof_lanes"
+suite_select_commit "$REPO_ROOT"
+if [[ -z "$SUITE_COMMIT" ]]; then
+    echo "Error: needs a Git checkout to name the commit under test"
+    exit 1
+fi
+
 # Setup directories
 mkdir -p "$ARTIFACTS_DIR"
 mkdir -p "test-results"
@@ -114,6 +186,7 @@ mkdir -p "$LANE_ARTIFACTS_DIR"
 echo "=== ATP Proof Lane: $LANE_ID ($MODE mode on $PLATFORM) ===" | tee "$LANE_LOG"
 echo "Started at: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" | tee -a "$LANE_LOG"
 echo "Timeout: $TIMEOUT" | tee -a "$LANE_LOG"
+echo "Commit: $SUITE_COMMIT" | tee -a "$LANE_LOG"
 echo "Artifacts: $LANE_ARTIFACTS_DIR" | tee -a "$LANE_LOG"
 
 # Start timer
@@ -145,6 +218,8 @@ cleanup() {
     "required_failures": $REQUIRED_FAILURES,
     "optional_skipped": $OPTIONAL_SKIPPED,
     "timeout": "$TIMEOUT",
+    "commit": "$SUITE_COMMIT",
+    "tests": $TEST_REPORTS,
     "artifacts_dir": "$LANE_ARTIFACTS_DIR"
 }
 EOF
@@ -185,24 +260,26 @@ echo "Executing lane: $LANE_ID" | tee -a "$LANE_LOG"
 case "$LANE_ID" in
     "compile")
         echo "Running compile checks..." | tee -a "$LANE_LOG"
-        run_required "timeout '$TIMEOUT' cargo check --all-targets 2>&1 | tee -a '$LANE_LOG'"
-        run_required "timeout '$TIMEOUT' cargo clippy --all-targets -- -D warnings 2>&1 | tee -a '$LANE_LOG'"
+        run_required "cargo_on_platform check --all-targets --keep-going"
+        run_required "cargo_on_platform clippy --all-targets --keep-going -- -D warnings"
         ;;
 
     "unit")
+        # The whole library suite is the watchdog's lane `lib-all`. These are ATP's own.
         echo "Running unit tests..." | tee -a "$LANE_LOG"
-        run_required "timeout '$TIMEOUT' cargo test --lib --bins --no-fail-fast --message-format json 2>&1 | tee '${LANE_ARTIFACTS_DIR}/unit_test_output.jsonl' | jq -r 'select(.type == \"test\") | \"\(.event) \(.name)\"' | tee -a '$LANE_LOG'"
+        run_tests test-internals lib atp::
         ;;
 
     "fmt")
         echo "Running format check..." | tee -a "$LANE_LOG"
-        run_required "timeout '$TIMEOUT' cargo fmt --check 2>&1 | tee -a '$LANE_LOG'"
+        # RCH admits this command only without `env` in front of it (AGENTS.md, "Compiler Checks").
+        run_required "CARGO_TARGET_DIR='$RCH_CARGO_TARGET_DIR' remote cargo fmt --check"
         ;;
 
     "atp_conformance")
         echo "Running ATP conformance tests..." | tee -a "$LANE_LOG"
-        run_required "timeout '$TIMEOUT' cargo test --test atp_e2e_proof_suite conformance --no-fail-fast -- --nocapture 2>&1 | tee -a '$LANE_LOG'"
-        run_required "timeout '$TIMEOUT' cargo test --test atp_native_quic_endpoint_contract -- --nocapture 2>&1 | tee -a '$LANE_LOG'"
+        run_tests "" atp_e2e_proof_suite conformance --nocapture
+        run_tests "" atp_native_quic_endpoint_contract "" --nocapture
 
         # Collect conformance artifacts
         if [[ -f "conformance_results.json" ]]; then
@@ -212,7 +289,9 @@ case "$LANE_ID" in
 
     "atp_fuzz")
         echo "Running ATP fuzz tests..." | tee -a "$LANE_LOG"
-        run_required "timeout '$TIMEOUT' cargo test --test atp_e2e_proof_suite fuzz --no-fail-fast -- --nocapture 2>&1 | tee -a '$LANE_LOG'"
+        # The first target feeds the frame decoder of this crate, the second a parser of its own.
+        run_tests "" quic_frame_decode_robustness "" --nocapture
+        run_tests "" atp_e2e_proof_suite fuzz --nocapture
 
         # Run extended fuzzing if in full/release mode (this is optional)
         if [[ "$MODE" == "full" || "$MODE" == "release" ]]; then
@@ -223,9 +302,15 @@ case "$LANE_ID" in
 
     "atp_e2e")
         echo "Running ATP E2E proof suite..." | tee -a "$LANE_LOG"
-        run_required "timeout '$TIMEOUT' cargo test --test atp_e2e_proof_suite --no-fail-fast -- --nocapture 2>&1 | tee -a '$LANE_LOG'"
-        run_required "timeout '$TIMEOUT' cargo test --test atp_object_journal_e2e_proof_suite -- --nocapture 2>&1 | tee -a '$LANE_LOG'"
-        run_required "timeout '$TIMEOUT' cargo test --features cli --test audit106_atp_relay_mailbox_swarm -- --nocapture 2>&1 | tee -a '$LANE_LOG'"
+        run_tests "" atp_e2e_proof_suite "" --nocapture
+        run_tests "" atp_object_journal_e2e_proof_suite "" --nocapture
+        # Real processes. Those in `resumed` are killed and go on from their own journals.
+        # atp_shared_receiver_journal joins them when it no longer depends on the load of the
+        # worker (asupersync-kh02d2.1.4).
+        run_tests cli audit106_atp_relay_mailbox_swarm "" --nocapture
+        resumed="atp_checkpoint_recovery atp_receiver_journal atp_sender_final_proof"
+        resumed+=" atpd_receiver_journal atpd_sender_checkpoint atpd_sender_journal"
+        run_tests atp-cli,tls,test-internals "$resumed" "" --nocapture --test-threads=2
 
         # Run E2E scenarios (optional if scripts exist)
         if [[ -f "scripts/ci/run_e2e_scenarios.sh" ]]; then
@@ -235,7 +320,7 @@ case "$LANE_ID" in
 
     "atp_packet_lab" | "atp_network")
         echo "Running ATP packet laboratory tests..." | tee -a "$LANE_LOG"
-        run_required "timeout '$TIMEOUT' cargo test --test atp_e2e_proof_suite packet_lab --no-fail-fast -- --nocapture 2>&1 | tee -a '$LANE_LOG'"
+        run_tests "" atp_e2e_proof_suite packet_lab --nocapture
 
         # Run network scenarios (optional)
         if [[ -f "scripts/ci/run_network_scenarios.sh" ]]; then
@@ -246,12 +331,12 @@ case "$LANE_ID" in
     "dependency_audit")
         echo "Running ATP dependency audit..." | tee -a "$LANE_LOG"
         run_required "timeout '$TIMEOUT' scripts/detect_forbidden_quic_deps.sh --audit-only 2>&1 | tee -a '$LANE_LOG'"
-        run_required "timeout '$TIMEOUT' cargo test --test atp_quic_dependency_audit_gate_contract -- --nocapture 2>&1 | tee -a '$LANE_LOG'"
+        run_tests "" atp_quic_dependency_audit_gate_contract "" --nocapture
         ;;
 
     "platform_caps")
         echo "Running ATP platform capability tests..." | tee -a "$LANE_LOG"
-        run_required "timeout '$TIMEOUT' cargo test --test atp_cross_platform_capability -- --nocapture 2>&1 | tee -a '$LANE_LOG'"
+        run_tests "" atp_cross_platform_capability "" --nocapture
         ;;
 
     "atp_security")
@@ -268,8 +353,8 @@ case "$LANE_ID" in
             run_optional "timeout '$TIMEOUT' scripts/ci/run_stress_tests.sh 2>&1 | tee -a '$LANE_LOG'" "stress tests"
         fi
 
-        # Security tests are required
-        run_required "timeout '$TIMEOUT' cargo test atp_security_tests --no-fail-fast 2>&1 | tee -a '$LANE_LOG'"
+        # Security tests are required: real atpd-live processes over mutual TLS
+        run_tests atp-cli,tls atpd_live_cli "" --nocapture --test-threads=2
 
         # Security audit is optional
         if [[ -f "scripts/ci/run_security_audit.sh" ]]; then
@@ -279,7 +364,7 @@ case "$LANE_ID" in
 
     "atp_benchmark" | "atp_benchmarks")
         echo "Running ATP benchmarks..." | tee -a "$LANE_LOG"
-        run_required "timeout '$TIMEOUT' cargo bench --features benchmark-adapters,criterion-benches --bench atp_lab_benchmarks -- --test 2>&1 | tee -a '$LANE_LOG'"
+        run_required "cargo_on_platform bench --features benchmark-adapters,criterion-benches --bench atp_lab_benchmarks -- --test"
 
         # Comparison benchmarks are optional
         if [[ -f "scripts/ci/run_comparison_benchmarks.sh" ]]; then

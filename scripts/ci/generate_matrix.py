@@ -35,15 +35,15 @@ PROOF_LANES = {
 
     "unit": {
         "name": "Unit Tests",
-        "description": "Fast unit test suite",
+        "description": "The unit tests of ATP",
         "timeout": "8m",
         "platforms": ["linux", "macos", "windows"],
-        "commands": ["cargo test --lib --bins"],
+        "commands": ["cargo test --lib --features test-internals -- atp::"],
         "artifacts": ["unit-test-results.xml", "coverage-report.json"],
         "smoke": True,
         "full": True,
         "release": True,
-        "guarantees": ["core logic correctness", "API contracts"],
+        "guarantees": ["every unit test in the ATP modules passes"],
     },
 
     "fmt": {
@@ -90,6 +90,7 @@ PROOF_LANES = {
         "timeout": "30m",
         "platforms": ["linux"],
         "commands": [
+            "cargo test --test quic_frame_decode_robustness",
             "cargo test --test atp_e2e_proof_suite fuzz"
         ],
         "artifacts": [
@@ -101,7 +102,11 @@ PROOF_LANES = {
         "smoke": False,
         "full": True,
         "release": True,
-        "guarantees": ["not proven: no parser crashes (fuzzes a parser of its own)"],
+        "guarantees": [
+            "the QUIC frame decoder neither panics nor hangs on 20,000 random buffers, "
+            "and a DATAGRAM frame comes out as it went in",
+            "not proven: round trips of the other frames, the packet header decoder"
+        ],
     },
 
     "atp_e2e": {
@@ -112,7 +117,10 @@ PROOF_LANES = {
         "commands": [
             "cargo test --test atp_e2e_proof_suite",
             "cargo test --test atp_object_journal_e2e_proof_suite",
-            "cargo test --features cli --test audit106_atp_relay_mailbox_swarm"
+            "cargo test --features cli --test audit106_atp_relay_mailbox_swarm",
+            "cargo test --features atp-cli,tls,test-internals --test atp_checkpoint_recovery "
+            "--test atp_receiver_journal --test atp_sender_final_proof --test atpd_receiver_journal "
+            "--test atpd_sender_checkpoint --test atpd_sender_journal"
         ],
         "artifacts": [
             "e2e-results.json",
@@ -127,7 +135,9 @@ PROOF_LANES = {
         "guarantees": [
             "a relay, mailbox or swarm transfer between processes arrives intact, also after a kill",
             "the relay stores and sees no content, file name or digest",
-            "not proven: crash-safe recovery of a direct transfer (the crashes are simulated)",
+            "an atpd-live transfer goes on after SIGKILL of the receiver before the first handshake, "
+            "of either side before the end of the file, and of the receiver between commit and proof",
+            "not proven: a kill at every single write, a power cut",
             "not proven: no obligation leaks (the tracker is the test's own)"
         ],
     },
@@ -221,7 +231,7 @@ PROOF_LANES = {
         "timeout": "60m",
         "platforms": ["linux"],
         "commands": [
-            "cargo test atp_security_tests"
+            "cargo test --features atp-cli,tls --test atpd_live_cli"
         ],
         "artifacts": [
             "security-report.json",
@@ -231,7 +241,11 @@ PROOF_LANES = {
         "smoke": False,
         "full": False,
         "release": True,
-        "guarantees": ["not proven: security properties (the test filter matches no test)"],
+        "guarantees": [
+            "atpd-live refuses expired, revoked and unlisted certificates, wrong server names, "
+            "and a replayed transfer, also after its process died",
+            "not proven: tampering on the wire, downgrade, the keyed QUIC listener of atpd"
+        ],
     },
 
     "atp_benchmarks": {
