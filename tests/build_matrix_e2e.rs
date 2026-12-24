@@ -34,6 +34,19 @@ struct Project {
     target: TempDir,
 }
 
+/// A new folder outside the checkout: inside it Cargo would use its
+/// configuration. A remote builder may keep its temporary folder in there.
+fn folder_outside(checkout: &Path) -> TempDir {
+    let checkout = checkout.canonicalize().expect("the checkout");
+    let around = checkout.parent().expect("a folder around the checkout");
+    [std::env::temp_dir(), around.to_path_buf()]
+        .iter()
+        .filter_map(|place| place.canonicalize().ok())
+        .filter(|place| !place.starts_with(&checkout))
+        .find_map(|place| tempfile::tempdir_in(place).ok())
+        .expect("a writable folder outside the checkout")
+}
+
 impl Project {
     fn new(
         scenario: Scenario,
@@ -43,11 +56,7 @@ impl Project {
         program: &str,
     ) -> Self {
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let folder = tempfile::tempdir().expect("a folder outside the checkout");
-        assert!(
-            !folder.path().starts_with(checkout),
-            "inside the checkout Cargo would use its configuration"
-        );
+        let folder = folder_outside(checkout);
         let manifest = format!(
             "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
              [workspace]\n\n\

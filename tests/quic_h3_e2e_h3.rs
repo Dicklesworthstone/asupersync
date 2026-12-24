@@ -5761,6 +5761,14 @@ fn native_h3_router_produced_response_resumes_after_independent_live_credit_upda
         }]
     );
 
+    // The client gives credit back for what it has read. That update arrives before the stall is planted, so
+    // that from here on only the updates of this test move the server's limits.
+    assert!(
+        pump_h3_events(&cx, &mut client, &mut server, &mut server_h3)
+            .0
+            .is_empty(),
+        "the client's own credit update must stay below H3"
+    );
     let stream_send_offset = server
         .inner()
         .streams()
@@ -5818,7 +5826,7 @@ fn native_h3_router_produced_response_resumes_after_independent_live_credit_upda
     );
 
     client
-        .advertise_connection_receive_limit(&cx, 69)
+        .advertise_connection_receive_limit(&cx, connection_bytes_sent + 69)
         .expect("queue live MAX_DATA");
     assert!(
         pump_h3_events(&cx, &mut client, &mut server, &mut server_h3)

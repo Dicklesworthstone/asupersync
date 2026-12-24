@@ -28,7 +28,7 @@ use asupersync::Cx;
 use asupersync::runtime::{
     AffinityOutcome, AffinityPolicy, CoreId, CorePlacement, PerCoreBuildError, PerCoreBuilder,
     PerCoreCx, PerCoreExecutor, PerCoreShutdownOutcome, PerCoreShutdownReport, PerCoreSpawnError,
-    PerCoreTaskHandle, PerCoreWakeOutcome, RuntimeBuilder, available_affinity_cores,
+    PerCoreTaskHandle, PerCoreWakeOutcome, RuntimeBuilder, TaskHandle, available_affinity_cores,
 };
 use asupersync::trace::{ScheduleCaptureSnapshot, TraceData, TraceEventKind};
 use asupersync::types::{Budget, CancelReason, Outcome, TaskId};
@@ -1512,7 +1512,9 @@ fn kinds_of(snapshot: &ScheduleCaptureSnapshot, task: TaskId) -> Vec<TraceEventK
 
 #[test]
 fn ucr03_captured_events_are_those_of_the_main_runtime() {
-    use TraceEventKind::{CancelAck, CancelRequest, Complete, Poll, Schedule, Spawn, Wake, Yield};
+    use TraceEventKind::{
+        CancelAck, CancelRequest, Complete, Poll, Schedule, Spawn, TaskAdmitted, Wake, Yield,
+    };
 
     // One task yields once. The other one parks, is cancelled and acknowledges.
     let executor = TestExecutor::start(
@@ -1586,7 +1588,6 @@ fn ucr03_captured_events_are_those_of_the_main_runtime() {
     let yielding = controller
         .spawn(|_| async { YieldOnce::new().await })
         .expect("spawn");
-    let yielding_id = yielding.task_id();
     let (parked, never) = (Arc::new(AtomicBool::new(false)), SignalState::new());
     let (task_parked, task_never) = (Arc::clone(&parked), Arc::clone(&never));
     let cancelled = controller
@@ -1599,30 +1600,38 @@ fn ucr03_captured_events_are_those_of_the_main_runtime() {
             assert!(cx.checkpoint().is_err());
         })
         .expect("spawn");
-    let cancelled_id = cancelled.task_id();
-    let wait_for = |task: TaskId, kind: TraceEventKind| {
+    // Until a worker has admitted the task, its handle names a provisional id that no event carries.
+    let wait_for = |task: &TaskHandle<()>, kind: TraceEventKind| {
         let deadline = Instant::now() + LIMIT;
         loop {
             let snapshot = runtime.schedule_capture_snapshot().expect("capture is on");
-            if kinds_of(&snapshot, task).contains(&kind) {
+            let kinds = kinds_of(&snapshot, task.task_id());
+            if kinds.contains(&kind) {
                 return snapshot;
             }
-            assert!(Instant::now() < deadline, "no {kind:?} on the main runtime");
+            assert!(
+                Instant::now() < deadline,
+                "no {kind:?} on the main runtime, only {kinds:?}"
+            );
             std::thread::yield_now();
         }
     };
-    wait_for(cancelled_id, Yield);
+    wait_for(&cancelled, Yield);
     cancelled.abort_with_reason(CancelReason::user("stop"));
-    wait_for(yielding_id, Complete);
-    let snapshot = wait_for(cancelled_id, Complete);
-    assert_eq!(kinds_of(&snapshot, yielding_id), yielding_kinds);
+    wait_for(&yielding, Complete);
+    let snapshot = wait_for(&cancelled, Complete);
+    // There, a spawned task comes from a mailbox, and its admission is an event of its own.
+    let mut with_admission = yielding_kinds;
+    with_admission.insert(1, TaskAdmitted);
+    assert_eq!(kinds_of(&snapshot, yielding.task_id()), with_admission);
     // A cancel request does not go through a waker there.
-    let main: BTreeSet<_> = kinds_of(&snapshot, cancelled_id)
+    let main: BTreeSet<_> = kinds_of(&snapshot, cancelled.task_id())
         .into_iter()
         .filter(|kind| *kind != Wake)
         .collect();
     let per_core: BTreeSet<_> = cancelled_kinds
         .into_iter()
+        .chain([TaskAdmitted])
         .filter(|kind| *kind != Wake)
         .collect();
     assert_eq!(main, per_core);

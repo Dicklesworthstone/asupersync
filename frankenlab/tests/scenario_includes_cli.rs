@@ -936,9 +936,10 @@ fn package_without_a_record_or_with_unknown_features_says_so() {
         report["missing_feature_flags"],
         serde_json::json!(["no-such-feature"])
     );
+    // Both are kept; the report sorts them.
     assert_eq!(
         report["outcome"]["repro"]["retained_feature_flags"],
-        serde_json::json!(["test-internals", "no-such-feature"])
+        serde_json::json!(["no-such-feature", "test-internals"])
     );
 
     // A used-up budget keeps every fault, and the failure stays verified.

@@ -1996,9 +1996,10 @@ impl PerCoreBuilder {
     /// [`PerCoreHandle::schedule_capture_snapshot`].
     ///
     /// Off by default. The events are those of
-    /// [`RuntimeBuilder::capture_schedules`](crate::runtime::RuntimeBuilder::capture_schedules).
-    /// They all name one region, because this executor has none. Workers share
-    /// the lock of the event buffer while this is on.
+    /// [`RuntimeBuilder::capture_schedules`](crate::runtime::RuntimeBuilder::capture_schedules),
+    /// without the one for the admission of a task from the spawn mailbox. They
+    /// all name one region, because this executor has none. Workers share the
+    /// lock of the event buffer while this is on.
     #[cfg(feature = "full-runtime")]
     #[must_use]
     pub fn capture_schedules(mut self, capacity: usize) -> Self {
