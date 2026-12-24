@@ -62,7 +62,7 @@ async fn main(cx: &asupersync::Cx) {
     server.start().expect("start the debug server");
     let address = server.local_addr().expect("the bound address");
     let response = Client::default_for_runtime(cx)
-        .get(&format!("http://{address}/inspector"))
+        .get(format!("http://{address}/inspector"))
         .send(cx)
         .await
         .expect("read the snapshot over HTTP");

@@ -2602,14 +2602,15 @@ impl NativeH3Session {
             return Ok(());
         }
 
-        let mut bytes = Bytes::new();
-        if readiness.readable_bytes > 0 {
+        let bytes = if readiness.readable_bytes > 0 {
             let mut max_read = usize::try_from(readiness.readable_bytes).unwrap_or(usize::MAX);
             if self.dynamic_receive.is_some() {
                 max_read = max_read.min(NATIVE_H3_MAX_QPACK_DECODER_CAPACITY);
             }
-            bytes = self.read_with_credit(cx, connection, stream_id, max_read)?;
-        }
+            self.read_with_credit(cx, connection, stream_id, max_read)?
+        } else {
+            Bytes::new()
+        };
         self.incoming
             .entry(stream_id)
             .or_insert_with(|| IncomingStream::new(stream_id))

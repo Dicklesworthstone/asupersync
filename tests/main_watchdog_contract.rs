@@ -3300,14 +3300,14 @@ fn a_known_red_that_fails_in_another_way_is_new() {
 #[test]
 fn many_unanswered_commits_share_one_bead_and_none_counts_before_the_ledger_starts() {
     let result = python(
-        r##"
+        r#"
 web = "35050222+Dicklesworthstone@users.noreply.github.com"
 now = dt.datetime(2026, 9, 24, 12, tzinfo=dt.timezone.utc)
 
 def escalate(state, count, hours_old, runs=1):
     filed, asked = [], []
     landed = (now - dt.timedelta(hours=hours_old)).isoformat()
-    commits = [{"sha": f"{n:040x}", "author_name": "a", "author_email": web, "committed_at": landed, "subject": f"c{n}",
+    commits = [{"sha": "%040x" % n, "author_name": "a", "author_email": web, "committed_at": landed, "subject": f"c{n}",
                 "message": f"c{n}", "paths": ["src/a.rs"], "beads": [], "is_merge": False} for n in range(1, count + 1)]
     def file_bead(payload):
         filed.append(payload)
@@ -3327,7 +3327,7 @@ print(json.dumps({
     "ten": escalate({"ledger_since": "base"}, 10, 12),
     "young": escalate({"ledger_since": "base"}, 30, 5),
 }))
-"##,
+"#,
     );
     assert_eq!(
         result["no ledger_since"],
@@ -3345,7 +3345,7 @@ print(json.dumps({
 #[test]
 fn every_batch_runs_the_whole_library_suite() {
     let result = python(
-        r##"
+        r#"
 def lanes(src_features, skips):
     mapped = {"groups": {}, "lib_filters": ["net::tcp"], "unmapped": [], "src_features": src_features, "env_gated": {}, "crates": []}
     with patch.object(w, "targeted_tests", return_value=mapped), patch.object(w, "LIB_SKIPS", skips), \
@@ -3354,7 +3354,7 @@ def lanes(src_features, skips):
     return {lane["id"]: lane for lane in planned if "lib" in lane["id"] and lane["kind"] == "test"}
 
 print(json.dumps([lanes([], {}), lanes(["tls"], {}), lanes([], {"net::slow": "hangs, asupersync-b7"})]))
-"##,
+"#,
     );
     // The first three arguments set the environment of the build.
     let command = |plan: usize, lane: &str| -> Vec<String> {
@@ -3713,7 +3713,7 @@ fn a_suite_row_takes_its_verdict_from_the_summary_of_this_run() {
 #[test]
 fn a_suite_is_started_through_the_runner_and_on_the_commit_under_test() {
     let result = python(
-        r##"
+        r#"
 seen = {}
 
 def run(schema_ok, code):
@@ -3740,7 +3740,7 @@ def run(schema_ok, code):
         return {key: outcome[key] for key in ("verdict", "reason", "failures")}
 
 print(json.dumps({"red": run(True, 1), "stale": run(False, 1), "seen": seen}))
-"##,
+"#,
     );
     assert_eq!(
         result["seen"],
@@ -3835,7 +3835,7 @@ fn the_feature_matrix_checks_every_feature_of_the_manifest_or_says_why_not() {
 #[test]
 fn summary_refuses_a_lane_that_is_too_old_or_had_a_gap() {
     let result = python(
-        r##"
+        r#"
 import contextlib, io
 now = dt.datetime(2026, 9, 24, 12, tzinfo=dt.timezone.utc)
 limits = {"check-default": dt.timedelta(days=1), "feature-matrix[kafka]": dt.timedelta(days=8)}
@@ -3864,7 +3864,7 @@ print(json.dumps({
     "only refused today": summary([receipt("check-default", 0, "deferred"), receipt("check-default", 3)] + matrix, "--limits"),
     "partial counts": summary([receipt("check-default", 0, "partial")] + matrix, "--limits"),
 }))
-"##,
+"#,
     );
     let outcome = |case: &str| {
         let ages = &result[case]["ages"];
@@ -4007,7 +4007,7 @@ fn a_lane_that_was_ended_at_its_time_limit_is_red_only_for_a_test_that_hung() {
 #[test]
 fn the_next_plan_includes_what_a_green_run_did_not_show() {
     let result = python(
-        r##"
+        r#"
 def record(sha, scan_unsafe=True):
     return {"sha": sha, "author_email": "dev@example.com", "message": "", "beads": [], "is_merge": False, "unsafe_paths": [],
             "paths": {"new": ["src/new.rs"], "old": ["tests/old_native.rs"]}[sha]}
@@ -4024,7 +4024,7 @@ with patch.object(w, "git", git), patch.object(w, "commit_record", record), patc
     state = {"last_covered": "base", "receipt_gaps": {"old": ["test target old_native"], "rewritten": ["check-default"]}}
     plan = w.make_plan(None, "main", 25, 2, False, state)
 print(json.dumps({"planned": planned, "commits": [c["sha"] for c in plan["commits"]], "owed": plan["owed_commits"]}))
-"##,
+"#,
     );
     assert_eq!(
         result,

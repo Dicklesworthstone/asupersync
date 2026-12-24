@@ -1414,10 +1414,12 @@ fn remove_leftovers(dir: &Path, name: &str) -> io::Result<()> {
 /// Create the absolute path `dir` with `create`, and make every new directory on the way survive
 /// a power failure.
 fn create_dir_durably(dir: &Path, create: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
-    let new: Vec<&Path> = dir.ancestors().take_while(|path| !path.exists()).collect();
+    let existing = dir.ancestors().find(|path| path.exists());
     create(dir)?;
-    let mut parents = new.into_iter().filter_map(Path::parent);
-    parents.try_for_each(sync_dir)
+    dir.ancestors()
+        .take_while(|path| Some(*path) != existing)
+        .filter_map(Path::parent)
+        .try_for_each(sync_dir)
 }
 
 /// Write a file of a sender's or receiver's state, for this user only.
