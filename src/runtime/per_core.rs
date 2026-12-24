@@ -1,41 +1,65 @@
-//! Experimental: not used by the runtime. Open defects: `asupersync-bi2462.178`.
+//! Experimental: not used by the runtime. An idle worker still wakes every 2 ms
+//! (`asupersync-bi2462.290`).
 //!
 //! Opt-in thread-per-core executor with explicit core placement, thread-local
-//! runnable queues, bounded remote-wake handoffs, and zero global `RuntimeState`
-//! mutex acquisitions on spawn and wake hot paths (FrankenOS UCR-03).
+//! runnable queues and bounded handoffs between cores (FrankenOS UCR-03).
 //!
 //! # Architecture
 //!
 //! Each worker thread owns:
-//! - Its own thread-local task arena (`LocalTaskArena`), local ready queue, and
-//!   local cancel lane (polled strictly ahead of ready work, matching
-//!   `ThreeLaneScheduler`). Local spawns (`PerCoreCx::spawn_local`) and
-//!   same-worker wakes touch **zero** mutexes.
-//! - Its own bounded remote-wake handoff ring (`RemoteWakeHandoff`, fixed
-//!   capacity `remote_handoff_capacity`) with atomic per-task wake coalescing
-//!   and explicit saturation accounting.
-//! - Its own bounded remote-spawn inbox (`RemoteSpawnInbox`, fixed capacity
-//!   `remote_spawn_capacity`) so external and cross-core spawns never serialize
-//!   on a single shared `RuntimeState` mutex.
+//! - Its own thread-local task arena, ready lane and cancel lane. Local spawns
+//!   (`PerCoreCx::spawn_local`) and same-worker wakes touch **zero** mutexes.
+//! - Its own bounded remote-wake handoff ring (fixed capacity
+//!   `remote_handoff_capacity`) with atomic per-task wake coalescing and
+//!   explicit saturation accounting.
+//! - Its own bounded remote-spawn inbox (fixed capacity
+//!   `remote_spawn_capacity`) for external and cross-core spawns.
 //! - Explicit OS CPU affinity placement on Linux (`sched_setaffinity` +
 //!   `sched_getaffinity` verification) and explicit `Unsupported` reporting on
 //!   other targets, governed by [`AffinityPolicy::Strict`] or
 //!   [`AffinityPolicy::BestEffort`].
+//!
+//! Workers share no queue and no lock, unless
+//! `PerCoreBuilder::capture_schedules` records their events.
+//!
+//! # Order of dispatch
+//!
+//! The cancel lane goes first, but at most 16 cancel dispatches in a row go
+//! ahead of a waiting ready task. The next one takes the ready task, whatever
+//! arrives in the cancel lane.
+//!
+//! A cancelled task is polled once for the request and then only when it is
+//! woken, like any other task. Cleanup that waits for I/O therefore leaves the
+//! core to its neighbours.
+//!
+//! # Panics and shutdown
+//!
+//! A panic in a task's factory, poll or destructor ends that task as
+//! [`Outcome::Panicked`] and leaves its worker running.
+//!
+//! Shutdown returns at its bound. A worker whose running task never yields is
+//! named in [`WorkerShutdownReport::missed_shutdown_bound`] and its thread is
+//! detached. Joins on its unfinished tasks return [`Outcome::Err`].
 
-use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{self, JoinHandle, ThreadId};
+use std::thread::{self, JoinHandle, Thread, ThreadId};
 use std::time::{Duration, Instant};
 
-use crate::types::{CancelReason, Outcome, TaskId};
+#[cfg(feature = "full-runtime")]
+use crate::trace::capture::ScheduleCaptureRecorder;
+#[cfg(feature = "full-runtime")]
+use crate::trace::{TraceBufferHandle, TraceData, TraceEvent, TraceEventKind};
+#[cfg(feature = "full-runtime")]
+use crate::types::RegionId;
+use crate::types::{CancelReason, Outcome, PanicPayload, Severity, TaskId};
 use crate::util::ArenaIndex;
 
 /// Logical OS CPU core identifier for explicit worker placement.
@@ -159,6 +183,7 @@ pub struct WorkerPlacementReport {
 
 /// Configuration for [`PerCoreExecutor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PerCoreConfig {
     /// Explicit core placement (one worker thread per entry).
     pub placement: CorePlacement,
@@ -172,6 +197,10 @@ pub struct PerCoreConfig {
     pub thread_name_prefix: String,
     /// Optional per-worker thread stack size.
     pub thread_stack_size: Option<usize>,
+    /// Keep up to this many of the newest task events. See
+    /// [`PerCoreBuilder::capture_schedules`].
+    #[cfg(feature = "full-runtime")]
+    pub capture_schedules: Option<usize>,
 }
 
 impl PerCoreConfig {
@@ -190,6 +219,8 @@ impl PerCoreConfig {
             remote_spawn_capacity: Self::DEFAULT_REMOTE_SPAWN_CAPACITY,
             thread_name_prefix: "asupersync-core".to_owned(),
             thread_stack_size: None,
+            #[cfg(feature = "full-runtime")]
+            capture_schedules: None,
         }
     }
 }
@@ -311,7 +342,8 @@ impl Error for PerCoreSpawnError {}
 pub enum PerCoreWakeOutcome {
     /// Woke on the owning worker's thread-local queue with zero mutex acquisitions.
     LocalFastPath,
-    /// Task already had a pending wake; coalesced atomically without touching any queue.
+    /// Nothing was queued: a wake of this task is already pending, the task has
+    /// ended, or an earlier cancel request already woke it.
     Coalesced,
     /// Enqueued into the target worker's bounded remote-wake handoff ring.
     RemoteEnqueued,
@@ -324,24 +356,23 @@ pub enum PerCoreWakeOutcome {
 
 /// Separate hot-path lock trace for task spawn operations.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct SpawnLockTrace {
-    /// Acquisitions of any single global `RuntimeState` mutex on spawn (always `0`).
-    pub global_runtime_mutex_acquisitions: u64,
     /// Spawns admitted directly into the owning worker's thread-local arena/queue (0 locks).
     pub local_lock_free_spawns: u64,
     /// Spawns admitted via a target worker's bounded per-worker remote-spawn inbox.
     pub remote_handoff_spawns: u64,
     /// Spawns rejected because a worker's bounded remote-spawn inbox was full.
     pub remote_spawn_full_rejections: u64,
-    /// Per-worker bounded remote-spawn inbox lock acquisitions (one counter per worker).
+    /// Lock acquisitions by spawns on each worker's bounded remote-spawn inbox.
+    /// The worker's own drains are not counted.
     pub per_worker_spawn_inbox_locks: Vec<u64>,
 }
 
 /// Separate hot-path lock trace for task wake and cancellation-wake operations.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct WakeLockTrace {
-    /// Acquisitions of any single global `RuntimeState` mutex on wake (always `0`).
-    pub global_runtime_mutex_acquisitions: u64,
     /// Wakes routed directly into the owning worker's thread-local queue (0 locks).
     pub local_lock_free_wakes: u64,
     /// Duplicate wakes coalesced atomically without locking any queue.
@@ -352,7 +383,8 @@ pub struct WakeLockTrace {
     pub remote_cancel_handoffs: u64,
     /// Remote wakes that encountered a full bounded handoff ring and triggered atomic fallback.
     pub remote_handoff_full_events: u64,
-    /// Per-worker bounded remote-wake handoff lock acquisitions (one counter per worker).
+    /// Lock acquisitions by wakes on each worker's bounded remote-wake handoff.
+    /// The worker's own drains are not counted.
     pub per_worker_wake_handoff_locks: Vec<u64>,
 }
 
@@ -374,14 +406,19 @@ pub enum PerCoreShutdownOutcome {
     /// Shutdown requested cancellation on remaining active tasks and drained cleanly.
     CancelledDrain,
     /// One or more workers did not reach quiescence before the shutdown deadline.
+    /// [`WorkerShutdownReport::missed_shutdown_bound`] names them.
     TimedOut,
 }
 
 /// Per-worker summary emitted on executor shutdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WorkerShutdownReport {
     /// Worker placement and OS thread identity.
     pub placement: WorkerPlacementReport,
+    /// The worker was still running at the shutdown deadline. Its thread is
+    /// detached, and the numbers below are those of that moment.
+    pub missed_shutdown_bound: bool,
     /// Total tasks admitted on this worker (local + remote).
     pub tasks_admitted: u64,
     /// Tasks that completed with [`Outcome::Ok`] or [`Outcome::Err`].
@@ -390,6 +427,12 @@ pub struct WorkerShutdownReport {
     pub tasks_cancelled: u64,
     /// Tasks that terminated with [`Outcome::Panicked`].
     pub tasks_panicked: u64,
+    /// Polls of tasks taken from the ready lane.
+    pub ready_dispatches: u64,
+    /// Polls of tasks taken from the cancel lane.
+    pub cancel_dispatches: u64,
+    /// Most cancel dispatches in a row that went ahead of a waiting ready task.
+    pub longest_ready_wait: u64,
     /// Uncommitted/unaborted obligations still outstanding on this worker at shutdown.
     pub outstanding_obligations: usize,
     /// Obligations leaked (dropped without `commit` or `abort`) on this worker.
@@ -404,6 +447,7 @@ pub struct WorkerShutdownReport {
 
 /// Structured shutdown and cancellation report returned by [`PerCoreExecutor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PerCoreShutdownReport {
     /// High-level shutdown outcome.
     pub outcome: PerCoreShutdownOutcome,
@@ -525,19 +569,53 @@ mod os_affinity {
 // Internal per-worker queues, task control blocks, and thread-local fast path
 // ---------------------------------------------------------------------------
 
-type BoxedPerCoreFuture = Pin<Box<dyn Future<Output = ()> + 'static>>;
-type RemoteSpawnFactory = Box<dyn FnOnce(PerCoreCx) -> BoxedPerCoreFuture + Send + 'static>;
+/// Builds the task on its worker. `None`: the factory panicked, and the handle
+/// already has that outcome.
+type RemoteSpawnFactory =
+    Box<dyn FnOnce(PerCoreCx) -> Option<Box<dyn PerCoreTask>> + Send + 'static>;
 
-/// Per-task shared control block (lightweight atomics only; no global state).
+/// Cancel dispatches that may go ahead of a waiting ready task. The main
+/// scheduler's `cancel_lane_max_streak` has the same default.
+const CANCEL_STREAK_LIMIT: u64 = 16;
+
+/// How long a dropped executor waits for its workers.
+const DROP_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Runs user code. A panic comes back as its message. The payload is leaked,
+/// because dropping it can panic again.
+fn contain<R>(run: impl FnOnce() -> R) -> Result<R, PanicPayload> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).map_err(|payload| {
+        let message = crate::cx::scope::payload_to_string(&payload);
+        std::mem::forget(payload);
+        PanicPayload::new(message)
+    })
+}
+
+/// Drops a value of the user, whose destructor may panic.
+fn discard<T>(value: T) {
+    let _ = contain(move || drop(value));
+}
+
+/// Per-task shared control block. No other worker's tasks touch it.
 struct PerCoreTaskControl {
     task_id: TaskId,
-    owner_worker: usize,
-    /// Coalescing bit: true while this task is already scheduled or queued.
-    wake_queued: AtomicBool,
-    /// Overflow safety bit: set when a remote wake finds the bounded ring full,
-    /// guaranteeing zero lost wakes without unbounded allocation.
+    /// A wake waits for the task's next poll. Always changed with a swap, so
+    /// that a coalesced wake still publishes its writes to that poll.
+    wake_pending: AtomicBool,
+    /// A wake found the bounded ring full; the worker looks for this flag.
     overflow_woken: AtomicBool,
-    /// Cancellation state: 0 = running, 1 = cancel requested, 2 = terminal.
+    /// The lane with the task's one valid entry. Only its worker uses this.
+    lane: AtomicU8,
+    /// A checkpoint has reported the cancellation since the last poll ended.
+    acknowledged: AtomicBool,
+    /// Running, cancelling or terminal. Written under the lock of
+    /// `cancel_reason`, so a cancel request comes before or after the end.
     lifecycle: AtomicU8,
     cancel_reason: Mutex<Option<CancelReason>>,
 }
@@ -546,91 +624,110 @@ const TASK_RUNNING: u8 = 0;
 const TASK_CANCELLING: u8 = 1;
 const TASK_TERMINAL: u8 = 2;
 
+const LANE_NONE: u8 = 0;
+const LANE_READY: u8 = 1;
+const LANE_CANCEL: u8 = 2;
+
 impl PerCoreTaskControl {
-    fn new(task_id: TaskId, owner_worker: usize) -> Self {
+    fn new(task_id: TaskId) -> Self {
         Self {
             task_id,
-            owner_worker,
-            wake_queued: AtomicBool::new(true),
+            // Admission makes the task runnable.
+            wake_pending: AtomicBool::new(true),
             overflow_woken: AtomicBool::new(false),
+            lane: AtomicU8::new(LANE_NONE),
+            acknowledged: AtomicBool::new(false),
             lifecycle: AtomicU8::new(TASK_RUNNING),
             cancel_reason: Mutex::new(None),
         }
     }
 
-    fn request_cancel(&self, reason: CancelReason) -> bool {
-        let mut guard = self
-            .cancel_reason
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.lifecycle.load(Ordering::Acquire) == TASK_TERMINAL {
+    /// Accepts the first cancel request of a live task. The caller then wakes it.
+    fn request_cancel(&self, owner: &WorkerShared, reason: CancelReason) -> bool {
+        let mut slot = lock(&self.cancel_reason);
+        if self.lifecycle.load(Ordering::Acquire) != TASK_RUNNING {
             return false;
         }
-        if guard.is_none() {
-            *guard = Some(reason);
-        }
-        self.lifecycle
-            .compare_exchange(
-                TASK_RUNNING,
-                TASK_CANCELLING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+        owner.observe(self.task_id, TaskEvent::CancelRequest(&reason));
+        *slot = Some(reason);
+        self.lifecycle.store(TASK_CANCELLING, Ordering::Release);
+        true
     }
 
     fn cancel_reason(&self) -> Option<CancelReason> {
         if self.lifecycle.load(Ordering::Acquire) == TASK_RUNNING {
             return None;
         }
-        self.cancel_reason
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        lock(&self.cancel_reason).clone()
     }
 
     fn is_cancel_requested(&self) -> bool {
         self.lifecycle.load(Ordering::Acquire) == TASK_CANCELLING
     }
 
-    fn mark_terminal(&self) {
+    /// Ends the task. Returns the reason if a cancel request was accepted.
+    fn finish(&self) -> Option<CancelReason> {
+        let reason = lock(&self.cancel_reason);
         self.lifecycle.store(TASK_TERMINAL, Ordering::Release);
-        self.wake_queued.store(false, Ordering::Release);
-        self.overflow_woken.store(false, Ordering::Release);
+        reason.clone()
     }
 }
 
-struct RemoteWakeEntry {
-    task_id: TaskId,
-    is_cancel: bool,
+/// What [`PerCoreConfig::capture_schedules`] records about a task.
+enum TaskEvent<'a> {
+    Spawn,
+    Wake,
+    /// Taken from a lane and about to be polled.
+    Dispatch,
+    /// The poll returned `Pending`.
+    Yield,
+    CancelRequest(&'a CancelReason),
+    CancelAck(&'a CancelReason),
+    Complete(Severity),
 }
 
+/// The region in captured events. The executor has no regions of its own.
+#[cfg(feature = "full-runtime")]
+const CAPTURE_REGION: RegionId = RegionId::from_arena(ArenaIndex::new(0, 0));
+
 struct RemoteSpawnEntry {
-    task_id: TaskId,
     control: Arc<PerCoreTaskControl>,
     factory: RemoteSpawnFactory,
+}
+
+/// Joins that wait for tasks of one worker.
+#[derive(Default)]
+struct JoinWaiters {
+    /// The worker has stopped or missed its shutdown bound: a task without an
+    /// outcome may never get one.
+    given_up: bool,
+    wakers: BTreeMap<TaskId, Waker>,
 }
 
 /// Per-worker shared mailbox (owned by one worker; never shared globally across
 /// unrelated workers).
 struct WorkerShared {
     worker_id: usize,
+    worker_count: usize,
     requested_core: CoreId,
     remote_handoff_capacity: usize,
     remote_spawn_capacity: usize,
-    /// Per-worker monotonic sequence for lock-free TaskId allocation.
-    next_task_seq: AtomicU32,
+    /// Per-worker monotonic sequence for lock-free `TaskId` allocation.
+    next_task_seq: AtomicU64,
     /// Bounded remote-wake handoff ring for THIS worker only.
-    remote_wakes: Mutex<VecDeque<RemoteWakeEntry>>,
+    remote_wakes: Mutex<VecDeque<TaskId>>,
     /// Bounded remote-spawn inbox for THIS worker only.
     remote_spawns: Mutex<VecDeque<RemoteSpawnEntry>>,
     /// Atomic indicator that at least one remote wake overflowed the bounded ring.
     has_overflow_wakes: AtomicBool,
-    /// Worker shutdown requested flag (0 = active, 1 = drain, 2 = cancel+drain, 3 = stopped).
+    /// How far shutdown has come. It only ever increases.
     shutdown_mode: AtomicU8,
     /// Condvar/mutex pair used ONLY to park/unpark an idle worker.
     park_state: Mutex<bool>,
     park_cv: Condvar,
+    joins: Mutex<JoinWaiters>,
+    #[cfg(feature = "full-runtime")]
+    capture: Option<Arc<ScheduleCaptureRecorder>>,
 
     // Per-worker lock & execution counters (atomic — zero lock overhead).
     tasks_admitted: AtomicU64,
@@ -639,6 +736,9 @@ struct WorkerShared {
     tasks_panicked: AtomicU64,
     outstanding_obligations: AtomicUsize,
     leaked_obligations: AtomicU64,
+    ready_dispatches: AtomicU64,
+    cancel_dispatches: AtomicU64,
+    longest_ready_wait: AtomicU64,
     local_lock_free_spawns: AtomicU64,
     remote_handoff_spawns: AtomicU64,
     remote_spawn_full_rejections: AtomicU64,
@@ -649,8 +749,6 @@ struct WorkerShared {
     remote_cancel_handoffs: AtomicU64,
     remote_wake_full_events: AtomicU64,
     wake_handoff_locks: AtomicU64,
-    /// Active task count owned by this worker (admitted - terminal).
-    active_tasks: AtomicUsize,
 }
 
 const SHUTDOWN_NONE: u8 = 0;
@@ -659,30 +757,32 @@ const SHUTDOWN_CANCEL: u8 = 2;
 const SHUTDOWN_STOPPED: u8 = 3;
 
 impl WorkerShared {
-    fn new(
-        worker_id: usize,
-        requested_core: CoreId,
-        remote_handoff_capacity: usize,
-        remote_spawn_capacity: usize,
-    ) -> Self {
+    fn new(worker_id: usize, requested_core: CoreId, config: &PerCoreConfig) -> Self {
         Self {
             worker_id,
+            worker_count: config.placement.worker_count(),
             requested_core,
-            remote_handoff_capacity,
-            remote_spawn_capacity,
-            next_task_seq: AtomicU32::new(1),
-            remote_wakes: Mutex::new(VecDeque::with_capacity(remote_handoff_capacity)),
-            remote_spawns: Mutex::new(VecDeque::with_capacity(remote_spawn_capacity)),
+            remote_handoff_capacity: config.remote_handoff_capacity,
+            remote_spawn_capacity: config.remote_spawn_capacity,
+            next_task_seq: AtomicU64::new(1),
+            remote_wakes: Mutex::new(VecDeque::with_capacity(config.remote_handoff_capacity)),
+            remote_spawns: Mutex::new(VecDeque::with_capacity(config.remote_spawn_capacity)),
             has_overflow_wakes: AtomicBool::new(false),
             shutdown_mode: AtomicU8::new(SHUTDOWN_NONE),
             park_state: Mutex::new(false),
             park_cv: Condvar::new(),
+            joins: Mutex::default(),
+            #[cfg(feature = "full-runtime")]
+            capture: None,
             tasks_admitted: AtomicU64::new(0),
             tasks_completed: AtomicU64::new(0),
             tasks_cancelled: AtomicU64::new(0),
             tasks_panicked: AtomicU64::new(0),
             outstanding_obligations: AtomicUsize::new(0),
             leaked_obligations: AtomicU64::new(0),
+            ready_dispatches: AtomicU64::new(0),
+            cancel_dispatches: AtomicU64::new(0),
+            longest_ready_wait: AtomicU64::new(0),
             local_lock_free_spawns: AtomicU64::new(0),
             remote_handoff_spawns: AtomicU64::new(0),
             remote_spawn_full_rejections: AtomicU64::new(0),
@@ -693,32 +793,29 @@ impl WorkerShared {
             remote_cancel_handoffs: AtomicU64::new(0),
             remote_wake_full_events: AtomicU64::new(0),
             wake_handoff_locks: AtomicU64::new(0),
-            active_tasks: AtomicUsize::new(0),
         }
     }
 
+    /// The generation names the worker and counts the wraps of its index, so
+    /// an id stays unique across workers and after 2^32 spawns on one worker.
     fn allocate_task_id(&self) -> TaskId {
         let seq = self.next_task_seq.fetch_add(1, Ordering::Relaxed);
-        // Encode (worker_id + 1) in generation and per-worker seq in index for
-        // collision-free, lock-free TaskId allocation across workers.
-        let generation = u32::try_from(self.worker_id.saturating_add(1)).unwrap_or(u32::MAX);
-        TaskId(ArenaIndex::new(seq, generation))
+        let index = (seq & u64::from(u32::MAX)) as u32;
+        let wraps = (seq >> 32) as u32;
+        let generation = wraps
+            .wrapping_mul(self.worker_count as u32)
+            .wrapping_add(self.worker_id as u32)
+            .wrapping_add(1);
+        TaskId(ArenaIndex::new(index, generation))
     }
 
     fn unpark(&self) {
-        let mut notified = self
-            .park_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *notified = true;
+        *lock(&self.park_state) = true;
         self.park_cv.notify_one();
     }
 
     fn park_until_notified(&self, max_wait: Duration) {
-        let mut notified = self
-            .park_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut notified = lock(&self.park_state);
         if *notified {
             *notified = false;
             return;
@@ -730,51 +827,42 @@ impl WorkerShared {
         *guard = false;
     }
 
-    fn enqueue_remote_wake(
-        &self,
-        control: &PerCoreTaskControl,
-        is_cancel: bool,
-    ) -> PerCoreWakeOutcome {
-        if self.shutdown_mode.load(Ordering::Acquire) == SHUTDOWN_STOPPED {
-            return PerCoreWakeOutcome::WorkerShutdown;
-        }
+    /// Makes a task runnable. `cancelled` marks the one wake that follows an
+    /// accepted cancel request: it is queued even if another wake waits, so
+    /// that the worker moves the task to its cancel lane.
+    fn wake(&self, control: &PerCoreTaskControl, cancelled: bool) -> PerCoreWakeOutcome {
+        self.observe(control.task_id, TaskEvent::Wake);
         if control.lifecycle.load(Ordering::Acquire) == TASK_TERMINAL {
-            return PerCoreWakeOutcome::Coalesced;
+            return self.nothing_to_wake();
         }
-        if !is_cancel
-            && control
-                .wake_queued
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
+        if control.wake_pending.swap(true, Ordering::AcqRel) && !cancelled {
             self.coalesced_wakes.fetch_add(1, Ordering::Relaxed);
             return PerCoreWakeOutcome::Coalesced;
         }
-        if is_cancel {
-            control.wake_queued.store(true, Ordering::Release);
+        if self.enqueue_on_this_thread(control) {
+            self.local_lock_free_wakes.fetch_add(1, Ordering::Relaxed);
+            return PerCoreWakeOutcome::LocalFastPath;
+        }
+        if self.shutdown_mode.load(Ordering::Acquire) == SHUTDOWN_STOPPED {
+            return PerCoreWakeOutcome::WorkerShutdown;
         }
 
         self.wake_handoff_locks.fetch_add(1, Ordering::Relaxed);
         let outcome = {
-            let mut ring = self
-                .remote_wakes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut ring = lock(&self.remote_wakes);
             if ring.len() >= self.remote_handoff_capacity {
                 control.overflow_woken.store(true, Ordering::Release);
                 self.has_overflow_wakes.store(true, Ordering::Release);
                 self.remote_wake_full_events.fetch_add(1, Ordering::Relaxed);
                 PerCoreWakeOutcome::RemoteFull
             } else {
-                ring.push_back(RemoteWakeEntry {
-                    task_id: control.task_id,
-                    is_cancel,
-                });
-                if is_cancel {
-                    self.remote_cancel_handoffs.fetch_add(1, Ordering::Relaxed);
+                ring.push_back(control.task_id);
+                let handoffs = if cancelled {
+                    &self.remote_cancel_handoffs
                 } else {
-                    self.remote_handoff_wakes.fetch_add(1, Ordering::Relaxed);
-                }
+                    &self.remote_handoff_wakes
+                };
+                handoffs.fetch_add(1, Ordering::Relaxed);
                 PerCoreWakeOutcome::RemoteEnqueued
             }
         };
@@ -782,17 +870,36 @@ impl WorkerShared {
         outcome
     }
 
-    fn enqueue_remote_spawn(&self, entry: RemoteSpawnEntry) -> Result<TaskId, PerCoreSpawnError> {
+    /// The task has ended, or an earlier cancel request already woke it.
+    fn nothing_to_wake(&self) -> PerCoreWakeOutcome {
+        if self.shutdown_mode.load(Ordering::Acquire) == SHUTDOWN_STOPPED {
+            PerCoreWakeOutcome::WorkerShutdown
+        } else {
+            PerCoreWakeOutcome::Coalesced
+        }
+    }
+
+    /// Queues the task without a lock if this thread is its worker. The worker
+    /// is compared by address: another executor has a worker with the same index.
+    fn enqueue_on_this_thread(&self, control: &PerCoreTaskControl) -> bool {
+        CURRENT_LOCAL_QUEUES
+            .try_with(|tls| match tls.borrow_mut().as_mut() {
+                Some(queues) if std::ptr::eq(Arc::as_ptr(&queues.shared), self) => {
+                    queues.enqueue(control);
+                    true
+                }
+                _ => false,
+            })
+            .unwrap_or(false)
+    }
+
+    fn enqueue_remote_spawn(&self, entry: RemoteSpawnEntry) -> Result<(), PerCoreSpawnError> {
         if self.shutdown_mode.load(Ordering::Acquire) != SHUTDOWN_NONE {
             return Err(PerCoreSpawnError::Shutdown);
         }
-        let task_id = entry.task_id;
         self.spawn_inbox_locks.fetch_add(1, Ordering::Relaxed);
         {
-            let mut inbox = self
-                .remote_spawns
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut inbox = lock(&self.remote_spawns);
             if self.shutdown_mode.load(Ordering::Acquire) != SHUTDOWN_NONE {
                 return Err(PerCoreSpawnError::Shutdown);
             }
@@ -804,11 +911,109 @@ impl WorkerShared {
                     capacity: self.remote_spawn_capacity,
                 });
             }
+            self.observe(entry.control.task_id, TaskEvent::Spawn);
             inbox.push_back(entry);
         }
         self.remote_handoff_spawns.fetch_add(1, Ordering::Relaxed);
         self.unpark();
-        Ok(task_id)
+        Ok(())
+    }
+
+    /// Keeps `waker` for [`Self::give_up_joins`]. `false` if that has run.
+    fn wait_for_join(&self, task: TaskId, waker: &Waker) -> bool {
+        // A waker is user code when it is cloned, woken or dropped. None of
+        // that happens under the lock.
+        let waker = waker.clone();
+        let replaced = {
+            let mut joins = lock(&self.joins);
+            if joins.given_up {
+                return false;
+            }
+            joins.wakers.insert(task, waker)
+        };
+        drop(replaced);
+        true
+    }
+
+    fn forget_join(&self, task: TaskId) {
+        let waker = lock(&self.joins).wakers.remove(&task);
+        drop(waker);
+    }
+
+    /// Ends every join on this worker whose task has no outcome.
+    fn give_up_joins(&self) {
+        let wakers = {
+            let mut joins = lock(&self.joins);
+            joins.given_up = true;
+            std::mem::take(&mut joins.wakers)
+        };
+        for waker in wakers.into_values() {
+            let _ = contain(move || waker.wake());
+        }
+    }
+
+    /// Records the acknowledgement if a checkpoint gave one during this poll.
+    fn observe_acknowledgement(&self, control: &PerCoreTaskControl) {
+        if control.acknowledged.swap(false, Ordering::AcqRel)
+            && let Some(reason) = control.cancel_reason()
+        {
+            self.observe(control.task_id, TaskEvent::CancelAck(&reason));
+        }
+    }
+
+    #[cfg(not(feature = "full-runtime"))]
+    #[allow(clippy::unused_self)]
+    fn observe(&self, _task: TaskId, _event: TaskEvent<'_>) {}
+
+    #[cfg(feature = "full-runtime")]
+    fn observe(&self, task: TaskId, event: TaskEvent<'_>) {
+        let Some(capture) = &self.capture else {
+            return;
+        };
+        let region = CAPTURE_REGION;
+        let now = crate::time::wall_now();
+        let trace = capture.trace_handle();
+        let worker = Some(self.worker_id);
+        match event {
+            TaskEvent::Spawn => {
+                trace.record_event(|seq| TraceEvent::spawn(seq, now, task, region));
+            }
+            // Any thread can wake a task, also one that is no worker.
+            TaskEvent::Wake => {
+                capture.record(None, |seq| TraceEvent::wake(seq, now, task, region));
+            }
+            TaskEvent::Dispatch => {
+                capture.record(worker, |seq| TraceEvent::schedule(seq, now, task, region));
+                capture.record(worker, |seq| TraceEvent::poll(seq, now, task, region));
+            }
+            TaskEvent::Yield => {
+                capture.record(worker, |seq| TraceEvent::yield_task(seq, now, task, region));
+            }
+            TaskEvent::CancelRequest(reason) => {
+                trace.record_event(|seq| {
+                    TraceEvent::cancel_request(seq, now, task, region, reason.clone())
+                });
+            }
+            TaskEvent::CancelAck(reason) => {
+                capture.record(worker, |seq| {
+                    TraceEvent::new(
+                        seq,
+                        now,
+                        TraceEventKind::CancelAck,
+                        TraceData::Cancel {
+                            task,
+                            region,
+                            reason: reason.clone(),
+                        },
+                    )
+                });
+            }
+            TaskEvent::Complete(severity) => {
+                trace.record_completion_event_with_cancellation(severity, None, |seq| {
+                    TraceEvent::complete(seq, now, task, region)
+                });
+            }
+        }
     }
 }
 
@@ -825,22 +1030,8 @@ impl ExecutorDirectory {
     }
 
     fn lock_traces(&self) -> PerCoreLockTraces {
-        let mut spawn = SpawnLockTrace {
-            global_runtime_mutex_acquisitions: 0,
-            local_lock_free_spawns: 0,
-            remote_handoff_spawns: 0,
-            remote_spawn_full_rejections: 0,
-            per_worker_spawn_inbox_locks: Vec::with_capacity(self.worker_count),
-        };
-        let mut wake = WakeLockTrace {
-            global_runtime_mutex_acquisitions: 0,
-            local_lock_free_wakes: 0,
-            coalesced_wakes: 0,
-            remote_handoff_wakes: 0,
-            remote_cancel_handoffs: 0,
-            remote_handoff_full_events: 0,
-            per_worker_wake_handoff_locks: Vec::with_capacity(self.worker_count),
-        };
+        let mut spawn = SpawnLockTrace::default();
+        let mut wake = WakeLockTrace::default();
         for w in &self.workers {
             spawn.local_lock_free_spawns += w.local_lock_free_spawns.load(Ordering::Relaxed);
             spawn.remote_handoff_spawns += w.remote_handoff_spawns.load(Ordering::Relaxed);
@@ -865,52 +1056,42 @@ impl ExecutorDirectory {
 /// Thread-local runnable queues and task staging owned exclusively by the
 /// current per-core worker thread (ZERO locks!).
 struct LocalWorkerQueues {
-    worker_id: usize,
+    shared: Arc<WorkerShared>,
     ready: VecDeque<TaskId>,
     cancel: VecDeque<TaskId>,
-    pending_local_spawns: Vec<(TaskId, Arc<PerCoreTaskControl>, BoxedPerCoreFuture)>,
+    local_spawns: Vec<(Arc<PerCoreTaskControl>, Box<dyn PerCoreTask>)>,
+}
+
+impl LocalWorkerQueues {
+    /// Gives the task one valid entry, in the lane that its state asks for.
+    fn enqueue(&mut self, control: &PerCoreTaskControl) {
+        let lane = control.lane.load(Ordering::Relaxed);
+        if control.is_cancel_requested() {
+            // An entry in the ready lane stays behind; the dispatcher skips it.
+            if lane != LANE_CANCEL {
+                control.lane.store(LANE_CANCEL, Ordering::Relaxed);
+                self.cancel.push_back(control.task_id);
+            }
+        } else if lane == LANE_NONE {
+            control.lane.store(LANE_READY, Ordering::Relaxed);
+            self.ready.push_back(control.task_id);
+        }
+    }
 }
 
 thread_local! {
     static CURRENT_LOCAL_QUEUES: RefCell<Option<LocalWorkerQueues>> = const { RefCell::new(None) };
 }
 
-fn try_push_local_wake(
-    owner_worker: usize,
-    control: &PerCoreTaskControl,
-    is_cancel: bool,
-    worker_shared: &WorkerShared,
-) -> Option<PerCoreWakeOutcome> {
-    CURRENT_LOCAL_QUEUES.with(|slot| {
-        let mut borrow = slot.borrow_mut();
-        let queues = borrow.as_mut()?;
-        if queues.worker_id != owner_worker {
-            return None;
-        }
-        if control.lifecycle.load(Ordering::Acquire) == TASK_TERMINAL {
-            return Some(PerCoreWakeOutcome::Coalesced);
-        }
-        if !is_cancel
-            && control
-                .wake_queued
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
-            worker_shared
-                .coalesced_wakes
-                .fetch_add(1, Ordering::Relaxed);
-            return Some(PerCoreWakeOutcome::Coalesced);
-        }
-        if is_cancel {
-            control.wake_queued.store(true, Ordering::Release);
-            queues.cancel.push_back(control.task_id);
-        } else {
-            queues.ready.push_back(control.task_id);
-        }
-        worker_shared
-            .local_lock_free_wakes
-            .fetch_add(1, Ordering::Relaxed);
-        Some(PerCoreWakeOutcome::LocalFastPath)
+/// Runs on a worker thread. `use_queues` must not run user code: a factory, a
+/// future or a waker may itself need the queues.
+fn with_queues<R>(use_queues: impl FnOnce(&mut LocalWorkerQueues) -> R) -> R {
+    CURRENT_LOCAL_QUEUES.with(|tls| {
+        use_queues(
+            tls.borrow_mut()
+                .as_mut()
+                .expect("a worker thread has its queues"),
+        )
     })
 }
 
@@ -924,30 +1105,15 @@ struct PerCoreWaker {
     owner: Arc<WorkerShared>,
 }
 
-impl PerCoreWaker {
-    fn wake_with_outcome(&self) -> PerCoreWakeOutcome {
-        let is_cancel = self.control.is_cancel_requested();
-        if let Some(outcome) = try_push_local_wake(
-            self.control.owner_worker,
-            &self.control,
-            is_cancel,
-            &self.owner,
-        ) {
-            return outcome;
-        }
-        self.owner.enqueue_remote_wake(&self.control, is_cancel)
-    }
-}
-
 impl Wake for PerCoreWaker {
     #[inline]
     fn wake(self: Arc<Self>) {
-        let _ = self.wake_with_outcome();
+        self.wake_by_ref();
     }
 
     #[inline]
     fn wake_by_ref(self: &Arc<Self>) {
-        let _ = self.wake_with_outcome();
+        let _ = self.owner.wake(&self.control, false);
     }
 }
 
@@ -999,37 +1165,47 @@ impl Drop for PerCoreObligation {
 
 /// Shared completion slot connecting a spawned task to its [`PerCoreTaskHandle`].
 struct TaskOutcomeSlot<T> {
-    outcome: Mutex<Option<Outcome<T, ()>>>,
-    waiter: Mutex<Option<Waker>>,
-    done_cv: Condvar,
+    state: Mutex<TaskOutcomeState<T>>,
+}
+
+struct TaskOutcomeState<T> {
+    outcome: Option<Outcome<T, ()>>,
+    waiter: Option<Waker>,
 }
 
 impl<T> TaskOutcomeSlot<T> {
     fn new() -> Self {
         Self {
-            outcome: Mutex::new(None),
-            waiter: Mutex::new(None),
-            done_cv: Condvar::new(),
+            state: Mutex::new(TaskOutcomeState {
+                outcome: None,
+                waiter: None,
+            }),
         }
     }
 
     fn complete(&self, outcome: Outcome<T, ()>) {
-        {
-            let mut slot = self
-                .outcome
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *slot = Some(outcome);
-            self.done_cv.notify_all();
+        let waiter = {
+            let mut state = lock(&self.state);
+            state.outcome = Some(outcome);
+            state.waiter.take()
+        };
+        if let Some(waiter) = waiter {
+            let _ = contain(move || waiter.wake());
         }
-        if let Some(waker) = self
-            .waiter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            waker.wake();
-        }
+    }
+
+    /// Takes the outcome, or leaves `waker` for [`Self::complete`].
+    fn take_or_wait(&self, waker: &Waker) -> Option<Outcome<T, ()>> {
+        let waker = waker.clone();
+        let replaced = {
+            let mut state = lock(&self.state);
+            if let Some(outcome) = state.outcome.take() {
+                return Some(outcome);
+            }
+            state.waiter.replace(waker)
+        };
+        drop(replaced);
+        None
     }
 }
 
@@ -1057,78 +1233,88 @@ impl<T> PerCoreTaskHandle<T> {
 
     /// Request structured cancellation of this task and wake its owning worker
     /// via the cancel lane.
+    ///
+    /// The first request counts: it wakes the task once and its reason stays.
+    /// A task with an accepted request ends as [`Outcome::Cancelled`], or as
+    /// [`Outcome::Panicked`] if it panics.
     pub fn cancel(&self, reason: CancelReason) -> PerCoreWakeOutcome {
-        let _ = self.control.request_cancel(reason);
-        if let Some(outcome) = try_push_local_wake(self.worker_id, &self.control, true, &self.owner)
-        {
-            return outcome;
+        if self.control.request_cancel(&self.owner, reason) {
+            self.owner.wake(&self.control, true)
+        } else {
+            self.owner.nothing_to_wake()
         }
-        self.owner.enqueue_remote_wake(&self.control, true)
     }
 
     /// Block the calling non-worker thread until the task completes and return
     /// its structured [`Outcome`].
+    ///
+    /// Returns [`Outcome::Err`] under the same condition as [`Self::join`].
     pub fn join_blocking(self) -> Outcome<T, ()> {
-        let mut guard = self
-            .slot
-            .outcome
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waker = Waker::from(Arc::new(UnparkThread(thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut join = self.join();
         loop {
-            if let Some(outcome) = guard.take() {
+            if let Poll::Ready(outcome) = Pin::new(&mut join).poll(&mut cx) {
                 return outcome;
             }
-            guard = self
-                .slot
-                .done_cv
-                .wait(guard)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            thread::park();
         }
     }
 
     /// Poll/await task completion asynchronously from any per-core task.
+    ///
+    /// The result is [`Outcome::Err`] if the worker missed the bound of a
+    /// shutdown before the task ended. The task may still run then, on the
+    /// worker's detached thread.
     pub fn join(self) -> PerCoreJoinFuture<T> {
-        PerCoreJoinFuture { slot: self.slot }
+        PerCoreJoinFuture {
+            task_id: self.task_id,
+            owner: self.owner,
+            slot: self.slot,
+            waiting: false,
+        }
+    }
+}
+
+struct UnparkThread(Thread);
+
+impl Wake for UnparkThread {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
     }
 }
 
 /// Future returned by [`PerCoreTaskHandle::join`].
 pub struct PerCoreJoinFuture<T> {
+    task_id: TaskId,
+    owner: Arc<WorkerShared>,
     slot: Arc<TaskOutcomeSlot<T>>,
+    /// The worker holds a waker of this join.
+    waiting: bool,
 }
 
 impl<T> Future for PerCoreJoinFuture<T> {
     type Output = Outcome<T, ()>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        {
-            let mut guard = self
-                .slot
-                .outcome
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(outcome) = guard.take() {
-                return Poll::Ready(outcome);
-            }
+        let this = self.get_mut();
+        if let Some(outcome) = this.slot.take_or_wait(cx.waker()) {
+            return Poll::Ready(outcome);
         }
-        {
-            let mut waiter = self
-                .slot
-                .waiter
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *waiter = Some(cx.waker().clone());
+        if this.owner.wait_for_join(this.task_id, cx.waker()) {
+            this.waiting = true;
+            return Poll::Pending;
         }
-        // Re-check after installing waker to prevent lost-wake race.
-        let mut guard = self
-            .slot
-            .outcome
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(outcome) = guard.take() {
-            Poll::Ready(outcome)
-        } else {
-            Poll::Pending
+        // The worker was given up. An outcome that came before that counts.
+        let outcome = this.slot.take_or_wait(cx.waker());
+        Poll::Ready(outcome.unwrap_or(Outcome::Err(())))
+    }
+}
+
+impl<T> Drop for PerCoreJoinFuture<T> {
+    fn drop(&mut self) {
+        if self.waiting {
+            self.owner.forget_join(self.task_id);
         }
     }
 }
@@ -1136,9 +1322,6 @@ impl<T> Future for PerCoreJoinFuture<T> {
 /// Execution context supplied to every task running on a [`PerCoreExecutor`] worker.
 #[derive(Clone)]
 pub struct PerCoreCx {
-    task_id: TaskId,
-    worker_id: usize,
-    requested_core: CoreId,
     control: Arc<PerCoreTaskControl>,
     owner: Arc<WorkerShared>,
     directory: Arc<ExecutorDirectory>,
@@ -1147,20 +1330,20 @@ pub struct PerCoreCx {
 impl PerCoreCx {
     /// Stable [`TaskId`] of the running task.
     #[must_use]
-    pub const fn task_id(&self) -> TaskId {
-        self.task_id
+    pub fn task_id(&self) -> TaskId {
+        self.control.task_id
     }
 
     /// Index of the pinned worker thread running this task.
     #[must_use]
-    pub const fn worker_id(&self) -> usize {
-        self.worker_id
+    pub fn worker_id(&self) -> usize {
+        self.owner.worker_id
     }
 
     /// Logical CPU core requested for this worker.
     #[must_use]
-    pub const fn requested_core(&self) -> CoreId {
-        self.requested_core
+    pub fn requested_core(&self) -> CoreId {
+        self.owner.requested_core
     }
 
     /// Total workers configured in this per-core executor.
@@ -1184,6 +1367,7 @@ impl PerCoreCx {
     /// Structured cancellation checkpoint; returns `Err(reason)` if cancelled.
     pub fn checkpoint(&self) -> Result<(), CancelReason> {
         if let Some(reason) = self.control.cancel_reason() {
+            self.control.acknowledged.store(true, Ordering::Release);
             Err(reason)
         } else {
             Ok(())
@@ -1205,6 +1389,8 @@ impl PerCoreCx {
 
     /// Spawn a child task directly onto the CURRENT worker's thread-local queue
     /// with **zero** mutex acquisitions.
+    ///
+    /// `f` runs in this call: if it panics, the calling task panics.
     pub fn spawn_local<F, Fut, T>(&self, f: F) -> Result<PerCoreTaskHandle<T>, PerCoreSpawnError>
     where
         F: FnOnce(Self) -> Fut,
@@ -1214,59 +1400,38 @@ impl PerCoreCx {
         if self.owner.shutdown_mode.load(Ordering::Acquire) != SHUTDOWN_NONE {
             return Err(PerCoreSpawnError::Shutdown);
         }
-        let task_id = self.owner.allocate_task_id();
-        let control = Arc::new(PerCoreTaskControl::new(task_id, self.worker_id));
-        let slot = Arc::new(TaskOutcomeSlot::new());
-        let child_cx = Self {
-            task_id,
-            worker_id: self.worker_id,
-            requested_core: self.requested_core,
-            control: Arc::clone(&control),
-            owner: Arc::clone(&self.owner),
-            directory: Arc::clone(&self.directory),
-        };
-        let fut = f(child_cx);
-        let wrapped = wrap_task_future(
-            fut,
-            Arc::clone(&control),
-            Arc::clone(&self.owner),
-            Arc::clone(&slot),
-        );
-
-        let pushed_local = CURRENT_LOCAL_QUEUES.with(|tls| {
-            let mut borrow = tls.borrow_mut();
-            let Some(queues) = borrow.as_mut() else {
-                return false;
-            };
-            if queues.worker_id != self.worker_id {
-                return false;
-            }
-            queues
-                .pending_local_spawns
-                .push((task_id, Arc::clone(&control), wrapped));
-            true
+        let on_this_worker = CURRENT_LOCAL_QUEUES.with(|tls| {
+            tls.borrow()
+                .as_ref()
+                .is_some_and(|queues| Arc::ptr_eq(&queues.shared, &self.owner))
         });
-
-        if !pushed_local {
+        if !on_this_worker {
             return Err(PerCoreSpawnError::InvalidWorker {
-                worker_id: self.worker_id,
+                worker_id: self.owner.worker_id,
                 worker_count: self.directory.worker_count,
             });
         }
+        let (handle, end) = new_task(&self.owner);
+        let future = f(Self {
+            control: Arc::clone(&end.control),
+            owner: Arc::clone(&self.owner),
+            directory: Arc::clone(&self.directory),
+        });
+        let task = TaskFuture::boxed(future, end);
+        self.owner.observe(handle.task_id, TaskEvent::Spawn);
+        with_queues(|queues| {
+            queues
+                .local_spawns
+                .push((Arc::clone(&handle.control), task));
+        });
         self.owner
             .local_lock_free_spawns
             .fetch_add(1, Ordering::Relaxed);
-        Ok(PerCoreTaskHandle {
-            task_id,
-            worker_id: self.worker_id,
-            control,
-            owner: Arc::clone(&self.owner),
-            slot,
-        })
+        Ok(handle)
     }
 
     /// Spawn a task onto another worker via that worker's bounded remote-spawn
-    /// inbox (zero global `RuntimeState` mutex).
+    /// inbox.
     pub fn spawn_on<F, Fut, T>(
         &self,
         target_worker: usize,
@@ -1304,7 +1469,8 @@ impl PerCoreHandle {
     }
 
     /// Spawn a task onto `worker_id` through that worker's bounded remote-spawn
-    /// inbox (zero global `RuntimeState` mutex).
+    /// inbox. If `f` panics on the worker, the task ends as
+    /// [`Outcome::Panicked`].
     pub fn spawn_on<F, Fut, T>(
         &self,
         worker_id: usize,
@@ -1324,6 +1490,15 @@ impl PerCoreHandle {
         self.directory.lock_traces()
     }
 
+    /// Task events recorded so far. `None` unless
+    /// [`PerCoreBuilder::capture_schedules`] was set.
+    #[cfg(feature = "full-runtime")]
+    #[must_use]
+    pub fn schedule_capture_snapshot(&self) -> Option<crate::trace::ScheduleCaptureSnapshot> {
+        let capture = self.directory.workers.first()?.capture.as_ref()?;
+        Some(capture.snapshot())
+    }
+
     /// Current total outstanding obligations across all workers.
     #[must_use]
     pub fn outstanding_obligations(&self) -> usize {
@@ -1333,6 +1508,26 @@ impl PerCoreHandle {
             .map(|w| w.outstanding_obligations.load(Ordering::Acquire))
             .sum()
     }
+}
+
+/// The two ends of a new task: its handle, and where it publishes its outcome.
+fn new_task<T>(owner: &Arc<WorkerShared>) -> (PerCoreTaskHandle<T>, TaskEnd<T>) {
+    let task_id = owner.allocate_task_id();
+    let control = Arc::new(PerCoreTaskControl::new(task_id));
+    let slot = Arc::new(TaskOutcomeSlot::new());
+    let end = TaskEnd {
+        control: Arc::clone(&control),
+        owner: Arc::clone(owner),
+        slot: Arc::clone(&slot),
+    };
+    let handle = PerCoreTaskHandle {
+        task_id,
+        worker_id: owner.worker_id,
+        control,
+        owner: Arc::clone(owner),
+        slot,
+    };
+    (handle, end)
 }
 
 fn spawn_remote_on_directory<F, Fut, T>(
@@ -1351,101 +1546,103 @@ where
             worker_count: directory.worker_count,
         });
     };
-    let task_id = owner.allocate_task_id();
-    let control = Arc::new(PerCoreTaskControl::new(task_id, target_worker));
-    let slot = Arc::new(TaskOutcomeSlot::new());
-    let slot_for_task = Arc::clone(&slot);
-    let control_for_task = Arc::clone(&control);
-    let owner_for_task = Arc::clone(owner);
-
-    let factory: RemoteSpawnFactory = Box::new(move |cx: PerCoreCx| {
-        let fut = f(cx);
-        wrap_task_future(fut, control_for_task, owner_for_task, slot_for_task)
+    let (handle, end) = new_task(owner);
+    let factory: RemoteSpawnFactory = Box::new(move |cx| match contain(move || f(cx)) {
+        Ok(future) => Some(TaskFuture::boxed(future, end)),
+        Err(panic) => {
+            end.publish(Outcome::Panicked(panic));
+            None
+        }
     });
-
     owner.enqueue_remote_spawn(RemoteSpawnEntry {
-        task_id,
-        control: Arc::clone(&control),
+        control: Arc::clone(&handle.control),
         factory,
     })?;
-
-    Ok(PerCoreTaskHandle {
-        task_id,
-        worker_id: target_worker,
-        control,
-        owner: Arc::clone(owner),
-        slot,
-    })
+    Ok(handle)
 }
 
-fn wrap_task_future<Fut, T>(
-    fut: Fut,
+/// Where a task publishes its outcome, whichever way it ends.
+struct TaskEnd<T> {
     control: Arc<PerCoreTaskControl>,
     owner: Arc<WorkerShared>,
     slot: Arc<TaskOutcomeSlot<T>>,
-) -> BoxedPerCoreFuture
-where
-    Fut: Future<Output = T> + 'static,
-    T: Send + 'static,
-{
-    Box::pin(async move {
-        if let Some(reason) = control.cancel_reason() {
-            control.mark_terminal();
-            owner.tasks_cancelled.fetch_add(1, Ordering::Relaxed);
-            slot.complete(Outcome::Cancelled(reason));
-            return;
-        }
-        let polled = CatchUnwindFuture {
-            inner: Box::pin(fut),
-        }
-        .await;
-        match polled {
-            Ok(value) => {
-                if let Some(reason) = control.cancel_reason() {
-                    control.mark_terminal();
-                    owner.tasks_cancelled.fetch_add(1, Ordering::Relaxed);
-                    slot.complete(Outcome::Cancelled(reason));
-                } else {
-                    control.mark_terminal();
-                    owner.tasks_completed.fetch_add(1, Ordering::Relaxed);
-                    slot.complete(Outcome::Ok(value));
-                }
-            }
-            Err(payload) => {
-                control.mark_terminal();
-                owner.tasks_panicked.fetch_add(1, Ordering::Relaxed);
-                let msg = panic_payload_message(payload);
-                slot.complete(Outcome::Panicked(crate::types::PanicPayload::new(msg)));
-            }
-        }
-    })
 }
 
-struct CatchUnwindFuture<T> {
-    inner: Pin<Box<dyn Future<Output = T> + 'static>>,
-}
-
-impl<T> Future for CatchUnwindFuture<T> {
-    type Output = Result<T, Box<dyn Any + Send>>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.inner.as_mut().poll(cx)
-        })) {
-            Ok(Poll::Ready(val)) => Poll::Ready(Ok(val)),
-            Ok(Poll::Pending) => Poll::Pending,
-            Err(payload) => Poll::Ready(Err(payload)),
+impl<T> TaskEnd<T> {
+    /// An accepted cancel request goes before a value, a panic before both.
+    fn publish(&self, mut outcome: Outcome<T, ()>) {
+        if let Some(reason) = self.control.finish()
+            && !matches!(outcome, Outcome::Panicked(_))
+        {
+            discard(std::mem::replace(&mut outcome, Outcome::Cancelled(reason)));
         }
+        let counter = match &outcome {
+            Outcome::Ok(_) | Outcome::Err(()) => &self.owner.tasks_completed,
+            Outcome::Cancelled(_) => &self.owner.tasks_cancelled,
+            Outcome::Panicked(_) => &self.owner.tasks_panicked,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        self.owner.observe_acknowledgement(&self.control);
+        self.owner.observe(
+            self.control.task_id,
+            TaskEvent::Complete(outcome.severity()),
+        );
+        self.slot.complete(outcome);
     }
 }
 
-fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&'static str>() {
-        (*s).to_owned()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "per-core task panicked".to_owned()
+/// One spawned future, without its output type.
+trait PerCoreTask {
+    /// Polls once. `Ready`: the outcome is published and the future is gone.
+    /// Never unwinds.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()>;
+}
+
+struct TaskFuture<Fut: Future> {
+    future: Option<Pin<Box<Fut>>>,
+    started: bool,
+    end: TaskEnd<Fut::Output>,
+}
+
+impl<Fut: Future + 'static> TaskFuture<Fut> {
+    fn boxed(future: Fut, end: TaskEnd<Fut::Output>) -> Box<dyn PerCoreTask> {
+        Box::new(Self {
+            future: Some(Box::pin(future)),
+            started: false,
+            end,
+        })
+    }
+}
+
+impl<Fut: Future> PerCoreTask for TaskFuture<Fut> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(future) = self.future.as_mut() else {
+            return Poll::Ready(());
+        };
+        // A task that was cancelled before its first poll never runs.
+        let cancelled_before = if self.started {
+            None
+        } else {
+            self.end.control.cancel_reason()
+        };
+        self.started = true;
+        let mut outcome = match cancelled_before {
+            Some(reason) => Outcome::Cancelled(reason),
+            None => match contain(|| future.as_mut().poll(cx)) {
+                Ok(Poll::Pending) => return Poll::Pending,
+                Ok(Poll::Ready(value)) => Outcome::Ok(value),
+                Err(panic) => Outcome::Panicked(panic),
+            },
+        };
+        // The future goes first: what it held is released before the join ends.
+        let future = self.future.take();
+        if let Err(panic) = contain(move || drop(future))
+            && !matches!(outcome, Outcome::Panicked(_))
+        {
+            discard(std::mem::replace(&mut outcome, Outcome::Panicked(panic)));
+        }
+        self.end.publish(outcome);
+        Poll::Ready(())
     }
 }
 
@@ -1456,240 +1653,217 @@ fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
 struct LocalTaskSlot {
     control: Arc<PerCoreTaskControl>,
     waker: Waker,
-    future: BoxedPerCoreFuture,
+    task: Box<dyn PerCoreTask>,
+}
+
+/// Drops entries at the front whose task has moved to the other lane or has
+/// ended. Returns whether a valid one is left.
+fn skip_stale(
+    queue: &mut VecDeque<TaskId>,
+    lane: u8,
+    tasks: &BTreeMap<TaskId, LocalTaskSlot>,
+) -> bool {
+    while let Some(task_id) = queue.front() {
+        let valid = tasks
+            .get(task_id)
+            .is_some_and(|slot| slot.control.lane.load(Ordering::Relaxed) == lane);
+        if valid {
+            return true;
+        }
+        queue.pop_front();
+    }
+    false
 }
 
 struct WorkerRuntime {
-    worker_id: usize,
     shared: Arc<WorkerShared>,
     directory: Arc<ExecutorDirectory>,
     tasks: BTreeMap<TaskId, LocalTaskSlot>,
+    /// Cancel dispatches since the last ready dispatch, while a ready task
+    /// waited.
+    cancel_streak: u64,
+    /// Shutdown cancels every task, also one that is admitted from now on.
+    cancel_all: bool,
 }
 
 impl WorkerRuntime {
-    fn new(worker_id: usize, shared: Arc<WorkerShared>, directory: Arc<ExecutorDirectory>) -> Self {
+    fn new(shared: Arc<WorkerShared>, directory: Arc<ExecutorDirectory>) -> Self {
         Self {
-            worker_id,
             shared,
             directory,
             tasks: BTreeMap::new(),
+            cancel_streak: 0,
+            cancel_all: false,
         }
     }
 
-    fn admit_task(
-        &mut self,
-        task_id: TaskId,
-        control: Arc<PerCoreTaskControl>,
-        future: BoxedPerCoreFuture,
-        local_ready: &mut VecDeque<TaskId>,
-        local_cancel: &mut VecDeque<TaskId>,
-    ) {
+    fn admit(&mut self, control: Arc<PerCoreTaskControl>, task: Box<dyn PerCoreTask>) {
+        self.shared.tasks_admitted.fetch_add(1, Ordering::Relaxed);
+        if self.cancel_all {
+            control.request_cancel(&self.shared, CancelReason::shutdown());
+        }
+        with_queues(|queues| queues.enqueue(&control));
         let waker = Waker::from(Arc::new(PerCoreWaker {
             control: Arc::clone(&control),
             owner: Arc::clone(&self.shared),
         }));
-        let is_cancel = control.is_cancel_requested();
         self.tasks.insert(
-            task_id,
+            control.task_id,
             LocalTaskSlot {
                 control,
                 waker,
-                future,
+                task,
             },
         );
-        self.shared.tasks_admitted.fetch_add(1, Ordering::Relaxed);
-        self.shared.active_tasks.fetch_add(1, Ordering::AcqRel);
-        if is_cancel {
-            local_cancel.push_back(task_id);
-        } else {
-            local_ready.push_back(task_id);
+    }
+
+    /// Queues a task that another thread woke, unless a poll that began after
+    /// that wake has already served it.
+    fn enqueue_woken(control: &PerCoreTaskControl) {
+        if control.wake_pending.load(Ordering::Acquire) {
+            with_queues(|queues| queues.enqueue(control));
         }
     }
 
     fn drain_remote_inboxes(&mut self) {
         // 1. Drain bounded remote-spawn inbox (single short per-worker lock).
-        let remote_spawns = {
-            let mut inbox = self
-                .shared
-                .remote_spawns
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if inbox.is_empty() {
-                Vec::new()
-            } else {
-                inbox.drain(..).collect::<Vec<_>>()
-            }
-        };
-        if !remote_spawns.is_empty() {
-            CURRENT_LOCAL_QUEUES.with(|tls| {
-                let mut borrow = tls.borrow_mut();
-                let queues = borrow.as_mut().expect("worker TLS installed");
-                for entry in remote_spawns {
-                    let cx = PerCoreCx {
-                        task_id: entry.task_id,
-                        worker_id: self.worker_id,
-                        requested_core: self.shared.requested_core,
-                        control: Arc::clone(&entry.control),
-                        owner: Arc::clone(&self.shared),
-                        directory: Arc::clone(&self.directory),
-                    };
-                    let future = (entry.factory)(cx);
-                    self.admit_task(
-                        entry.task_id,
-                        entry.control,
-                        future,
-                        &mut queues.ready,
-                        &mut queues.cancel,
-                    );
+        let spawns: Vec<_> = lock(&self.shared.remote_spawns).drain(..).collect();
+        for entry in spawns {
+            let cx = PerCoreCx {
+                control: Arc::clone(&entry.control),
+                owner: Arc::clone(&self.shared),
+                directory: Arc::clone(&self.directory),
+            };
+            match (entry.factory)(cx) {
+                Some(task) => self.admit(entry.control, task),
+                None => {
+                    self.shared.tasks_admitted.fetch_add(1, Ordering::Relaxed);
                 }
-            });
+            }
         }
 
-        // 2. Drain bounded remote-wake handoff ring.
-        let remote_wakes = {
-            let mut ring = self
-                .shared
-                .remote_wakes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if ring.is_empty() {
-                Vec::new()
-            } else {
-                ring.drain(..).collect::<Vec<_>>()
+        // 2. Drain bounded remote-wake handoff ring. A task that is not here
+        // yet was cancelled before its admission, which looks at that itself.
+        let wakes: Vec<_> = lock(&self.shared.remote_wakes).drain(..).collect();
+        for task_id in wakes {
+            if let Some(slot) = self.tasks.get(&task_id) {
+                Self::enqueue_woken(&slot.control);
             }
-        };
-        if !remote_wakes.is_empty() {
-            CURRENT_LOCAL_QUEUES.with(|tls| {
-                let mut borrow = tls.borrow_mut();
-                let queues = borrow.as_mut().expect("worker TLS installed");
-                for wake in remote_wakes {
-                    if wake.is_cancel {
-                        queues.cancel.push_back(wake.task_id);
-                    } else {
-                        queues.ready.push_back(wake.task_id);
-                    }
-                }
-            });
         }
 
         // 3. Overflow recovery scan (only when bounded ring saturated).
         if self.shared.has_overflow_wakes.swap(false, Ordering::AcqRel) {
-            CURRENT_LOCAL_QUEUES.with(|tls| {
-                let mut borrow = tls.borrow_mut();
-                let queues = borrow.as_mut().expect("worker TLS installed");
-                for (&task_id, slot) in &self.tasks {
-                    if slot.control.overflow_woken.swap(false, Ordering::AcqRel) {
-                        if slot.control.is_cancel_requested() {
-                            queues.cancel.push_back(task_id);
-                        } else {
-                            queues.ready.push_back(task_id);
-                        }
-                    }
+            for slot in self.tasks.values() {
+                if slot.control.overflow_woken.swap(false, Ordering::AcqRel) {
+                    Self::enqueue_woken(&slot.control);
                 }
-            });
+            }
         }
     }
 
     fn drain_local_spawns(&mut self) {
-        let pending = CURRENT_LOCAL_QUEUES.with(|tls| {
-            let mut borrow = tls.borrow_mut();
-            let queues = borrow.as_mut().expect("worker TLS installed");
-            std::mem::take(&mut queues.pending_local_spawns)
-        });
-        if pending.is_empty() {
-            return;
+        let spawns = with_queues(|queues| std::mem::take(&mut queues.local_spawns));
+        for (control, task) in spawns {
+            self.admit(control, task);
         }
-        CURRENT_LOCAL_QUEUES.with(|tls| {
-            let mut borrow = tls.borrow_mut();
-            let queues = borrow.as_mut().expect("worker TLS installed");
-            for (task_id, control, future) in pending {
-                self.admit_task(
-                    task_id,
-                    control,
-                    future,
-                    &mut queues.ready,
-                    &mut queues.cancel,
-                );
-            }
-        });
     }
 
-    fn cancel_all_remaining_tasks(&mut self) {
-        CURRENT_LOCAL_QUEUES.with(|tls| {
-            let mut borrow = tls.borrow_mut();
-            let queues = borrow.as_mut().expect("worker TLS installed");
-            for (&task_id, slot) in &self.tasks {
-                let _ = slot.control.request_cancel(CancelReason::shutdown());
-                slot.control.wake_queued.store(true, Ordering::Release);
-                queues.cancel.push_back(task_id);
+    fn cancel_all_tasks(&mut self) {
+        self.cancel_all = true;
+        for slot in self.tasks.values() {
+            if slot
+                .control
+                .request_cancel(&self.shared, CancelReason::shutdown())
+            {
+                slot.control.wake_pending.swap(true, Ordering::AcqRel);
+                with_queues(|queues| queues.enqueue(&slot.control));
             }
-        });
+        }
     }
 
-    fn pop_next_runnable(&self) -> Option<TaskId> {
+    /// Takes the next runnable task: from the cancel lane, but a waiting ready
+    /// task goes first after [`CANCEL_STREAK_LIMIT`] cancel dispatches.
+    fn next_task(&mut self) -> Option<LocalTaskSlot> {
+        let task_id = with_queues(|queues| {
+            let ready_waits = skip_stale(&mut queues.ready, LANE_READY, &self.tasks);
+            let cancel_waits = skip_stale(&mut queues.cancel, LANE_CANCEL, &self.tasks);
+            if ready_waits && (!cancel_waits || self.cancel_streak >= CANCEL_STREAK_LIMIT) {
+                self.shared
+                    .longest_ready_wait
+                    .fetch_max(self.cancel_streak, Ordering::Relaxed);
+                self.shared.ready_dispatches.fetch_add(1, Ordering::Relaxed);
+                self.cancel_streak = 0;
+                return queues.ready.pop_front();
+            }
+            let task_id = queues.cancel.pop_front()?;
+            self.shared
+                .cancel_dispatches
+                .fetch_add(1, Ordering::Relaxed);
+            self.cancel_streak = if ready_waits {
+                self.cancel_streak + 1
+            } else {
+                0
+            };
+            Some(task_id)
+        })?;
+        let slot = self.tasks.remove(&task_id)?;
+        slot.control.lane.store(LANE_NONE, Ordering::Relaxed);
+        // Before the poll: a wake from here on asks for another one.
+        slot.control.wake_pending.swap(false, Ordering::AcqRel);
+        Some(slot)
+    }
+
+    /// Polls the next runnable task once. `false`: there is none.
+    fn run_next(&mut self) -> bool {
+        let Some(mut slot) = self.next_task() else {
+            return false;
+        };
+        let task_id = slot.control.task_id;
+        self.shared.observe(task_id, TaskEvent::Dispatch);
+        let mut cx = Context::from_waker(&slot.waker);
+        if slot.task.poll(&mut cx).is_ready() {
+            // Without a handle, the outcome and its value end here.
+            discard(slot);
+        } else {
+            self.shared.observe(task_id, TaskEvent::Yield);
+            self.shared.observe_acknowledgement(&slot.control);
+            self.tasks.insert(task_id, slot);
+        }
+        true
+    }
+
+    /// Makes this thread the worker until the guard is dropped.
+    fn enter(&self) -> StopGuard {
         CURRENT_LOCAL_QUEUES.with(|tls| {
-            let mut borrow = tls.borrow_mut();
-            let queues = borrow.as_mut().expect("worker TLS installed");
-            // Cancel lane strictly precedes ready lane.
-            queues
-                .cancel
-                .pop_front()
-                .or_else(|| queues.ready.pop_front())
-        })
+            *tls.borrow_mut() = Some(LocalWorkerQueues {
+                shared: Arc::clone(&self.shared),
+                ready: VecDeque::new(),
+                cancel: VecDeque::new(),
+                local_spawns: Vec::new(),
+            });
+        });
+        StopGuard(Arc::clone(&self.shared))
     }
 
     fn run_loop(mut self) {
-        CURRENT_LOCAL_QUEUES.with(|tls| {
-            *tls.borrow_mut() = Some(LocalWorkerQueues {
-                worker_id: self.worker_id,
-                ready: VecDeque::new(),
-                cancel: VecDeque::new(),
-                pending_local_spawns: Vec::new(),
-            });
-        });
-
-        let mut cancel_broadcast_done = false;
+        let _stopped = self.enter();
         loop {
             self.drain_remote_inboxes();
             self.drain_local_spawns();
 
-            let shutdown_mode = self.shared.shutdown_mode.load(Ordering::Acquire);
-            if shutdown_mode == SHUTDOWN_CANCEL && !cancel_broadcast_done {
-                cancel_broadcast_done = true;
-                self.cancel_all_remaining_tasks();
+            let mode = self.shared.shutdown_mode.load(Ordering::Acquire);
+            if mode == SHUTDOWN_CANCEL && !self.cancel_all {
+                self.cancel_all_tasks();
             }
 
-            if let Some(task_id) = self.pop_next_runnable() {
-                if let Some(mut slot) = self.tasks.remove(&task_id) {
-                    slot.control.wake_queued.store(false, Ordering::Release);
-                    let mut cx = Context::from_waker(&slot.waker);
-                    let poll = slot.future.as_mut().poll(&mut cx);
-                    match poll {
-                        Poll::Ready(()) => {
-                            self.shared.active_tasks.fetch_sub(1, Ordering::AcqRel);
-                        }
-                        Poll::Pending => {
-                            let cancelled_while_polling = slot.control.is_cancel_requested();
-                            self.tasks.insert(task_id, slot);
-                            if cancelled_while_polling {
-                                CURRENT_LOCAL_QUEUES.with(|tls| {
-                                    let mut borrow = tls.borrow_mut();
-                                    if let Some(queues) = borrow.as_mut() {
-                                        queues.cancel.push_back(task_id);
-                                    }
-                                });
-                            }
-                        }
-                    }
-                    self.drain_local_spawns();
-                }
+            if self.run_next() {
                 continue;
             }
 
             // No local runnable work right now.
-            let mode = self.shared.shutdown_mode.load(Ordering::Acquire);
             if mode != SHUTDOWN_NONE && self.tasks.is_empty() {
-                // One final check on remote inboxes before exiting.
+                // One final check: a spawn may have been accepted just before
+                // the shutdown request.
                 self.drain_remote_inboxes();
                 self.drain_local_spawns();
                 if self.tasks.is_empty() {
@@ -1700,15 +1874,62 @@ impl WorkerRuntime {
 
             self.shared.park_until_notified(Duration::from_millis(2));
         }
+    }
+}
 
-        // Clean up TLS before thread exits.
-        CURRENT_LOCAL_QUEUES.with(|tls| {
-            *tls.borrow_mut() = None;
-        });
-        self.shared
+/// Marks the worker as stopped on every way out of its loop.
+struct StopGuard(Arc<WorkerShared>);
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        let queues = CURRENT_LOCAL_QUEUES.with(|tls| tls.borrow_mut().take());
+        self.0
             .shutdown_mode
             .store(SHUTDOWN_STOPPED, Ordering::Release);
+        self.0.give_up_joins();
+        drop(queues);
     }
+}
+
+/// Asks the workers to stop and waits for them until `timeout` has passed.
+/// Returns for each worker whether it missed that bound. Its thread is then
+/// detached and joins on its unfinished tasks end.
+fn stop_workers(
+    directory: &ExecutorDirectory,
+    threads: &mut [Option<JoinHandle<()>>],
+    mode: u8,
+    timeout: Duration,
+) -> Vec<bool> {
+    for worker in &directory.workers {
+        worker.shutdown_mode.fetch_max(mode, Ordering::AcqRel);
+        worker.unpark();
+    }
+    let deadline = Instant::now().checked_add(timeout);
+    let mut missed = Vec::with_capacity(threads.len());
+    for (worker, thread) in directory.workers.iter().zip(threads) {
+        let Some(thread) = thread.take() else {
+            missed.push(false);
+            continue;
+        };
+        while !thread.is_finished() {
+            let step = Duration::from_millis(1);
+            let step = deadline.map_or(step, |deadline| {
+                step.min(deadline.saturating_duration_since(Instant::now()))
+            });
+            if step.is_zero() {
+                break;
+            }
+            thread::sleep(step);
+        }
+        let late = !thread.is_finished();
+        if late {
+            worker.give_up_joins();
+        } else {
+            let _ = thread.join();
+        }
+        missed.push(late);
+    }
+    missed
 }
 
 /// Builder for [`PerCoreExecutor`].
@@ -1770,6 +1991,21 @@ impl PerCoreBuilder {
         self
     }
 
+    /// Record the spawn, wake, dispatch, yield, cancellation and completion of
+    /// every task and keep the `capacity` newest events. Read them with
+    /// [`PerCoreHandle::schedule_capture_snapshot`].
+    ///
+    /// Off by default. The events are those of
+    /// [`RuntimeBuilder::capture_schedules`](crate::runtime::RuntimeBuilder::capture_schedules).
+    /// They all name one region, because this executor has none. Workers share
+    /// the lock of the event buffer while this is on.
+    #[cfg(feature = "full-runtime")]
+    #[must_use]
+    pub fn capture_schedules(mut self, capacity: usize) -> Self {
+        self.config.capture_schedules = Some(capacity);
+        self
+    }
+
     /// Build and start the pinned per-core worker threads.
     pub fn build(self) -> Result<PerCoreExecutor, PerCoreBuildError> {
         PerCoreExecutor::from_config(self.config)
@@ -1777,15 +2013,13 @@ impl PerCoreBuilder {
 }
 
 /// Opt-in thread-per-core executor with explicit core placement, thread-local
-/// runnable queues, bounded remote-wake handoffs, and zero global
-/// `RuntimeState` mutex acquisitions on spawn and wake paths.
+/// runnable queues and bounded handoffs between cores.
 ///
 /// **Experimental:** not used by the runtime. See the [module](crate::runtime::per_core).
 pub struct PerCoreExecutor {
     directory: Arc<ExecutorDirectory>,
     placements: Vec<WorkerPlacementReport>,
     threads: Vec<Option<JoinHandle<()>>>,
-    shutdown_completed: bool,
 }
 
 impl PerCoreExecutor {
@@ -1808,18 +2042,24 @@ impl PerCoreExecutor {
         }
 
         let worker_count = config.placement.worker_count();
+        #[cfg(feature = "full-runtime")]
+        let capture = config.capture_schedules.map(|capacity| {
+            let trace = TraceBufferHandle::new(capacity.max(1));
+            Arc::new(ScheduleCaptureRecorder::new(trace, worker_count))
+        });
         let workers: Vec<Arc<WorkerShared>> = config
             .placement
             .cores()
             .iter()
             .enumerate()
             .map(|(worker_id, &core_id)| {
-                Arc::new(WorkerShared::new(
-                    worker_id,
-                    core_id,
-                    config.remote_handoff_capacity,
-                    config.remote_spawn_capacity,
-                ))
+                let shared = WorkerShared::new(worker_id, core_id, &config);
+                #[cfg(feature = "full-runtime")]
+                let shared = WorkerShared {
+                    capture: capture.clone(),
+                    ..shared
+                };
+                Arc::new(shared)
             })
             .collect();
         let directory = Arc::new(ExecutorDirectory {
@@ -1850,11 +2090,11 @@ impl PerCoreExecutor {
                     thread_id: thread::current().id(),
                 };
                 let _ = ready_tx.send(report);
-                WorkerRuntime::new(worker_id, shared, dir).run_loop();
+                WorkerRuntime::new(shared, dir).run_loop();
             }) {
                 Ok(h) => h,
                 Err(err) => {
-                    shutdown_partial_workers(&directory, &mut threads);
+                    stop_workers(&directory, &mut threads, SHUTDOWN_CANCEL, DROP_TIMEOUT);
                     return Err(PerCoreBuildError::ThreadSpawnFailed {
                         worker_id,
                         detail: err.to_string(),
@@ -1866,7 +2106,7 @@ impl PerCoreExecutor {
             let report = match ready_rx.recv() {
                 Ok(report) => report,
                 Err(_) => {
-                    shutdown_partial_workers(&directory, &mut threads);
+                    stop_workers(&directory, &mut threads, SHUTDOWN_CANCEL, DROP_TIMEOUT);
                     return Err(PerCoreBuildError::ThreadSpawnFailed {
                         worker_id,
                         detail: "worker thread terminated before reporting placement".to_owned(),
@@ -1878,7 +2118,7 @@ impl PerCoreExecutor {
                 match report.affinity {
                     AffinityOutcome::Pinned { .. } => {}
                     AffinityOutcome::Rejected { core_id, os_error } => {
-                        shutdown_partial_workers(&directory, &mut threads);
+                        stop_workers(&directory, &mut threads, SHUTDOWN_CANCEL, DROP_TIMEOUT);
                         return Err(PerCoreBuildError::AffinityFailed {
                             worker_id,
                             core_id,
@@ -1886,7 +2126,7 @@ impl PerCoreExecutor {
                         });
                     }
                     AffinityOutcome::Unsupported { core_id } => {
-                        shutdown_partial_workers(&directory, &mut threads);
+                        stop_workers(&directory, &mut threads, SHUTDOWN_CANCEL, DROP_TIMEOUT);
                         return Err(PerCoreBuildError::AffinityUnsupported { worker_id, core_id });
                     }
                 }
@@ -1898,7 +2138,6 @@ impl PerCoreExecutor {
             directory,
             placements,
             threads,
-            shutdown_completed: false,
         })
     }
 
@@ -1923,7 +2162,8 @@ impl PerCoreExecutor {
     }
 
     /// Spawn a task onto `worker_id` through that worker's bounded remote-spawn
-    /// inbox (zero global `RuntimeState` mutex).
+    /// inbox. If `f` panics on the worker, the task ends as
+    /// [`Outcome::Panicked`].
     pub fn spawn_on<F, Fut, T>(
         &self,
         worker_id: usize,
@@ -1943,66 +2183,37 @@ impl PerCoreExecutor {
         self.directory.lock_traces()
     }
 
-    /// Gracefully drain all admitted work up to `timeout` and stop all workers.
+    /// Drain all admitted work and stop all workers. Returns at the latest when
+    /// `timeout` has passed, with [`PerCoreShutdownOutcome::TimedOut`] if a
+    /// worker was still running then.
     pub fn shutdown(mut self, timeout: Duration) -> PerCoreShutdownReport {
         self.shutdown_internal(SHUTDOWN_DRAIN, timeout)
     }
 
-    /// Request cancellation on all remaining tasks, drain up to `timeout`, and
-    /// stop all workers.
+    /// Request cancellation on all remaining tasks, drain them and stop all
+    /// workers, within the same bound as [`Self::shutdown`].
     pub fn shutdown_with_cancel(mut self, timeout: Duration) -> PerCoreShutdownReport {
         self.shutdown_internal(SHUTDOWN_CANCEL, timeout)
     }
 
     fn shutdown_internal(&mut self, mode: u8, timeout: Duration) -> PerCoreShutdownReport {
-        for w in &self.directory.workers {
-            w.shutdown_mode.store(mode, Ordering::Release);
-            w.unpark();
-        }
-        let deadline = Instant::now() + timeout;
-        let mut timed_out = false;
-        while Instant::now() < deadline {
-            let all_stopped = self
-                .directory
-                .workers
-                .iter()
-                .all(|w| w.shutdown_mode.load(Ordering::Acquire) == SHUTDOWN_STOPPED);
-            if all_stopped {
-                break;
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-
-        for (idx, handle_slot) in self.threads.iter_mut().enumerate() {
-            if self.directory.workers[idx]
-                .shutdown_mode
-                .load(Ordering::Acquire)
-                != SHUTDOWN_STOPPED
-            {
-                timed_out = true;
-                // Escalate to cancel if drain timed out so worker threads can join.
-                self.directory.workers[idx]
-                    .shutdown_mode
-                    .store(SHUTDOWN_CANCEL, Ordering::Release);
-                self.directory.workers[idx].unpark();
-            }
-            if let Some(handle) = handle_slot.take() {
-                let _ = handle.join();
-            }
-        }
-        self.shutdown_completed = true;
-
+        let missed = stop_workers(&self.directory, &mut self.threads, mode, timeout);
         let workers: Vec<WorkerShutdownReport> = self
             .directory
             .workers
             .iter()
             .zip(self.placements.iter())
-            .map(|(w, placement)| WorkerShutdownReport {
+            .zip(&missed)
+            .map(|((w, placement), &late)| WorkerShutdownReport {
                 placement: placement.clone(),
+                missed_shutdown_bound: late,
                 tasks_admitted: w.tasks_admitted.load(Ordering::Relaxed),
                 tasks_completed: w.tasks_completed.load(Ordering::Relaxed),
                 tasks_cancelled: w.tasks_cancelled.load(Ordering::Relaxed),
                 tasks_panicked: w.tasks_panicked.load(Ordering::Relaxed),
+                ready_dispatches: w.ready_dispatches.load(Ordering::Relaxed),
+                cancel_dispatches: w.cancel_dispatches.load(Ordering::Relaxed),
+                longest_ready_wait: w.longest_ready_wait.load(Ordering::Relaxed),
                 outstanding_obligations: w.outstanding_obligations.load(Ordering::Acquire),
                 leaked_obligations: w.leaked_obligations.load(Ordering::Acquire),
                 local_wakes: w.local_lock_free_wakes.load(Ordering::Relaxed),
@@ -2012,7 +2223,7 @@ impl PerCoreExecutor {
             .collect();
         let total_outstanding_obligations = workers.iter().map(|w| w.outstanding_obligations).sum();
         let total_leaked_obligations = workers.iter().map(|w| w.leaked_obligations).sum();
-        let outcome = if timed_out {
+        let outcome = if missed.contains(&true) {
             PerCoreShutdownOutcome::TimedOut
         } else if mode == SHUTDOWN_CANCEL {
             PerCoreShutdownOutcome::CancelledDrain
@@ -2031,21 +2242,145 @@ impl PerCoreExecutor {
 }
 
 impl Drop for PerCoreExecutor {
+    /// Cancels what is left and waits for at most two seconds. After a shutdown
+    /// only a worker that missed its bound is left: it is not waited for, but
+    /// cancels its tasks when the running one yields.
     fn drop(&mut self) {
-        if !self.shutdown_completed {
-            let _ = self.shutdown_internal(SHUTDOWN_CANCEL, Duration::from_secs(2));
-        }
+        stop_workers(
+            &self.directory,
+            &mut self.threads,
+            SHUTDOWN_CANCEL,
+            DROP_TIMEOUT,
+        );
     }
 }
 
-fn shutdown_partial_workers(directory: &ExecutorDirectory, threads: &mut [Option<JoinHandle<()>>]) {
-    for w in &directory.workers {
-        w.shutdown_mode.store(SHUTDOWN_CANCEL, Ordering::Release);
-        w.unpark();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Worker 0 of `worker_count` without a thread: the test polls for it.
+    fn worker(worker_count: usize) -> WorkerRuntime {
+        let config = PerCoreConfig::new(CorePlacement::sequential(worker_count));
+        let workers = (0..worker_count)
+            .map(|id| Arc::new(WorkerShared::new(id, CoreId(id), &config)))
+            .collect();
+        let directory = Arc::new(ExecutorDirectory {
+            workers,
+            worker_count,
+        });
+        WorkerRuntime::new(Arc::clone(&directory.workers[0]), directory)
     }
-    for slot in threads.iter_mut() {
-        if let Some(h) = slot.take() {
-            let _ = h.join();
+
+    /// Admits a task that counts its polls and never ends by itself.
+    fn admit_parked(worker: &mut WorkerRuntime) -> (PerCoreTaskHandle<()>, Arc<AtomicUsize>) {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let task_polls = Arc::clone(&polls);
+        let (handle, end) = new_task(&worker.shared);
+        let future = std::future::poll_fn(move |_| {
+            task_polls.fetch_add(1, Ordering::Relaxed);
+            Poll::Pending
+        });
+        worker.admit(Arc::clone(&handle.control), TaskFuture::boxed(future, end));
+        (handle, polls)
+    }
+
+    #[test]
+    fn task_ids_stay_unique_when_the_index_wraps() {
+        const WRAP: u64 = 1 << 32;
+        let worker = worker(2);
+        let mut ids = std::collections::BTreeSet::new();
+        for shared in &worker.directory.workers {
+            for start in [1, WRAP - 2, 2 * WRAP - 1] {
+                shared.next_task_seq.store(start, Ordering::Relaxed);
+                for _ in 0..4 {
+                    assert!(ids.insert(shared.allocate_task_id()));
+                }
+            }
+        }
+        assert_eq!(ids.len(), 24);
+    }
+
+    #[test]
+    fn a_task_admitted_after_the_cancel_broadcast_is_cancelled() {
+        let mut worker = worker(1);
+        let _guard = worker.enter();
+        worker.cancel_all_tasks();
+        let (handle, polls) = admit_parked(&mut worker);
+        assert!(worker.run_next());
+        assert!(worker.tasks.is_empty());
+        assert_eq!(polls.load(Ordering::Relaxed), 0);
+        assert!(matches!(handle.join_blocking(), Outcome::Cancelled(_)));
+    }
+
+    #[test]
+    fn a_cancel_request_moves_a_ready_task_and_is_dispatched_once() {
+        let mut worker = worker(1);
+        let _guard = worker.enter();
+        let (handle, polls) = admit_parked(&mut worker);
+        assert!(worker.run_next());
+        assert!(!worker.run_next(), "polled without a wake");
+
+        assert_eq!(
+            worker.shared.wake(&handle.control, false),
+            PerCoreWakeOutcome::LocalFastPath
+        );
+        assert_eq!(
+            worker.shared.wake(&handle.control, false),
+            PerCoreWakeOutcome::Coalesced
+        );
+        assert_eq!(
+            handle.cancel(CancelReason::user("stop")),
+            PerCoreWakeOutcome::LocalFastPath
+        );
+        assert!(worker.run_next());
+        assert!(!worker.run_next(), "the entry in the ready lane is stale");
+        assert_eq!(polls.load(Ordering::Relaxed), 2);
+        assert_eq!(worker.shared.ready_dispatches.load(Ordering::Relaxed), 1);
+        assert_eq!(worker.shared.cancel_dispatches.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_handed_over_wake_that_a_poll_has_served_is_skipped() {
+        let mut worker = worker(1);
+        let _guard = worker.enter();
+        let (handle, polls) = admit_parked(&mut worker);
+        assert!(worker.run_next());
+
+        let (owner, control) = (Arc::clone(&worker.shared), Arc::clone(&handle.control));
+        let remote = thread::spawn(move || owner.wake(&control, false));
+        assert_eq!(remote.join().unwrap(), PerCoreWakeOutcome::RemoteEnqueued);
+        // This poll begins after the wake, so it has served it.
+        let _ = handle.cancel(CancelReason::user("stop"));
+        assert!(worker.run_next());
+        worker.drain_remote_inboxes();
+        assert!(!worker.run_next(), "the wake was served twice");
+        assert_eq!(polls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_wake_that_overflows_the_ring_is_found_by_the_scan() {
+        let mut worker = worker(1);
+        let _guard = worker.enter();
+        let tasks: Vec<_> = (0..=PerCoreConfig::DEFAULT_REMOTE_HANDOFF_CAPACITY)
+            .map(|_| admit_parked(&mut worker))
+            .collect();
+        while worker.run_next() {}
+
+        let owner = Arc::clone(&worker.shared);
+        let controls: Vec<_> = tasks
+            .iter()
+            .map(|(handle, _)| Arc::clone(&handle.control))
+            .collect();
+        let last = thread::spawn(move || {
+            let wakes = controls.iter().map(|control| owner.wake(control, false));
+            wakes.last()
+        });
+        assert_eq!(last.join().unwrap(), Some(PerCoreWakeOutcome::RemoteFull));
+        worker.drain_remote_inboxes();
+        while worker.run_next() {}
+        for (_, polls) in &tasks {
+            assert_eq!(polls.load(Ordering::Relaxed), 2);
         }
     }
 }

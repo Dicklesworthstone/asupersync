@@ -1,10 +1,8 @@
 //! FrankenOS UCR-03 qualification suite: opt-in pinned thread-per-core execution.
 //!
 //! Verifies all three acceptance checks of Dicklesworthstone/asupersync#94:
-//! 1. Local and cross-core wakes with hot lock tracing, failing if every wake
-//!    serializes on one runtime mutex (`global_runtime_mutex_acquisitions == 0`,
-//!    lock-free local wakes > 0, per-worker bounded remote handoff wakes
-//!    distributed across workers).
+//! 1. Local and cross-core wakes with hot lock tracing (lock-free local wakes
+//!    > 0, per-worker bounded remote handoff wakes distributed across workers).
 //! 2. Fixed local-spawn, cross-core-wake, cancellation, and obligation workload
 //!    executed on at least two workers in BOTH pinned per-core mode and
 //!    reference `RuntimeBuilder` mode, comparing task identities, terminal
@@ -13,21 +11,27 @@
 //! 3. Explicit OS core placement, strict vs best-effort affinity failure
 //!    reporting, bounded remote-handoff saturation/recovery, and structured
 //!    shutdown/cancellation reporting.
+//!
+//! The tests after them hold the executor to its rules for fairness, panics,
+//! shutdown bounds, wake routing, metrics and captured events
+//! (asupersync-bi2462.178).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use asupersync::Cx;
 use asupersync::runtime::{
-    AffinityOutcome, AffinityPolicy, CoreId, CorePlacement, PerCoreBuildError, PerCoreExecutor,
-    PerCoreShutdownOutcome, PerCoreSpawnError, RuntimeBuilder, available_affinity_cores,
+    AffinityOutcome, AffinityPolicy, CoreId, CorePlacement, PerCoreBuildError, PerCoreBuilder,
+    PerCoreCx, PerCoreExecutor, PerCoreShutdownOutcome, PerCoreShutdownReport, PerCoreSpawnError,
+    PerCoreTaskHandle, PerCoreWakeOutcome, RuntimeBuilder, available_affinity_cores,
 };
-use asupersync::types::{CancelReason, Outcome};
+use asupersync::trace::{ScheduleCaptureSnapshot, TraceData, TraceEventKind};
+use asupersync::types::{Budget, CancelReason, Outcome, TaskId};
 
 /// Reusable one-shot signal future that tests BOTH same-core local wakes and
 /// cross-core remote wakes through standard `std::task::Waker`.
@@ -347,15 +351,8 @@ fn ucr03_local_and_cross_core_wake_hot_lock_trace_avoids_single_runtime_mutex() 
     assert_eq!(report.total_outstanding_obligations, 0);
     assert_eq!(report.total_leaked_obligations, 0);
 
-    // Acceptance Check 1: fail if wakes or spawns serialized on a single global RuntimeState mutex!
-    assert_eq!(
-        report.lock_traces.spawn.global_runtime_mutex_acquisitions, 0,
-        "spawn hot path must not acquire a single global RuntimeState mutex"
-    );
-    assert_eq!(
-        report.lock_traces.wake.global_runtime_mutex_acquisitions, 0,
-        "wake hot path must not acquire a single global RuntimeState mutex"
-    );
+    // Acceptance Check 1: local spawns and wakes take no lock, the others the
+    // lock of their own worker.
     assert!(
         report.lock_traces.spawn.local_lock_free_spawns >= (ROUNDS * 2) as u64,
         "local spawns must execute lock-free: {:?}",
@@ -716,21 +713,7 @@ fn ucr03_fixed_workload_matches_reference_mode_with_separate_spawn_and_wake_lock
     assert_eq!(per_core_summary.distinct_task_ids, 9);
     assert_eq!(per_core_summary.outstanding_obligations, 0);
 
-    // Separate spawn and wake lock traces on per-core mode: ZERO global RuntimeState mutex!
-    assert_eq!(
-        per_core_report
-            .lock_traces
-            .spawn
-            .global_runtime_mutex_acquisitions,
-        0
-    );
-    assert_eq!(
-        per_core_report
-            .lock_traces
-            .wake
-            .global_runtime_mutex_acquisitions,
-        0
-    );
+    // Separate spawn and wake lock traces on per-core mode.
     assert!(per_core_report.lock_traces.spawn.local_lock_free_spawns >= 6);
     assert!(per_core_report.lock_traces.wake.local_lock_free_wakes >= 6);
     assert!(
@@ -839,4 +822,808 @@ fn ucr03_bounded_handoff_and_cancelled_drain_shutdown_reporting() {
         "shutdown_with_cancel must cancel active tasks and report count: {:?}",
         report.workers[0]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Fairness, containment and bounds (asupersync-bi2462.178)
+// ---------------------------------------------------------------------------
+
+/// Far more than a healthy executor needs, also on a loaded machine.
+const LIMIT: Duration = Duration::from_secs(20);
+
+/// Runs `wait` on its own thread, so that an executor that hangs fails its test
+/// instead of blocking it.
+fn within<T: Send + 'static>(what: &str, wait: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(wait());
+    });
+    match result.recv_timeout(LIMIT) {
+        Ok(value) => value,
+        Err(error) => panic!("{what}: {error}"),
+    }
+}
+
+fn join<T: Send + 'static>(what: &str, handle: PerCoreTaskHandle<T>) -> Outcome<T, ()> {
+    within(what, move || handle.join_blocking())
+}
+
+/// An executor that a failed test leaves behind: waiting for its stuck workers
+/// would hide the failure.
+struct TestExecutor(Option<PerCoreExecutor>);
+
+impl TestExecutor {
+    fn workers(count: usize) -> Self {
+        Self::start(PerCoreExecutor::builder(CorePlacement::sequential(count)))
+    }
+
+    fn start(builder: PerCoreBuilder) -> Self {
+        Self(Some(builder.build().expect("build per-core executor")))
+    }
+
+    fn shutdown(mut self, timeout: Duration) -> PerCoreShutdownReport {
+        let executor = self.0.take().expect("executor is running");
+        within("shutdown", move || executor.shutdown(timeout))
+    }
+
+    fn shutdown_with_cancel(mut self, timeout: Duration) -> PerCoreShutdownReport {
+        let executor = self.0.take().expect("executor is running");
+        within("shutdown with cancel", move || {
+            executor.shutdown_with_cancel(timeout)
+        })
+    }
+}
+
+impl std::ops::Deref for TestExecutor {
+    type Target = PerCoreExecutor;
+
+    fn deref(&self) -> &PerCoreExecutor {
+        self.0.as_ref().expect("executor is running")
+    }
+}
+
+impl Drop for TestExecutor {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            std::mem::forget(self.0.take());
+        }
+    }
+}
+
+/// Opened once. A task that waits for it holds its worker's thread.
+#[derive(Clone, Default)]
+struct Gate(Arc<AtomicBool>);
+
+impl Gate {
+    fn open(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn is_open(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn hold(&self) {
+        while !self.is_open() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn reached(&self, what: &str) {
+        let gate = self.clone();
+        within(what, move || gate.hold());
+    }
+}
+
+/// Keeps worker 0 inside one poll until the returned gate opens.
+fn hold_worker_0(executor: &PerCoreExecutor) -> (PerCoreTaskHandle<()>, Gate) {
+    let (entered, release) = (Gate::default(), Gate::default());
+    let (task_entered, task_release) = (entered.clone(), release.clone());
+    let holding = executor
+        .spawn_on(0, move |_| async move {
+            task_entered.open();
+            task_release.hold();
+        })
+        .expect("spawn the holding task");
+    entered.reached("worker 0 is held");
+    (holding, release)
+}
+
+/// A task that waits for `signal` and opens `parked` when it is registered.
+fn park_on(
+    executor: &PerCoreExecutor,
+    signal: &Arc<SignalState>,
+) -> (PerCoreTaskHandle<()>, Arc<AtomicBool>) {
+    let parked = Arc::new(AtomicBool::new(false));
+    let (signal, task_parked) = (Arc::clone(signal), Arc::clone(&parked));
+    let handle = executor
+        .spawn_on(0, move |cx| {
+            WaitSignal::with_registered_flag_and_cancel(signal, task_parked, move || {
+                cx.is_cancel_requested()
+            })
+        })
+        .expect("spawn a parked task");
+    Gate(Arc::clone(&parked)).reached("the task is parked");
+    (handle, parked)
+}
+
+fn cancelled_with<T: std::fmt::Debug>(outcome: &Outcome<T, ()>, message: &str) {
+    match outcome {
+        Outcome::Cancelled(reason) => assert_eq!(reason.message(), Some(message)),
+        other => panic!("expected a cancellation, got {other:?}"),
+    }
+}
+
+fn panicked_with<T: std::fmt::Debug>(outcome: &Outcome<T, ()>, message: &str) {
+    match outcome {
+        Outcome::Panicked(panic) => assert_eq!(panic.message(), message),
+        other => panic!("expected a panic, got {other:?}"),
+    }
+}
+
+#[test]
+fn ucr03_cleanup_after_cancel_leaves_the_core_to_ready_tasks() {
+    for workers in [1, 2, 4] {
+        for checkpoints in [false, true] {
+            let executor = TestExecutor::workers(workers);
+            let worker = workers - 1;
+            let (parked, polls) = (Gate::default(), Arc::new(AtomicUsize::new(0)));
+            let cleanup_done = SignalState::new();
+
+            // Cleanup that goes on after the request and waits for this thread.
+            let (task_parked, task_polls) = (parked.clone(), Arc::clone(&polls));
+            let mut wait = WaitSignal::new(Arc::clone(&cleanup_done));
+            let cleaning = executor
+                .spawn_on(worker, move |cx| {
+                    std::future::poll_fn(move |task| {
+                        task_polls.fetch_add(1, Ordering::AcqRel);
+                        if checkpoints {
+                            let _ = cx.checkpoint();
+                        }
+                        let poll = Pin::new(&mut wait).poll(task);
+                        task_parked.open();
+                        poll
+                    })
+                })
+                .expect("spawn the cleanup");
+            parked.reached("the cleanup is parked");
+            assert_eq!(
+                cleaning.cancel(CancelReason::user("stop")),
+                PerCoreWakeOutcome::RemoteEnqueued
+            );
+            let seen = Arc::clone(&polls);
+            within("the cancel request is delivered", move || {
+                while seen.load(Ordering::Acquire) < 2 {
+                    std::thread::yield_now();
+                }
+            });
+
+            for value in 0..8 {
+                let ready = executor
+                    .spawn_on(worker, move |_| async move {
+                        YieldOnce::new().await;
+                        value
+                    })
+                    .expect("spawn a ready task");
+                assert_eq!(
+                    join("a ready task beside the cleanup", ready),
+                    Outcome::Ok(value)
+                );
+            }
+            assert_eq!(
+                polls.load(Ordering::Acquire),
+                2,
+                "the cleanup was polled without a wake"
+            );
+
+            cleanup_done.signal();
+            cancelled_with(&join("the cleanup", cleaning), "stop");
+            assert_eq!(polls.load(Ordering::Acquire), 3);
+
+            let report = executor.shutdown(LIMIT);
+            assert_eq!(report.outcome, PerCoreShutdownOutcome::Quiescent);
+            assert_eq!(report.workers[worker].tasks_cancelled, 1);
+            assert_eq!(report.workers[worker].cancel_dispatches, 2);
+        }
+    }
+}
+
+#[test]
+fn ucr03_a_full_cancel_lane_holds_a_ready_task_back_for_16_dispatches_at_most() {
+    const YIELDS: u64 = 20;
+    let executor = TestExecutor::workers(1);
+    let stop = Gate::default();
+
+    // Cancelled tasks that wake themselves in every poll until `stop` opens.
+    let mut spinning = Vec::new();
+    for _ in 0..4 {
+        let (parked, task_stop) = (Gate::default(), stop.clone());
+        let task_parked = parked.clone();
+        let task = executor
+            .spawn_on(0, move |cx| {
+                std::future::poll_fn(move |task| {
+                    task_parked.open();
+                    if task_stop.is_open() {
+                        return Poll::Ready(());
+                    }
+                    if cx.is_cancel_requested() {
+                        task.waker().wake_by_ref();
+                    }
+                    Poll::Pending
+                })
+            })
+            .expect("spawn a spinning task");
+        parked.reached("the spinning task is parked");
+        spinning.push(task);
+    }
+    for task in &spinning {
+        let _ = task.cancel(CancelReason::user("spin"));
+    }
+
+    let ready = executor
+        .spawn_on(0, |_| async {
+            for _ in 0..YIELDS {
+                YieldOnce::new().await;
+            }
+        })
+        .expect("spawn the ready task");
+    assert_eq!(
+        join("the ready task beside a full cancel lane", ready),
+        Outcome::Ok(())
+    );
+    stop.open();
+    for task in spinning {
+        cancelled_with(&join("a spinning task", task), "spin");
+    }
+
+    let report = executor.shutdown(LIMIT);
+    assert_eq!(report.outcome, PerCoreShutdownOutcome::Quiescent);
+    let worker = &report.workers[0];
+    assert_eq!(worker.longest_ready_wait, 16);
+    assert_eq!(worker.ready_dispatches, 4 + YIELDS + 1);
+    assert!(worker.cancel_dispatches >= 16 * YIELDS, "{worker:?}");
+}
+
+#[test]
+fn ucr03_a_factory_may_spawn() {
+    let executor = TestExecutor::workers(2);
+    let parent = executor
+        .spawn_on(0, |cx| {
+            let local = cx.spawn_local(|_| async { 1 }).expect("spawn_local");
+            let same_worker = cx.spawn_on(0, |_| async { 2 }).expect("spawn_on 0");
+            let other_worker = cx.spawn_on(1, |_| async { 3 }).expect("spawn_on 1");
+            async move {
+                let mut sum = 0;
+                for child in [local, same_worker, other_worker] {
+                    match child.join().await {
+                        Outcome::Ok(value) => sum += value,
+                        other => panic!("child ended with {other:?}"),
+                    }
+                }
+                sum
+            }
+        })
+        .expect("spawn the parent");
+    assert_eq!(
+        join("a parent whose factory spawns", parent),
+        Outcome::Ok(6)
+    );
+    let report = executor.shutdown(LIMIT);
+    assert_eq!(report.outcome, PerCoreShutdownOutcome::Quiescent);
+}
+
+/// Panics when it is dropped.
+struct Bomb;
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        panic!("destructor");
+    }
+}
+
+/// Ends with `7` or panics in its poll, and panics when it is dropped.
+struct EndsWithBomb {
+    panics_in_poll: bool,
+    _bomb: Bomb,
+}
+
+impl Future for EndsWithBomb {
+    type Output = u8;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<u8> {
+        assert!(!self.panics_in_poll, "poll");
+        Poll::Ready(7)
+    }
+}
+
+#[test]
+fn ucr03_a_panic_in_a_factory_ends_its_task_and_not_its_worker() {
+    fn factory(_cx: PerCoreCx) -> std::future::Ready<u8> {
+        panic!("factory")
+    }
+    let executor = TestExecutor::workers(1);
+    let task = executor.spawn_on(0, factory).expect("spawn");
+    panicked_with(&join("a panic in the factory", task), "factory");
+    let task = executor.spawn_on(0, |_| async { 1 }).expect("spawn");
+    assert_eq!(join("a task after the panic", task), Outcome::Ok(1));
+    let report = executor.shutdown(LIMIT);
+    assert_eq!(report.outcome, PerCoreShutdownOutcome::Quiescent);
+    assert_eq!(report.workers[0].tasks_admitted, 2);
+    assert_eq!(report.workers[0].tasks_panicked, 1);
+}
+
+#[test]
+fn ucr03_a_panic_in_a_destructor_ends_its_task_and_not_its_worker() {
+    let executor = TestExecutor::workers(1);
+    let bomb = |panics_in_poll| EndsWithBomb {
+        panics_in_poll,
+        _bomb: Bomb,
+    };
+    let task = executor.spawn_on(0, move |_| bomb(false)).expect("spawn");
+    panicked_with(&join("a panic in the destructor", task), "destructor");
+    let task = executor.spawn_on(0, move |_| bomb(true)).expect("spawn");
+    panicked_with(
+        &join("a panic in the poll and the destructor", task),
+        "poll",
+    );
+
+    // Cancelled before its first poll: only the destructor runs.
+    let (holding, release) = hold_worker_0(&executor);
+    let task = executor.spawn_on(0, move |_| bomb(true)).expect("spawn");
+    let _ = task.cancel(CancelReason::user("early"));
+    // Nobody takes this value, so the worker drops it.
+    let abandoned = executor.spawn_on(0, |_| async { Bomb }).expect("spawn");
+    drop(abandoned);
+    release.open();
+    assert_eq!(join("the holding task", holding), Outcome::Ok(()));
+    panicked_with(
+        &join("a panic in the destructor of a cancelled task", task),
+        "destructor",
+    );
+
+    let task = executor.spawn_on(0, |_| async { 1 }).expect("spawn");
+    assert_eq!(join("a task after the panics", task), Outcome::Ok(1));
+    let report = executor.shutdown(LIMIT);
+    assert_eq!(report.outcome, PerCoreShutdownOutcome::Quiescent);
+    let worker = &report.workers[0];
+    assert_eq!(worker.tasks_admitted, 6);
+    assert_eq!(worker.tasks_panicked, 3);
+    assert_eq!(worker.tasks_completed, 3);
+    assert_eq!(worker.tasks_cancelled, 0);
+}
+
+#[test]
+fn ucr03_shutdown_returns_at_its_bound_and_names_the_stuck_worker() {
+    const BOUND: Duration = Duration::from_millis(200);
+    for with_cancel in [false, true] {
+        let executor = TestExecutor::workers(2);
+        let (stuck, release) = hold_worker_0(&executor);
+        let token = Arc::new(());
+        let task_token = Arc::clone(&token);
+        let queued = executor
+            .spawn_on(0, move |_| async move {
+                let _token = task_token;
+                std::future::pending::<()>().await;
+            })
+            .expect("spawn behind the stuck task");
+        let elsewhere = executor.spawn_on(1, |_| async { 3 }).expect("spawn on 1");
+        assert_eq!(
+            join("a task on the other worker", elsewhere),
+            Outcome::Ok(3)
+        );
+        let waiting = std::thread::spawn(move || queued.join_blocking());
+
+        let started = Instant::now();
+        let report = if with_cancel {
+            executor.shutdown_with_cancel(BOUND)
+        } else {
+            executor.shutdown(BOUND)
+        };
+        let took = started.elapsed();
+        assert!(took >= BOUND && took < BOUND + LIMIT / 4, "took {took:?}");
+        assert_eq!(report.outcome, PerCoreShutdownOutcome::TimedOut);
+        let missed: Vec<bool> = report
+            .workers
+            .iter()
+            .map(|worker| worker.missed_shutdown_bound)
+            .collect();
+        assert_eq!(missed, [true, false]);
+
+        // Joins end: the one that already waited, and one that begins now.
+        assert_eq!(
+            within("a join that waited", move || waiting.join().unwrap()),
+            Outcome::Err(())
+        );
+        assert_eq!(join("a join after the shutdown", stuck), Outcome::Err(()));
+
+        // Once its task yields, the late worker cancels the rest and stops.
+        release.open();
+        within("the late worker drops its tasks", move || {
+            while Arc::strong_count(&token) > 1 {
+                std::thread::yield_now();
+            }
+        });
+    }
+}
+
+#[test]
+fn ucr03_a_drop_with_a_stuck_worker_is_bounded() {
+    let mut executor = TestExecutor::workers(1);
+    let (stuck, release) = hold_worker_0(&executor);
+    let dropped = executor.0.take();
+    let started = Instant::now();
+    within("drop with a stuck worker", move || drop(dropped));
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(2) + LIMIT / 4,
+        "took {took:?}"
+    );
+    assert_eq!(join("a join after the drop", stuck), Outcome::Err(()));
+    release.open();
+}
+
+#[test]
+fn ucr03_a_shutdown_takes_an_unlimited_timeout() {
+    let report = TestExecutor::workers(1).shutdown(Duration::MAX);
+    assert_eq!(report.outcome, PerCoreShutdownOutcome::Quiescent);
+}
+
+#[test]
+fn ucr03_a_wake_goes_to_the_executor_that_owns_the_task() {
+    let (owner, other) = (TestExecutor::workers(1), TestExecutor::workers(1));
+    let signal = SignalState::new();
+    let (parked, _) = park_on(&owner, &signal);
+
+    // Both workers have index 0, and so do both tasks' first ids.
+    let waking = other
+        .spawn_on(0, move |_| async move { signal.signal() })
+        .expect("spawn the waking task");
+    assert_eq!(join("the waking task", waking), Outcome::Ok(()));
+    assert_eq!(join("the task it woke", parked), Outcome::Ok(()));
+    assert_eq!(owner.lock_traces().wake.remote_handoff_wakes, 1);
+    assert_eq!(other.lock_traces().wake.local_lock_free_wakes, 0);
+}
+
+#[test]
+fn ucr03_spawn_local_refuses_the_context_of_another_executor() {
+    let (owner, other) = (TestExecutor::workers(1), TestExecutor::workers(1));
+    let foreign = owner
+        .spawn_on(0, |cx| async move { cx })
+        .expect("spawn a task that returns its context");
+    let Outcome::Ok(foreign) = within("the context", move || foreign.join_blocking()) else {
+        panic!("no context");
+    };
+    let refused = other
+        .spawn_on(0, move |_| async move {
+            foreign.spawn_local(|_| async {}).err()
+        })
+        .expect("spawn on the other executor");
+    assert_eq!(
+        join("spawn_local with a foreign context", refused),
+        Outcome::Ok(Some(PerCoreSpawnError::InvalidWorker {
+            worker_id: 0,
+            worker_count: 1
+        }))
+    );
+}
+
+#[test]
+fn ucr03_cancel_before_the_first_poll_never_polls() {
+    let executor = TestExecutor::workers(1);
+    let (holding, release) = hold_worker_0(&executor);
+    let polled = Gate::default();
+    let task_polled = polled.clone();
+    let task = executor
+        .spawn_on(0, move |_| async move { task_polled.open() })
+        .expect("spawn");
+    let _ = task.cancel(CancelReason::user("early"));
+    release.open();
+    assert_eq!(join("the holding task", holding), Outcome::Ok(()));
+    cancelled_with(&join("the cancelled task", task), "early");
+    assert!(!polled.is_open());
+}
+
+#[test]
+fn ucr03_a_cancel_during_a_poll_after_its_check_is_delivered() {
+    let executor = TestExecutor::workers(1);
+    let (checked, cancelled) = (Gate::default(), Gate::default());
+    let (task_checked, task_cancelled) = (checked.clone(), cancelled.clone());
+    let task = executor
+        .spawn_on(0, move |cx| {
+            std::future::poll_fn(move |_| {
+                if cx.checkpoint().is_err() {
+                    return Poll::Ready(());
+                }
+                task_checked.open();
+                task_cancelled.hold();
+                Poll::Pending
+            })
+        })
+        .expect("spawn");
+    checked.reached("the task has looked for a request");
+    let _ = task.cancel(CancelReason::user("late"));
+    cancelled.open();
+    cancelled_with(&join("the cancelled task", task), "late");
+}
+
+#[test]
+fn ucr03_acknowledged_cleanup_crosses_another_pending() {
+    let executor = TestExecutor::workers(1);
+    let (request, cleanup) = (SignalState::new(), SignalState::new());
+    let parked = Arc::new(AtomicBool::new(false));
+    let cleaning = Arc::new(AtomicBool::new(false));
+    let (task_request, task_cleanup) = (Arc::clone(&request), Arc::clone(&cleanup));
+    let (task_parked, task_cleaning) = (Arc::clone(&parked), Arc::clone(&cleaning));
+    let task = executor
+        .spawn_on(0, move |cx| async move {
+            let obligation = cx.reserve_obligation("cleanup");
+            let seen = cx.clone();
+            WaitSignal::with_registered_flag_and_cancel(task_request, task_parked, move || {
+                seen.is_cancel_requested()
+            })
+            .await;
+            assert!(cx.checkpoint().is_err());
+            WaitSignal::with_registered_flag_and_cancel(task_cleanup, task_cleaning, || false)
+                .await;
+            obligation.commit();
+        })
+        .expect("spawn");
+    Gate(parked).reached("the task is parked");
+    let _ = task.cancel(CancelReason::user("first"));
+    Gate(cleaning).reached("the cleanup is parked");
+    assert_eq!(executor.handle().outstanding_obligations(), 1);
+    assert_eq!(
+        task.cancel(CancelReason::user("second")),
+        PerCoreWakeOutcome::Coalesced
+    );
+    cleanup.signal();
+    cancelled_with(&join("the cancelled task", task), "first");
+    let report = executor.shutdown(LIMIT);
+    assert_eq!(report.total_outstanding_obligations, 0);
+    assert_eq!(report.total_leaked_obligations, 0);
+}
+
+#[test]
+fn ucr03_a_panic_during_cleanup_outranks_the_cancellation() {
+    let executor = TestExecutor::workers(1);
+    let parked = Gate::default();
+    let task_parked = parked.clone();
+    let task = executor
+        .spawn_on(0, move |cx| {
+            std::future::poll_fn(move |_| -> Poll<()> {
+                assert!(cx.checkpoint().is_ok(), "cleanup");
+                task_parked.open();
+                Poll::Pending
+            })
+        })
+        .expect("spawn");
+    parked.reached("the task is parked");
+    let _ = task.cancel(CancelReason::user("stop"));
+    panicked_with(&join("the cancelled task", task), "cleanup");
+    let report = executor.shutdown(LIMIT);
+    assert_eq!(report.workers[0].tasks_panicked, 1);
+    assert_eq!(report.workers[0].tasks_cancelled, 0);
+}
+
+#[test]
+fn ucr03_every_metric_moves_with_its_cause_and_by_nothing_else() {
+    let executor = TestExecutor::start(
+        PerCoreExecutor::builder(CorePlacement::sequential(2))
+            .remote_handoff_capacity(2)
+            .remote_spawn_capacity(1),
+    );
+    let signals = [SignalState::new(), SignalState::new(), SignalState::new()];
+    let [(first, _), (second, _), (third, _)] =
+        [&signals[0], &signals[1], &signals[2]].map(|signal| park_on(&executor, signal));
+
+    // Worker 0 is held: its two wake slots and its one spawn slot stay full.
+    let (holding, release) = hold_worker_0(&executor);
+    assert_eq!(
+        third.cancel(CancelReason::user("stop")),
+        PerCoreWakeOutcome::RemoteEnqueued
+    );
+    let waker = signals[0].waker.lock().unwrap().clone().expect("parked");
+    waker.wake_by_ref();
+    signals[0].signal();
+    signals[1].signal();
+    let spawning = executor
+        .spawn_on(0, |cx| async move {
+            let child = cx.spawn_local(|_| async { YieldOnce::new().await });
+            drop(child.expect("spawn_local"));
+            drop(cx.reserve_obligation("leaked"));
+            std::mem::forget(cx.reserve_obligation("outstanding"));
+            cx.reserve_obligation("committed").commit();
+        })
+        .expect("the spawn slot is free");
+    assert_eq!(
+        executor.spawn_on(0, |_| async {}).err(),
+        Some(PerCoreSpawnError::RemoteQueueFull {
+            worker_id: 0,
+            capacity: 1
+        })
+    );
+    release.open();
+    for task in [holding, first, second, spawning] {
+        assert_eq!(join("a task that ends well", task), Outcome::Ok(()));
+    }
+    cancelled_with(&join("the cancelled task", third), "stop");
+    let panicking = executor
+        .spawn_on(0, |_| async { panic!("task") })
+        .expect("spawn the panicking task");
+    let panicking: Outcome<(), ()> = join("the panicking task", panicking);
+    panicked_with(&panicking, "task");
+
+    let report = executor.shutdown(LIMIT);
+    assert_eq!(report.outcome, PerCoreShutdownOutcome::Quiescent);
+    assert_eq!(report.total_outstanding_obligations, 1);
+    assert_eq!(report.total_leaked_obligations, 1);
+
+    let spawn = &report.lock_traces.spawn;
+    assert_eq!(spawn.local_lock_free_spawns, 1);
+    assert_eq!(spawn.remote_handoff_spawns, 6);
+    assert_eq!(spawn.remote_spawn_full_rejections, 1);
+    assert_eq!(spawn.per_worker_spawn_inbox_locks, [7, 0]);
+    let wake = &report.lock_traces.wake;
+    assert_eq!(wake.local_lock_free_wakes, 1);
+    assert_eq!(wake.coalesced_wakes, 1);
+    assert_eq!(wake.remote_handoff_wakes, 1);
+    assert_eq!(wake.remote_cancel_handoffs, 1);
+    assert_eq!(wake.remote_handoff_full_events, 1);
+    assert_eq!(wake.per_worker_wake_handoff_locks, [3, 0]);
+
+    let worker = &report.workers[0];
+    assert!(!worker.missed_shutdown_bound);
+    assert_eq!(worker.tasks_admitted, 7);
+    assert_eq!(worker.tasks_completed, 5);
+    assert_eq!(worker.tasks_cancelled, 1);
+    assert_eq!(worker.tasks_panicked, 1);
+    // Two polls each for the first two parked tasks and the child, one each for
+    // the third parked, the holding, the spawning and the panicking task.
+    assert_eq!(worker.ready_dispatches, 10);
+    assert_eq!(worker.cancel_dispatches, 1);
+    assert_eq!(worker.longest_ready_wait, 1);
+    assert_eq!(worker.outstanding_obligations, 1);
+    assert_eq!(worker.leaked_obligations, 1);
+    assert_eq!(worker.local_wakes, 1);
+    assert_eq!(worker.remote_wakes_received, 1);
+    assert_eq!(worker.remote_wake_full_events, 1);
+
+    let idle = &report.workers[1];
+    assert_eq!(idle.tasks_admitted, 0);
+    assert_eq!(idle.ready_dispatches + idle.cancel_dispatches, 0);
+}
+
+/// The kinds of the events that name `task`, in the order of their sequence.
+fn kinds_of(snapshot: &ScheduleCaptureSnapshot, task: TaskId) -> Vec<TraceEventKind> {
+    assert_eq!(snapshot.dropped_events(), 0);
+    snapshot
+        .events()
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.data,
+                TraceData::Task { task: named, .. } | TraceData::Cancel { task: named, .. }
+                    if named == task
+            )
+        })
+        .map(|event| event.kind)
+        .collect()
+}
+
+#[test]
+fn ucr03_captured_events_are_those_of_the_main_runtime() {
+    use TraceEventKind::{CancelAck, CancelRequest, Complete, Poll, Schedule, Spawn, Wake, Yield};
+
+    // One task yields once. The other one parks, is cancelled and acknowledges.
+    let executor = TestExecutor::start(
+        PerCoreExecutor::builder(CorePlacement::sequential(1)).capture_schedules(1024),
+    );
+    let yielding = executor
+        .spawn_on(0, |_| async { YieldOnce::new().await })
+        .expect("spawn");
+    let yielding_id = yielding.task_id();
+    assert_eq!(join("the yielding task", yielding), Outcome::Ok(()));
+    let (parked, never) = (Arc::new(AtomicBool::new(false)), SignalState::new());
+    let (task_parked, task_never) = (Arc::clone(&parked), Arc::clone(&never));
+    let cancelled = executor
+        .spawn_on(0, move |cx| async move {
+            let seen = cx.clone();
+            WaitSignal::with_registered_flag_and_cancel(task_never, task_parked, move || {
+                seen.is_cancel_requested()
+            })
+            .await;
+            assert!(cx.checkpoint().is_err());
+        })
+        .expect("spawn");
+    let cancelled_id = cancelled.task_id();
+    let handle = executor.handle();
+    let captured = move || handle.schedule_capture_snapshot().expect("capture is on");
+    let snapshot = captured.clone();
+    within("the task has yielded", move || {
+        while kinds_of(&snapshot(), cancelled_id).last() != Some(&Yield) {
+            std::thread::yield_now();
+        }
+    });
+    let _ = cancelled.cancel(CancelReason::user("stop"));
+    cancelled_with(&join("the cancelled task", cancelled), "stop");
+    let report = executor.shutdown(LIMIT);
+    assert_eq!(report.outcome, PerCoreShutdownOutcome::Quiescent);
+
+    let snapshot = captured();
+    let yielding_kinds = kinds_of(&snapshot, yielding_id);
+    let cancelled_kinds = kinds_of(&snapshot, cancelled_id);
+    assert_eq!(
+        yielding_kinds,
+        [Spawn, Schedule, Poll, Wake, Yield, Schedule, Poll, Complete]
+    );
+    assert_eq!(
+        cancelled_kinds,
+        [
+            Spawn,
+            Schedule,
+            Poll,
+            Yield,
+            CancelRequest,
+            Wake,
+            Schedule,
+            Poll,
+            CancelAck,
+            Complete
+        ]
+    );
+    // The replay tools accept the capture.
+    let schedule = snapshot.production_schedule().expect("a complete capture");
+    assert_eq!(schedule.summary().spawned, 2);
+    assert_eq!(schedule.summary().steps, 4);
+
+    // The same two tasks on the main runtime.
+    let runtime = RuntimeBuilder::new()
+        .worker_threads(1)
+        .capture_schedules(true)
+        .build()
+        .expect("build the main runtime");
+    let controller = runtime.request_cx_with_budget(Budget::INFINITE);
+    let yielding = controller
+        .spawn(|_| async { YieldOnce::new().await })
+        .expect("spawn");
+    let yielding_id = yielding.task_id();
+    let (parked, never) = (Arc::new(AtomicBool::new(false)), SignalState::new());
+    let (task_parked, task_never) = (Arc::clone(&parked), Arc::clone(&never));
+    let cancelled = controller
+        .spawn(move |cx| async move {
+            let seen = cx.clone();
+            WaitSignal::with_registered_flag_and_cancel(task_never, task_parked, move || {
+                seen.is_cancel_requested()
+            })
+            .await;
+            assert!(cx.checkpoint().is_err());
+        })
+        .expect("spawn");
+    let cancelled_id = cancelled.task_id();
+    let wait_for = |task: TaskId, kind: TraceEventKind| {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let snapshot = runtime.schedule_capture_snapshot().expect("capture is on");
+            if kinds_of(&snapshot, task).contains(&kind) {
+                return snapshot;
+            }
+            assert!(Instant::now() < deadline, "no {kind:?} on the main runtime");
+            std::thread::yield_now();
+        }
+    };
+    wait_for(cancelled_id, Yield);
+    cancelled.abort_with_reason(CancelReason::user("stop"));
+    wait_for(yielding_id, Complete);
+    let snapshot = wait_for(cancelled_id, Complete);
+    assert_eq!(kinds_of(&snapshot, yielding_id), yielding_kinds);
+    // A cancel request does not go through a waker there.
+    let main: BTreeSet<_> = kinds_of(&snapshot, cancelled_id)
+        .into_iter()
+        .filter(|kind| *kind != Wake)
+        .collect();
+    let per_core: BTreeSet<_> = cancelled_kinds
+        .into_iter()
+        .filter(|kind| *kind != Wake)
+        .collect();
+    assert_eq!(main, per_core);
 }

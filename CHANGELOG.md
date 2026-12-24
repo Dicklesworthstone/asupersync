@@ -26,6 +26,19 @@ artifacts.
     `mailbox` and `swarm`, which must not be exposed to a network. The
     documentation of each module says so and names the bead with its open
     defects.
+  - **Per-core executor (`asupersync-bi2462.178`)**: a cancelled task that
+    waits during its cleanup no longer keeps its core busy, and cancelled tasks
+    run at most 16 times in a row before a ready one. A task factory may spawn.
+    A panic in a factory or destructor ends its task as `Panicked` and leaves
+    the worker running. `shutdown` and drop return at their bound: a worker that
+    misses it is named by `WorkerShutdownReport::missed_shutdown_bound`, and
+    joins on its unfinished tasks return `Outcome::Err(())`. A second cancel
+    request on the same task returns `PerCoreWakeOutcome::Coalesced`.
+    `PerCoreBuilder::capture_schedules` records the same events as
+    `RuntimeBuilder::capture_schedules`. The fields
+    `global_runtime_mutex_acquisitions` are gone: they were the constant 0, not
+    a measurement. The configuration and report structs are
+    `#[non_exhaustive]`. None of this was in a release.
   - **Database error classification & retry semantics (`asupersync-bi2462.225`)**:
     PostgreSQL operator-intervention shutdown codes `57P01` (`admin_shutdown`),
     `57P02` (`crash_shutdown`), and `57P03` (`cannot_connect_now`) — explicitly

@@ -24,14 +24,17 @@ use asupersync::http::h1::types::{Request, Response};
 use asupersync::net::TcpStream;
 use asupersync::record::ObligationKind;
 use asupersync::runtime::obligation_mailbox::ObligationAdmissionError;
-use asupersync::runtime::{JoinError, RootDrainOutcome, RuntimeBuilder, yield_now};
-use asupersync::types::{CancelKind, SystemPressure};
+use asupersync::runtime::{
+    CorePlacement, JoinError, PerCoreExecutor, PerCoreShutdownOutcome, RootDrainOutcome,
+    RuntimeBuilder, yield_now,
+};
+use asupersync::types::{CancelKind, CancelReason, Outcome, SystemPressure};
 use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -55,6 +58,10 @@ const RT_03: Scenario = Scenario {
 const RT_04: Scenario = Scenario {
     id: "E2E-RT-04",
     bead: "asupersync-bi2462.270",
+};
+const RT_06: Scenario = Scenario {
+    id: "E2E-RT-06",
+    bead: "asupersync-bi2462.178",
 };
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
@@ -376,6 +383,88 @@ fn cancel_before_the_first_poll_ends_the_join() {
     assert!(started.elapsed() < Duration::from_secs(1));
     let report = runtime.shutdown_drained(Duration::from_secs(5));
     assert_eq!(report.outcome, RootDrainOutcome::Quiescent, "{report:?}");
+}
+
+/// CPU time of this process, where the system lists it in ticks of 10 ms.
+fn own_cpu_time() -> Option<Duration> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+    let user: u64 = fields.get(11)?.parse().ok()?;
+    let system: u64 = fields.get(12)?.parse().ok()?;
+    Some(Duration::from_millis((user + system) * 10))
+}
+
+/// E2E-RT-06. Before the repair, the per-core executor queued a cancelled task
+/// again after every poll and always ahead of ready tasks. While its cleanup
+/// waited for another thread, the core was busy and a ready task did not start.
+#[test]
+fn masked_cleanup_leaves_the_core_to_a_ready_task() {
+    const CLEANUP: Duration = Duration::from_secs(2);
+    let started = Instant::now();
+    if std::env::var_os(CHILD_RUN).is_none() {
+        let test = "masked_cleanup_leaves_the_core_to_a_ready_task";
+        let mut child = Owned::start(test, CHILD_RUN, "1");
+        child.succeeds(&RT_06, started);
+        return;
+    }
+    let executor = PerCoreExecutor::builder(CorePlacement::sequential(1))
+        .build()
+        .unwrap();
+    let cpu_before = own_cpu_time();
+
+    // The cleanup ignores the request. Another OS thread ends it.
+    let (parked, is_parked) = std::sync::mpsc::channel();
+    let released = Arc::new(AtomicBool::new(false));
+    let task_released = Arc::clone(&released);
+    let cleaning = executor
+        .spawn_on(0, move |_cx| {
+            std::future::poll_fn(move |task| {
+                if task_released.load(Ordering::Acquire) {
+                    return Poll::Ready(());
+                }
+                let _ = parked.send(task.waker().clone());
+                Poll::Pending
+            })
+        })
+        .unwrap();
+    let waker = is_parked.recv_timeout(CHILD_LIMIT).unwrap();
+    let _ = cleaning.cancel(CancelReason::user("stop"));
+    let timer = std::thread::spawn(move || {
+        std::thread::sleep(CLEANUP);
+        released.store(true, Ordering::Release);
+        waker.wake();
+    });
+
+    let spawned = Instant::now();
+    let ready = executor.spawn_on(0, |_cx| async {}).unwrap();
+    assert_eq!(ready.join_blocking(), Outcome::Ok(()));
+    let took = spawned.elapsed().as_millis();
+    let expected = "in 100 ms";
+    let observed = if took <= 100 {
+        expected.to_owned()
+    } else {
+        format!("after {took} ms")
+    };
+    RT_06.row("ready task ends", 1, expected, &observed, spawned);
+    assert_eq!(observed, expected);
+
+    let outcome = cleaning.join_blocking();
+    assert!(matches!(outcome, Outcome::Cancelled(_)), "{outcome:?}");
+    timer.join().unwrap();
+    assert!(started.elapsed() >= CLEANUP);
+    let report = executor.shutdown(Duration::from_secs(5));
+    assert_eq!(report.outcome, PerCoreShutdownOutcome::Quiescent);
+    if let (Some(before), Some(after)) = (cpu_before, own_cpu_time()) {
+        let used = after.saturating_sub(before).as_millis();
+        let expected = "under 500 ms";
+        let observed = if used < 500 {
+            expected.to_owned()
+        } else {
+            format!("{used} ms")
+        };
+        RT_06.row("CPU time", 1, expected, &observed, started);
+        assert_eq!(observed, expected);
+    }
 }
 
 /// Spawns a batch whose first running task holds its worker until every other
