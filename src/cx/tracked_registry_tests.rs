@@ -711,7 +711,9 @@ fn lease_transfer_notifier_panic_preserves_committed_owner_and_safe_cleanup() {
                 cleanup.unwrap_err().downcast_ref::<&str>(),
                 Some(&"planted owner unwind after committed transfer")
             );
-            assert_eq!(*notifications.lock(), vec![Some(target_id)]);
+            // The transfer had returned the token, so its release still wakes
+            // the runtime while the owner unwinds (`ObligationGateway::notify`).
+            assert_eq!(*notifications.lock(), vec![Some(target_id), None]);
         } else {
             assert!(
                 cleanup.is_ok(),

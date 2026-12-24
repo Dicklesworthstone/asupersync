@@ -166,7 +166,15 @@ fn run_heap_retirement(sharded: bool, panic_task: bool, panic_heap: bool, cancel
         // parked. Neither parent finalizer nor close receipt may get ahead.
         assert_eq!(observing_worker.drain_heap_retirements(), 0);
         assert!(!observing_worker.schedule_ready_finalizers());
-        assert!(observing_worker.next_task().is_none());
+        // The cancel lane takes a task over without removing its older ready
+        // entry (`inject_cancel`). That entry names the retired task and polls
+        // nothing; no other work may be runnable.
+        if let Some(stale) = observing_worker.next_task() {
+            assert!(cancel, "only a cancelled task leaves a second entry");
+            assert_eq!(stale, task);
+            observing_worker.execute(stale);
+            assert!(observing_worker.next_task().is_none());
+        }
         {
             let mut runtime = state.lock().unwrap();
             runtime.advance_region_state(parent);

@@ -59,9 +59,9 @@ fn fixture() -> (Runtime, Arc<VirtualClock>, Cx) {
     (runtime, clock, cx)
 }
 
+// Plaintext takes the socket from the URI: an explicit `dial_addr` needs https.
 fn builder(address: SocketAddr) -> ChannelBuilder {
-    Channel::builder("http://catalog.internal:50051")
-        .dial_addr(address)
+    Channel::builder(format!("http://{address}"))
         .connect_timeout(WATCHDOG)
         .timeout(WATCHDOG)
         .reuse_connections(1)
@@ -125,7 +125,7 @@ struct Step {
     reply: mpsc::SyncSender<Reply>,
 }
 
-fn flush(socket: &mut TcpStream, connection: &mut Connection) {
+fn flush(socket: &mut impl Write, connection: &mut Connection) {
     let mut bytes = BytesMut::new();
     while let Some(frame) = connection.next_frame() {
         frame.encode(&mut bytes).unwrap();
@@ -133,13 +133,22 @@ fn flush(socket: &mut TcpStream, connection: &mut Connection) {
     socket.write_all(&bytes).unwrap();
 }
 
-fn wait_closed(socket: &mut TcpStream) {
+fn wait_closed(socket: &mut impl Read) {
     let mut bytes = [0; 4096];
     loop {
         match socket.read(&mut bytes) {
             Ok(0) => break,
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
+            // A TLS peer reports a connection without a closing alert as an
+            // unexpected end; a plain socket never does.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                break;
+            }
             error => panic!("health check retained its native socket: {error:?}"),
         }
     }
@@ -151,6 +160,18 @@ fn wait_closed(socket: &mut TcpStream) {
 fn peer(
     listener: &TcpListener,
     calls: usize,
+) -> (
+    Vec<Step>,
+    oneshot::Receiver<()>,
+    std::thread::JoinHandle<()>,
+) {
+    peer_over(listener, calls, |socket| socket)
+}
+
+fn peer_over<S: Read + Write>(
+    listener: &TcpListener,
+    calls: usize,
+    secure: impl Fn(TcpStream) -> S + Send + 'static,
 ) -> (Vec<Step>, oneshot::Receiver<()>, std::thread::JoinHandle<()>) {
     listener.set_nonblocking(true).unwrap();
     let listener = listener.try_clone().unwrap();
@@ -166,7 +187,7 @@ fn peer(
     let thread = std::thread::spawn(move || {
         for (seen, command) in script {
             let until = Instant::now() + WATCHDOG;
-            let mut socket = loop {
+            let socket = loop {
                 match listener.accept() {
                     Ok((socket, _)) => break socket,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -179,6 +200,7 @@ fn peer(
             socket.set_nonblocking(false).unwrap();
             socket.set_read_timeout(Some(WATCHDOG)).unwrap();
             socket.set_write_timeout(Some(WATCHDOG)).unwrap();
+            let mut socket = secure(socket);
             let mut connection = Connection::server(Settings::server());
             connection.queue_initial_settings();
             flush(&mut socket, &mut connection);
@@ -342,13 +364,179 @@ fn native_probe_preserves_named_service_authority_and_authentication() {
         let probe = GrpcHealthProbe::new("catalog.Catalog", |address| builder(address).max_send_message_size(1)).unwrap().with_metadata(metadata).unwrap();
         assert_eq!(within(probe.probe(cx.clone(), address, HealthProbeKind::Grpc)).await, ProbeOutcome::Healthy);
         let observed = within(steps[0].observed.recv(&cx)).await.unwrap();
-        assert_eq!(observed.header(":path"), Some("/grpc.health.v1.Health/Check"));
-        assert_eq!(observed.header(":authority"), Some("catalog.internal:50051"));
-        assert_eq!(observed.header("authorization"), Some("Bearer deployment-owned"));
+        assert_eq!(
+            observed.header(":path"),
+            Some("/grpc.health.v1.Health/Check")
+        );
+        assert_eq!(
+            observed.header(":authority"),
+            Some(address.to_string().as_str())
+        );
+        assert_eq!(
+            observed.header("authorization"),
+            Some("Bearer deployment-owned")
+        );
         assert_eq!(observed.payload(), b"\x0a\x0fcatalog.Catalog");
+        assert!(probe.last_refusal().is_none());
         within(closed.recv(&cx)).await.unwrap();
     });
     thread.join().unwrap();
+}
+
+#[cfg(feature = "tls")]
+const CERT: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/tls/server.crt"
+));
+
+#[cfg(feature = "tls")]
+fn tls_server(socket: TcpStream) -> rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    let key = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/tls/server.key"
+    ));
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from_pem_slice(CERT).unwrap()],
+        PrivateKeyDer::from_pem_slice(key).unwrap(),
+    )
+    .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    rustls::StreamOwned::new(
+        rustls::ServerConnection::new(Arc::new(config)).unwrap(),
+        socket,
+    )
+}
+
+#[cfg(feature = "tls")]
+fn tls_connector() -> crate::tls::TlsConnector {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(CERT).unwrap())
+        .unwrap();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    crate::tls::TlsConnector::new(config)
+}
+
+/// The pair that the rustdoc names for a logical authority: https and `dial_addr`.
+#[cfg(feature = "tls")]
+#[test]
+fn an_https_probe_dials_the_discovered_socket_under_its_logical_authority() {
+    let runtime = runtime();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (mut steps, mut closed, thread) = peer_over(&listener, 1, tls_server);
+    steps[0].reply.send(message(b"\x08\x01")).unwrap();
+    runtime.block_on(async {
+        let cx = Cx::current().unwrap();
+        let probe = GrpcHealthProbe::new("catalog.Catalog", |address| {
+            Channel::builder("https://catalog.internal:50051")
+                .tls_connector(tls_connector())
+                .tls_server_name("localhost")
+                .dial_addr(address)
+                .connect_timeout(WATCHDOG)
+                .timeout(WATCHDOG)
+        })
+        .unwrap();
+        assert_eq!(
+            within(probe.probe(cx.clone(), address, HealthProbeKind::Grpc)).await,
+            ProbeOutcome::Healthy
+        );
+        let observed = within(steps[0].observed.recv(&cx)).await.unwrap();
+        assert_eq!(
+            observed.header(":authority"),
+            Some("catalog.internal:50051")
+        );
+        assert_eq!(observed.header(":scheme"), Some("https"));
+        assert!(probe.last_refusal().is_none());
+        within(closed.recv(&cx)).await.unwrap();
+    });
+    thread.join().unwrap();
+}
+
+/// A factory whose channel cannot be used makes every endpoint unhealthy. The
+/// caller must be able to tell that from a fleet that is down (.204, cause 1).
+#[test]
+fn a_refused_channel_configuration_is_named_and_a_dead_endpoint_is_not() {
+    use crate::observability::{LogCollector, LogLevel};
+
+    let runtime = runtime();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    runtime.block_on(async {
+        let cx = Cx::current().unwrap();
+        for (uri, dial, reason) in [
+            (
+                "http://catalog.internal:50051",
+                true,
+                "requires an https URI",
+            ),
+            (
+                "https://catalog.internal:50051",
+                true,
+                "explicit TLS connector",
+            ),
+            ("http://loopback:50051", false, "not deterministic loopback"),
+        ] {
+            let collector = LogCollector::new(64).with_min_level(LogLevel::Trace);
+            cx.set_log_collector(collector.clone());
+            let probe = GrpcHealthProbe::new("svc", move |address: SocketAddr| {
+                let builder = Channel::builder(uri);
+                if dial {
+                    builder.dial_addr(address)
+                } else {
+                    builder
+                }
+            })
+            .unwrap();
+            let kept = probe.clone();
+            assert!(kept.last_refusal().is_none());
+            let health = AsyncHealthDiscovery::new(
+                &cx,
+                StaticList::new(vec![address]),
+                AsyncHealthConfig::new(HealthProbeKind::Grpc),
+                probe,
+            )
+            .unwrap();
+            let report = within(health.refresh(&cx)).await.unwrap();
+            assert_eq!((report.probed, report.timed_out, report.healthy), (1, 0, 0));
+            let refusal = kept
+                .last_refusal()
+                .expect("the reason of a refused channel");
+            assert!(refusal.message().contains(reason), "{refusal}");
+            let traced = collector.peek().iter().any(|entry| {
+                entry.message().starts_with("grpc.health.channel_refused: ")
+                    && entry.message().contains(reason)
+            });
+            assert!(traced, "{reason}: {:?}", collector.peek());
+        }
+        assert_no_connection(&listener);
+
+        drop(listener);
+        let probe = GrpcHealthProbe::new("svc", builder).unwrap();
+        assert_eq!(
+            within(probe.probe(cx.clone(), address, HealthProbeKind::Grpc)).await,
+            ProbeOutcome::Unhealthy
+        );
+        assert!(
+            probe.last_refusal().is_none(),
+            "nobody listens there, but the channel is usable"
+        );
+    });
 }
 
 #[test]
@@ -431,7 +619,7 @@ fn native_readiness_withdraws_and_restores_discovered_grpc_routes() {
         let channel = |address| async move {
             // Application calls use their own channel. Dedicated application
             // exchanges make each ownership boundary observable by this peer.
-            Channel::builder("http://catalog.internal:50051").dial_addr(address)
+            Channel::builder(format!("http://{address}"))
                 .timeout(WATCHDOG).connect().await.map_err(|error| error.into_status())
         };
         assert!(health.endpoints().is_empty());

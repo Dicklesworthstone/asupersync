@@ -720,6 +720,12 @@ fn dropping_a_delivery_during_retry_backoff_does_not_requeue_it() {
 
 #[test]
 fn http_owned_metrics_and_structured_logs_share_atomic_encoded_admission() {
+    // An exporter without a configured resource sends these three attributes.
+    const DEFAULT_RESOURCE: [(&str, &str); 3] = [
+        ("service.name", "unknown_service"),
+        ("telemetry.sdk.name", "asupersync"),
+        ("telemetry.sdk.version", env!("CARGO_PKG_VERSION")),
+    ];
     let metrics = OwnedOtlpMetrics::try_new(OwnedOtlpMetricsConfig::new(1)).unwrap();
     metrics.task_stuck_detected("worker");
     let metrics_exporter = OtlpHttpExporter::new("http://127.0.0.1:4318/custom-metrics");
@@ -736,7 +742,7 @@ fn http_owned_metrics_and_structured_logs_share_atomic_encoded_admission() {
     else {
         panic!("owned metrics must retain their preencoded timestamp");
     };
-    assert_eq!(body, &metrics.collect(4, &[]).unwrap()[0]);
+    assert_eq!(body, &metrics.collect(4, &DEFAULT_RESOURCE).unwrap()[0]);
     let Destination::Http { config, .. } = &batch.destination else {
         panic!("HTTP destination")
     };
@@ -755,7 +761,8 @@ fn http_owned_metrics_and_structured_logs_share_atomic_encoded_admission() {
         logs_exporter.enqueue_owned_logs(&logs, &records).unwrap(),
         2
     );
-    let expected = logs.collect(&records, &[]).unwrap().into_requests();
+    let resource = DEFAULT_RESOURCE.map(|(key, value)| OtlpLogKeyValueInput::string(key, value));
+    let expected = logs.collect(&records, &resource).unwrap().into_requests();
     for expected in expected {
         let delivery = logs_exporter.export_queue.take().unwrap();
         let batch = delivery.batch.as_ref().unwrap();

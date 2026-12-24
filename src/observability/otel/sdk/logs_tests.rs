@@ -381,8 +381,9 @@ fn privacy_visits_nested_strings_and_keys_while_bytes_stay_opaque() {
     assert_eq!(output.report().redacted_values, 5);
     let requests = decode(&output);
     let record = all_records(&requests)[0];
-    assert_eq!(record.event_name, "event [REDACTED]");
-    assert_eq!(record.severity_text, "WARN [REDACTED]");
+    // A PII pattern that matches anywhere in a value redacts the whole value.
+    assert_eq!(record.event_name, "[REDACTED]");
+    assert_eq!(record.severity_text, "[REDACTED]");
     assert_eq!(record.dropped_attributes_count, 1);
     assert_eq!(attribute(&record.attributes, "secret"), None);
     assert_eq!(

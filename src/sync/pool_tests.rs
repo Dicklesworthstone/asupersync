@@ -316,8 +316,16 @@ mod tests {
         ));
         let held = futures_lite::future::block_on(pool.acquire_checked(&cx)).unwrap();
         assert_eq!(held.id, 0);
+        // Give this independently dropped waiter its own real timer driver.
+        // A wheel with another live timer can retain a cancelled entry until
+        // compaction, which would make the dispatcher an intermediate waker
+        // owner instead of exercising final-payload retirement here. The wait
+        // uses the timer of the acquiring Cx; this one never acquires, so it
+        // needs no holder authority.
+        let first_timer =
+            TimerDriverHandle::with_virtual_clock(Arc::new(VirtualClock::starting_at(Time::ZERO)));
         let first_pool = Arc::clone(&pool);
-        let first_cx = cx.clone();
+        let first_cx = test_cx_with_timer(first_timer.clone());
         let first: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
             let _resource = first_pool.acquire_checked(&first_cx).await.unwrap();
             panic!("the cancelled first waiter must never acquire");
@@ -329,25 +337,15 @@ mod tests {
             wakes: Arc::clone(&wake_count),
             drops: Arc::clone(&drop_count),
         }));
-        // Give this independently dropped waiter its own real timer driver.
-        // A wheel with another live timer can retain a cancelled entry until
-        // compaction, which would make the dispatcher an intermediate waker
-        // owner instead of exercising final-payload retirement here. The
-        // explicit acquisition Cx still supplies the actual holder authority.
-        let first_timer =
-            TimerDriverHandle::with_virtual_clock(Arc::new(VirtualClock::starting_at(Time::ZERO)));
-        {
-            let _first_timer = Cx::set_current(Some(test_cx_with_timer(first_timer.clone())));
-            assert!(
-                pending
-                    .lock()
-                    .as_mut()
-                    .unwrap()
-                    .as_mut()
-                    .poll(&mut Context::from_waker(&bad_waker))
-                    .is_pending()
-            );
-        }
+        assert!(
+            pending
+                .lock()
+                .as_mut()
+                .unwrap()
+                .as_mut()
+                .poll(&mut Context::from_waker(&bad_waker))
+                .is_pending()
+        );
         assert_eq!(first_timer.pending_count(), 1);
         drop(bad_waker);
         assert_eq!(
@@ -6915,7 +6913,7 @@ mod tests {
         }
 
         #[test]
-        fn cleanup_panic_before_handoff_preserves_unobserved_resource_history() {
+        fn cleanup_panic_before_handoff_transfers_no_history_and_frees_capacity() {
             let _host = Cx::set_current(None);
             for checked in [false, true] {
                 reset_test_pool_time();
@@ -6963,11 +6961,15 @@ mod tests {
                     before,
                     "failed checkout never receives"
                 );
-                assert_eq!((pool.stats().active, pool.stats().idle), (0, 1));
+                // Like every interrupted checkout, this one destroys the
+                // detached candidate and frees its slot; the other return lost
+                // its clock sample and is not published either.
+                assert_eq!((pool.stats().active, pool.stats().idle), (0, 0));
+                assert_eq!(pool.stats().total, 0);
                 let held = block_on(pool.acquire(&follower)).unwrap();
-                assert_eq!(*held, 0, "unexposed candidate is still reusable");
+                assert_eq!(*held, 2, "the freed slot gets a new resource");
                 let observed = follower.logical_tick();
-                assert_eq!(released.causal_order(&observed), CausalOrder::Before);
+                assert_eq!(released.causal_order(&observed), CausalOrder::Concurrent);
                 assert_eq!(before.causal_order(&observed), CausalOrder::Concurrent);
                 drop(held);
             }

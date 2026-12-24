@@ -111,7 +111,8 @@ fn assert_sdk_span(captured: &Captured, span_id: [u8; 8]) {
     assert_eq!(span.trace_id.as_slice(), TRACE_ID);
     assert_eq!(span.span_id.as_slice(), span_id);
     assert_eq!(span.parent_span_id.as_slice(), PARENT_ID);
-    assert_eq!(span.name, "request [REDACTED]");
+    // A PII pattern that matches anywhere in a value redacts the whole value.
+    assert_eq!(span.name, "[REDACTED]");
     assert_eq!(span.kind, WireSpanKind::Server.as_raw());
     assert_eq!(span.flags, 0x301, "sampled span with a known remote parent");
     assert!(
@@ -137,11 +138,11 @@ fn assert_sdk_span(captured: &Captured, span_id: [u8; 8]) {
     assert_eq!(span.dropped_attributes_count, 2, "SDK and policy drops add");
     let status = span.status.as_ref().unwrap();
     assert_eq!(status.code, StatusCode::Error.as_raw());
-    assert_eq!(status.message, "failure [REDACTED]");
+    assert_eq!(status.message, "[REDACTED]");
     assert_eq!(span.events.len(), 1);
     assert_eq!(span.dropped_events_count, 1);
     let event = &span.events[0];
-    assert_eq!(event.name, "event [REDACTED]");
+    assert_eq!(event.name, "[REDACTED]");
     assert_eq!(event.time_unix_nano, 101_000_000_000);
     assert_eq!(
         attribute(&event.attributes, "sequence"),

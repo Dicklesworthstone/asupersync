@@ -259,6 +259,7 @@ fn native_refresh_preserves_reused_socket_and_unchanged_round_robin_cursor() {
                 within(&cx, b[0].observed.recv(&cx)).await.unwrap().payload(),
                 b"b-next"
             );
+            drop((client, clone, set));
             within(&cx, a_closed.recv(&cx)).await.unwrap();
             within(&cx, b_closed.recv(&cx)).await.unwrap();
         }));
@@ -931,6 +932,7 @@ fn native_streaming_owners_survive_empty_discovery_and_client_drop() {
             within(&cx, b[0].observed.recv(&cx)).await.unwrap().payload(),
             b"upload-request"
         );
+        drop((responses, duplex, set));
         within(&cx, a_closed.recv(&cx)).await.unwrap();
         within(&cx, b_closed.recv(&cx)).await.unwrap();
     }));

@@ -5914,7 +5914,23 @@ mod managed {
                 assert!(report.region_outcome.is_some());
                 assert_eq!(report.children.len(), 1);
                 assert!(report.children[0].region_outcome.is_some());
-                assert!(runtime.is_quiescent());
+                wait_until_quiescent(&runtime);
+            }
+        }
+
+        /// A report says that its region has closed. The worker that closed it
+        /// may still be waking observers, and `Runtime::is_quiescent` counts
+        /// that work, so the runtime as a whole can be quiet a moment later.
+        #[cfg(not(target_arch = "wasm32"))]
+        fn wait_until_quiescent(runtime: &crate::runtime::Runtime) {
+            let started = std::time::Instant::now();
+            while !runtime.is_quiescent() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "all native tasks, obligations and retirements end: {:?}",
+                    runtime.root_drain_progress()
+                );
+                std::thread::yield_now();
             }
         }
 
@@ -6010,7 +6026,7 @@ mod managed {
                         .unwrap();
                     boundary.close().await.unwrap();
                 });
-                assert!(runtime.is_quiescent());
+                wait_until_quiescent(&runtime);
             }
         }
 
@@ -6270,14 +6286,7 @@ mod managed {
                 usize::from(terminal != NativePublishedTerminal::IndependentlyCancelledFailure)
             );
             assert_eq!(finalized.load(Ordering::Acquire), 1);
-            let retirement_started = std::time::Instant::now();
-            while !runtime.is_quiescent() {
-                assert!(
-                    retirement_started.elapsed() < Duration::from_secs(10),
-                    "all native tasks and obligations retire"
-                );
-                std::thread::yield_now();
-            }
+            wait_until_quiescent(&runtime);
         }
 
         #[cfg(not(target_arch = "wasm32"))]

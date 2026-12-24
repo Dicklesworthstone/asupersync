@@ -8,7 +8,7 @@ use crate::runtime::spawn_mailbox::{RegionCommand, RegisterRegionFinalizer};
 use crate::runtime::{RootDrainOutcome, RuntimeBuilder, TaskHandle};
 use crate::stream::Stream;
 use crate::sync::Notify;
-use crate::types::{CancelKind, CancelReason, RegionId};
+use crate::types::{CancelKind, CancelReason, Outcome, RegionId};
 use std::future::{Future, poll_fn};
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
@@ -153,7 +153,15 @@ where
     }
 }
 
-fn assert_closed<T>(attempt: &ScopedJoinAttempt<T>, index: usize, parent: RegionId) -> RegionId {
+/// `finalized` says whether the branch registered a finalizer. Its success is
+/// recorded as `Some(Ok)`; `None` means that no cleanup outcome was recorded
+/// (`ChildRegionCompletion::cleanup_outcome`).
+fn assert_closed<T>(
+    attempt: &ScopedJoinAttempt<T>,
+    index: usize,
+    parent: RegionId,
+    finalized: bool,
+) -> RegionId {
     assert_eq!(attempt.index, index);
     let region = attempt.region_id.expect("private branch region admitted");
     assert_ne!(region, parent);
@@ -163,7 +171,19 @@ fn assert_closed<T>(attempt: &ScopedJoinAttempt<T>, index: usize, parent: Region
         .expect("admitted branch retains its close receipt")
         .as_ref()
         .expect("actual subtree quiescence");
-    assert!(close.cleanup_outcome.is_none());
+    if finalized {
+        assert!(
+            matches!(close.cleanup_outcome, Some(Outcome::Ok(()))),
+            "{:?}",
+            close.cleanup_outcome
+        );
+    } else {
+        assert!(
+            close.cleanup_outcome.is_none(),
+            "{:?}",
+            close.cleanup_outcome
+        );
+    }
     assert!(close.descendant_panic.is_none());
     region
 }
@@ -274,8 +294,8 @@ async fn slot_lasts_through_descendant_and_finalizer(owner: Cx, stream_input: bo
         &report.attempts[1].task,
         ScopedJoinTask::Joined(Ok(Ok(42)))
     ));
-    let first = assert_closed(&report.attempts[0], 0, owner.region_id());
-    let second = assert_closed(&report.attempts[1], 1, owner.region_id());
+    let first = assert_closed(&report.attempts[0], 0, owner.region_id(), true);
+    let second = assert_closed(&report.attempts[1], 1, owner.region_id(), false);
     assert_ne!(first, second);
     assert_eq!(pulled.load(Ordering::Acquire), 2);
     assert_eq!(finalized.load(Ordering::Acquire), 1);
@@ -414,8 +434,8 @@ async fn source_panic_closes_subtree_before_ordinary_descendant_join(
         &report.attempts[1].task,
         ScopedJoinTask::Joined(Ok(22))
     ));
-    assert_closed(&report.attempts[0], 0, owner.region_id());
-    assert_closed(&report.attempts[1], 1, owner.region_id());
+    assert_closed(&report.attempts[0], 0, owner.region_id(), true);
+    assert_closed(&report.attempts[1], 1, owner.region_id(), false);
     assert_eq!(
         source_polls.load(Ordering::Acquire),
         3,
@@ -513,7 +533,7 @@ fn controlled_visitor_native_output_disconnect_stops_source_and_drains_owned_sub
                     receipt.index, 0,
                     "stopped consumer must not be called again"
                 );
-                assert_closed(&receipt, 0, output_owner.region_id());
+                assert_closed(&receipt, 0, output_owner.region_id(), true);
                 let output = output.clone();
                 let owner = output_owner.clone();
                 let delivering = Arc::clone(&output_delivering);
@@ -583,7 +603,7 @@ fn controlled_visitor_native_output_disconnect_stops_source_and_drains_owned_sub
         assert_eq!(report.undelivered.len(), 1);
         let remaining = &report.undelivered[0];
         assert!(matches!(remaining.task, ScopedJoinTask::Joined(Ok(()))));
-        assert_closed(remaining, 1, owner.region_id());
+        assert_closed(remaining, 1, owner.region_id(), false);
         assert_eq!(pulls.load(Ordering::Acquire), 2);
         assert!(
             seen.finished.load(Ordering::Acquire) && seen.retired.load(Ordering::Acquire)
@@ -650,7 +670,10 @@ async fn cancel_while_stream_pending_drains_joining_subtree(owner: Cx) {
                 .spawn(move |child| held_descendant(child, child_sender, child_seen, cleanup))
                 .unwrap();
             let reason = child.join(&branch).await.unwrap();
-            assert_eq!(reason.kind, CancelKind::ParentCancelled);
+            // The child lives in the branch region, which is the region that
+            // is cancelled. Only its descendant regions see `ParentCancelled`.
+            assert_eq!(reason.kind, CancelKind::User);
+            assert_eq!(reason.root_cause().kind, CancelKind::User);
             assert!(branch.checkpoint().is_err());
             51
         })
@@ -714,7 +737,7 @@ async fn cancel_while_stream_pending_drains_joining_subtree(owner: Cx) {
         &report.attempts[0].task,
         ScopedJoinTask::Joined(Ok(51))
     ));
-    assert_closed(&report.attempts[0], 0, owner.region_id());
+    assert_closed(&report.attempts[0], 0, owner.region_id(), true);
     assert_eq!(source_polls.load(Ordering::Acquire), stopped_polls);
     assert_eq!(source_drops.load(Ordering::Acquire), 1);
     assert!(seen.finished.load(Ordering::Acquire) && seen.retired.load(Ordering::Acquire));

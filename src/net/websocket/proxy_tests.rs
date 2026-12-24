@@ -609,6 +609,8 @@ fn explicit_owner_cancel_or_dropped_setup_retires_parked_connect_and_upgrade() {
                 run_native(workers, None, |owner| async move {
                     let driver = Cx::current().unwrap();
                     assert_ne!(driver.task_id(), owner.task_id());
+                    // `block_on` keeps a cancel waker of its own on its context.
+                    let runtime_wakers = driver.inner.read().cancel_waker_registrations.len();
                     let proxy = http_proxy(address);
                     let mut call = Box::pin(require_send(WebSocket::connect_via_proxy(
                         &owner,
@@ -647,7 +649,10 @@ fn explicit_owner_cancel_or_dropped_setup_retires_parked_connect_and_upgrade() {
                     }
                     drop(call);
                     assert!(owner.inner.read().cancel_waker_registrations.is_empty());
-                    assert!(driver.inner.read().cancel_waker_registrations.is_empty());
+                    assert_eq!(
+                        driver.inner.read().cancel_waker_registrations.len(),
+                        runtime_wakers
+                    );
                     assert!(!driver.is_cancel_requested());
                 });
                 peer.join().unwrap();

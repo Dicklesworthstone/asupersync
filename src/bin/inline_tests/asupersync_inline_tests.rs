@@ -1728,9 +1728,14 @@ fn lab_differential_phase1_programs_keep_their_contract_over_200_seeds() {
         })
         .collect();
     assert_eq!(checked.len(), 9);
-    for scenario in checked {
-        scenario.join().expect("every seed passes");
-    }
+    let ended: Vec<_> = checked
+        .into_iter()
+        .map(std::thread::JoinHandle::join)
+        .collect();
+    assert!(
+        ended.iter().all(Result::is_ok),
+        "every seed of all nine programs passes"
+    );
 }
 
 #[test]
@@ -3643,6 +3648,24 @@ fn export_core_report_to_franken_artifacts_is_deterministic() {
     assert_eq!(first_decision, second_decision);
 }
 
+/// The same JSON with its fractions rounded to twelve digits.
+fn rounded(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+
+    match value {
+        Value::Number(number) if number.is_f64() => {
+            let fraction = number.as_f64().expect("a fraction");
+            Value::from((fraction * 1e12).round() / 1e12)
+        }
+        Value::Array(items) => items.into_iter().map(rounded).collect(),
+        Value::Object(fields) => fields
+            .into_iter()
+            .map(|(name, value)| (name, rounded(value)))
+            .collect(),
+        other => other,
+    }
+}
+
 #[test]
 fn franken_export_snapshot_is_stable() {
     let fixture = core_diagnostics_report_bundle()
@@ -3664,13 +3687,58 @@ fn franken_export_snapshot_is_stable() {
     let decision_entries: serde_json::Value =
         serde_json::from_str(&decision).expect("parse decision payload");
 
+    // Another crate in the build may switch on `preserve_order` or
+    // `float_roundtrip` in serde_json. Neither is what this test is about.
+    let mut settings = insta::Settings::clone_current();
+    settings.set_sort_maps(true);
+    let _settings = settings.bind_to_scope();
     assert_json_snapshot!(
         serde_json::json!({
-            "evidence": evidence_entries,
-            "decision": decision_entries,
+            "evidence": rounded(evidence_entries.into()),
+            "decision": rounded(decision_entries),
         }),
         @r###"
         {
+          "decision": [
+            {
+              "action_chosen": "hold_release",
+              "calibration_score": 0.55,
+              "contract_name": "doctor-core-diagnostics",
+              "decision_id": "d4ab0c92e4bf980b88fb7b1d73e79239",
+              "expected_loss": 0.17,
+              "expected_loss_by_action": {
+                "continue_investigation": 0.2975,
+                "hold_release": 0.17,
+                "promote_fix": 0.4675
+              },
+              "fallback_active": true,
+              "posterior_snapshot": [
+                0.35,
+                0.65
+              ],
+              "trace_id": "1548473d85174633375fbb6754396275",
+              "ts_unix_ms": 1772085600000
+            },
+            {
+              "action_chosen": "continue_investigation",
+              "calibration_score": 0.55,
+              "contract_name": "doctor-core-diagnostics",
+              "decision_id": "d4ab0c92e1bf980b88fb7b1d73e78e88",
+              "expected_loss": 0.2275,
+              "expected_loss_by_action": {
+                "continue_investigation": 0.2275,
+                "hold_release": 0.13,
+                "promote_fix": 0.3575
+              },
+              "fallback_active": true,
+              "posterior_snapshot": [
+                0.35,
+                0.65
+              ],
+              "trace_id": "1548473d82174633375fbb6754395ec4",
+              "ts_unix_ms": 1772085600000
+            }
+          ],
           "evidence": [
             {
               "a": "hold",
@@ -3723,46 +3791,6 @@ fn franken_export_snapshot_is_stable() {
                 ]
               ],
               "ts": 1772085600000
-            }
-          ],
-          "decision": [
-            {
-              "action_chosen": "hold_release",
-              "calibration_score": 0.55,
-              "contract_name": "doctor-core-diagnostics",
-              "decision_id": "d4ab0c92e4bf980b88fb7b1d73e79239",
-              "expected_loss": 0.17,
-              "expected_loss_by_action": {
-                "continue_investigation": 0.2975,
-                "hold_release": 0.17,
-                "promote_fix": 0.4675
-              },
-              "fallback_active": true,
-              "posterior_snapshot": [
-                0.35,
-                0.65
-              ],
-              "trace_id": "1548473d85174633375fbb6754396275",
-              "ts_unix_ms": 1772085600000
-            },
-            {
-              "action_chosen": "continue_investigation",
-              "calibration_score": 0.55,
-              "contract_name": "doctor-core-diagnostics",
-              "decision_id": "d4ab0c92e1bf980b88fb7b1d73e78e88",
-              "expected_loss": 0.22749999999999998,
-              "expected_loss_by_action": {
-                "continue_investigation": 0.22749999999999998,
-                "hold_release": 0.13,
-                "promote_fix": 0.35750000000000004
-              },
-              "fallback_active": true,
-              "posterior_snapshot": [
-                0.35,
-                0.65
-              ],
-              "trace_id": "1548473d82174633375fbb6754395ec4",
-              "ts_unix_ms": 1772085600000
             }
           ]
         }

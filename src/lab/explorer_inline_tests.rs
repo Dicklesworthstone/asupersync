@@ -393,9 +393,16 @@ fn dpor_default_preserves_legacy_clocks_and_event_stream() {
 #[test]
 fn dpor_task_causality_applies_to_every_seed_and_replay_configuration() {
     use crate::trace::distributed::{CausalOrder, LogicalClockKind};
-    use crate::trace::dpor::HappensBeforeGraph;
+    use crate::trace::dpor::{HappensBeforeGraph, RaceKind};
+    use crate::trace::independence::Resource;
     use std::cell::RefCell;
 
+    let settles_quota = |kind: TraceEventKind| {
+        matches!(
+            kind,
+            TraceEventKind::ObligationReserve | TraceEventKind::ObligationCommit
+        )
+    };
     for base_seed in [0, 97] {
         for worker_count in [1, 2] {
             for record_traces in [false, true] {
@@ -441,6 +448,17 @@ fn dpor_task_causality_applies_to_every_seed_and_replay_configuration() {
                             assert_eq!(polls.len(), if receiver_waits { 3 } else { 2 });
                             assert!(polls.iter().all(|event| event.logical_time.as_ref()
                                 .is_some_and(|time| time.kind() == LogicalClockKind::Vector)));
+                            for race in RaceDetector::from_trace(&events).races() {
+                                assert!(matches!(
+                                    race.kind,
+                                    RaceKind::Resource(Resource::Region(_))
+                                ));
+                                assert_ne!(
+                                    settles_quota(race.earlier_kind),
+                                    settles_quota(race.later_kind),
+                                    "only the send's quota races with the receiver: {race:?}"
+                                );
+                            }
                             eprintln!(
                                 "dpor_task_causality seed={} workers={worker_count} replay={record_traces} parked={receiver_waits} before={before_index} after={after_index} received={received_index} hb=true later_concurrent=true",
                                 runtime.config().seed
@@ -450,7 +468,16 @@ fn dpor_task_causality_applies_to_every_seed_and_replay_configuration() {
                     assert_eq!(report.runs[0].seed, base_seed);
                     assert_eq!(observed_seeds.borrow().len(), 3);
                     assert!(!report.has_violations());
-                    assert_eq!(explorer.dpor_coverage().total_hb_races, 0);
+                    // Reserve and commit write the region's obligation quota
+                    // (`trace::independence::resource_footprint`), and the
+                    // runtime applies them after the sender's poll. Both stay
+                    // concurrent with every lifecycle event of the receiver:
+                    // its spawn, its one or two polls and its completion.
+                    let receiver_events = if receiver_waits { 4 } else { 3 };
+                    assert_eq!(
+                        explorer.dpor_coverage().total_hb_races,
+                        report.total_runs * 2 * receiver_events
+                    );
                 }
             }
         }

@@ -3956,16 +3956,24 @@ mod schedule_shrinking {
         scenario
     }
 
-    fn capture(scenario: &Scenario, seed: u64) -> ScenarioScheduleArtifact {
+    fn capture_runs(scenario: &Scenario, seed: u64, runs: usize) -> Vec<ScenarioScheduleArtifact> {
         let report = ScenarioRunner::explore_schedules(
             scenario,
             Some(seed),
-            ExactScheduleLimits::new(1, 1024, 128, 1024, 128),
-            true,
+            ExactScheduleLimits::new(runs, 1024, 128, 1024, 128),
+            false,
         )
         .unwrap();
-        assert_eq!(report.runs.len(), 1);
-        report.runs[0].replay_artifact().expect("complete real workload")
+        assert_eq!(report.runs.len(), runs);
+        report
+            .runs
+            .iter()
+            .map(|run| run.replay_artifact().expect("complete real workload"))
+            .collect()
+    }
+
+    fn capture(scenario: &Scenario, seed: u64) -> ScenarioScheduleArtifact {
+        capture_runs(scenario, seed, 1).remove(0)
     }
 
     fn limits() -> ScheduleMinimizerLimits {
@@ -4010,10 +4018,10 @@ mod schedule_shrinking {
         let scenario = failing_scenario();
         let mut reduced = None;
         // A receiver-first Pending poll can be deleted while its later poll
-        // still drains the real channel. Find that source without coupling the
-        // regression to a particular RNG seed-to-choice mapping.
-        for seed in 1..=64 {
-            let source = capture(&scenario, seed);
+        // still drains the real channel. The first exact run selects the first
+        // enabled task whatever the seed is, so look for that source among the
+        // branches of one exploration, without naming the branch.
+        for source in capture_runs(&scenario, 17, 16) {
             let report = ScenarioRunner::minimize_schedule_artifact(
                 &scenario,
                 &source,

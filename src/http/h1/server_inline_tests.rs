@@ -1302,7 +1302,11 @@ fn produced_content_length_overrun_refuses_excess_data() {
 
     assert!(matches!(error, HttpError::BadContentLength));
     let written = written.lock().unwrap().clone();
-    assert_eq!(response_body_bytes(&written), b"four");
+    let head = String::from_utf8_lossy(&written);
+    assert!(head.contains("Content-Length: 4\r\n"));
+    // The frame that completes the declared length waits until the producer has
+    // ended well (`with_content_length`): this response must not look complete.
+    assert_eq!(response_body_bytes(&written), b"");
 }
 
 #[test]

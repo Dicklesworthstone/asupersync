@@ -1066,6 +1066,8 @@ fn responsiveness_withheld_notification_and_factory_fail_the_same_boundary_check
         drop(wait);
         assert_eq!(notify.waiter_count(), 0);
     }
+    // `acquire` observes cancellation while its factory is pending
+    // (`Pool::acquire`). `warmup`, in the same registry row, has no Cx.
     {
         let (cx, _clock, timer) = timer_context();
         let _ambient = Cx::set_current(Some(cx.clone()));
@@ -1079,10 +1081,10 @@ fn responsiveness_withheld_notification_and_factory_fail_the_same_boundary_check
                     Ok::<_, std::io::Error>(53_u8)
                 }
             },
-            PoolConfig::with_max_size(1),
+            PoolConfig::with_max_size(1).warmup_connections(1),
         );
-        let mut acquire = pool.acquire(&cx);
-        assert!(poll(acquire.as_mut()).is_pending());
+        let mut warmup = Box::pin(pool.warmup());
+        assert!(poll(warmup.as_mut()).is_pending());
         assert_eq!(
             gate.waiter_count(),
             1,
@@ -1098,12 +1100,12 @@ fn responsiveness_withheld_notification_and_factory_fail_the_same_boundary_check
         );
         let before = cx.checkpoint_state().checkpoint_count;
         for _ in 0..3 {
-            assert!(poll(acquire.as_mut()).is_pending());
+            assert!(poll(warmup.as_mut()).is_pending());
         }
         assert_eq!(cx.checkpoint_state().checkpoint_count, before);
         assert_eq!(gate.waiter_count(), 1);
         assert_eq!(
-            ResponsivenessRegistry::lookup("sync::Pool::acquire")
+            ResponsivenessRegistry::lookup("sync::GenericPool::warmup")
                 .unwrap()
                 .bound(
                     ResponsivenessGoal::OperationReturned,
@@ -1111,7 +1113,7 @@ fn responsiveness_withheld_notification_and_factory_fail_the_same_boundary_check
                 ),
             Err(ResponsivenessRefusal::ExternalProgress)
         );
-        drop(acquire);
+        drop(warmup);
         assert_eq!(
             gate.waiter_count(),
             0,

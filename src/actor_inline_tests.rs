@@ -4474,7 +4474,20 @@ mod managed_actor {
                     assert!(readiness_yield_until(|| stopped.load(Ordering::Acquire)).await);
                     assert_eq!(starts.load(Ordering::Acquire), 1);
                     assert!(!handle.is_finished());
-                    assert_eq!(descendant.reason.lock().as_ref().unwrap().kind, CancelKind::User);
+                    {
+                        // After an abort the supervisor cancels the region of
+                        // the descendant itself. A cancelled parent reaches it
+                        // from above.
+                        let expected = if cancel_parent {
+                            CancelKind::ParentCancelled
+                        } else {
+                            CancelKind::User
+                        };
+                        let reason = descendant.reason.lock();
+                        let reason = reason.as_ref().unwrap();
+                        assert_eq!(reason.kind, expected, "cancel_parent: {cancel_parent}");
+                        assert_eq!(reason.root_cause().kind, CancelKind::User);
+                    }
                     let mut join = Box::pin(handle.join(&root));
                     poll_fn(|task| {
                         assert!(join.as_mut().poll(task).is_pending());

@@ -169,9 +169,9 @@ pub struct PrivacyConfig {
     /// only attributes/labels matching these patterns are exported.
     /// **Privacy Protection**: Provides explicit control over what data reaches collectors.
     pub allowed_fields: Vec<String>,
-    /// PII redaction patterns. Field values matching these regex patterns
-    /// will be redacted before export.
-    /// **Privacy Protection**: Automatically detects and redacts common PII patterns.
+    /// PII redaction patterns. A field value in which one of these regular
+    /// expressions matches anywhere is replaced as a whole by `[REDACTED]`
+    /// before export, not only the matching part.
     pub pii_patterns: Vec<String>,
     /// Whether to apply automatic PII detection for common patterns
     /// (emails, phone numbers, credit cards, SSNs, etc.).

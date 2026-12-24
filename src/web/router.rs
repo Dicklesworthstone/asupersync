@@ -149,6 +149,38 @@ pub struct RouteBodyPolicyInfo {
     pub effective_policy: Option<RequestBodyPolicy>,
 }
 
+/// A handler inside one layer. Route introspection names the registered
+/// handler ([`RouteInfo::handler_name`]), not the layer around it.
+struct LayeredHandler<S> {
+    service: S,
+    handler_name: &'static str,
+}
+
+impl<S: Handler> LayeredHandler<S> {
+    fn boxed<L>(layer: &L, handler: Box<dyn Handler>) -> Box<dyn Handler>
+    where
+        L: Layer<Box<dyn Handler>, Service = S>,
+    {
+        let handler_name = handler.handler_name();
+        Box::new(Self {
+            service: layer.layer(handler),
+            handler_name,
+        })
+    }
+}
+
+impl<S: Handler> Handler for LayeredHandler<S> {
+    #[inline]
+    fn call(&self, cx: &Cx, req: Request) -> Pin<Box<dyn Future<Output = Response> + Send + '_>> {
+        self.service.call(cx, req)
+    }
+
+    #[inline]
+    fn handler_name(&self) -> &'static str {
+        self.handler_name
+    }
+}
+
 // ─── MethodRouter ────────────────────────────────────────────────────────────
 
 /// A set of handlers for different HTTP methods on a single route.
@@ -3437,8 +3469,7 @@ impl Router {
         L: Layer<Box<dyn Handler>>,
         L::Service: Handler,
     {
-        let wrap =
-            move |handler: Box<dyn Handler>| -> Box<dyn Handler> { Box::new(layer.layer(handler)) };
+        let wrap = move |handler: Box<dyn Handler>| LayeredHandler::boxed(&layer, handler);
         self.apply_wrap(&wrap, false);
         self
     }
@@ -3487,8 +3518,7 @@ impl Router {
         L: Layer<Box<dyn Handler>>,
         L::Service: Handler,
     {
-        let wrap =
-            move |handler: Box<dyn Handler>| -> Box<dyn Handler> { Box::new(layer.layer(handler)) };
+        let wrap = move |handler: Box<dyn Handler>| LayeredHandler::boxed(&layer, handler);
         self.apply_wrap(&wrap, true);
         self
     }

@@ -70,8 +70,8 @@ impl crate::io::AsyncRead for ReceiptFaultStream {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if this.proof && matches!(this.fault, ReceiptFault::MissingClose) {
-            // The signed no-op requires Close after its real Proof. Only that
-            // final read sees EOF; handshake and completion were real TCP.
+            // The sender ends with Close after the real Proof. Only that final
+            // read sees EOF; handshake and completion were real TCP.
             return Poll::Ready(Ok(()));
         }
         Pin::new(&mut this.stream).poll_read(task, buf)
@@ -94,7 +94,7 @@ impl crate::io::AsyncWrite for ReceiptFaultStream {
             assert!(bytes.is_empty());
             this.remaining = buf.len();
             this.proof = frame.frame_type() == FrameType::Proof;
-            if frame.frame_type() == FrameType::Handshake {
+            if frame.frame_type() == FrameType::HandshakeAck {
                 let ack: HelloAck = parse_json(&frame).unwrap();
                 this.witness.lock().unwrap().control_source = Some(ack.control_source_stream);
             }
@@ -518,17 +518,22 @@ fn strict_noop_withholds_proof_when_destination_parent_cannot_be_synced() {
     assert_eq!(std::fs::read(run.destination).unwrap(), run.expected);
 }
 
+/// The Proof ends the transfer. A Close that never arrives leaves no error on
+/// either side (9c3ec8e29).
 #[test]
-fn signed_noop_outcome_retains_report_when_required_close_is_missing() {
+fn signed_noop_outcome_is_complete_when_the_final_close_is_missing() {
     let mut run = transfer(
         TransferMode::AlreadyInSync, ReceiptFault::MissingClose, ReceiveEntry::Outcome, false,
     );
     let outcome = std::mem::replace(&mut run.joined, Ok(Err(RqError::Cancelled))).unwrap().unwrap();
     assert_committed_report(&run, &outcome, 0);
-    assert!(matches!(
-        outcome.receipt_error.as_ref(),
-        Some(RqError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof
-    ));
+    assert!(run.witness.receipt.is_some(), "the Proof was written");
+    assert!(
+        outcome.receipt_error.is_none(),
+        "{:?}",
+        outcome.receipt_error
+    );
+    assert!(run.sent.as_ref().unwrap().receipt.committed);
     assert!(outcome.cleanup_error.is_none());
     assert_no_staging(run.destination.parent().unwrap());
 }
@@ -640,7 +645,17 @@ fn failed_integrity_and_incomplete_transfers_never_produce_committed_outcomes() 
                 members: Vec::new(),
                 fragment: None,
             }],
-            metadata: None,
+            // Without this commitment protocol 4 refuses the manifest before
+            // it looks at a single payload byte.
+            metadata: Some(RqMetadataManifest {
+                version: RQ_METADATA_MANIFEST_VERSION,
+                commitment_hex: rq_metadata_commitment(&[(
+                    "payload.bin",
+                    &EntryMetadata::default(),
+                )]),
+                entries: Vec::new(),
+                directories: None,
+            }),
             delta_manifest: None,
         };
         let hello = Hello {

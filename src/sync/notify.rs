@@ -619,7 +619,7 @@ impl Notify {
         loop {
             // Capture interest before the predicate can publish a broadcast.
             let mut notified = self.notified();
-            notified.generation_capture = GenerationCapture::Armed(notified.initial_generation);
+            notified.generation_capture = GenerationCapture::Armed;
             if predicate() {
                 return;
             }
@@ -890,8 +890,9 @@ enum NotifiedState {
 enum GenerationCapture {
     /// Public `notified()` futures start waiting only when first polled.
     OnFirstPoll,
-    /// `wait_until` sampled this generation before evaluating its predicate.
-    Armed(u64),
+    /// `initial_generation` is the baseline already: `wait_until` sampled it
+    /// before evaluating its predicate, or `enable` kept the one of creation.
+    Armed,
 }
 
 /// Future returned by [`Notify::notified`].
@@ -945,7 +946,7 @@ impl Notified<'_> {
         if self.state == NotifiedState::Init
             && self.generation_capture == GenerationCapture::OnFirstPoll
         {
-            self.generation_capture = GenerationCapture::Armed(self.initial_generation);
+            self.generation_capture = GenerationCapture::Armed;
         }
         match self.state {
             NotifiedState::Done => true,
@@ -981,15 +982,12 @@ impl Notified<'_> {
         // notify_waiters() remains edge-triggered for already-polled waiters
         // instead of spuriously waking futures that were created earlier but
         // never polled.
-        let observed_generation = match self.generation_capture {
-            GenerationCapture::OnFirstPoll => {
-                let (generation, receipt) = self.notify.broadcast_interest();
-                self.broadcast_receipt = receipt;
-                generation
-            }
-            GenerationCapture::Armed(generation) => generation,
-        };
-        self.initial_generation = observed_generation;
+        if self.generation_capture == GenerationCapture::OnFirstPoll {
+            let (generation, receipt) = self.notify.broadcast_interest();
+            self.broadcast_receipt = receipt;
+            self.initial_generation = generation;
+        }
+        let observed_generation = self.initial_generation;
 
         // No Waker clone is needed for a stored token. Pair the count and its
         // optional producer under the same lock as notification publication.

@@ -1664,6 +1664,21 @@ fn prepared_retirement_fences_quiescence_after_actual_region_close() {
             assert!(!state_quiet, "detached destructor remains live");
             assert!(!runtime_quiet);
             assert_eq!(outcome, RootDrainOutcome::TimedOut);
+            // A parked worker drains this queue too. If it was first, the
+            // helper found nothing and its join says nothing about the
+            // destructor. The retirement's credit ends with the destructor,
+            // whichever thread ran it.
+            wait_until(
+                || {
+                    !runtime
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap()
+                        .has_prepared_cleanup_retirements()
+                },
+                "the finished destructor must return its credit",
+            );
             assert_eq!(drops.load(Ordering::Acquire), 1);
             assert!(runtime.inner.state.lock().unwrap().is_quiescent());
             assert!(runtime.is_quiescent());

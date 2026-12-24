@@ -792,6 +792,8 @@ fn parked_upload_still_observes_the_original_call_deadline() {
         let mut io = ScriptIo::new(Vec::new());
         io.upload_fault = Fault::Pending;
         let evidence = seed(&channel, io);
+        // `block_on` keeps a cancel waker of its own on its context.
+        let runtime_wakers = owner.inner.read().cancel_waker_registrations.len();
         let mut future = Box::pin(call(
             channel.clone(), &owner, false, Bytes::from_static(b"deadline-bound"),
         ));
@@ -803,7 +805,10 @@ fn parked_upload_still_observes_the_original_call_deadline() {
         drop(future);
         assert_eq!(lock_unpoisoned(&evidence).drops, 1);
         assert_eq!(pool_len(&channel), 0);
-        assert!(owner.inner.read().cancel_waker_registrations.is_empty());
+        assert_eq!(
+            owner.inner.read().cancel_waker_registrations.len(),
+            runtime_wakers
+        );
         no_dial(&listener);
     }));
     assert!(runtime.shutdown_timeout(WATCHDOG));

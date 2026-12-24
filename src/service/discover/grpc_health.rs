@@ -9,12 +9,15 @@ use crate::grpc::health_rpc::{
     decode_check_response, encode_check_request,
 };
 use crate::grpc::{
-    BalancedChannel, BalancedGrpcClient, ChannelBuilder, Metadata, MetadataValue, Request, Status,
+    BalancedChannel, BalancedGrpcClient, ChannelBuilder, GrpcError, Metadata, MetadataValue,
+    Request, Status,
 };
+use parking_lot::Mutex;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
+use std::sync::Arc;
 use std::task::Poll;
 
 const MAX_METADATA_FIELDS: usize = 32;
@@ -30,13 +33,15 @@ const MAX_METADATA_BYTES: usize = 8192;
 ///
 /// The factory maps one discovery key to an explicit [`ChannelBuilder`]. It
 /// runs once per check, outside discovery locks, after owner cancellation and
-/// deadlines are checked. Use the builder's `dial_addr` to probe a discovered
-/// socket while retaining the logical URI authority and TLS server identity;
-/// configure trusted roots, authentication and proxy policy explicitly. The
-/// factory must finish promptly and must not detach work. Its returned builder
-/// creates a fresh health channel, so checks do not compete for application
-/// channel admission or retain idle application connections. In-process
-/// `http://loopback` channels are rejected; real TCP loopback addresses work.
+/// deadlines are checked. A plaintext check puts the discovered socket into the
+/// URI. To keep a logical URI authority and TLS server identity instead, use an
+/// `https` URI with the builder's `tls_connector` and `dial_addr`; a `dial_addr`
+/// on an `http` URI is refused. Configure trusted roots, authentication and
+/// proxy policy explicitly. The factory must finish promptly and must not
+/// detach work. Its returned builder creates a fresh health channel, so checks
+/// do not compete for application channel admission or retain idle application
+/// connections. In-process `http://loopback` channels are rejected; real TCP
+/// loopback addresses work.
 ///
 /// Request and response protobuf payloads are capped at 4096 bytes, overriding
 /// builder message limits. The request service name is capped at 256 UTF-8
@@ -50,14 +55,20 @@ const MAX_METADATA_BYTES: usize = 8192;
 /// cancellation as a health failure. When polled directly, a cancelled or
 /// deadline-expired probe returns [`ProbeOutcome::Unhealthy`].
 ///
+/// A builder that refuses its own configuration is unhealthy as well, before
+/// any connection is opened. That is a mistake in the factory and not a sick
+/// endpoint: [`Self::last_refusal`] returns the reason, and the caller's trace
+/// receives it as `grpc.health.channel_refused`.
+///
 /// ```
 /// use asupersync::grpc::Channel;
 /// use asupersync::service::GrpcHealthProbe;
 /// use std::net::SocketAddr;
 ///
 /// let probe = GrpcHealthProbe::new("catalog.Catalog", |address: SocketAddr| {
-///     Channel::builder("http://catalog.internal:50051").dial_addr(address)
+///     Channel::builder(format!("http://{address}"))
 /// })?;
+/// assert!(probe.last_refusal().is_none());
 /// # Ok::<(), asupersync::grpc::Status>(())
 /// ```
 #[derive(Clone)]
@@ -66,6 +77,7 @@ pub struct GrpcHealthProbe<P> {
     service: String,
     request: Bytes,
     metadata: Metadata,
+    refusal: Arc<Mutex<Option<Status>>>,
 }
 
 impl<P> GrpcHealthProbe<P> {
@@ -84,6 +96,7 @@ impl<P> GrpcHealthProbe<P> {
             service,
             request,
             metadata: Metadata::new(),
+            refusal: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -141,6 +154,27 @@ impl<P> GrpcHealthProbe<P> {
     pub fn service(&self) -> &str {
         &self.service
     }
+
+    /// Why the factory's channel configuration was refused most recently, or
+    /// `None` if that has not happened.
+    ///
+    /// Every endpoint stays unhealthy while the factory returns a builder that
+    /// cannot be used, for example `dial_addr` on an `http` URI or an `https`
+    /// URI without a TLS connector. Failed connections, RPC errors and other
+    /// health states are not refusals. Clones share this value, so keep one
+    /// before moving the probe into a discovery.
+    #[must_use]
+    pub fn last_refusal(&self) -> Option<Status> {
+        self.refusal.lock().clone()
+    }
+
+    fn refuse(&self, cx: &Cx, status: Status) {
+        cx.trace(&format!(
+            "grpc.health.channel_refused: {}",
+            status.message()
+        ));
+        *self.refusal.lock() = Some(status);
+    }
 }
 
 impl<P> fmt::Debug for GrpcHealthProbe<P> {
@@ -179,8 +213,15 @@ where
                         .connect(),
                 )
                 .await?
-                .ok()?;
-                let channel = BalancedChannel::new(vec![channel]).ok()?;
+                .map_err(GrpcError::into_status)
+                .and_then(|channel| BalancedChannel::new(vec![channel]));
+                let channel = match channel {
+                    Ok(channel) => channel,
+                    Err(status) => {
+                        self.refuse(&cx, status);
+                        return None;
+                    }
+                };
                 let client = BalancedGrpcClient::new(channel);
                 let response = owned(
                     &mut owner,

@@ -1958,13 +1958,18 @@ mod registered_context_tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn native_runtime(workers: usize, sharded: bool) -> Runtime {
+    fn native_builder(workers: usize, sharded: bool) -> RuntimeBuilder {
         let builder = if workers == 1 {
             RuntimeBuilder::current_thread()
         } else {
             RuntimeBuilder::new().worker_threads(workers)
         };
-        builder.with_sharded_state(sharded).build().unwrap()
+        builder.with_sharded_state(sharded)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn native_runtime(workers: usize, sharded: bool) -> Runtime {
+        native_builder(workers, sharded).build().unwrap()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2095,7 +2100,7 @@ mod registered_context_tests {
             (0..1_000)
                 .map(|_| match cx.logical_tick() {
                     crate::trace::distributed::LogicalTime::Lamport(time) => time.raw(),
-                    other => panic!("Lamport is the default clock, got {other:?}"),
+                    other => panic!("the test sets a Lamport clock, got {other:?}"),
                 })
                 .collect()
         })
@@ -2185,7 +2190,14 @@ mod registered_context_tests {
                         let row = format!(
                             "{name}, used before: {used_before}, workers: {workers}, sharded: {sharded}"
                         );
-                        let runtime = native_runtime(workers, sharded);
+                        // Two separate Lamport clocks count the same numbers.
+                        // The native default, a hybrid clock, would hide that.
+                        let runtime = native_builder(workers, sharded)
+                            .logical_clock_mode(
+                                crate::trace::distributed::LogicalClockMode::Lamport,
+                            )
+                            .build()
+                            .unwrap();
                         let copies = runtime.block_on(changed_copies_outlive_their_holder(
                             change,
                             used_before,
@@ -2272,10 +2284,11 @@ mod registered_context_tests {
                 assert_eq!(report.outcome, RootDrainOutcome::TimedOut, "{report:?}");
                 assert_eq!(report.live_tasks, 1);
                 assert_eq!(report.pending_obligations, 1);
-                assert_eq!(
-                    cx.cancel_reason().unwrap().kind,
-                    crate::types::CancelKind::Shutdown
-                );
+                // The shutdown cancels the root region. The holder lives in a
+                // descendant region: it sees `ParentCancelled` and its cause.
+                let reason = cx.cancel_reason().unwrap();
+                assert_eq!(reason.kind, crate::types::CancelKind::ParentCancelled);
+                assert_eq!(reason.root_cause().kind, crate::types::CancelKind::Shutdown);
                 let before = inspector.inspect_task(holder).unwrap().poll_count;
                 let second = runtime.shutdown_drained(Duration::from_millis(20));
                 let after = inspector.inspect_task(holder).unwrap().poll_count;

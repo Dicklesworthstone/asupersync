@@ -2851,8 +2851,6 @@ impl Cx {
         if config.mailbox_capacity == 0 {
             return Err(ManagedActorSpawnError::InvalidMailboxCapacity);
         }
-        self.preflight_spawn()
-            .map_err(ManagedActorSpawnError::Spawn)?;
 
         let mut builder = SupervisorBuilder::new("managed_actor")
             .with_restart_policy(config.supervision.restart_policy)
@@ -2894,6 +2892,9 @@ impl Cx {
                 config.supervision,
             )
             .map_err(ManagedActorSpawnError::Configuration)?;
+        // Last, so that a wrong configuration is named wherever it is submitted.
+        self.preflight_spawn()
+            .map_err(ManagedActorSpawnError::Spawn)?;
         let report = Arc::new(parking_lot::Mutex::new(None));
         let report_for_task = Arc::clone(&report);
         let shared_for_task = Arc::clone(&shared);

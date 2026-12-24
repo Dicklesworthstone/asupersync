@@ -6957,6 +6957,9 @@ fn task_leak_report_retains_a_task_retired_without_terminal_evidence() {
         )),
         "the fixture must produce an actual runtime region-close event",
     );
+    // The close left its cancellation batch for the lab to dispatch; a runtime
+    // that still holds one is not quiescent.
+    lab.run_until_idle();
 
     for _ in 0..2 {
         let report = lab.report();

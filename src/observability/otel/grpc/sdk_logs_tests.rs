@@ -133,7 +133,8 @@ fn assert_sdk_log(captured: &Captured, override_scope: bool) {
         if override_scope {
             "policy-log-scope"
         } else {
-            "component [REDACTED]"
+            // A PII pattern that matches anywhere in a value redacts all of it.
+            "[REDACTED]"
         }
     );
     assert_eq!(scope.version, if override_scope { "2" } else { "1.2" });
@@ -151,8 +152,8 @@ fn assert_sdk_log(captured: &Captured, override_scope: bool) {
         record.severity_number, 14,
         "SDK WARN2 severity is preserved"
     );
-    assert_eq!(record.severity_text, "WARN [REDACTED]");
-    assert_eq!(record.event_name, "event [REDACTED]");
+    assert_eq!(record.severity_text, "[REDACTED]");
+    assert_eq!(record.event_name, "[REDACTED]");
     assert_eq!(record.trace_id.as_slice(), TRACE_ID);
     assert_eq!(record.span_id.as_slice(), SPAN_ID);
     assert_eq!(
@@ -196,7 +197,7 @@ fn assert_sdk_log(captured: &Captured, override_scope: bool) {
     );
     assert_eq!(
         attribute(&body.values, "message"),
-        Some(&AnyValueValue::String("body [REDACTED]".to_owned()))
+        Some(&AnyValueValue::String("[REDACTED]".to_owned()))
     );
     let Some(AnyValueValue::Array(nested)) = attribute(&body.values, "nested") else {
         panic!("mixed body array preserves its element types")

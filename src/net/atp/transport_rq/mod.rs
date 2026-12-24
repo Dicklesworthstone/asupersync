@@ -3505,10 +3505,11 @@ pub struct ReceiveReport {
 pub struct RqReceiveOutcome {
     /// The complete local publication, or the verified already-in-sync object.
     pub report: ReceiveReport,
-    /// Failure to construct or deliver the final Proof, or to receive the
-    /// required Close on the authenticated already-in-sync path.
+    /// Failure to construct or deliver the final Proof.
     ///
-    /// Existing receipt timeouts and best-effort Close draining are unchanged.
+    /// The Proof ends the transfer. The sender's Close after it is drained if
+    /// it has already arrived; a missing Close is not an error on any path,
+    /// including the authenticated already-in-sync one.
     pub receipt_error: Option<RqError>,
     /// Failure of cooperative staging-directory cleanup after publication.
     /// The armed staging guard remains the cleanup backstop on failure.

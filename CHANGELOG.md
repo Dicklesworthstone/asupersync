@@ -18,6 +18,16 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Defects behind red library tests (`asupersync-bi2462.204`)**: a region
+    could report that it had closed while the handle of its last task still
+    said that the task was running, so an owner that awaited the close and then
+    called `TaskHandle::try_join` could get `Ok(None)`. The task is now joinable
+    first. A client that ended an HTTP/2 CONNECT tunnel cleanly and then closed
+    its connection got the server's handler cancelled; the handler may now
+    return within the drain grace of the listener. `Router::routes` names the
+    registered handler of a route with layers, as documented, and not its outer
+    middleware. The documentation of `PrivacyConfig::pii_patterns` said that a
+    match is redacted; it always was the whole value.
   - **HTTP/3 uploads and QUIC limits (`asupersync-bi2462.277`)**: a request
     body above the stream window stalled on `NativeH3Router`, and so did a
     connection once it had carried more than its window in total. A

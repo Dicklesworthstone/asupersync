@@ -1728,9 +1728,10 @@ fn run_legacy_completion_clock(
     panic_clock: bool,
 ) {
     use crate::runtime::state::completion_observer_test_support::CompletionClockProbe;
+    use crate::runtime::stored_task::StoredTask;
     use crate::runtime::{RuntimeState, config::ObligationLeakResponse};
     use crate::time::{TimerDriver, TimerDriverHandle};
-    use crate::types::Budget;
+    use crate::types::{Budget, Outcome};
 
     let clock = if panic_clock {
         CompletionClockProbe::panic_once()
@@ -1748,15 +1749,33 @@ fn run_legacy_completion_clock(
     let state = Arc::new(ContendedMutex::new("runtime_state", runtime));
     let completing_state = Arc::downgrade(&state);
     let completing_clock = Arc::clone(&clock);
+    let work = async move {
+        completing_clock.arm(&completing_state.upgrade().unwrap());
+        assert!(!panic_task, "completion clock task panic sentinel");
+        37_u8
+    };
     let (task, mut handle, healthy, mut healthy_handle) = {
         let mut runtime = state.lock().unwrap();
-        let (task, handle) = runtime
-            .create_task(child, Budget::INFINITE, async move {
-                completing_clock.arm(&completing_state.upgrade().unwrap());
-                assert!(!panic_task, "completion clock task panic sentinel");
-                37_u8
-            })
-            .unwrap();
+        let (task, handle) = if unwind_task {
+            // `create_task` classifies a panic of its future itself, so only a
+            // future that is stored directly unwinds through the worker.
+            let (task, handle) = runtime
+                .create_task(child, Budget::INFINITE, async { 37_u8 })
+                .unwrap();
+            runtime.store_spawned_task(
+                task,
+                StoredTask::new_with_id(
+                    async move {
+                        work.await;
+                        Outcome::Ok(())
+                    },
+                    task,
+                ),
+            );
+            (task, handle)
+        } else {
+            runtime.create_task(child, Budget::INFINITE, work).unwrap()
+        };
         let (healthy, healthy_handle) = runtime
             .create_task(root, Budget::INFINITE, async { 19_u8 })
             .unwrap();

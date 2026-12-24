@@ -3041,7 +3041,11 @@ mod equivalent_method_patterns {
             assert_eq!(policy.pattern, route.pattern);
             assert_eq!(policy.mount_prefix, route.mount_prefix);
             assert_eq!(policy.handler_name, route.handler_name);
-            assert_eq!(policy.route_policy, Some(route_policy.resolved()));
+            // The policy of the method's own registration: PUT came without one.
+            assert_eq!(
+                policy.route_policy,
+                (route.method != "PUT").then(|| route_policy.resolved())
+            );
             assert_eq!(policy.effective_policy.unwrap().max_total_body_size, 40);
         }
     }

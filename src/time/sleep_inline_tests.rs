@@ -2266,7 +2266,8 @@ mod timer_causality {
 
     fn lifecycle_trace(causal: bool) -> Vec<TraceEvent> {
         let _host = Cx::set_current(None);
-        let config = LabConfig::new(97).max_steps(128);
+        // The task sleeps until virtual second 2: let the lab move its clock.
+        let config = LabConfig::new(97).max_steps(128).with_auto_advance();
         let mut lab = if causal {
             LabRuntime::new_with_task_causality(config)
         } else {
@@ -2382,7 +2383,9 @@ mod timer_causality {
 
     fn transferred_trace(receiver_parked: bool) -> Vec<TraceEvent> {
         let _host = Cx::set_current(None);
-        let mut lab = LabRuntime::new_with_task_causality(LabConfig::new(97).max_steps(128));
+        let mut lab = LabRuntime::new_with_task_causality(
+            LabConfig::new(97).max_steps(128).with_auto_advance(),
+        );
         let root = lab.state.create_root_region(Budget::INFINITE);
         let (tx, mut rx) = crate::channel::oneshot::channel::<Sleep>();
         let (receiver, _join) = lab

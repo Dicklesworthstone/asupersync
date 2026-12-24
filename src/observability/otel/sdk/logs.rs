@@ -412,7 +412,8 @@ fn sdk_value_kind(value: &SdkValue) -> u8 {
         SdkValue::Array(SdkArray::I64(_)) => 5,
         SdkValue::Array(SdkArray::F64(_)) => 6,
         SdkValue::Array(SdkArray::String(_)) => 7,
-        _ => unreachable!("scope values are validated before indexing"),
+        // `ValueBudget::attributes` refuses other kinds before a key is built.
+        _ => 8,
     }
 }
 
@@ -448,7 +449,9 @@ fn compare_sdk_value(left: &SdkValue, right: &SdkValue) -> Ordering {
                     .map(|value| value.as_str())
                     .cmp(right.iter().map(|value| value.as_str()))
             }
-            _ => unreachable!("equal prevalidated value kinds have matching variants"),
+            // Values of one of the kinds above never get here. The order stays
+            // total for a kind that a later SDK version may add.
+            (left, right) => format!("{left:?}").cmp(&format!("{right:?}")),
         })
 }
 

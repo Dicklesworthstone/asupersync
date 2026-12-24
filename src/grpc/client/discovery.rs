@@ -238,8 +238,11 @@ impl<K: Clone + Eq + Hash + fmt::Debug> DiscoveredChannel<K> {
     ///
     /// The factory runs once for each new key, sequentially, outside all routing
     /// locks and under the explicit caller context. It normally builds lazy
-    /// [`Channel`]s with a logical URI and an explicit `dial_addr`, preserving
-    /// the URI's HTTP authority and TLS identity. Retained keys never invoke it.
+    /// [`Channel`]s. A plaintext channel has the discovered address in its URI.
+    /// An `https` channel with a TLS connector can keep a logical URI and take
+    /// the address through `dial_addr`, preserving the URI's HTTP authority and
+    /// TLS identity; `dial_addr` on an `http` URI is refused. Retained keys never
+    /// invoke the factory.
     /// At most [`MAX_BALANCED_ENDPOINTS`] unique keys are admitted. Duplicates,
     /// oversized snapshots, in-process channels and factory errors refuse the
     /// entire update. The bound covers endpoint count, not arbitrary key sizes
@@ -269,8 +272,8 @@ impl<K: Clone + Eq + Hash + fmt::Debug> DiscoveredChannel<K> {
     ///     let channels = DiscoveredChannel::new();
     ///     discovery.refresh(cx).await?;
     ///     channels.refresh_from_discover(cx, &discovery, |address| async move {
-    ///         Channel::builder("http://api.example.com:50051")
-    ///             .dial_addr(address).reuse_connections(4).connect().await
+    ///         Channel::builder(format!("http://{address}"))
+    ///             .reuse_connections(4).connect().await
     ///             .map_err(|error| error.into_status())
     ///     }).await?;
     ///     Ok(())

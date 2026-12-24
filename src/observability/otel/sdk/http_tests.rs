@@ -420,15 +420,16 @@ fn assert_request(captured: &Captured, expected: Vec<Vec<u8>>, signal: OtlpSigna
             );
             assert_eq!(group.spans.len(), 1);
             let span = &group.spans[0];
-            assert_eq!(span.name, "span [REDACTED]");
+            // A PII pattern that matches anywhere in a value redacts all of it.
+            assert_eq!(span.name, "[REDACTED]");
             assert_eq!(span.flags, 0x301);
             assert_eq!(span.parent_span_id, vec![0x22; 8]);
             assert_eq!(span.dropped_attributes_count, 1);
             assert_eq!(span.events.len(), 1);
-            assert_eq!(span.events[0].name, "event [REDACTED]");
+            assert_eq!(span.events[0].name, "[REDACTED]");
             assert_eq!(span.links.len(), 1);
             assert_eq!(span.links[0].flags, 0x101);
-            assert_eq!(span.status.as_ref().unwrap().message, "failure [REDACTED]");
+            assert_eq!(span.status.as_ref().unwrap().message, "[REDACTED]");
         }
         OtlpSignal::Logs => {
             let decoded =
@@ -447,8 +448,8 @@ fn assert_request(captured: &Captured, expected: Vec<Vec<u8>>, signal: OtlpSigna
             assert_eq!(group.log_records.len(), 1);
             let record = &group.log_records[0];
             assert_eq!(record.severity_number, 14);
-            assert_eq!(record.severity_text, "WARN [REDACTED]");
-            assert_eq!(record.event_name, "event [REDACTED]");
+            assert_eq!(record.severity_text, "[REDACTED]");
+            assert_eq!(record.event_name, "[REDACTED]");
             assert_eq!(record.trace_id, vec![0x11; 16]);
             assert_eq!(record.span_id, vec![0x22; 8]);
             assert_eq!(record.flags, 1);

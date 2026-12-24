@@ -189,9 +189,6 @@ impl Observation {
 
 enum Reply {
     Echo,
-    // Unpooled calls close their transport after consuming the response. Keep
-    // the peer alive until that close, including while the caller is unpolled.
-    EchoAndAwaitClose,
     Messages(Vec<Bytes>),
     Unavailable,
     Disconnect,
@@ -225,6 +222,8 @@ fn wait_closed(socket: &mut TcpStream) {
 
 // One real socket handles exactly `calls` sequential HTTP/2 streams. Keeping
 // the socket open across gates lets tests distinguish reuse from redialing.
+// After the last reply the peer waits until the client closes: a test that
+// pools the connection drops its channel before it waits for the peer.
 fn peer(
     listener: &TcpListener,
     calls: usize,
@@ -269,7 +268,7 @@ fn peer(
         assert_eq!(&preface, CLIENT_PREFACE);
         let mut decoder = FrameCodec::new();
         let mut incoming = BytesMut::new();
-        for (seen, command) in script {
+        for (index, (seen, command)) in script.into_iter().enumerate() {
             let mut headers = Vec::new();
             let mut body = BytesMut::new();
             let stream = 'request: loop {
@@ -332,9 +331,8 @@ fn peer(
                 )
                 .unwrap();
             let failed = matches!(reply, Reply::Unavailable);
-            let await_close = matches!(reply, Reply::EchoAndAwaitClose);
             match reply {
-                Reply::Echo | Reply::EchoAndAwaitClose => {
+                Reply::Echo => {
                     connection.send_data(stream, body, false).unwrap();
                 }
                 Reply::Messages(messages) => {
@@ -364,14 +362,13 @@ fn peer(
                 )
                 .unwrap();
             flush(&mut socket, &mut connection);
-            if await_close {
-                // A parked caller may still owe SETTINGS acknowledgements or
+            if index + 1 == calls {
+                // The caller may still owe SETTINGS acknowledgements or
                 // flow-control frames. Dropping a socket with that unread
                 // input can reset the connection before its response arrives.
                 // Client retirement is the bounded terminal handshake; a
                 // successful write alone does not prove response consumption.
                 wait_closed(&mut socket);
-                break;
             }
         }
         drop(socket);
@@ -507,6 +504,7 @@ fn native_round_robin_clones_reuse_only_the_selected_endpoints_pool() {
             assert_no_connection(&second);
             assert_eq!(factories.load(Ordering::SeqCst), 4);
             assert_eq!(encoded.load(Ordering::SeqCst), 4);
+            drop((client, clone, set));
             within(&cx, a_closed.recv(&cx)).await.unwrap();
             within(&cx, b_closed.recv(&cx)).await.unwrap();
         }));
@@ -825,7 +823,7 @@ fn endpoint_admission_deadline_and_cancellation_never_reroute() {
 
             // B has its own admission capacity while A's original call is
             // still parked. The disabled A call remains usable until it ends.
-            b[0].reply.send(Reply::EchoAndAwaitClose).unwrap();
+            b[0].reply.send(Reply::Echo).unwrap();
             let response = within(
                 &cx,
                 client.unary(
@@ -844,7 +842,7 @@ fn endpoint_admission_deadline_and_cancellation_never_reroute() {
                     .payload(),
                 b"independent-b"
             );
-            a[0].reply.send(Reply::EchoAndAwaitClose).unwrap();
+            a[0].reply.send(Reply::Echo).unwrap();
             let response = within(&cx, active.as_mut()).await.unwrap();
             assert_eq!(response.get_ref().as_ref(), b"occupy-a");
             within(&cx, a_closed.recv(&cx)).await.unwrap();
@@ -1365,6 +1363,7 @@ fn owned_streams_outlive_client_borrows_and_keep_their_selected_endpoints() {
                 .payload(),
             b"upload-b"
         );
+        drop((responses, duplex, set));
         within(&cx, a_closed.recv(&cx)).await.unwrap();
         within(&cx, b_closed.recv(&cx)).await.unwrap();
     }));

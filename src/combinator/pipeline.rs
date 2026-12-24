@@ -125,7 +125,7 @@ pub struct PipelineExecutionReport<E> {
     pub outcome: Outcome<PipelineExecutionSummary, PipelineExecutionError<E>>,
     /// Counters also available on partial/failing execution.
     pub summary: PipelineExecutionSummary,
-    /// First observed typed error displaced by stage ordering or a stronger outcome.
+    /// First observed typed error displaced by input ordering or a stronger outcome.
     /// A channel disconnection is a consequence of another party's exit, never
     /// an initiating failure, so it is not retained here.
     pub suppressed_error: Option<PipelineExecutionError<E>>,
@@ -1194,8 +1194,10 @@ fn pipeline_send_failure<T, E>(
 }
 
 // A concurrent stage can have several independent failures. Worker admission
-// order no longer describes input order, so retain the earliest logical
-// stage/input even if another failure was observed first or cancellation won.
+// order no longer describes input order, so retain the failure that a run of
+// one input at a time would have met first, even if another one was observed
+// first or cancellation won. Input goes before stage: an upstream worker that
+// fails on a later input while it is cancelled did not start the failure.
 fn pipeline_stage_error_precedes<E>(
     new: &PipelineExecutionError<E>,
     previous: &PipelineExecutionError<E>,
@@ -1212,7 +1214,7 @@ fn pipeline_stage_error_precedes<E>(
                 input: old_input,
                 ..
             },
-        ) => Some((new_stage, new_input) < (old_stage, old_input)),
+        ) => Some((new_input, new_stage) < (old_input, old_stage)),
         _ => None,
     }
 }

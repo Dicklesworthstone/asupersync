@@ -12354,35 +12354,35 @@ fn verify_and_commit_rejects_packed_object_with_wrong_member_sha() {
 const RQ_STAGING_BUFFER_TEST_SYMBOL_SIZE: u16 = 4096;
 
 fn rq_staging_buffer_test_manifest(count: usize, size: u64, packed: bool) -> TransferManifest {
+    let entries = (0..count)
+        .map(|index| ManifestEntry {
+            index: u32::try_from(index).expect("test index fits"),
+            rel_path: format!("entry{index}"),
+            size,
+            sha256_hex: "ab".repeat(32),
+            members: if packed {
+                (0..2)
+                    .map(|member| PackedMember {
+                        rel_path: format!("member{index}_{member}"),
+                        offset: member * (size / 2),
+                        len: size / 2,
+                        sha256_hex: "ab".repeat(32),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            fragment: None,
+        })
+        .collect();
+    // `manifest_with` adds the metadata commitment that protocol 4 demands.
     TransferManifest {
         transfer_id: "rqstagingbuffer".to_string(),
-        root_name: "payload".to_string(),
-        is_directory: true,
-        total_bytes: u64::try_from(count).expect("test count fits") * size,
         merkle_root_hex: "ab".repeat(32),
-        metadata: None,
-        delta_manifest: None,
-        entries: (0..count)
-            .map(|index| ManifestEntry {
-                index: u32::try_from(index).expect("test index fits"),
-                rel_path: format!("entry{index}"),
-                size,
-                sha256_hex: "ab".repeat(32),
-                members: if packed {
-                    (0..2)
-                        .map(|member| PackedMember {
-                            rel_path: format!("member{index}_{member}"),
-                            offset: member * (size / 2),
-                            len: size / 2,
-                            sha256_hex: "ab".repeat(32),
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                },
-                fragment: None,
-            })
-            .collect(),
+        ..manifest_with(
+            entries,
+            u64::try_from(count).expect("test count fits") * size,
+        )
     }
 }
 
