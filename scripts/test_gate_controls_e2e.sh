@@ -3,11 +3,15 @@
 # with 0, planted input with the right exit code and the name of the culprit
 # (asupersync-bi2462.294.4).
 #
-# This is part A, the scenarios without a Cargo job. So far it holds two:
+# This is part A, the scenarios without a Cargo job. So far it holds three:
 #   E2E-GATE-02  scripts/main_watchdog.py tests-ran, which tells gate scripts whether
 #                the tests that they name have run (asupersync-bi2462.184)
 #   E2E-GATE-03  scripts/run_all_e2e.sh and the suite's side of its contract,
 #                scripts/e2e_suite_lib.sh (asupersync-bi2462.291)
+#   E2E-GATE-04  scripts/main_watchdog.py evaluate: which commits a run answers, and what
+#                is new beside a known red (asupersync-bi2462.147.212.1). The step for
+#                uncompiled commits on top of each other comes with asupersync-bi2462.198,
+#                where the owner decides what the watchdog has to say about them.
 #
 # The scripts under test come from one commit, not from the working tree. They run
 # in folders of their own, where stubs stand in for all suites.
@@ -278,6 +282,122 @@ gate_02() {
 }
 
 # ---------------------------------------------------------------------------
+# E2E-GATE-04
+# ---------------------------------------------------------------------------
+
+# The planted history, as jq functions. Every commit says that it was not compiled, so each
+# owes a receipt; at noon they are twelve hours old.
+HISTORY='
+def sha(n): ("0\(n)"[-2:]) * 20;
+def commit(n): {sha: sha(n), author_name: "a", author_email: "a@example.com", committed_at: "2026-01-01T00:00:00+00:00",
+    subject: "commit \(n)", message: "The tests were not compiled or executed.", paths: ["tests/alpha.rs"], beads: [],
+    unsafe_paths: [], is_merge: false, owed: {groups: {"": ["alpha"]}}};
+def ran(lane; targets): {lane: lane, sha: sha(40), recorded_at: "2026-01-01T11:00:00+00:00", verdict: "green",
+    scope: {features: [], services: []}, targets: targets, culprit: null};
+def ledger(count; targets): {plan: {commits: [commit(1)], lanes: []}, lane_logs: {}, probes: {receipt_ledger: [{
+    commits: ([range(1; count + 1) | commit(.)] + [commit(40) + {message: "docs", paths: ["docs/x.md"]}]),
+    receipts: (if targets then [ran("check-default"; {}), ran("tests"; targets)] else [] end),
+    now: "2026-01-01T12:00:00+00:00", filed: (if count == 1 then {(sha(1)): "b1"} else {} end),
+    open_issues: [{id: "b1", status: "open"}]}]}};
+def answer: .probe_results.receipt_ledger[0];
+def run(lane; known; log): {plan: {commits: [commit(2)], lanes: [lane]}, lane_logs: {(lane.id): {(sha(2)): {log: log}}},
+    state: {known_reds: (if known then {(lane.id): {(known[0]): {key: known[0], forms: known[1:], bead: "b2"}}} else {} end)}};
+def tests: {id: "tests", kind: "test", argv: ["cargo", "test", "--test", "alpha"], expected_targets: ["alpha"]};
+def weekly(last): {plan: {commits: [commit(2)], lanes: []}, lane_logs: {}, now: "2026-01-10T00:00:00+00:00",
+    state: {known_reds: {}, periodic: {weekly: {last_run: last}}},
+    periodic: {limit: 0, rows: [{id: "weekly", argv: ["cargo", "check"], every: 168, kind: "build"}]}};
+'
+
+# judged NAME INPUT CULPRIT WANT FILTER HISTORY [JQ_ARGUMENT...]
+#
+# Gives the planted history to `main_watchdog.py evaluate`, which runs the watchdog's engine and
+# starts nothing. FILTER has to find WANT in the answer. CULPRIT is what the answer has to name.
+judged() {
+    local name="$1" input="$2" culprit="$3" want="$4" filter="$5" history="$6"
+    local file="${ARTIFACT_DIR}/evaluate/${1// /_}.json" got="" got_exit=0 error="" began=$SECONDS
+    shift 6
+    jq -n "$@" "${HISTORY} ${history}" > "$file"
+    OUTPUT="$(run_in_time python3 "${ARTIFACT_DIR}/evaluate/scripts/main_watchdog.py" evaluate --scenario "$file" 2>&1)" ||
+        got_exit=$?
+    got="$(jq -c "${HISTORY} ${filter}" <<< "$OUTPUT" 2>/dev/null)" || got="nothing that jq can read"
+    if [[ "$got_exit" -ne 0 ]]; then
+        error="exit code ${got_exit}: ${OUTPUT##*$'\n'}"
+    elif [[ "$got" != "$want" ]]; then
+        error="answers ${got} instead of ${want}"
+    fi
+    ROW_FIELDS="$(jq -nc --arg file "$file" '{planted_file: $file}')"
+    record "$name" "$input" "$got_exit" "${culprit:-none}" "$error" $((SECONDS - began))
+    ROW_FIELDS='{}'
+}
+
+# failed_test PANIC...: the log of a target whose only test fails with these panics.
+failed_test() {
+    local panic
+    printf '     Running tests/alpha.rs (/t/debug/deps/alpha-0123456789abcdef)\n\nrunning 1 test\ntest t1 ... FAILED\n\n'
+    printf 'failures:\n\n---- t1 stdout ----\n\n'
+    for panic in "$@"; do
+        printf "thread 't1' (77) panicked at tests/alpha.rs:12:5:\n%s\nnote: run with a backtrace\n" "$panic"
+    done
+    printf '\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n'
+    remote_end 101
+}
+
+# lints MESSAGE...: the log of a library that clippy refuses, one file for each message.
+lints() {
+    local lint line=0
+    for lint in "$@"; do
+        line=$((line + 1))
+        printf 'src/file%s.rs:%s:9: error: %s\n' "$line" "$line" "$lint"
+    done
+    printf 'error: could not compile `asupersync` (lib) due to 1 previous error\n'
+    remote_end 101
+}
+
+gate_04() {
+    BEAD=asupersync-bi2462.147.212.1 SCENARIO=E2E-GATE-04 GATE="scripts/main_watchdog.py evaluate"
+    mkdir -p "${ARTIFACT_DIR}/evaluate/scripts"
+    from_commit "${ARTIFACT_DIR}/evaluate" scripts/main_watchdog.py
+    local reds='.receipts[0] | [.verdict, .new_red]' stale='"alpha::t1", "tests/alpha.rs: pin of a is stale"'
+
+    # --- which beads a green run closes, and how many an unanswered history files ---
+    judged "a green run with the target of the commit" good "" '[["b1",true]]' \
+        'answer.closures.reported | map([.bead, .closed])' 'ledger(1; {alpha: {passed: 2}})'
+    judged "a green run without the target of the commit" planted "test target alpha" '[[],["test target alpha"]]' \
+        'answer.closures | [.reported, .gaps[sha(1)]]' 'ledger(1; {beta: {passed: 2}})'
+    judged "a green run whose target passed no test" planted "test target alpha" '[[],["test target alpha"]]' \
+        'answer.closures | [.reported, .gaps[sha(1)]]' 'ledger(1; {alpha: {passed: 0}})'
+    judged "thirty answered commits" good "" '[]' 'answer.payloads' 'ledger(30; {alpha: {passed: 2}})'
+    judged "thirty unanswered commits" planted "all thirty" '[1,30]' \
+        'answer.payloads | [length, (.[0].description | [scan("`[0-9]{40}`")] | length)]' 'ledger(30; null)'
+
+    # --- what counts as new beside a known red ---
+    judged "a known red that fails as before" good "" '["red",null]' "$reds" "run(tests; [${stale}]; \$log)" \
+        --arg log "$(failed_test 'pin of a is stale')"
+    judged "the same test with another message" planted "pin of b is stale" \
+        '["red",["alpha::t1 [tests/alpha.rs: pin of b is stale]"]]' "$reds" "run(tests; [${stale}]; \$log)" \
+        --arg log "$(failed_test 'pin of b is stale')"
+    judged "another panic before the same last one" planted "pin of b is stale" \
+        '["red",["alpha::t1 [tests/alpha.rs: pin of b is stale]"]]' "$reds" \
+        "run(tests; [${stale}, \"tests/alpha.rs: Disconnected\"]; \$log)" \
+        --arg log "$(failed_test 'pin of b is stale' Disconnected)"
+    judged "a second lint in a red library" planted "unnested or-patterns" \
+        '["red",["asupersync (lib) [src/file2.rs: unnested or-patterns]"]]' "$reds" \
+        'run({id: "clippy", kind: "build", argv: ["cargo", "clippy"]};
+            ["asupersync (lib)", "src/file1.rs: unused variable: `x`"]; $log)' \
+        --arg log "$(lints 'unused variable: `x`' 'unnested or-patterns')"
+
+    # --- a lane that left something out, and one that did not run ---
+    judged "a run without a skip list" good "" '["green",null]' "$reds" 'run(tests; null; $log)' \
+        --arg log "$(cargo_log "alpha 3 0 0"; remote_end 0)"
+    judged "the same run with a skip list" planted "net::slow" '["partial",true]' \
+        '.receipts[0] | [.verdict, (.reason | contains("net::slow"))]' \
+        'run(tests + {lib_skips: {"net::slow": "hangs, b7"}}; null; $log)' --arg log "$(cargo_log "alpha 3 0 0"; remote_end 0)"
+    judged "a weekly lane that ran six days ago" good "" '[]' '.periodic.overdue' 'weekly("2026-01-04T00:00:00+00:00")'
+    judged "a weekly lane that ran nine days ago" planted weekly '["weekly"]' '.periodic.overdue | map(.lane)' \
+        'weekly("2026-01-01T00:00:00+00:00")'
+}
+
+# ---------------------------------------------------------------------------
 # E2E-GATE-03
 # ---------------------------------------------------------------------------
 
@@ -494,7 +614,7 @@ manifest() {
 }
 
 # Each part has folders of its own, so all of them run at the same time.
-PARTS=(gate_02 gate_03_names gate_03_refused gate_03_groups gate_03_limits gate_03_several gate_03_scripts)
+PARTS=(gate_02 gate_04 gate_03_names gate_03_refused gate_03_groups gate_03_limits gate_03_several gate_03_scripts)
 gate_exit=0
 pids=()
 for part in "${PARTS[@]}"; do
@@ -514,7 +634,7 @@ cat "$LOG_FILE"
 # ---------------------------------------------------------------------------
 
 echo ""
-SCENARIOS=(E2E-GATE-02 E2E-GATE-03)
+SCENARIOS=(E2E-GATE-02 E2E-GATE-03 E2E-GATE-04)
 suite_judge "$LOG_FILE" "$gate_exit" "$ARTIFACT_DIR"
 rows="$(grep -c '^' "${ARTIFACT_DIR}/scenarios.ndjson" || true)"
 passed="$(jq -s 'map(select(.observed_outcome == "passed")) | length' "${ARTIFACT_DIR}/scenarios.ndjson")"

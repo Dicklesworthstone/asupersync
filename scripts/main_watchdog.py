@@ -12,7 +12,9 @@ Modes:
   run       Execute the plan's lanes through `rch exec --base <sha> --clean-overlay
             --no-overlay`, classify each log fail-closed, bisect a new red to its
             first commit, append receipts, and (with --file-beads) file one P0 bead
-            per new red signature. State lives outside the repository.
+            per new red signature. After that it runs the periodic lanes that are due,
+            also when there is no new commit (at most --max-periodic of them, all with
+            --all-periodic). State lives outside the repository.
   evaluate  Run the same engine against a JSON scenario of commits and raw lane
             logs. Nothing is executed and no bead is filed; bead payloads are
             printed. This is the dry-run the planted-red acceptance check uses.
@@ -22,14 +24,27 @@ Modes:
             targets added in the window that no lane has executed, stranded or
             stale work in the shared checkout, and duplicate-fix leads (same bead,
             or overlapping lines from different bases: a lead, not proof). `run`
-            files the 6 h escalations (one P0 per commit, once) for commits after
-            `--ledger-since`. It also lists owner decisions recorded in bead
-            comments (explicit markers only) that no later commit cites after 48 h.
+            files the 6 h escalations for commits after `--ledger-since`: a P0 for each
+            commit, or a single one when more than ten are due at once. It also lists
+            owner decisions recorded in bead comments (explicit markers only) that no
+            later commit cites after 48 h. With --limits it ends with 1 and names each
+            lane whose newest receipt is too old: 24 h for a lane of every batch, its
+            interval and another 24 h for a periodic one. --limits-from TIME also
+            refuses every gap of that length since TIME.
 
 A lane is green only when the remote exit is 0, cargo reached `Finished`, nothing
 failed to compile, and (for test lanes) every expected target ran at least one
 test and none failed. Admission refusals, RCH false greens (E412/E504), missing
-remote exits, and zero-test runs are never green.
+remote exits, and zero-test runs are never green. A lane that left something out on
+purpose is "partial". One that RCH ended at its time limit proves nothing, unless a
+test was still running then.
+
+A run closes the escalation bead of a commit only if it executed what that commit
+owes: the default check, a check with the features of its gated modules, its test
+targets, and the unit tests of its modules. Otherwise it leaves a comment that names
+what is missing, and the next run includes those paths. A failure is known only if it
+is the recorded one, compared by the messages of all its panics or by the text of the
+compiler error: a test that fails for another reason, or a second lint, is new.
 
 Changed `src/` files are mapped through the module tree (`mod` declarations,
 `#[path]`, `include!`) to their lib module path and the `cfg` features on their
@@ -41,8 +56,14 @@ features of touched test targets, which no default lane builds. A
 changed file no crate root reaches is reported as unmapped: nothing compiles it.
 A touched workspace member crate (for example asupersync-macros) gets its own
 `cargo test -p <crate>` lane; its clippy is not run. A change under `src/` also runs
-`asupersync lab differential` in the `lab-differential` lane. Head lanes run `--parallel`
-at a time; bisection is serial.
+`asupersync lab differential` in the `lab-differential` lane. Every batch runs the whole
+library suite with `test-internals` (`lib-all`). Head lanes run `--parallel` at a time;
+bisection is serial.
+
+Periodic lanes (`PERIODIC_LANES`, and a row for each Cargo feature with and without the
+default ones) cover what no batch touches. They have their own interval, file one P1 bead
+for lanes that fail together, and say nothing about a single commit. A suite among them
+goes through `scripts/run_all_e2e.sh` and is judged by the summary of that run.
 """
 
 from __future__ import annotations
@@ -63,7 +84,7 @@ import tomllib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 SCHEMA_VERSION = "main-watchdog-v1"
 WATCHDOG_BEAD = "asupersync-bi2462.147"
@@ -75,6 +96,7 @@ WEB_API_IDENTITY_SUFFIX = "@users.noreply.github.com"
 BR = ["br", "--no-db"]
 
 VERDICT_GREEN = "green"
+VERDICT_PARTIAL = "partial"  # nothing failed, but the lane left out what its skip list names
 VERDICT_RED = "red"
 VERDICT_DEFERRED = "deferred"  # admission refused; retry later
 VERDICT_NO_EVIDENCE = "no-evidence"  # ran, but proves nothing (false green, zero tests, no exit)
@@ -251,7 +273,7 @@ def rch_transport_retryable(text: str, code: int, elapsed: float) -> bool:
         and bool(RCH_TRANSPORT_RE.search(text))
     )
 WORKER_RE = re.compile(r"Selected worker: (\S+)")
-EXECUTED_TEST_RE = re.compile(r"^test (\S+) \.\.\. (?:ok|FAILED)$")
+EXECUTED_TEST_RE = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED)$")
 TEST_RESULT_RE = re.compile(
     r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out"
 )
@@ -273,7 +295,30 @@ CARGO_FAILED_TARGET_RE = re.compile(
 COULD_NOT_COMPILE_RE = re.compile(r"error: could not compile `([^`]+)`(?: \(([^)]*)\))?")
 FIRST_ERROR_RE = re.compile(r"^(?:\S+\.rs:\d+:\d+: error(?:\[E\d+\])?:.*|error(?:\[E\d+\])?: (?!could not compile|aborting).*)$")
 # A doctest's name has spaces: `src/x.rs - item (line 3)`.
-FAILED_TEST_RE = re.compile(r"^test (.+?) \.\.\. FAILED$")
+FAILED_TEST_RE = re.compile(r"^test (.+?)(?: - should panic)? \.\.\. FAILED$")
+DIAGNOSTIC_RE = re.compile(r"^(?:(\S+\.rs):\d+:\d+: )?error(\[E\d+\])?: (?!aborting due to|test failed, to rerun|build failed|\d+ targets? failed)(.+)$")
+DIAGNOSTIC_PLACE_RE = re.compile(r"^\s*--> (\S+?):\d+:\d+$")
+TEST_OUTPUT_RE = re.compile(r"^---- (.+?) stdout ----$")
+PANIC_RE = re.compile(r"^thread '.*' (?:\(\d+\) )?panicked at (.+?):\d+:\d+:$")
+# What libtest prints for a test that failed without a panic of its own.
+NO_PANIC_RE = re.compile(r"^(?:Error: |note: test did not panic as expected|note: panic did not contain expected string)")
+# A panic message ends at the backtrace note, or where a trace line of the test follows.
+MESSAGE_END_RE = re.compile(r"^(?:note: |stack backtrace:|\d{4}-\d\d-\d\dT\d\d:\d\d)")
+CRASH_RE = re.compile(r"^(?:thread '(.+)' (?:\(\d+\) )?has overflowed its stack|process didn't exit successfully: `.*` \((.+)\))$")
+SLOW_TEST_RE = re.compile(r"^test (\S+) has been running for over 60 seconds$")
+# What differs between two runs of the same failure.
+VOLATILE = [
+    (re.compile(r"\S*/registry/src/[^/\s]+/"), ""),  # each worker has its own cargo cache
+    (re.compile(r"(?:/[^\s/:\"'`]+)+/(?=(?:src|tests|benches|examples|docs|artifacts|scripts|fuzz)/)"), ""),  # and checkout
+    (re.compile(r"\b0x[0-9a-fA-F]+\b"), "<address>"),
+    (re.compile(r"(?<=[\d\]]):\d{2,5}\b(?!:)"), ":<port>"),
+    (re.compile(r"\b(?=[0-9a-f]*\d)[0-9a-f]{12,}\b"), "<hash>"),
+    (re.compile(r"\.tmp\w{6}\b"), ".tmp<random>"),
+    (re.compile(r"(\.(?:rs|toml|json|md|py|sh|ya?ml)):\d+(?::\d+)?(?:: \d+:\d+)?"), r"\1"),
+    (re.compile(r"\bline \d+"), "line <n>"),
+    (re.compile(r"\b\d+(?:\.\d+)?\s?(?:ns|µs|us|ms|s|secs?|seconds?|minutes?)\b"), "<time>"),
+]
+MAX_FORM = 240
 NO_TARGET_RE = re.compile(r"error: no (?:test|bin|example|bench) target named `([^`]+)`")
 # rustc itself was killed (the worker ran out of memory): it never reached a verdict.
 # Under clippy the killed command is `clippy-driver <path>/rustc ...` (bi2462.147.65).
@@ -315,6 +360,12 @@ NO_REMOTE_EXIT_REASON = "no remote exit in log"
 # "storage full", so only a real full disk matches.
 DISK_FULL_RE = re.compile(r"No space left on device")
 DISK_FULL_REASON = "the worker ran out of disk space (ENOSPC): the run proves nothing"
+# RCH ends a command at its own limit with exit 137, like a killed process.
+TIME_LIMIT_RE = re.compile(r"^\[RCH\] remote \S+ exceeded its configured deadline", re.MULTILINE)
+TIME_LIMIT_REASON = "RCH ended the lane at its time limit: the run proves nothing"
+HUNG = "still running when the lane was ended at its time limit"
+REMOTE_TIME_RE = re.compile(r"Remote command finished: exit=\d+ in (\d+)ms")
+WALL_TIME_RE = re.compile(r"^\[main-watchdog\] lane took (\d+) s$", re.MULTILINE)
 
 
 def worker_side_no_evidence(outcome: dict[str, Any]) -> bool:
@@ -338,6 +389,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 NODE_SUITE_RE = re.compile(r"^scripts/test_browser_[A-Za-z0-9_]+\.mjs$")
 NODE_TRIGGER_PREFIXES = ("packages/browser/", "packages/browser-core/", "scripts/test_browser_")
 NODE_MARKER_RE = re.compile(r"^=== node-suite (\S+) exit=(\S+)$", re.MULTILINE)
+SUITE_RESULT_RE = re.compile(r"^=== suite-result (\{.*\})$", re.MULTILINE)
 NODE_STAT_RE = re.compile(r"^ℹ (tests|pass|fail) (\d+)$", re.MULTILINE)
 NODE_FAILED_TEST_RE = re.compile(r"^\s*✖ (.+?) \(\d[\d.]*m?s\)$", re.MULTILINE)
 # The artifact-transaction suite fails closed without its pinned reference implementation.
@@ -887,6 +939,10 @@ def lib_filter_for(path: str) -> str | None:
     return "::".join(parts) if parts else None
 
 
+def is_under(module: str, parent: str) -> bool:
+    return module == parent or module.startswith(parent + "::")
+
+
 def compress_lib_filters(filters: list[str], limit: int = MAX_LIB_FILTERS) -> list[str]:
     """Drop filters covered by a shorter prefix; widen to top-level modules past `limit`."""
     unique = sorted(set(filters))
@@ -942,7 +998,8 @@ def classify_node_suites(clean: str, result: dict[str, Any]) -> dict[str, Any]:
     result.update(targets_seen=sorted(seen), targets_executed=sorted(executed))
     if failing:
         result.update(
-            verdict=VERDICT_RED, failing_targets=sorted(set(failing)), first_error=failing[0], reason="node suite failure"
+            verdict=VERDICT_RED, failing_targets=sorted(set(failing)), first_error=failing[0], reason="node suite failure",
+            failures={key: ["failed"] for key in failing},  # known by name alone
         )
     elif not seen:
         result["reason"] = "no node suite ran"
@@ -950,6 +1007,47 @@ def classify_node_suites(clean: str, result: dict[str, Any]) -> dict[str, Any]:
         result["reason"] = "node suites proved nothing: " + "; ".join(unproven)
     else:
         result.update(verdict=VERDICT_GREEN, reason="every node suite passed")
+    return result
+
+
+def classify_suite(clean: str, result: dict[str, Any], lane: dict[str, Any]) -> dict[str, Any]:
+    """Fail-closed verdict for one suite of scripts/run_all_e2e.sh (`suite_run` output).
+
+    The suite's summary decides, but only one of this run and of the commit under test. A suite
+    that lacked a machine, a tool or an API is "partial": nothing failed, and no bead is filed.
+    One that was ended at its time limit is red with or without a summary. Expected reds are
+    listed and never count as passed.
+    """
+    suite = lane["argv"][-1]
+    found = SUITE_RESULT_RE.search(clean)
+    entry = json.loads(found.group(1)) if found else {}
+    summary = entry.get("summary") or {}
+    result["expected_red"] = [red["scenario_id"] for red in summary.get("expected_red") or []]
+    result["counts"].update(passed=summary.get("tests_passed") or 0, failed=summary.get("tests_failed") or 0, results=int(bool(summary)))
+    result["selected"] = result["counts"]["passed"] + result["counts"]["failed"] if summary else None
+    failing: dict[str, list[str]] = {}
+    if entry.get("result") == "TIMEOUT":
+        failing = {f"{suite}::(ended at its time limit)": [HUNG]}
+    elif not summary:
+        result["reason"] = f"not run: {entry.get('reason') or 'the runner reported no result'}"
+    elif summary.get("commit") != lane["commit"]:
+        result["reason"] = f"not run: the suite tested {summary.get('commit') or 'no commit'}, not {lane['commit']}"
+    elif summary.get("overlay_paths"):
+        result["reason"] = f"not run: the suite tested files that are in no commit: {', '.join(summary['overlay_paths'])}"
+    elif entry.get("result") == "PASS" and summary.get("status") == "passed":
+        result.update(verdict=VERDICT_GREEN, reason=f"passed, {len(result['expected_red'])} expected red")
+    elif entry.get("result") == "INCOMPLETE" and summary.get("failure_class") == "not_run":
+        missing = "; ".join(f"{row['scenario_id']} ({row['reason']})" for row in summary.get("not_run") or [])
+        result.update(verdict=VERDICT_PARTIAL, reason=f"0 failed, but not run: {missing}")
+    else:
+        errors = entry.get("errors") or {}
+        scenarios = summary.get("failed_scenarios") or ["(suite failed)"]
+        failing = {f"{suite}::{name}": sorted({failure_form("", text) for text in errors.get(name, [])}) or ["failed"] for name in scenarios}
+    if failing:
+        first = min(failing)
+        result.update(
+            verdict=VERDICT_RED, reason="suite failure", failing_targets=sorted(failing), failures=failing, first_error=f"{first}: {failing[first][0]}"
+        )
     return result
 
 
@@ -994,41 +1092,160 @@ def ran_to_the_end(outcome: dict[str, Any]) -> bool:
     """The lane says something about its commit: green, red, or complete with a target that
     ran no test. The last is not green, but the same commit gives the same answer on every
     run, so it must not hold the batch or the rotation back as an undecided lane does."""
-    return outcome["verdict"] in (VERDICT_GREEN, VERDICT_RED) or bool(outcome.get("not_run"))
+    return outcome["verdict"] in (VERDICT_GREEN, VERDICT_PARTIAL, VERDICT_RED) or bool(outcome.get("not_run"))
+
+
+def count_in_module(modules: dict[str, dict[str, int]], test: str, result: str) -> None:
+    """Counts one unit test of the library under the path of its module."""
+    module = modules.setdefault(test.rpartition("::")[0], {"passed": 0, "failed": 0, "ignored": 0})
+    module[result] += 1
+
+
+def failure_form(place: str, message: str) -> str:
+    """How something fails: file and message, without what changes from run to run.
+
+    Two long messages may differ only near their end, so a shortened one carries a digest.
+    """
+    text = f"{place}: {message}" if place else message
+    for pattern, replacement in VOLATILE:
+        text = pattern.sub(replacement, text)
+    text = " ".join(text.split())
+    return text if len(text) <= MAX_FORM else f"{text[:MAX_FORM]}... #{hashlib.sha256(text.encode()).hexdigest()[:12]}"
+
+
+def test_failure_forms(lines: list[str], owner: Callable[[int], str]) -> dict[str, list[str]]:
+    """The panics in the output block of each test, by `<target>::<test>`.
+
+    All of them count, from every thread. The last is often an echo such as `Disconnected`,
+    and the first can be one that the test plants. `owner` names the target of the k-th block.
+    """
+    forms: dict[str, set[str]] = {}
+    block, test = -1, ""
+    place: str | None = None
+    message: list[str] = []
+
+    def close() -> None:
+        if place is not None:
+            forms[test].add(failure_form(place, "\n".join(message)))
+
+    for line in lines:
+        text = line.rstrip()
+        if LIBTEST_BLOCK_RE.match(text):
+            block += 1
+        output, panic = TEST_OUTPUT_RE.match(text), PANIC_RE.match(text)
+        ends = output or panic or text in ("failures:", "successes:") or (message and not text) or MESSAGE_END_RE.match(text)
+        if ends:
+            close()
+            place, message = None, []
+        if output:
+            test = f"{owner(block)}::{output.group(1)}"
+            forms.setdefault(test, set())
+        elif text in ("failures:", "successes:"):
+            test = ""
+        elif test and panic:
+            place = panic.group(1)
+        elif place is not None and text:
+            message.append(text)
+        elif test and NO_PANIC_RE.match(text):
+            forms[test].add(failure_form("", text))
+    close()
+    return {name: sorted(found) for name, found in forms.items()}
+
+
+def compile_failure_forms(lines: list[str]) -> dict[str, list[str]]:
+    """File and error of each compiler or lint error, under the crate target whose failure is
+    reported next.
+
+    The short format names no lint, so its message stands for it. Cargo prints an error that
+    two targets share once and mixes the output of targets that build at the same time, so the
+    target is only a label: `compare_failures` looks at all errors of a lane together. A second
+    place with the same error in the same file is a form of its own.
+    """
+    forms: dict[str, list[str]] = {}
+    pending: list[str] = []
+    places: set[str] = set()
+    count: Counter[str] = Counter()
+    for index, line in enumerate(lines):
+        text = line.strip()
+        if failed := COULD_NOT_COMPILE_RE.search(text):
+            key = f"{failed.group(1)} ({failed.group(2)})" if failed.group(2) else failed.group(1)
+            forms.setdefault(key, []).extend(pending)
+            pending = []
+            continue
+        error = DIAGNOSTIC_RE.match(text)
+        if not error:
+            continue
+        after = lines[index + 1] if index + 1 < len(lines) else ""
+        # The long format has the place on the next line.
+        place = error.group(1) or (at.group(1) if (at := DIAGNOSTIC_PLACE_RE.match(after)) else "")
+        if text + after.strip() in places:
+            continue
+        places.add(text + after.strip())
+        form = failure_form(place, f"error{error.group(2)}: {error.group(3)}" if error.group(2) else error.group(3))
+        count[form] += 1
+        pending.append(form if count[form] == 1 else f"{form} (place {count[form]})")
+    if pending and forms:
+        forms[next(reversed(forms))].extend(pending)
+    return forms
+
+
+def crash_forms(lines: list[str]) -> dict[str, list[str]]:
+    """How each test binary died that ended without reporting its tests, by target."""
+    forms: dict[str, set[str]] = {}
+    target = "?"
+    for line in lines:
+        if running := RUNNING_TARGET_RE.match(line):
+            target = running.group(2) or running.group(1).split("/")[-1]
+        elif RUNNING_UNITTESTS_RE.match(line):
+            target = "lib"
+        elif crash := CRASH_RE.match(line.strip()):
+            forms.setdefault(target, set()).add(f"{crash.group(1)} overflowed its stack" if crash.group(1) else crash.group(2))
+    return {name: sorted(found) for name, found in forms.items()}
 
 
 def classify_lane_output(text: str, client_exit: int, lane: dict[str, Any]) -> dict[str, Any]:
     """Fail-closed verdict for one lane log.
 
-    `lane["kind"]` is "build" (check/clippy), "test", or "node" (classify_node_suites).
+    `lane["kind"]` is "build" (check/clippy), "test", "node" (classify_node_suites) or
+    "suite" (classify_suite).
     Test lanes carry `expected_targets` (integration target names) and may set
     `lib_filters`. A test lane is green only when each expected target passed a test:
-    `targets` holds the counts of every target, and `not_run` names the expected ones
-    that ran none.
+    `targets` holds the counts of every target, `lib_modules` those of every module with
+    unit tests, and `not_run` names the expected targets that ran none. A lane with a skip
+    list (`lib_skips`) is at best "partial". `failures` says how each failing target or test
+    fails, `ran_s` how long the remote command took and `queued_s` how long it took to start.
     """
     clean = ANSI_RE.sub("", text)
     lines = clean.splitlines()
     remote_exits = [int(m.group(1)) for m in REMOTE_EXIT_RE.finditer(clean)]
     remote_exit = remote_exits[-1] if remote_exits else None
+    remote_times, wall = REMOTE_TIME_RE.findall(clean), WALL_TIME_RE.search(clean)
+    ran_s = round(int(remote_times[-1]) / 1000) if remote_times else None
     result: dict[str, Any] = {
         "verdict": VERDICT_NO_EVIDENCE,
         "reason": "",
         "remote_exit": remote_exit,
         "client_exit": client_exit,
         "worker": (workers[-1] if (workers := WORKER_RE.findall(clean)) else None),
+        "queued_s": max(0, int(wall.group(1)) - (ran_s or 0)) if wall else None,
+        "ran_s": ran_s,
+        "selected": None,
         "failing_targets": [],
+        "failures": {},
         "first_error": "",
         "counts": {"passed": 0, "failed": 0, "ignored": 0, "filtered": 0, "results": 0},
         "targets_seen": [],
         "unexercised_filters": [],
         "targets_executed": [],
         "targets": {},
+        "lib_modules": {},
         "not_run": [],
         "ignored_tests": [],
         "env_gated_targets": list(lane.get("env_gated_targets", [])),
     }
-    if lane["kind"] == "node":
-        return classify_node_suites(clean, result)
+    if lane["kind"] in ("node", "suite"):  # on this host, not through RCH
+        result.update(queued_s=0, ran_s=int(wall.group(1)) if wall else None)
+        return classify_node_suites(clean, result) if lane["kind"] == "node" else classify_suite(clean, result, lane)
     if remote_exit is None and DEPENDENCY_PREFLIGHT_RE.search(clean):
         result["reason"] = DEPENDENCY_PREFLIGHT_REASON
         return result
@@ -1052,6 +1269,10 @@ def classify_lane_output(text: str, client_exit: int, lane: dict[str, Any]) -> d
         # out of space compiling the conformance test at 7816ce34f; that compile error
         # was read as a red and bisected for hours (br-asupersync-bi2462.147).
         result["reason"] = DISK_FULL_REASON
+        return result
+    ended_at_limit = bool(TIME_LIMIT_RE.search(clean))
+    if ended_at_limit and lane["kind"] == "build":
+        result["reason"] = TIME_LIMIT_REASON
         return result
 
     failing: list[str] = []
@@ -1085,6 +1306,7 @@ def classify_lane_output(text: str, client_exit: int, lane: dict[str, Any]) -> d
             result.update(
                 verdict=VERDICT_RED,
                 failing_targets=sorted(set(failing)) or [f"remote exit {remote_exit}"],
+                failures=compile_failure_forms(lines) or {f"remote exit {remote_exit}": [failure_form("", first_error)] if first_error else []},
                 first_error=first_error or f"remote exit {remote_exit}",
                 reason="compile or lint failure",
             )
@@ -1123,22 +1345,42 @@ def classify_lane_output(text: str, client_exit: int, lane: dict[str, Any]) -> d
     failed_tests: list[str] = []
     lib_tests: list[str] = []
     ignored_tests: set[str] = set()
+    running_long: set[str] = set()
+
+    def owner(block: int) -> str:
+        return (headers[block] if 0 <= block < len(headers) else "?") if aligned else fallback
+
     block = -1
     for line in lines:
         stripped = line.strip()
         if LIBTEST_BLOCK_RE.match(stripped):
             block += 1
             continue
-        current = (headers[block] if 0 <= block < len(headers) else "?") if aligned else fallback
+        current = owner(block)
+        if slow := SLOW_TEST_RE.match(stripped):
+            running_long.add(f"{current}::{slow.group(1)}")
+        elif ended := EXECUTED_TEST_RE.match(stripped):
+            running_long.discard(f"{current}::{ended.group(1)}")
         if failed := FAILED_TEST_RE.match(stripped):
             failed_tests.append(f"{current}::{failed.group(1)}")
         if current == "lib" and (executed := EXECUTED_TEST_RE.match(stripped)):
             lib_tests.append(executed.group(1))
+            count_in_module(result["lib_modules"], executed.group(1), "passed" if executed.group(2) == "ok" else "failed")
         if ignored := IGNORED_TEST_RE.match(stripped):
             ignored_tests.add(f"{current}::{ignored.group(1)}")
+            if current == "lib":
+                count_in_module(result["lib_modules"], ignored.group(1), "ignored")
     # A binary that died without a FAILED line (killed, aborted) is still named by cargo.
     named = {key.split("::", 1)[0] for key in failed_tests}
-    failed_tests += [f"{name}::(test binary failed)" for name in cargo_failed if name not in named]
+    crashed = [f"{name}::(test binary failed)" for name in cargo_failed if name not in named]
+    failures = {**compile_failure_forms(lines), **test_failure_forms(lines, owner)}
+    failures.update({key: crash_forms(lines).get(key.split("::", 1)[0], []) for key in crashed})
+    failed_tests += crashed
+    if ended_at_limit:
+        failures.update({test: [HUNG] for test in running_long})
+        failed_tests += sorted(running_long)
+    result["failures"] = {key: failures.get(key, []) for key in {*failing, *failed_tests}}
+    result["selected"] = sum(b["selected"] for b in blocks)
     result["ignored_tests"] = sorted(ignored_tests)
     expected = lane.get("expected_targets", [])
     # An unpaired log still proves every target when no block is empty or cut off.
@@ -1167,10 +1409,14 @@ def classify_lane_output(text: str, client_exit: int, lane: dict[str, Any]) -> d
     if (compiler_killed or worker_fault) and not failed_tests and not counts["failed"]:
         result.update(reason=killed_reason if compiler_killed else fault_reason, not_run=[])
         return result
+    if ended_at_limit and not failed_tests:
+        result.update(reason=TIME_LIMIT_REASON, not_run=[])
+        return result
     if failing or counts["failed"] or failed_tests or remote_exit != 0:
         result.update(
             verdict=VERDICT_RED,
             failing_targets=sorted(set(failing + failed_tests)) or [f"remote exit {remote_exit}"],
+            failures=result["failures"] or {f"remote exit {remote_exit}": []},
             first_error=(f"test {failed_tests[0]} FAILED" if failed_tests else first_error) or f"remote exit {remote_exit}",
             reason="test or compile failure",
         )
@@ -1202,6 +1448,10 @@ def classify_lane_output(text: str, client_exit: int, lane: dict[str, Any]) -> d
     if counts["results"] == 0 or counts["passed"] == 0:
         result["reason"] = "zero tests passed (filtered, gated, or empty target)"
         return result
+    if skips := lane.get("lib_skips"):
+        skipped = "; ".join(f"{name} ({why})" for name, why in sorted(skips.items()))
+        result.update(verdict=VERDICT_PARTIAL, reason=f"0 failed, but skipped: {skipped}")
+        return result
     result.update(verdict=VERDICT_GREEN, reason="every expected target passed a test, 0 failed")
     return result
 
@@ -1211,17 +1461,110 @@ def red_targets(outcome: dict[str, Any]) -> set[str]:
     return set(outcome.get("failing_targets") or [outcome.get("first_error") or "unattributed red"])
 
 
+class Red(NamedTuple):
+    """A red to explain: a target or test that was not red before (no `form`), or a known one
+    that now fails in another way (`form` is the new part)."""
+
+    key: str
+    form: str = ""
+
+    @property
+    def name(self) -> str:
+        return f"{self.key} [{self.form}]" if self.form else self.key
+
+
+def is_test_key(key: str) -> bool:
+    """`target::test`, not a crate target that failed to build, such as `asupersync (lib)`."""
+    return "::" in key
+
+
+def shown(outcome: dict[str, Any], reds: set[Red]) -> set[Red]:
+    """Those of `reds` that this outcome shows as well."""
+    failing, failures = red_targets(outcome), outcome.get("failures", {})
+    built = {form for key, forms in failures.items() if not is_test_key(key) for form in forms}
+    return {
+        red
+        for red in reds
+        if (red.form in (failures.get(red.key, []) if is_test_key(red.key) else built) if red.form else red.key in failing)
+    }
+
+
+def lints_hidden(outcome: dict[str, Any], reds: set[Red]) -> bool:
+    """True when one of `reds` is a lint and its crate target had a coded error: rustc looks for
+    lints only after type checking, so a commit without the lint in its log may have it."""
+    return any(
+        red.form
+        and not is_test_key(red.key)
+        and "error[E" not in red.form
+        and any("error[E" in form for form in outcome.get("failures", {}).get(red.key, []))
+        for red in reds
+    )
+
+
+def known_red(red: Red, outcome: dict[str, Any], **more: Any) -> dict[str, Any]:
+    """The entry of a red in `state["known_reds"][lane]`, under `red.name`."""
+    forms = [red.form] if red.form else sorted(outcome["failures"].get(red.key, []))
+    return {"key": red.key, "forms": forms, "last_forms": forms, **more}
+
+
+def compare_failures(lane_known: dict[str, Any], outcome: dict[str, Any]) -> tuple[set[Red], list[str], list[str]]:
+    """What fails now against what is known: new reds, unidentified ones, and gone forms.
+
+    A known red that shows a form it never had is new again: until bi2462.147.212.1 a second
+    lint in a red library, or a second stale pin in a red test, counted as the known one and
+    its commit as proven. A form stays known until its target or test is healed, because its
+    bead stays open that long, and a flaky test takes turns. `gone` compares with the last run.
+    Unidentified are known reds whose entry or log does not say how they fail (an entry
+    from before forms were recorded, a log that was cut off): this run cannot tell if they are
+    new, so it answers no commit. The entry learns the forms of this run.
+    """
+    failing, failures = red_targets(outcome), outcome["failures"]
+    known_keys = {entry.get("key", name) for name, entry in lane_known.items()}
+    new = {Red(key) for key in failing - known_keys}
+    unidentified, gone = [], set()
+    built = {form for key, forms in failures.items() if not is_test_key(key) for form in forms}
+    for key in sorted(failing & known_keys):
+        entries = {
+            name: entry
+            for name, entry in lane_known.items()
+            if (entry.get("key", name) == key if is_test_key(key) else not is_test_key(entry.get("key", name)))
+        }
+        now = set(failures.get(key, []))
+        visible = now if is_test_key(key) else built
+        before = {form for entry in entries.values() for form in entry.get("forms", [])}
+        if not visible or any("forms" not in entry for entry in entries.values()):
+            unidentified.append(key)
+            for name, entry in entries.items():
+                if "forms" not in entry and entry.get("key", name) == key:
+                    entry.update(key=key, forms=sorted(now))
+        else:
+            new |= {Red(key, form) for form in now - before}
+        for entry in entries.values():
+            gone |= set(entry.get("last_forms", [])) - visible
+    for name, entry in lane_known.items():
+        key = entry.get("key", name)
+        visible = set(failures.get(key, [])) if is_test_key(key) else built
+        entry["last_forms"] = [form for form in entry.get("forms", []) if form in visible]
+    return new, unidentified, sorted(gone)
+
+
 def red_signature(lane_id: str, targets: set[str]) -> str:
     material = lane_id + "\n" + "\n".join(sorted(targets))
     return hashlib.sha256(material.encode()).hexdigest()[:16]
 
 
 def bead_payload(
-    lane: dict[str, Any], commit: dict[str, Any], outcome: dict[str, Any], batch: list[str], new_targets: set[str]
+    lane: dict[str, Any], commit: dict[str, Any], outcome: dict[str, Any], batch: list[str], reds: set[Red]
 ) -> dict[str, Any]:
     sha7 = commit["sha"][:9]
-    target = sorted(new_targets)[0]
-    first_error = " ".join(outcome.get("first_error", "").split())[:110]
+    new_targets = {red.name for red in reds}
+    target, form = min(reds)
+    first_error = " ".join((form or outcome.get("first_error", "")).split())[:110]
+    ways = [
+        f"- `{red.key}` was red before, but not like this: `{red.form}`" if red.form else f"- `{red.key}` fails with: `{form}`"
+        for red in sorted(reds)
+        for form in ([red.form] if red.form else outcome.get("failures", {}).get(red.key, []))
+    ]
     identity = commit.get("author_email", "")
     title = f"[main-watchdog] RED {lane['id']} at {sha7}: {target} - {first_error} ({identity})"
     web_api = is_web_api_identity(identity)
@@ -1235,6 +1578,7 @@ def bead_payload(
             f"- Lane: `{lane['id']}`: `{lane['display_command']}`",
             f"- Remote exit: {outcome.get('remote_exit')}; client exit: {outcome.get('client_exit')}",
             f"- Newly red targets: {', '.join(sorted(new_targets))}",
+            *ways[:10],
             f"- All failing targets at the batch head: {', '.join(outcome.get('failing_targets') or [])}",
             f"- Worker: {outcome.get('worker') or 'unknown'}",
             f"- First error: `{outcome.get('first_error', '')}`",
@@ -1275,6 +1619,21 @@ def target_of(key: str) -> str | None:
     if compile_target:
         return compile_target.group(1)
     return key.split("::", 1)[0] if "::" in key else None
+
+
+def lane_scope(lane: dict[str, Any]) -> dict[str, Any]:
+    """What the lane's command says about the reach of its result: its features, the services
+    it was given, and which modules it selected or skipped if it ran the library's unit tests."""
+    argv = lane.get("argv", [])
+    features = {name for flag, value in zip(argv, argv[1:]) if flag == "--features" for name in value.split(",")}
+    scope: dict[str, Any] = {
+        "features": ["*"] if "--all-features" in argv else sorted(features),
+        "services": sorted(arg.partition("=")[0] for arg in argv if arg.startswith("REAL_")),
+    }
+    if lane["kind"] == "test" and "--lib" in argv:
+        scope["lib_filters"] = lane.get("lib_filters", [])
+        scope["lib_skips"] = sorted(lane.get("lib_skips", {}))
+    return scope
 
 
 def lane_at_commit(lane: dict[str, Any], sha: str, target_exists: TargetExists | None) -> dict[str, Any]:
@@ -1320,12 +1679,12 @@ def lane_for_red(lane: dict[str, Any], new_targets: set[str]) -> dict[str, Any]:
         return lane
     # A crashed binary is keyed `lib::(test binary failed)`: no unit test has that name.
     named = all("(" not in t.split("::", 1)[1] for t in new_targets)
-    if owners == {"lib"} and named and "--lib" in lane["argv"] and "--" in lane["argv"]:
+    if owners == {"lib"} and named and "--lib" in lane["argv"]:
         # Each probe of a full targeted-lib lane ran every unit test the batch touched
         # (25k tests); on 10-12 one probe took 8 h and the run held the lock for 16 h.
-        cut = lane["argv"].index("--")
+        cut = lane["argv"].index("--") if "--" in lane["argv"] else len(lane["argv"])
         names = sorted(t.split("::", 1)[1] for t in new_targets)
-        argv = [*lane["argv"][: cut + 1], *names, "--exact"]
+        argv = [*lane["argv"][:cut], "--", *names, "--exact"]
         return {**lane, "argv": argv, "lib_filters": names, "exact_lib_tests": True, "display_command": " ".join(argv)}
     argv: list[str] = []
     kept: list[str] = []
@@ -1358,16 +1717,17 @@ def red_can_exist_at(lane: dict[str, Any], sha: str, new_targets: set[str], targ
 
 
 def probe(
-    lane: dict[str, Any], sha: str, runner: Runner, new_targets: set[str], target_exists: TargetExists | None
+    lane: dict[str, Any], sha: str, runner: Runner, reds: set[Red], target_exists: TargetExists | None
 ) -> tuple[str, dict[str, Any] | None]:
     """Run one bisect probe. Returns (kind, outcome): kind is `red`, `clear` or `undecided`."""
+    new_targets = {red.key for red in reds}
     if not red_can_exist_at(lane, sha, new_targets, target_exists):
         return "clear", None  # the failing target does not exist yet at this commit
     probe_lane = lane_at_commit(lane_for_red(lane, new_targets), sha, target_exists)
     text, exit_code = runner(probe_lane, sha)
     outcome = classify_lane_output(text, exit_code, probe_lane)
     outcome["command"] = probe_lane["display_command"]
-    if outcome["verdict"] == VERDICT_RED and red_targets(outcome) & new_targets:
+    if outcome["verdict"] == VERDICT_RED and shown(outcome, reds):
         return "red", outcome
     if (
         probe_lane.get("exact_lib_tests")
@@ -1377,7 +1737,9 @@ def probe(
         and set(outcome.get("unexercised_filters", [])) >= set(probe_lane["lib_filters"])
     ):
         return "clear", outcome  # the unit tests ran and none of the red ones exist yet
-    if outcome["verdict"] == VERDICT_RED and uncompiled_owners(outcome) & owners_of(new_targets):
+    if outcome["verdict"] == VERDICT_RED and (
+        uncompiled_owners(outcome) & owners_of({key for key in new_targets if is_test_key(key)}) or lints_hidden(outcome, reds)
+    ):
         # The red test's own binary did not compile here, so its tests never ran.
         # Reading that as clear would blame whichever commit made it compile
         # (asupersync-bi2462.147.15).
@@ -1404,9 +1766,9 @@ def uncompiled_owners(outcome: dict[str, Any]) -> set[str]:
 
 
 def bisect_first_red(
-    lane: dict[str, Any], batch: list[str], runner: Runner, new_targets: set[str], target_exists: TargetExists | None = None
+    lane: dict[str, Any], batch: list[str], runner: Runner, reds: set[Red], target_exists: TargetExists | None = None
 ) -> tuple[int, bool, list[dict[str, Any]], dict[str, Any] | None]:
-    """Index in `batch` of the first commit at which any of `new_targets` is red.
+    """Index in `batch` of the first commit that shows any of `reds`.
 
     Assumes they are red at the batch head. Returns (index, exact, probes, red_outcome).
     A probe that is not decisive (deferred or no evidence) stops the search; the answer
@@ -1416,12 +1778,12 @@ def bisect_first_red(
     all of them are red).
     """
     probes: list[dict[str, Any]] = []
-    lo, hi = 0, len(batch) - 1  # invariant: batch[hi] is red for new_targets
+    lo, hi = 0, len(batch) - 1  # invariant: batch[hi] shows one of `reds`
     exact = True
     red_outcome: dict[str, Any] | None = None
     while lo < hi:
         mid = (lo + hi) // 2
-        kind, outcome = probe(lane, batch[mid], runner, new_targets, target_exists)
+        kind, outcome = probe(lane, batch[mid], runner, reds, target_exists)
         probes.append(
             {
                 "sha": batch[mid],
@@ -1444,7 +1806,7 @@ def attribute_new_reds(
     lane: dict[str, Any],
     batch: list[str],
     runner: Runner,
-    new_targets: set[str],
+    reds: set[Red],
     target_exists: TargetExists | None,
     base: str | None,
 ) -> list[dict[str, Any]]:
@@ -1459,17 +1821,17 @@ def attribute_new_reds(
     Each group is {targets, index, exact, probes, pre_existing, not_reproduced}.
     """
     groups: list[dict[str, Any]] = []
-    remaining = set(new_targets)
+    remaining = set(reds)
     start = 0
     while remaining and start < len(batch):
         index, exact, probes, at_index = bisect_first_red(lane, batch[start:], runner, remaining, target_exists)
         index += start
         group = set(remaining)
         if exact and at_index is not None:
-            group = red_targets(at_index) & remaining
+            group = shown(at_index, remaining)
             # A target whose binary did not compile there never ran there: its first
             # red cannot be placed after this commit (asupersync-bi2462.147.15).
-            unrun = {t for t in remaining - group if target_of(t) in uncompiled_owners(at_index)}
+            unrun = {red for red in remaining - group if target_of(red.key) in uncompiled_owners(at_index)}
             if unrun:
                 group |= unrun
                 exact = False
@@ -1506,7 +1868,7 @@ def attribute_new_reds(
             )
             if kind == "red":
                 pre_existing = True
-                older = red_targets(base_outcome) & group if base_outcome else group
+                older = shown(base_outcome, group) if base_outcome else group
                 # The others were clear at the base and red at the first commit.
                 split = group - older
                 group = older
@@ -1602,14 +1964,18 @@ def report_heals(
             )
 
 
+def payload_entries(payload: dict[str, Any]) -> list[tuple[Any, str]]:
+    """(lane, name) of each known red that a payload is about."""
+    return [(lane, name) for lane, name in payload.get("entries") or [(payload.get("lane"), t) for t in payload.get("new_targets", [])]]
+
+
 def forget_healed_pending(state: dict[str, Any], heals: list[dict[str, Any]]) -> None:
     """Drop queued filings whose every target has healed: a P0 for a gone red is noise."""
     healed = {(heal["lane"], heal["target"]) for heal in heals}
     state["pending_beads"] = [
         payload
         for payload in state.get("pending_beads", [])
-        if not all((payload.get("lane"), target) in healed for target in payload.get("new_targets", []))
-        or not payload.get("new_targets")
+        if not all(entry in healed for entry in payload_entries(payload)) or not payload.get("new_targets")
     ]
 
 
@@ -1620,8 +1986,9 @@ def heal_candidates(lane: dict[str, Any], lane_known: dict[str, Any], failing: s
     test lane only covers the targets it ran, so a known red heals only when its own
     target ran and passed.
     """
+    keys = {name: entry.get("key", name) for name, entry in lane_known.items()}
     if lane["kind"] == "build":
-        return sorted(set(lane_known) - failing)
+        return sorted(name for name, key in keys.items() if key not in failing)
     if any(target_of(key) in (None, "?") for key in failing):
         return []  # a failure no target owns could be any known red's: none is healed
     executed = set(outcome.get("targets_executed") or [])
@@ -1635,7 +2002,67 @@ def heal_candidates(lane: dict[str, Any], lane_known: dict[str, Any], failing: s
         test = key.split("::", 1)[-1]
         return target_of(key) != "lib" or not filters or "(" in test or any(f in test for f in filters)
 
-    return sorted(t for t in lane_known if t not in unproven and target_of(t) in executed and selected(t))
+    return sorted(name for name, key in keys.items() if key not in unproven and target_of(key) in executed and selected(key))
+
+
+def lane_receipt(lane: dict[str, Any], outcome: dict[str, Any], batch: list[str], now: str) -> dict[str, Any]:
+    return {
+        "schema": SCHEMA_VERSION,
+        "recorded_at": now,
+        "lane": lane["id"],
+        "command": lane["display_command"],
+        "sha": batch[-1],
+        "batch": [batch[0], batch[-1]],
+        "batch_size": len(batch),
+        "scope": lane_scope(lane),
+        **{
+            k: outcome[k]
+            for k in (
+                "verdict", "reason", "remote_exit", "client_exit", "worker", "queued_s", "ran_s", "selected",
+                "failing_targets", "failures", "first_error", "counts",
+                "targets_seen", "unexercised_filters", "targets_executed", "targets", "lib_modules", "not_run", "env_gated_targets",
+            )
+        },
+    }
+
+
+def settle_known_reds(
+    lane: dict[str, Any],
+    lane_known: dict[str, Any],
+    outcome: dict[str, Any],
+    receipt: dict[str, Any],
+    notes: list[str],
+    heals: list[dict[str, Any]],
+    open_issues: list[dict[str, Any]],
+) -> set[Red]:
+    """Compare a red lane with its known reds, write the result into the receipt, and return the
+    reds that nothing explains yet."""
+    head, now = receipt["sha"], receipt["recorded_at"]
+    failing = red_targets(outcome)
+    healed = heal_candidates(lane, lane_known, failing, outcome)
+    record_heals(lane, lane_known, healed, head, outcome, receipt, notes, heals)
+    still = sorted(name for name, entry in lane_known.items() if entry.get("key", name) in failing)
+    if still:
+        receipt["still_red"] = {t: lane_known[t].get("bead") for t in still}
+        notes.append(f"{lane['id']}: still red: " + ", ".join(f"{t} (bead {lane_known[t].get('bead')})" for t in still))
+    new_reds, unidentified, gone = compare_failures(lane_known, outcome)
+    if unidentified:
+        receipt["unidentified_red"] = unidentified
+        notes.append(f"{lane['id']}: the log or the state does not say whether these fail as before: {', '.join(unidentified)}")
+    if gone:
+        receipt["gone"] = gone
+    # A new red that an open bead already names is tracked there: attach it and
+    # skip the bisect. On 10-12 a run's serial bisects would have spent about 30 h
+    # re-deriving culprits that open beads already recorded.
+    tracked = {red: bead for red in sorted(new_reds) if (bead := existing_bead_for([red.name], open_issues))}
+    for red, bead in tracked.items():
+        lane_known[red.name] = known_red(
+            red, outcome, culprit=None, first_seen=now, bead=bead, signature=red_signature(lane["id"], {red.name})
+        )
+    if tracked:
+        receipt["tracked_red"] = {red.name: bead for red, bead in tracked.items()}
+        notes.append(f"{lane['id']}: tracked, not bisected: " + ", ".join(f"{r.name} (bead {b})" for r, b in tracked.items()))
+    return new_reds - set(tracked)
 
 
 def run_engine(
@@ -1664,52 +2091,15 @@ def run_engine(
     for index, lane in enumerate(plan["lanes"]):
         text, exit_code = head_runs[index] if head_runs is not None else runner(lane, head)
         outcome = classify_lane_output(text, exit_code, lane)
-        receipt = {
-            "schema": SCHEMA_VERSION,
-            "recorded_at": now,
-            "lane": lane["id"],
-            "command": lane["display_command"],
-            "sha": head,
-            "batch": [batch[0], head],
-            "batch_size": len(batch),
-            **{
-                k: outcome[k]
-                for k in (
-                    "verdict", "reason", "remote_exit", "client_exit", "worker", "failing_targets", "first_error", "counts",
-                    "targets_seen", "unexercised_filters", "targets_executed", "targets", "not_run", "env_gated_targets",
-                )
-            },
-        }
+        receipt = lane_receipt(lane, outcome, batch, now)
         if outcome["verdict"] != VERDICT_GREEN:
             all_green = False
         lane_known: dict[str, Any] = known.setdefault(lane["id"], {})
         if outcome["verdict"] == VERDICT_RED:
-            failing = red_targets(outcome)
-            healed = heal_candidates(lane, lane_known, failing, outcome)
-            record_heals(lane, lane_known, healed, head, outcome, receipt, notes, heals)
-            still = sorted(failing & set(lane_known))
-            if still:
-                receipt["still_red"] = {t: lane_known[t].get("bead") for t in still}
-                notes.append(f"{lane['id']}: still red: " + ", ".join(f"{t} (bead {lane_known[t].get('bead')})" for t in still))
-            new_targets = failing - set(lane_known)
-            # A new red that an open bead already names is tracked there: attach it and
-            # skip the bisect. On 10-12 a run's serial bisects would have spent about 30 h
-            # re-deriving culprits that open beads already recorded.
-            tracked = {t: bead for t in sorted(new_targets) if (bead := existing_bead_for([t], open_issues or []))}
-            for target, bead in tracked.items():
-                lane_known[target] = {
-                    "culprit": None,
-                    "first_seen": now,
-                    "bead": bead,
-                    "signature": red_signature(lane["id"], {target}),
-                }
-            if tracked:
-                receipt["tracked_red"] = tracked
-                notes.append(f"{lane['id']}: tracked, not bisected: " + ", ".join(f"{t} (bead {b})" for t, b in tracked.items()))
-            new_targets -= set(tracked)
-            if new_targets:
+            new_reds = settle_known_reds(lane, lane_known, outcome, receipt, notes, heals, open_issues or [])
+            if new_reds:
                 base = plan.get("since")
-                groups = attribute_new_reds(lane, batch, runner, new_targets, target_exists, base)
+                groups = attribute_new_reds(lane, batch, runner, new_reds, target_exists, base)
                 for group in groups:
                     exact, pre_existing, not_reproduced = group["exact"], group["pre_existing"], group["not_reproduced"]
                     culprit = commits[batch[group["index"]]]
@@ -1743,16 +2133,13 @@ def run_engine(
                         )
                     payloads.append(payload)
                     group["culprit"] = culprit["sha"] if not (pre_existing or not_reproduced) else None
-                    for target in group["targets"]:
-                        lane_known[target] = {
-                            "culprit": group["culprit"],
-                            "first_seen": now,
-                            "bead": None,
-                            "signature": payload["signature"],
-                        }
+                    for red in group["targets"]:
+                        lane_known[red.name] = known_red(
+                            red, outcome, culprit=group["culprit"], first_seen=now, bead=None, signature=payload["signature"]
+                        )
                 first = groups[0]
                 receipt.update(
-                    new_red=sorted(new_targets),
+                    new_red=sorted(red.name for red in new_reds),
                     culprit=first["culprit"],
                     culprit_exact=first["exact"] and first["culprit"] is not None,
                     pre_existing=first["pre_existing"],
@@ -1763,7 +2150,7 @@ def run_engine(
                     # Reds in one lane that different commits caused, each with its own bead.
                     receipt["red_groups"] = [
                         {
-                            "targets": sorted(group["targets"]),
+                            "targets": sorted(red.name for red in group["targets"]),
                             "culprit": group["culprit"],
                             "culprit_exact": group["exact"] and group["culprit"] is not None,
                             "pre_existing": group["pre_existing"],
@@ -1970,25 +2357,41 @@ def nothing_to_run(source: str) -> str | None:
     return None
 
 
-def targeted_tests(head: str, paths: list[str]) -> dict[str, Any]:
-    """Map changed paths to integration targets grouped by feature set, lib filters, unmapped
-    paths, the features gating the touched `src/` modules, and touched workspace member crates."""
+@functools.lru_cache(maxsize=2)
+def sources_at(head: str) -> tuple[dict[str, str], dict[str, tuple[str | None, Requirement]]]:
+    """The library's sources and module tree at a commit; the ledger asks for one head many times."""
     manifest = manifest_at(head)
     defaults = default_features(manifest)
-    registry = cargo_test_registry(head)
-    members = workspace_members(head, manifest)
+    sources = tree_sources(head)
+    return sources, module_tree(sources, crate_roots(sources, manifest, defaults), defaults)
+
+
+@functools.lru_cache(maxsize=2)
+def test_layout_at(head: str) -> tuple[frozenset[str], dict[str, dict[str, Any]], dict[str, str], frozenset[str]]:
+    """Default features, registered test targets, workspace members and files below tests/ at a commit."""
+    manifest = manifest_at(head)
+    files = git("ls-tree", "-r", "--name-only", head, "--", "tests").split()
+    return default_features(manifest), cargo_test_registry(head), workspace_members(head, manifest), frozenset(files)
+
+
+def targeted_tests(head: str, paths: list[str]) -> dict[str, Any]:
+    """Map changed paths to integration targets grouped by feature set, lib filters, unmapped
+    paths, the features gating the touched `src/` modules, and touched workspace member crates.
+
+    `lib_untested` are the filters with no `#[test]` in the sources below them. `env_gated`
+    has the REAL_* switches without which a target passes and tests nothing.
+    """
+    defaults, registry, members, existing = test_layout_at(head)
     groups: dict[str, set[str]] = {}
     lib_filters: list[str] = []
     unmapped: list[str] = []
     src_features: set[str] = set()
     crates: set[str] = set()
-    env_gated: set[str] = set()
-    existing = set(git("ls-tree", "-r", "--name-only", head, "--", "tests").split())
+    env_gated: dict[str, list[str]] = {}
     sources: dict[str, str] = {}
     tree: dict[str, tuple[str | None, Requirement]] = {}
     if any(p.startswith("src/") and p.endswith(".rs") for p in paths):
-        sources = tree_sources(head)
-        tree = module_tree(sources, crate_roots(sources, manifest, defaults), defaults)
+        sources, tree = sources_at(head)
     for path in sorted(set(paths)):
         member = next((d for d in members if path.startswith(d + "/")), None)
         if member:
@@ -2049,20 +2452,28 @@ def targeted_tests(head: str, paths: list[str]) -> dict[str, Any]:
                 unmapped.append(f"{root} ({reason})")
                 continue
             groups.setdefault(",".join(features), set()).add(name)
-            if ENV_GATE_RE.search(source):
-                env_gated.add(name)
+            if switches := {found.strip('"') for found in ENV_GATE_RE.findall(source)}:
+                env_gated[name] = sorted(switches)
     # A change under src/ can add a public module that nothing uses (unused_module_census).
     in_src = any(path.startswith("src/") and path.endswith(".rs") for path in paths)
     if (in_src or touches_test_registration(paths)) and f"tests/{REGISTRATION_CONTRACT}.rs" in existing:
         groups.setdefault("", set()).add(REGISTRATION_CONTRACT)
+    filters = compress_lib_filters(lib_filters)
     return {
         "groups": {k: sorted(v) for k, v in groups.items()},
-        "lib_filters": compress_lib_filters(lib_filters),
+        "lib_filters": filters,
+        "lib_untested": untested_modules(filters, sources, tree),
         "unmapped": unmapped,
         "src_features": sorted(src_features),
         "crates": sorted(crates),
-        "env_gated": sorted(env_gated),
+        "env_gated": env_gated,
     }
+
+
+def untested_modules(modules: list[str], sources: dict[str, str], tree: dict[str, tuple[str | None, Requirement]]) -> list[str]:
+    """Those of `modules` with no `#[test]` in their own sources and in those of the modules below."""
+    tested = {name for path, (name, _) in tree.items() if name and TEST_ATTR_RE.search(sources.get(path, ""))}
+    return [module for module in modules if not any(is_under(name, module) for name in tested)]
 
 
 # Test lanes build without debuginfo or incremental state. With full debuginfo the lib
@@ -2136,8 +2547,30 @@ def feature_lanes(src_features: list[str], test_features: list[str], jobs: int) 
     return lanes
 
 
-def build_lanes(head: str, paths: list[str], jobs: int, with_all_features: bool) -> tuple[list[dict[str, Any]], list[str]]:
-    lanes: list[dict[str, Any]] = [
+# Unit tests that `lib-all` leaves out: a name filter as in `cargo test -- --skip`, and why, with a
+# bead. While there is one, the lane is "partial" and answers no commit that touches its module.
+LIB_SKIPS: dict[str, str] = {}
+
+
+def lib_all_lane(jobs: int, skips: dict[str, str]) -> dict[str, Any]:
+    """Every unit test of the library. `targeted-lib` asks only for the touched modules: the first
+    full run in months found 40 failures and a hang (2026-12-21, asupersync-bi2462.204)."""
+    skip_args = [arg for name in sorted(skips) for arg in ("--skip", name)]
+    return {
+        "id": "lib-all",
+        "kind": "test",
+        "argv": [
+            *LEAN_TEST_ENV, "cargo", "test", "-j", str(jobs), "-p", "asupersync", "--features", "test-internals", "--lib",
+            "--no-fail-fast", *(["--", *skip_args] if skips else []),
+        ],
+        "expected_targets": ["lib"],
+        "lib_skips": skips,
+    }
+
+
+def every_batch_lanes(jobs: int) -> list[dict[str, Any]]:
+    """The lanes of every run, whatever the batch touches. `summary --limits` expects each one daily."""
+    return [
         {
             # GH #91 / br-asupersync-bi2462.147: compile the production library
             # before test/dev feature unification can change helper callers.
@@ -2193,13 +2626,18 @@ def build_lanes(head: str, paths: list[str], jobs: int, with_all_features: bool)
             "kind": "build",
             "argv": ["cargo", "check", "-j", str(jobs), "--manifest-path", "fuzz/Cargo.toml", "--bins", "--keep-going", "--message-format=short"],
         },
-        *zstd_fuzz_lanes(paths, jobs),
-        *zstd_wasm_lanes(paths, jobs),
+        lib_all_lane(jobs, LIB_SKIPS),
     ]
+
+
+def build_lanes(head: str, paths: list[str], jobs: int, with_all_features: bool) -> tuple[list[dict[str, Any]], list[str]]:
+    lanes = [*every_batch_lanes(jobs), *zstd_fuzz_lanes(paths, jobs), *zstd_wasm_lanes(paths, jobs)]
     if with_all_features:
         lanes.insert(3, {"id": "check-all-features", "kind": "build", "argv": ["cargo", "check", "-j", str(jobs), "--all-targets", "--all-features", "--keep-going", "--message-format=short"]})
     mapped = targeted_tests(head, paths)
     groups, lib_filters, unmapped, src_features = mapped["groups"], mapped["lib_filters"], mapped["unmapped"], mapped["src_features"]
+    # Asked only for modules without a test, the lib lane ran none and never let the batch go.
+    lib_filters = [module for module in lib_filters if module not in mapped.get("lib_untested", [])]
     feature_args = ["--features", ",".join(src_features)] if src_features else []
     # Touched feature-gated modules are invisible to check-default: check every target
     # with the union of their features (a subset-only break needs --with-all-features),
@@ -2219,7 +2657,8 @@ def build_lanes(head: str, paths: list[str], jobs: int, with_all_features: bool)
             # a live-service receipt.
             lane["env_gated_targets"] = gated
         lanes.append(lane)
-    if lib_filters:
+    if lib_filters and set(src_features) - {"test-internals"}:
+        # Without a touched feature-gated module, `lib-all` has run these already.
         lanes.append(
             {
                 "id": "targeted-lib",
@@ -2294,6 +2733,195 @@ def select_batch(shas: list[str], max_batch: int, state: dict[str, Any]) -> list
     return shas[:end]
 
 
+class Periodic(NamedTuple):
+    """A lane that runs by the calendar, whatever a batch touches. Its last run is in
+    `state["periodic"][id]`. New scheduled work adds a row here and no second mechanism."""
+
+    id: str
+    argv: tuple[str, ...]  # a cargo command for RCH, or scripts/run_all_e2e.sh --suite NAME
+    every: dt.timedelta
+    kind: str = "suite"  # as in classify_lane_output
+    worker_env: str = ""  # the variable that names the workers it may use; empty or unset: any
+    expected_targets: tuple[str, ...] = ()
+    min_passed: int = 0  # fewer passed tests are no evidence
+    target_dir: str = ""  # rows of one name share a target directory
+
+    @property
+    def limit(self) -> dt.timedelta:
+        """A lane is due after its interval, so it is late only a day after that."""
+        return self.every + dt.timedelta(days=1)
+
+
+PERIODIC_LANES = (
+    Periodic("suite[gate-controls]", ("scripts/run_all_e2e.sh", "--suite", "gate-controls"), dt.timedelta(days=1)),
+)
+
+BROWSER_PROFILES = ("wasm-browser-dev", "wasm-browser-prod", "wasm-browser-deterministic", "wasm-browser-minimal")
+# Features that `cargo check --lib` cannot take alone. A red feature that is not here is a defect.
+FEATURE_MATRIX_EXCEPTIONS = {
+    "default": "in every row that keeps the defaults",
+    "loom-tests": "needs RUSTFLAGS=--cfg loom",
+    **{profile: "wasm32 only, and never with the defaults: `native-runtime` is a compile error there" for profile in BROWSER_PROFILES},
+    **{
+        part: "wasm32 only, and there only inside one of the browser profiles, which have their own rows"
+        for part in ("wasm-browser-preview", "wasm-runtime", "browser-io", "browser-trace")
+    },
+}
+
+
+def feature_matrix(features: list[str], jobs: int) -> list[Periodic]:
+    """Each feature of Cargo.toml on top of the defaults and without them, weekly. The batch lanes
+    build the features of touched modules, all at once: they miss a gated module that a change
+    elsewhere breaks (`mysql` stayed broken for 25 days), and a feature that compiles only
+    together with another."""
+    check = ("cargo", "check", "-j", str(jobs), "-p", "asupersync", "--lib", "--message-format=short")
+    week = dt.timedelta(days=7)
+    rows = []
+    for feature in sorted(features):
+        if feature in BROWSER_PROFILES:
+            argv = (*check, "--target", "wasm32-unknown-unknown", "--no-default-features", "--features", feature)
+            rows.append(Periodic(f"feature-matrix[wasm32 {feature}]", argv, week, "build", "WATCHDOG_MATRIX_WORKERS", target_dir="feature-matrix"))
+        elif feature not in FEATURE_MATRIX_EXCEPTIONS:
+            for name, extra in ((f"default+{feature}", ()), (feature, ("--no-default-features",))):
+                argv = (*check, *extra, "--features", feature)
+                rows.append(Periodic(f"feature-matrix[{name}]", argv, week, "build", "WATCHDOG_MATRIX_WORKERS", target_dir="feature-matrix"))
+    return rows
+
+
+def periodic_rows(head: str, jobs: int) -> list[Periodic]:
+    return [*PERIODIC_LANES, *feature_matrix(list(manifest_at(head).get("features", {})), jobs)]
+
+
+def periodic_schedule(rows: list[Periodic], runs: dict[str, Any], now: dt.datetime) -> tuple[list[Periodic], list[dict[str, Any]]]:
+    """The rows that are due, and those that are late. A short interval goes first, then the row
+    that has waited longest."""
+
+    def age(row: Periodic) -> dt.timedelta | None:
+        return now - dt.datetime.fromisoformat(runs[row.id]["last_run"]) if row.id in runs else None
+
+    due = [row for row in rows if (waited := age(row)) is None or waited >= row.every]
+    due.sort(key=lambda row: (row.every, runs.get(row.id, {}).get("last_run", "")))
+    overdue = [
+        {"lane": row.id, "last_run": runs.get(row.id, {}).get("last_run"), "limit_h": row.limit.total_seconds() / 3600}
+        for row in rows
+        if (waited := age(row)) is None or waited > row.limit
+    ]
+    return due, overdue
+
+
+def periodic_payload(reds: list[tuple[str, Red]], receipts: dict[str, dict[str, Any]], runs: dict[str, Any], head: str) -> dict[str, Any]:
+    """One bead for the new reds of one row, or of the whole feature matrix: one broken line of the
+    library turns all of its rows red."""
+    lane, red = reds[0]
+    more = f" +{len(reds) - 1}" if len(reds) > 1 else ""
+    lines = []
+    for name, found in reds:
+        green = runs.get(name, {}).get("last_green")
+        since = f"green at `{green[:9]}`" if green else "never green before"
+        forms = [found.form] if found.form else receipts[name]["failures"].get(found.key, [])
+        lines.append(f"- `{name}` ({since}): `{found.key}`" + "".join(f"\n  - `{form}`" for form in forms[:5]) + f"\n  - `{receipts[name]['command']}`")
+    form = red.form or next(iter(receipts[lane]["failures"].get(red.key, [])), "")
+    return {
+        "title": f"[main-watchdog] PERIODIC RED at {head[:9]}: {lane}: {red.key}{more} - {form[:110]}",
+        "type": "bug",
+        "priority": 1,
+        "labels": ["watchdog", "periodic", "execution-debt"],
+        "parent": WATCHDOG_BEAD,
+        "description": "\n".join(
+            [
+                "## What the main watchdog saw",
+                f"Lanes that run by the calendar were red at `{head}`. They are not bisected: the cause lies between the",
+                "last green commit of the lane and this one.",
+                *lines[:40],
+                *([f"- and {len(lines) - 40} more"] if len(lines) > 40 else []),
+                "",
+                "## Rules",
+                f"Filed automatically by `scripts/main_watchdog.py` ({WATCHDOG_BEAD}). Reproduce a cargo command with",
+                "`rch exec --base <sha> --clean-overlay --no-overlay`, a suite with `E2E_BASE=<sha>`. A feature that cannot",
+                "be checked alone goes into FEATURE_MATRIX_EXCEPTIONS with its reason; every other red is a defect.",
+            ]
+        ),
+        "entries": [[name, found.name] for name, found in reds],
+        "new_targets": sorted({found.name for _, found in reds}),
+        "signature": red_signature("periodic", {f"{name} {found.name}" for name, found in reds}),
+    }
+
+
+def run_periodic(
+    rows: list[Periodic],
+    runner: Runner,
+    state: dict[str, Any],
+    head: str,
+    now: str,
+    limit: int | None,
+    parallel: int = 1,
+    open_issues: list[dict[str, Any]] | None = None,
+    every_row: bool = False,
+) -> dict[str, Any]:
+    """Run the rows that are due, at most `limit`; the next run takes the others. `every_row` runs
+    all of them, due or not."""
+    runs = state.setdefault("periodic", {})
+    known = state.setdefault("known_reds", {})
+    moment = dt.datetime.fromisoformat(now)
+    due = rows if every_row else periodic_schedule(rows, runs, moment)[0]
+    picked = due if every_row else due[:limit]
+    lanes = [
+        {
+            "id": row.id, "kind": row.kind, "argv": list(row.argv), "display_command": " ".join(row.argv), "commit": head,
+            "expected_targets": list(row.expected_targets), "worker_env": row.worker_env, "target_dir": row.target_dir or row.id,
+        }
+        for row in picked
+    ]
+    # Lanes with one target directory take turns: together they would wait for one cargo build lock.
+    turns: dict[str, list[dict[str, Any]]] = {}
+    for lane in lanes:
+        turns.setdefault(lane["target_dir"], []).append(lane)
+    with ThreadPoolExecutor(max_workers=max(1, parallel)) as pool:
+        done = pool.map(lambda turn: [(lane["id"], runner(lane, head)) for lane in turn], turns.values())
+        logs = {lane: log for turn in done for lane, log in turn}
+    receipts: dict[str, dict[str, Any]] = {}
+    notes: list[str] = []
+    heals: list[dict[str, Any]] = []
+    families: dict[str, list[tuple[str, Red]]] = {}
+    for row, lane in zip(picked, lanes):
+        outcome = classify_lane_output(*logs[row.id], lane)
+        if outcome["verdict"] == VERDICT_GREEN and outcome["counts"]["passed"] < row.min_passed:
+            outcome.update(
+                verdict=VERDICT_NO_EVIDENCE, reason=f"only {outcome['counts']['passed']} tests passed, expected at least {row.min_passed}"
+            )
+        receipt = {**lane_receipt(lane, outcome, [head], now), "periodic": True, "expected_red": outcome.get("expected_red", [])}
+        receipts[row.id] = receipt
+        lane_known = known.setdefault(row.id, {})
+        if outcome["verdict"] == VERDICT_RED:
+            for red in sorted(settle_known_reds(lane, lane_known, outcome, receipt, notes, heals, open_issues or [])):
+                lane_known[red.name] = known_red(
+                    red, outcome, culprit=None, first_seen=now, bead=None, signature=red_signature(row.id, {red.name})
+                )
+                receipt.setdefault("new_red", []).append(red.name)
+                families.setdefault(row.target_dir or row.id, []).append((row.id, red))
+        elif ran_to_the_end(outcome) and lane_known:
+            record_heals(lane, lane_known, heal_candidates(lane, lane_known, set(), outcome), head, outcome, receipt, notes, heals)
+        if not lane_known:
+            known.pop(row.id, None)
+        if ran_to_the_end(outcome):
+            # A lane that did not run stays due.
+            green = head if outcome["verdict"] == VERDICT_GREEN else runs.get(row.id, {}).get("last_green")
+            runs[row.id] = {"last_run": now, "sha": head, "verdict": outcome["verdict"], "last_green": green}
+    payloads = [periodic_payload(reds, receipts, runs, head) for reds in families.values()]
+    still_tracked = {entry.get("bead") for reds in known.values() for entry in reds.values()}
+    for heal in heals:
+        heal["close"] = heal["bead"] is not None and heal["bead"] not in still_tracked
+    _, overdue = periodic_schedule(rows, runs, moment)
+    return {
+        "receipts": list(receipts.values()),
+        "waiting": [row.id for row in due[len(picked) :]],
+        "overdue": overdue,
+        "bead_payloads": payloads,
+        "bead_heals": heals,
+        "notes": notes,
+    }
+
+
 def make_plan(since: str | None, until: str, max_batch: int, jobs: int, with_all_features: bool, state: dict[str, Any]) -> dict[str, Any]:
     start = since or state.get("last_covered")
     if not start:
@@ -2303,7 +2931,9 @@ def make_plan(since: str | None, until: str, max_batch: int, jobs: int, with_all
         return {"schema": SCHEMA_VERSION, "commits": [], "lanes": [], "since": start, "until": until}
     batch = select_batch(shas, max_batch, state)
     commits = [commit_record(s) for s in batch]
-    paths = sorted({p for c in commits for p in c["paths"]})
+    # A commit whose bead stays open because a green run lacked its targets gets them in this run.
+    owed = [s for s in state.get("receipt_gaps", {}) if git("cat-file", "-t", s, check=False).strip() == "commit"]
+    paths = sorted({p for c in [*commits, *(commit_record(s, scan_unsafe=False) for s in owed)] for p in c["paths"]})
     lanes, unmapped = build_lanes(batch[-1], paths, jobs, with_all_features)
     flags = []
     for c in commits:
@@ -2326,6 +2956,7 @@ def make_plan(since: str | None, until: str, max_batch: int, jobs: int, with_all
         "flags": flags,
         "lanes": lanes,
         "unmapped_paths": unmapped,
+        "owed_commits": owed,
     }
 
 
@@ -2369,12 +3000,42 @@ def node_suites_run(lane: dict[str, Any], sha: str) -> tuple[str, int]:
     return "\n".join(parts) + "\n", 0
 
 
+def suite_run(lane: dict[str, Any], sha: str) -> tuple[str, int]:
+    """Run one suite through scripts/run_all_e2e.sh, which sets its time limit and refuses a summary
+    of an earlier run. A suite calls RCH itself, so the commit goes to it as E2E_BASE; without
+    that it would test the shared working tree. The last line, `=== suite-result <json>`, holds
+    the runner's entry for the suite, its summary, and the errors of the rows that failed.
+    """
+    env = {key: value for key, value in os.environ.items() if key not in ("E2E_OVERLAY_PATHS", "E2E_TIMEOUT")}
+    proc = subprocess.run(["bash", *lane["argv"]], capture_output=True, text=True, env={**env, "E2E_BASE": sha}, check=False)
+    text = proc.stdout + proc.stderr
+    manifest = re.search(r"^  Manifest: (.+)$", text, re.MULTILINE)
+    entries = json.loads(Path(manifest.group(1)).read_text()) if manifest else []
+    entry = next((entry for entry in entries if entry["suite"] == lane["argv"][-1]), None)
+    if entry:
+        found: dict[str, Any] = {"result": entry["result"], "reason": entry["summary_schema_reason"]}
+        if entry["summary_schema_ok"]:
+            found["summary"] = json.loads(Path(entry["summary_file"]).read_text())
+            rows = Path(entry["summary_file"]).with_name("scenarios.ndjson")
+            errors: dict[str, list[str]] = {}
+            for row in map(json.loads, rows.read_text().splitlines() if rows.exists() else []):
+                if row.get("observed_outcome") == "failed":
+                    errors.setdefault(row["scenario_id"], []).append(str(row.get("error", "")))
+            found["errors"] = errors
+        text += f"\n=== suite-result {json.dumps(found, sort_keys=True)}\n"
+    return text, proc.returncode
+
+
 def rch_runner(target_dir: str, admission_attempts: int, admission_sleep: int, log_dir: Path) -> Runner:
     def run(lane: dict[str, Any], sha: str) -> tuple[str, int]:
+        started = time.monotonic()
         if lane["kind"] == "node":
             text, code = node_suites_run(lane, sha)
+        elif lane["kind"] == "suite":
+            text, code = suite_run(lane, sha)
         else:
             text, code = rch_run(lane, sha)
+        text = f"[main-watchdog] lane took {time.monotonic() - started:.0f} s\n{text}"
         log_dir.mkdir(parents=True, exist_ok=True)
         with open(log_dir / f"{sha[:12]}_{re.sub(r'[^A-Za-z0-9_.+-]', '_', lane['id'])}.log", "a", encoding="utf-8") as log:
             log.write(text)
@@ -2391,10 +3052,11 @@ def rch_runner(target_dir: str, admission_attempts: int, admission_sleep: int, l
             RCH_TEST_TIMEOUT_SEC=env.get("RCH_TEST_TIMEOUT_SEC", "21600"),
             RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS=env.get("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS", "3000"),
             # One target directory per lane: parallel lanes must not share a cargo build lock.
-            CARGO_TARGET_DIR=f"{target_dir}_{re.sub(r'[^A-Za-z0-9_.+-]', '_', lane['id'])}",
+            CARGO_TARGET_DIR=f"{target_dir}_{re.sub(r'[^A-Za-z0-9_.+-]', '_', lane.get('target_dir', lane['id']))}",
         )
-        if lane.get("needs_clippy_component") and os.environ.get("WATCHDOG_CLIPPY_WORKERS"):
-            env["RCH_WORKER"] = os.environ["WATCHDOG_CLIPPY_WORKERS"]
+        worker_rule = lane.get("worker_env") or ("WATCHDOG_CLIPPY_WORKERS" if lane.get("needs_clippy_component") else "")
+        if os.environ.get(worker_rule):
+            env["RCH_WORKER"] = os.environ[worker_rule]
         argv = ["rch", "exec", "--base", sha, "--clean-overlay", "--no-overlay", "--", *lane["argv"]]
         text, code = "", 103
         transport_retries = 0
@@ -2440,6 +3102,13 @@ def rch_runner(target_dir: str, admission_attempts: int, admission_sleep: int, l
         return text, code
 
     return run
+
+
+def lane_line(receipt: dict[str, Any]) -> str:
+    """One line of JSON for people and log readers. A check has no test counts."""
+    fields = {key: receipt[key] for key in ("sha", "lane", "worker", "queued_s", "ran_s", "selected", "verdict")}
+    counts = {key: receipt["counts"][key] if receipt["selected"] is not None else None for key in ("passed", "failed", "ignored")}
+    return json.dumps({**fields, **counts}, sort_keys=True)
 
 
 def load_state(path: Path) -> dict[str, Any]:
@@ -2489,14 +3158,18 @@ def existing_bead_for(new_targets: list[str], open_issues: list[dict[str, Any]])
     """An open bead whose title or description already names every newly red test.
 
     Test names are matched without their `target::` prefix, as bead text names them.
-    A red keyed only by an error message never matches, so it is always filed.
+    A red keyed only by an error message never matches, so it is always filed. A known test
+    that fails in a new way (`Red.name`) is tracked only by a bead with that very text.
     """
-    names = [t.split("::", 1)[1] for t in new_targets if "::" in t]
-    if not names or len(names) != len(new_targets):
-        return None
+
+    def names(text: str, target: str) -> bool:
+        if " [" in target:
+            return target in text
+        return "::" in target and re.search(rf"\b{re.escape(target.split('::', 1)[1])}\b", text) is not None
+
     for issue in open_issues:
         text = f"{issue.get('title', '')}\n{issue.get('description', '')}"
-        if all(re.search(rf"\b{re.escape(name)}\b", text) for name in names):
+        if new_targets and all(names(text, target) for target in new_targets):
             return issue.get("id")
     return None
 
@@ -2583,8 +3256,8 @@ def file_or_queue(
             still_pending.append(payload)
             continue
         payload["existing_bead" if existing else "filed_bead"] = bead
-        for target in payload["new_targets"]:
-            entry = state["known_reds"].get(payload["lane"], {}).get(target)
+        for lane, target in payload_entries(payload):
+            entry = state["known_reds"].get(lane, {}).get(target)
             if entry is not None:
                 entry["bead"] = bead
     state["pending_beads"] = still_pending
@@ -2593,11 +3266,23 @@ def file_or_queue(
 def receipt_closure_probe(case: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Evaluate helper: `close_covered_escalations` with its `br` commands recorded."""
     commands: list[list[str]] = []
-    filed = dict(case.get("filed", {}))
+    filed, gaps = dict(case.get("filed", {})), dict(case.get("gaps", {}))
     reported = close_covered_escalations(
-        filed, rows, case.get("open_issues", []), run=lambda command, **_: commands.append(command)
+        filed, rows, case.get("open_issues", []), gaps, run=lambda command, **_: commands.append(command)
     )
-    return {"reported": reported, "commands": commands, "filed": filed}
+    return {"reported": reported, "commands": commands, "filed": filed, "gaps": gaps}
+
+
+def receipt_ledger_probe(case: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate helper: the ledger of planted commits, each with its own `owed`, and the beads it files."""
+    ledger = receipt_ledger(
+        case["commits"], case["receipts"], dt.datetime.fromisoformat(case["now"]), lambda commit, _head: commit.get("owed", {})
+    )
+    return {
+        "ledger": ledger,
+        "payloads": escalate_rows(ledger["rows"], dict(case.get("escalated", {})), case.get("open_issues", []), None),
+        "closures": receipt_closure_probe(case, ledger["rows"]),
+    }
 
 
 def file_or_queue_rounds(case: dict[str, Any]) -> list[dict[str, Any]]:
@@ -3038,11 +3723,18 @@ def receipt_covers(receipt: dict[str, Any]) -> bool:
 
     Known reds (`still_red`) already have their own beads. Without this, one chronic
     red keeps every later commit from ever getting a receipt. A new red, a red already
-    present at the batch base and a lane without evidence prove nothing.
+    present at the batch base and a lane without evidence prove nothing. A partial lane
+    counts, but for no module that it skipped (`missing_evidence`). Nor does a lane that cannot
+    tell whether a known red fails as before (`unidentified_red`).
     """
-    if receipt["verdict"] == VERDICT_GREEN:
+    if receipt["verdict"] in (VERDICT_GREEN, VERDICT_PARTIAL):
         return True
-    return receipt["verdict"] == VERDICT_RED and not receipt.get("new_red") and bool(receipt.get("still_red"))
+    return (
+        receipt["verdict"] == VERDICT_RED
+        and not receipt.get("new_red")
+        and not receipt.get("unidentified_red")
+        and bool(receipt.get("still_red"))
+    )
 
 
 def watchdog_runs(receipts: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -3052,11 +3744,13 @@ def watchdog_runs(receipts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for receipt in receipts:
-        grouped.setdefault((receipt["recorded_at"], receipt["sha"]), []).append(receipt)
+        if not receipt.get("periodic"):  # it says nothing about what a commit touched, and has its own beads
+            grouped.setdefault((receipt["recorded_at"], receipt["sha"]), []).append(receipt)
     return [
         {
             "head": head,
             "recorded_at": recorded,
+            "lanes": rs,
             "green": all(receipt_covers(r) for r in rs),
             "red": any(r["verdict"] == VERDICT_RED for r in rs),
             "culprits": sorted(
@@ -3068,12 +3762,73 @@ def watchdog_runs(receipts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def receipt_ledger(commits: list[dict[str, Any]], receipts: list[dict[str, Any]], now: dt.datetime) -> dict[str, Any]:
+def missing_evidence(owed: dict[str, Any], lanes: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """What the lanes of a green run did not show for a commit, and its modules without a unit test.
+
+    `owed` is the commit's part of the plan (`targeted_tests` at the run's head). The run answers
+    the commit when nothing is missing: the default check, a check with the features of every
+    touched gated module, and a passed test in every touched target, module and member crate
+    (AGENTS.md, "Validation Path" rule 3). A module without a unit test is answered by the checks.
+    """
+    lanes = [{"scope": {}, **lane} for lane in lanes if receipt_covers(lane)]
+
+    def has(lane: dict[str, Any], features: list[str]) -> bool:
+        available = lane["scope"].get("features", [])
+        return "*" in available or set(features) <= set(available)
+
+    def passed(lane: dict[str, Any], target: str) -> bool:
+        if targets := lane.get("targets"):
+            return targets.get(target, {}).get("passed", 0) > 0
+        # A log whose blocks do not pair up is green only if every block passed a test.
+        return lane["verdict"] == VERDICT_GREEN and target in lane.get("targets_executed", [])
+
+    missing = [f"a lane for {path}" for path in owed.get("unmapped", [])]
+    if not any(owed.get(part) for part in ("groups", "lib_filters", "src_features", "crates", "unmapped")):
+        missing.append("a lane for the paths of this commit")
+    if not any(lane["lane"] == "check-default" for lane in lanes):
+        missing.append("check-default")
+
+    gates = owed.get("src_features", [])
+    checks = [lane for lane in lanes if lane["lane"] in ("check-features", "check-all-features")]
+    missing += [f"a check with feature {gate}" for gate in gates if not any(has(lane, [gate]) for lane in checks)]
+
+    for features, targets in owed.get("groups", {}).items():
+        able = [lane for lane in lanes if has(lane, [name for name in features.split(",") if name])]
+        for target in targets:
+            switches = owed.get("env_gated", {}).get(target, [])
+            if not any(passed(lane, target) and set(switches) <= set(lane["scope"].get("services", [])) for lane in able):
+                missing.append(f"test target {target}" + (f" with {', '.join(switches)}" if switches else ""))
+
+    untested = [module for module in owed.get("lib_filters", []) if module in owed.get("lib_untested", [])]
+    unit_lanes = [lane for lane in lanes if "lib_filters" in lane["scope"] and has(lane, gates)]
+    for module in owed.get("lib_filters", []):
+        if module in untested:
+            continue
+        # libtest selects and skips by substring of the test's path.
+        asked = [lane for lane in unit_lanes if not lane["scope"]["lib_filters"] or any(f in module for f in lane["scope"]["lib_filters"])]
+        whole = [lane for lane in asked if not any(skip in module or is_under(skip, module) for skip in lane["scope"]["lib_skips"])]
+        if not any(counts["passed"] and is_under(name, module) for lane in whole for name, counts in lane["lib_modules"].items()):
+            missing.append(f"unit tests of {module}" + (" (skipped)" if asked and not whole else ""))
+
+    ran = {lane["lane"] for lane in lanes}
+    missing += [f"tests of crate {crate}" for crate in owed.get("crates", []) if f"targeted-crate[{crate}]" not in ran]
+    return missing, untested
+
+
+OwedAt = Callable[[dict[str, Any], str], dict[str, Any]]  # (commit, head) -> `owed` of missing_evidence
+
+
+def owed_from_git(commit: dict[str, Any], head: str) -> dict[str, Any]:
+    return targeted_tests(head, commit["paths"])
+
+
+def receipt_ledger(commits: list[dict[str, Any]], receipts: list[dict[str, Any]], now: dt.datetime, owed_at: OwedAt) -> dict[str, Any]:
     """Heal latency for every commit that owes a rule-3 receipt; `commits` oldest first.
 
     A run covers a commit when its head is that commit or a later one. A commit is green
-    at the first green covering run (red lanes only through known reds count), and red
-    when a run names it as the culprit. It
+    at the first green covering run (red lanes only through known reds count) that also ran
+    what the commit touched (`missing_evidence`); otherwise `missing` names what the newest
+    green covering run did not show. It is red when a run names it as the culprit. It
     is blocked while its latest covering run is red for another commit, because that red
     has its own P0. Otherwise it is pending until 2 h, overdue until 6 h, and escalated
     after that.
@@ -3086,7 +3841,13 @@ def receipt_ledger(commits: list[dict[str, Any]], receipts: list[dict[str, Any]]
             continue
         landed = dt.datetime.fromisoformat(commit["committed_at"])
         covering = [run for run in runs if order[run["head"]] >= index]
-        green = next((run for run in covering if run["green"]), None)
+        green, missing, untested = None, [], []
+        for run in covering:
+            if run["green"]:
+                missing, untested = missing_evidence(owed_at(commit, run["head"]), run["lanes"])
+                if not missing:
+                    green = run
+                    break
         row: dict[str, Any] = {
             "sha": commit["sha"],
             "subject": commit["subject"],
@@ -3095,8 +3856,10 @@ def receipt_ledger(commits: list[dict[str, Any]], receipts: list[dict[str, Any]]
             "landed_at": commit["committed_at"],
             "age_h": _hours(now - landed),
         }
+        if missing:
+            row["missing"] = missing
         if green:
-            row.update(status="green", receipt_at=green["recorded_at"], receipt_head=green["head"],
+            row.update(status="green", receipt_at=green["recorded_at"], receipt_head=green["head"], untested=untested,
                        latency_h=_hours(dt.datetime.fromisoformat(green["recorded_at"]) - landed))
         elif any(commit["sha"] in run["culprits"] for run in covering):
             row["status"] = "red"
@@ -3115,6 +3878,36 @@ def receipt_ledger(commits: list[dict[str, Any]], receipts: list[dict[str, Any]]
     }
 
 
+MAX_SINGLE_ESCALATIONS = 10
+
+
+def receipt_batch_payload(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """One bead for many unanswered commits. It names each by its full hash, with the start of
+    what is missing; `summary` has the whole list."""
+
+    def line(row: dict[str, Any]) -> str:
+        missing = row.get("missing", [])
+        rest = f" and {len(missing) - 3} more" if len(missing) > 3 else ""
+        return f"- `{row['sha']}` {row['subject'][:80]}" + (f". Missing: {'; '.join(missing[:3])}{rest}" if missing else "")
+
+    lines = [line(row) for row in rows]
+    return {
+        "title": f"[main-watchdog] NO GREEN RECEIPT after 6 h: {len(rows)} commits, {rows[0]['sha'][:9]} to {rows[-1]['sha'][:9]}",
+        "type": "bug",
+        "priority": 0,
+        "labels": ["main-watchdog", "rule-3"],
+        "parent": WATCHDOG_BEAD,
+        "description": (
+            f"**Validation Path rule 3 (AGENTS.md):** {len(rows)} commits landed without a compile path and have no green "
+            "main-watchdog receipt after 6 h.\n\n" + "\n".join(lines) + "\n\n"
+            "Heal owner of each: the cited bead's assignee, else the watchdog operator. Repair forward and cite the new receipt. "
+            "The watchdog reports each commit here when a run answers it, and closes the bead with the last one. It does not "
+            "revert or edit anyone's code; reverting someone else's commit needs the owner.\n"
+        ),
+        "shas": [row["sha"] for row in rows],
+    }
+
+
 def receipt_escalation_payload(row: dict[str, Any]) -> dict[str, Any]:
     sha9 = row["sha"][:9]
     cited = ", ".join(row["beads"]) or "none"
@@ -3123,8 +3916,9 @@ def receipt_escalation_payload(row: dict[str, Any]) -> dict[str, Any]:
         f"and has no green main-watchdog receipt after {row['age_h']} h.\n\n"
         f"- Subject: {row['subject']}\n"
         f"- Author identity: {row['author_email']}\n"
-        f"- Cited beads: {cited}\n\n"
-        "Heal owner: the cited bead's assignee, else the watchdog operator. Repair forward and cite the new receipt. "
+        f"- Cited beads: {cited}\n"
+        + (f"- The newest green run did not show: {'; '.join(row['missing'])}\n" if row.get("missing") else "")
+        + "\nHeal owner: the cited bead's assignee, else the watchdog operator. Repair forward and cite the new receipt. "
         "The watchdog does not revert or edit anyone's code; reverting someone else's commit needs the owner.\n"
     )
     return {
@@ -3343,79 +4137,159 @@ def ledger_commits(since: str, until: str) -> list[dict[str, Any]]:
     return [commit_record(s, scan_unsafe=False) for s in git("rev-list", "--reverse", "--first-parent", f"{since}..{until}").split()]
 
 
+def escalate_rows(
+    rows: list[dict[str, Any]],
+    filed: dict[str, str],
+    open_issues: list[dict[str, Any]],
+    filer: Callable[[dict[str, Any]], str | None] | None,
+) -> list[dict[str, Any]]:
+    """One bead per commit to escalate, or one bead for all of them when they are more than
+    `MAX_SINGLE_ESCALATIONS`. A commit that `filed` or an open bead already names gets none."""
+    beads = [issue for issue in open_issues if "NO GREEN RECEIPT" in issue.get("title", "")]
+    payloads, unnamed = [], []
+    for row in rows:
+        if row["status"] != "escalate" or row["sha"] in filed:
+            continue
+        existing = next(
+            (i.get("id") for i in beads if row["sha"][:9] in i["title"] or f"`{row['sha']}`" in i.get("description", "")), None
+        )
+        if existing:
+            filed[row["sha"]] = existing
+            payloads.append({**receipt_escalation_payload(row), "existing_bead": existing})
+        else:
+            unnamed.append(row)
+    groups = [unnamed] if len(unnamed) > MAX_SINGLE_ESCALATIONS else [[row] for row in unnamed]
+    for group in groups:
+        payload = receipt_batch_payload(group) if len(group) > 1 else receipt_escalation_payload(group[0])
+        if filer and (bead := filer(payload)):
+            payload["filed_bead"] = bead
+            filed.update({row["sha"]: bead for row in group})
+        payloads.append(payload)
+    return payloads
+
+
 def escalate_overdue_receipts(state: dict[str, Any], receipts_path: Path, now: dt.datetime, file_beads: bool) -> list[dict[str, Any]]:
-    """File one P0 per commit with no green receipt 6 h after landing (rule 3).
+    """File P0 beads for the commits with no green receipt 6 h after landing (rule 3).
 
     Only commits after `state["ledger_since"]` count, so work that landed before the
     watchdog covered main is not flooded with beads; with no `ledger_since`, nothing
     escalates. A commit is escalated once (`state["receipt_escalations"]`) and never when
-    an open bead already names it.
+    an open bead already names it (`escalate_rows`).
     """
     since = state.get("ledger_since")
     if not since:
         return []
     receipts = [json.loads(line) for line in receipts_path.read_text().splitlines() if line.strip()] if receipts_path.exists() else []
-    ledger = receipt_ledger(ledger_commits(since, "origin/main"), receipts, now)
+    ledger = receipt_ledger(ledger_commits(since, "origin/main"), receipts, now, owed_from_git)
     filed = state.setdefault("receipt_escalations", {})
     open_issues = open_tracker_issues()
     if file_beads:
-        close_covered_escalations(filed, ledger["rows"], open_issues)
-    payloads = []
-    for row in ledger["rows"]:
-        if row["status"] != "escalate" or row["sha"] in filed:
-            continue
-        payload = receipt_escalation_payload(row)
-        existing = next(
-            (i.get("id") for i in open_issues if "NO GREEN RECEIPT" in i.get("title", "") and row["sha"][:9] in i.get("title", "")),
-            None,
-        )
-        if existing:
-            payload["existing_bead"] = filed[row["sha"]] = existing
-        elif file_beads and (bead := file_bead(payload)):
-            payload["filed_bead"] = filed[row["sha"]] = bead
-        payloads.append(payload)
-    return payloads
+        close_covered_escalations(filed, ledger["rows"], open_issues, state.setdefault("receipt_gaps", {}))
+    return escalate_rows(ledger["rows"], filed, open_issues, file_bead if file_beads else None)
 
 
 def close_covered_escalations(
     filed: dict[str, str],
     rows: list[dict[str, Any]],
     open_issues: list[dict[str, Any]],
+    gaps: dict[str, list[str]],
     run: Callable[..., Any] = subprocess.run,
 ) -> list[dict[str, Any]]:
-    """Report the receipt on each escalated commit that a later run now covers.
+    """Report on each escalated commit's bead that a run answers it, or what a green run lacked.
 
     As with heals, only an open, unassigned bead is closed; an owner keeps that
-    decision and just gets the receipt. Each commit is reported once: it leaves
-    `filed`, and a covered commit never escalates again.
+    decision and just gets the receipt. A bead for several commits closes with the last
+    one. Each commit is reported once: it leaves `filed`, and an answered commit never
+    escalates again. `gaps` remembers what was reported as missing, so a run that shows
+    nothing new adds no comment.
     """
     by_id = {issue.get("id"): issue for issue in open_issues}
-    reported = []
+    by_bead: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
-        bead = filed.get(row["sha"])
-        if row["status"] != "green" or bead is None:
-            continue
-        del filed[row["sha"]]
+        if bead := filed.get(row["sha"]):
+            by_bead.setdefault(bead, []).append(row)
+    reported = []
+    for bead, group in by_bead.items():
+        answered = [row for row in group if row["status"] == "green"]
+        for row in answered:
+            del filed[row["sha"]]
+            gaps.pop(row["sha"], None)
         issue = by_id.get(bead)
         if issue is None:
             continue
-        note = (
-            f"main-watchdog: `{row['sha'][:9]}` is covered by the run at `{row['receipt_head'][:9]}` recorded "
-            f"{row['receipt_at']}: every lane was green or red only through known reds that have their own beads."
-        )
+        lines = [
+            f"`{row['sha'][:9]}` is answered by the run at `{row['receipt_head'][:9]}` recorded {row['receipt_at']}: it ran what the "
+            "commit touched, and every lane was green or red only through known reds that have their own beads."
+            + (f" Without a unit test, so answered by the checks alone: {', '.join(row['untested'])}." if row["untested"] else "")
+            for row in answered
+        ]
+        for row in group:
+            if row.get("missing") and gaps.get(row["sha"]) != row["missing"]:
+                gaps[row["sha"]] = row["missing"]
+                lines.append(f"`{row['sha'][:9]}` stays open: the newest green run did not show {'; '.join(row['missing'])}.")
+        if not lines:
+            continue
+        note = "main-watchdog:\n" + "\n".join(f"- {line}" for line in lines)
         run([*BR, "comments", "add", bead, "-m", note, "--author", "main-watchdog"], capture_output=True, check=False)
-        closed = issue.get("status") == "open" and not issue.get("assignee")
+        closed = bead not in filed.values() and issue.get("status") == "open" and not issue.get("assignee")
         if closed:
+            heads = sorted({row["receipt_head"][:9] for row in answered})
             run(
-                [*BR, "close", bead, "--reason", f"covered at {row['receipt_head'][:9]} (main watchdog)", "--actor", "main-watchdog"],
+                [*BR, "close", bead, "--reason", f"covered at {', '.join(heads)} (main watchdog)", "--actor", "main-watchdog"],
                 capture_output=True,
                 check=False,
             )
-        reported.append({"bead": bead, "sha": row["sha"], "closed": closed})
+        reported += [{"bead": bead, "sha": row["sha"], "closed": closed} for row in answered]
     return reported
 
 
-def summary(receipts_path: Path, since: str, until: str, issues_path: Path, now: dt.datetime) -> dict[str, Any]:
+def lane_ages(
+    receipts: list[dict[str, Any]], limits: dict[str, dt.timedelta], now: dt.datetime, start: dt.datetime | None = None
+) -> dict[str, Any]:
+    """The newest receipt of each lane and its age. `too_old` names the lanes past their limit or
+    without a receipt. With `start`, `gaps` names each stretch from then to now in which a lane
+    had no receipt for longer than its limit: one fresh receipt must not hide six empty days.
+
+    Only a lane that ran counts. A refused or cut off one leaves a receipt as well.
+    """
+    ran: dict[str, list[tuple[dt.datetime, dict[str, Any]]]] = {}
+    for receipt in receipts:
+        if ran_to_the_end(receipt):
+            ran.setdefault(receipt["lane"], []).append((dt.datetime.fromisoformat(receipt["recorded_at"]), receipt))
+    lanes: dict[str, Any] = {}
+    too_old, gaps = [], []
+    for lane in sorted({*ran, *limits}):
+        runs = sorted(ran.get(lane, []), key=lambda run: run[0])
+        limit = limits.get(lane)
+        row = {"newest": None, "age_h": None, "limit_h": hours(limit) if limit else None}
+        if runs:
+            at, receipt = runs[-1]
+            row.update(newest=receipt["recorded_at"], age_h=hours(now - at), sha=receipt["sha"], verdict=receipt["verdict"])
+        lanes[lane] = row
+        if limit and (not runs or now - runs[-1][0] > limit):
+            too_old.append(lane)
+        if limit and start:
+            times = [at for at, _ in runs]
+            # The receipt before the start counts too: it was the newest one on that day.
+            earlier = [at for at in times if at <= start][-1:] or [start]
+            neighbours = [*earlier, *(at for at in times if at > start), now]
+            for before, after in zip(neighbours, neighbours[1:]):
+                if after - before > limit:
+                    gaps.append({"lane": lane, "from": before.isoformat(), "to": after.isoformat(), "hours": hours(after - before)})
+    return {"lanes": lanes, "too_old": too_old, "gaps": gaps}
+
+
+def hours(span: dt.timedelta) -> float:
+    return round(span.total_seconds() / 3600, 1)
+
+
+def lane_limits(rows: list[Periodic]) -> dict[str, dt.timedelta]:
+    """Every batch runs its fixed lanes, so each owes a receipt a day. Lanes that exist only when a
+    batch touches their files (`targeted-*`, `doctests`, zstd, Node) have no limit."""
+    return {**{lane["id"]: dt.timedelta(days=1) for lane in every_batch_lanes(1)}, **{row.id: row.limit for row in rows}}
+
+
+def summary(receipts_path: Path, since: str, until: str, issues_path: Path, now: dt.datetime, start: dt.datetime | None) -> dict[str, Any]:
     shas = git("rev-list", "--reverse", "--first-parent", f"{since}..{until}").split()
     receipts = []
     if receipts_path.exists():
@@ -3424,7 +4298,8 @@ def summary(receipts_path: Path, since: str, until: str, issues_path: Path, now:
     covered_green_by: dict[str, str] = {}
     by_head: dict[str, list[dict[str, Any]]] = {}
     for r in receipts:
-        by_head.setdefault(r["sha"], []).append(r)
+        if not r.get("periodic"):
+            by_head.setdefault(r["sha"], []).append(r)
     for head, rs in by_head.items():
         if head in order and rs and all(r["verdict"] == VERDICT_GREEN for r in rs):
             recorded = min(r["recorded_at"] for r in rs)
@@ -3459,7 +4334,8 @@ def summary(receipts_path: Path, since: str, until: str, issues_path: Path, now:
         "orphan_top_level_sources": orphan_count(until),
         **tracker_counts(issues_path, now),
         "reds_in_window": sorted({f"{r['lane']}@{r.get('culprit', r['sha'])[:9]}" for r in receipts if r["verdict"] == VERDICT_RED and r["sha"] in order}),
-        "receipt_ledger": receipt_ledger(ledger_commits(since, until), receipts, now),
+        "receipt_ledger": receipt_ledger(ledger_commits(since, until), receipts, now, owed_from_git),
+        "lane_ages": lane_ages(receipts, lane_limits(periodic_rows(until, 1)), now, start),
         "first_run_ledger": first_run_ledger(added_test_targets(since, until), receipts),
         "stranded_alerts": stranded_alerts(shared_tree_state(), now),
         "duplicate_fixes": duplicate_fixes(*duplicate_fix_items()),
@@ -3619,6 +4495,8 @@ def main(argv: list[str]) -> int:
                 "--ledger-since",
                 help="record in state: rule-3 receipt escalation counts commits after this SHA (unset: no escalation)",
             )
+            p.add_argument("--max-periodic", type=int, default=30, help="run at most N due periodic lanes; the next run takes the others")
+            p.add_argument("--all-periodic", action="store_true", help="run every periodic lane, due or not, as before a release")
     e = sub.add_parser("evaluate")
     e.add_argument("--scenario", type=Path, required=True)
     s = sub.add_parser("summary")
@@ -3626,6 +4504,8 @@ def main(argv: list[str]) -> int:
     s.add_argument("--until", default="origin/main")
     s.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
     s.add_argument("--issues", type=Path, default=Path(".beads/issues.jsonl"))
+    s.add_argument("--limits", action="store_true", help="exit 1 and name every lane whose newest receipt is missing or too old")
+    s.add_argument("--limits-from", metavar="TIME", help="with --limits: also name every gap between two receipts since this ISO time")
     r = sub.add_parser("registration", help="feature-gated tests without matching required-features, and new public modules that nothing uses")
     r.add_argument("--root", type=Path, default=Path("."))
     o = sub.add_parser("rotate", help="run the next default-feature integration targets in turn (execution debt)")
@@ -3689,12 +4569,19 @@ def main(argv: list[str]) -> int:
             scenario.get("parallel", 1),
             scenario.get("open_issues", []),
         )
+        if "periodic" in scenario:
+            rows = [Periodic(**{**row, "argv": tuple(row["argv"]), "every": dt.timedelta(hours=row["every"])}) for row in scenario["periodic"]["rows"]]
+            head, moment = scenario["plan"]["commits"][-1]["sha"], scenario["now"]
+            limit = scenario["periodic"].get("limit")
+            result["periodic"] = run_periodic(rows, fake_runner, result["state"], head, moment, limit, 1, scenario.get("open_issues", []))
+            result["bead_heals"] += result["periodic"]["bead_heals"]
         # As in run mode: drop healed queued filings, then report heals (the br
         # calls are recorded, not executed).
         forget_healed_pending(result["state"], result["bead_heals"])
         heal_calls: list[list[str]] = []
         report_heals(result["bead_heals"], scenario.get("open_issues", []), lambda argv, **_: heal_calls.append(argv))
         result["heal_calls"] = heal_calls
+        result["lane_lines"] = [lane_line(receipt) for receipt in result["receipts"]]
         probes = scenario.get("probes", {})
         result["probe_results"] = {
             "declares_not_compiled": [declares_not_compiled(m) for m in probes.get("declares_not_compiled", [])],
@@ -3735,17 +4622,29 @@ def main(argv: list[str]) -> int:
             "zstd_fuzz_lanes": [
                 zstd_fuzz_lanes(case["paths"], case["jobs"]) for case in probes.get("zstd_fuzz_lanes", [])
             ],
+            "lib_all_lane": [lib_all_lane(case["jobs"], case["skips"]) for case in probes.get("lib_all_lane", [])],
+            "feature_matrix": [
+                {
+                    "features": sorted(features := tomllib.loads(Path(root, "Cargo.toml").read_text())["features"]),
+                    "rows": [[row.id, " ".join(row.argv)] for row in feature_matrix(list(features), 4)],
+                    "exceptions": FEATURE_MATRIX_EXCEPTIONS,
+                }
+                for root in probes.get("feature_matrix", [])
+            ],
+            "lane_limits": {lane: hours(limit) for lane, limit in lane_limits(list(PERIODIC_LANES)).items()} if "lane_limits" in probes else {},
+            "lane_ages": [
+                lane_ages(
+                    case["receipts"],
+                    {lane: dt.timedelta(hours=limit) for lane, limit in case["limits"].items()},
+                    dt.datetime.fromisoformat(case["now"]),
+                    dt.datetime.fromisoformat(case["start"]) if case.get("start") else None,
+                )
+                for case in probes.get("lane_ages", [])
+            ],
             "zstd_wasm_lanes": [
                 zstd_wasm_lanes(case["paths"], case["jobs"]) for case in probes.get("zstd_wasm_lanes", [])
             ],
-            "receipt_ledger": [
-                {
-                    "ledger": (ledger := receipt_ledger(case["commits"], case["receipts"], dt.datetime.fromisoformat(case["now"]))),
-                    "payloads": [receipt_escalation_payload(row) for row in ledger["rows"] if row["status"] == "escalate"],
-                    "closures": receipt_closure_probe(case, ledger["rows"]),
-                }
-                for case in probes.get("receipt_ledger", [])
-            ],
+            "receipt_ledger": [receipt_ledger_probe(case) for case in probes.get("receipt_ledger", [])],
             "first_run_ledger": [first_run_ledger(case["added"], case["receipts"]) for case in probes.get("first_run_ledger", [])],
             "stranded_alerts": [stranded_alerts(case["tree"], dt.datetime.fromisoformat(case["now"])) for case in probes.get("stranded", [])],
             "duplicate_fixes": [duplicate_fixes(case["origin"], case["local"]) for case in probes.get("duplicate_fixes", [])],
@@ -3772,10 +4671,18 @@ def main(argv: list[str]) -> int:
         return 0
 
     if args.mode == "summary":
-        report = summary(args.state_dir / "receipts.jsonl", args.since, args.until, args.issues, now)
+        start = dt.datetime.fromisoformat(args.limits_from) if args.limits_from else None
+        if start and not start.tzinfo:
+            start = start.replace(tzinfo=dt.timezone.utc)
+        report = summary(args.state_dir / "receipts.jsonl", args.since, args.until, args.issues, now, start)
         json.dump(report, sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")
-        return 0
+        ages = report["lane_ages"]
+        for lane in ages["too_old"] if args.limits else []:
+            print(f"{lane}: newest receipt {ages['lanes'][lane]['newest'] or 'missing'}, limit {ages['lanes'][lane]['limit_h']} h", file=sys.stderr)
+        for gap in ages["gaps"] if args.limits else []:
+            print(f"{gap['lane']}: no receipt for {gap['hours']} h, from {gap['from']} to {gap['to']}", file=sys.stderr)
+        return 1 if args.limits and (ages["too_old"] or ages["gaps"]) else 0
 
     if args.mode == "registration":
         report = {
@@ -3808,37 +4715,50 @@ def main(argv: list[str]) -> int:
     if not args.no_fetch:
         git("fetch", "-q", "origin", check=False)
     plan = make_plan(args.since, args.until, args.max_batch, args.jobs, args.with_all_features, state)
+    head = git("rev-parse", args.until).strip()
+    rows = periodic_rows(head, args.jobs)
     if args.mode == "plan":
+        plan["periodic_due"] = [row.id for row in periodic_schedule(rows, state.get("periodic", {}), now)[0]]
         json.dump(plan, sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")
         return 0
     args.state_dir.mkdir(parents=True, exist_ok=True)
     if args.ledger_since:
         state["ledger_since"] = args.ledger_since
-    if not plan["commits"]:
-        if args.file_beads and state.get("pending_beads"):
-            file_or_queue([], state, open_tracker_issues(), file_bead)
-        escalations = escalate_overdue_receipts(state, args.state_dir / "receipts.jsonl", now, args.file_beads)
-        state_path.write_text(json.dumps(state, indent=2, sort_keys=True))
-        print(json.dumps({"schema": SCHEMA_VERSION, "status": "no new commits", "since": plan["since"], "receipt_escalations": escalations}))
-        return 0
     runner = rch_runner(str(args.state_dir / "target"), args.admission_attempts, args.admission_sleep, args.state_dir / "logs")
-    result = run_engine(plan, runner, state, now.isoformat(), git_target_exists, args.parallel, tracker_issues_with_origin())
-    forget_healed_pending(state, result["bead_heals"])
-    if args.file_beads:
-        file_or_queue(result["bead_payloads"], state, open_tracker_issues(), file_bead)
-        report_heals(result["bead_heals"], open_tracker_issues())
-    if args.post_receipts:
-        post_receipts(plan, result["receipts"], state.get("receipts_posted_through"))
-        state["receipts_posted_through"] = plan["commits"][-1]["sha"]
-    with open(args.state_dir / "receipts.jsonl", "a", encoding="utf-8") as handle:
-        for receipt in result["receipts"]:
-            handle.write(json.dumps(receipt, sort_keys=True) + "\n")
-    result["receipt_escalations"] = escalate_overdue_receipts(state, args.state_dir / "receipts.jsonl", now, args.file_beads)
+
+    def record(result: dict[str, Any]) -> None:
+        """Receipts, beads and state of one part of the run."""
+        forget_healed_pending(state, result["bead_heals"])
+        if args.file_beads:
+            file_or_queue(result["bead_payloads"], state, open_tracker_issues(), file_bead)
+            report_heals(result["bead_heals"], open_tracker_issues())
+        with open(args.state_dir / "receipts.jsonl", "a", encoding="utf-8") as handle:
+            for receipt in result["receipts"]:
+                handle.write(json.dumps(receipt, sort_keys=True) + "\n")
+                print(lane_line(receipt), file=sys.stderr)  # stdout is one JSON document
+        state_path.write_text(json.dumps(state, indent=2, sort_keys=True))
+
+    if plan["commits"]:
+        result = run_engine(plan, runner, state, now.isoformat(), git_target_exists, args.parallel, tracker_issues_with_origin())
+        if args.post_receipts:
+            post_receipts(plan, result["receipts"], state.get("receipts_posted_through"))
+            state["receipts_posted_through"] = plan["commits"][-1]["sha"]
+        report = {"plan_flags": plan["flags"], "unmapped_paths": plan["unmapped_paths"], "owed_commits": plan["owed_commits"], **result}
+    else:
+        result = {"receipts": [], "bead_payloads": [], "bead_heals": []}
+        report = {"schema": SCHEMA_VERSION, "status": "no new commits", "since": plan["since"]}
+    record(result)
+    report["receipt_escalations"] = escalate_overdue_receipts(state, args.state_dir / "receipts.jsonl", now, args.file_beads)
     state_path.write_text(json.dumps(state, indent=2, sort_keys=True))
-    json.dump({"plan_flags": plan["flags"], "unmapped_paths": plan["unmapped_paths"], **result}, sys.stdout, indent=2, sort_keys=True)
+    # After the batch, so that a long list of these never delays an answer to a commit.
+    issues = tracker_issues_with_origin()
+    periodic = run_periodic(rows, runner, state, head, now.isoformat(), args.max_periodic, args.parallel, issues, args.all_periodic)
+    record(periodic)
+    report["periodic"] = periodic
+    json.dump(report, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write("\n")
-    return 1 if any(r["verdict"] == VERDICT_RED for r in result["receipts"]) else 0
+    return 1 if any(r["verdict"] == VERDICT_RED for r in [*result["receipts"], *periodic["receipts"]]) else 0
 
 
 if __name__ == "__main__":

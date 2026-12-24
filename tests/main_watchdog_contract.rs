@@ -2587,6 +2587,8 @@ fn ledger_commit(n: u8, email: &str, at: &str, message: &str, path: &str) -> Val
     c["committed_at"] = json!(format!("2026-09-24T{at}:00+00:00"));
     c["paths"] = json!([path]);
     c["is_merge"] = json!(false);
+    // A module without a unit test: the default check answers it.
+    c["owed"] = json!({"lib_filters": ["a"], "lib_untested": ["a"]});
     c
 }
 
@@ -2798,6 +2800,1240 @@ fn a_run_red_only_through_known_reds_covers_and_closes_its_escalations() {
         assert_eq!(uncovered["closures"]["commands"], json!([]), "{name}");
         assert_eq!(uncovered["closures"]["filed"], filed, "{name}");
     }
+}
+
+const DEV: &str = "dev@example.com";
+
+/// Runs `body` in Python with the script loaded as `w`, and returns the JSON it prints.
+fn python(body: &str) -> Value {
+    let prelude = r#"
+import datetime as dt, importlib.util, json, os, pathlib, subprocess, tempfile
+from unittest.mock import patch
+spec = importlib.util.spec_from_file_location("main_watchdog", "scripts/main_watchdog.py")
+w = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(w)
+"#;
+    let output = Command::new("python3")
+        .arg("-c")
+        .arg(format!("{prelude}{body}"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("python3 must run the probe");
+    assert!(
+        output.status.success(),
+        "probe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("the probe prints JSON")
+}
+
+fn check_lane() -> Value {
+    json!({"id": "check-default", "kind": "build", "argv": ["cargo", "check", "--all-targets"]})
+}
+
+fn test_lane(id: &str, argv: &[&str], targets: &[&str]) -> Value {
+    json!({"id": id, "kind": "test", "argv": argv, "expected_targets": targets})
+}
+
+/// The receipts of one run of `lanes` at commit `head`, as the engine writes them.
+fn run_at(head: u8, state: &Value, lanes: &[(Value, String)]) -> Value {
+    let mut logs = serde_json::Map::new();
+    for (lane, log) in lanes {
+        let id = lane["id"].as_str().expect("lane id").to_owned();
+        logs.insert(id, json!({sha(head): {"log": log}}));
+    }
+    evaluate(&json!({
+        "plan": {
+            "commits": [commit(head, DEV, "head")],
+            "lanes": lanes.iter().map(|(lane, _)| lane).collect::<Vec<_>>(),
+        },
+        "state": state,
+        "now": "2026-09-24T11:00:00+00:00",
+        "lane_logs": logs,
+    }))
+}
+
+/// What the ledger says about commit 1, which owes `owed` and landed twelve hours ago, after a
+/// run at the later commit `head`. Its bead is `asupersync-b1`.
+fn answer(receipts: &Value, head: u8, owed: &Value, gaps: &Value) -> Value {
+    let mut landed = ledger_commit(1, WEB_API, "00:00", "one", "src/a.rs");
+    landed["owed"] = owed.clone();
+    let scenario = json!({
+        "plan": {"commits": [commit(1, DEV, "x")], "lanes": []},
+        "lane_logs": {},
+        "probes": {"receipt_ledger": [{
+            "commits": [landed, ledger_commit(head, DEV, "10:00", "head", "docs/x.md")],
+            "receipts": receipts,
+            "now": "2026-09-24T12:00:00+00:00",
+            "filed": {sha(1): "asupersync-b1"},
+            "gaps": gaps,
+            "open_issues": [{"id": "asupersync-b1", "status": "open"}],
+        }]},
+    });
+    evaluate(&scenario)["probe_results"]["receipt_ledger"][0].clone()
+}
+
+fn commands(probe: &Value) -> Vec<Vec<String>> {
+    serde_json::from_value(probe["closures"]["commands"].clone()).expect("recorded br calls")
+}
+
+/// A green run closed the bead of every earlier commit, whatever it had run: one run at HEAD
+/// could close 54 beads with none of their targets executed (bi2462.147.212.1).
+#[test]
+fn a_green_run_answers_only_a_commit_whose_targets_it_ran() {
+    let check = || (check_lane(), build_green());
+    let gated_check = || {
+        let argv = ["cargo", "check", "--all-targets", "--features", "tls"];
+        (
+            json!({"id": "check-features", "kind": "build", "argv": argv}),
+            build_green(),
+        )
+    };
+    let target = |argv: &[&str], name: &str| {
+        (
+            test_lane("targeted-tests[default]", argv, &[name]),
+            test_green(name, 2),
+        )
+    };
+    let alpha = || target(&["cargo", "test", "--test", "alpha_native"], "alpha_native");
+    let unit = |features: &str, module: &str| {
+        let argv = ["cargo", "test", "--features", features, "--lib"];
+        (
+            test_lane("lib-all", &argv, &["lib"]),
+            lib_log(&[(&format!("{module}::tests::works"), true)], 0),
+        )
+    };
+    let member = || {
+        let argv = ["cargo", "test", "-p", "asupersync-zstd"];
+        let lane = test_lane("targeted-crate[asupersync-zstd]", &argv, &[]);
+        (lane, lib_log(&[("frame::tests::works", true)], 0))
+    };
+    let gated = json!({"src_features": ["tls"], "lib_filters": ["tls::acceptor"]});
+    let postgres =
+        json!({"groups": {"": ["pg_native"]}, "env_gated": {"pg_native": ["REAL_POSTGRES_TESTS"]}});
+    let cases = [
+        (
+            "the run left out the target",
+            json!({"groups": {"": ["alpha_native"]}}),
+            vec![
+                check(),
+                target(&["cargo", "test", "--test", "beta_native"], "beta_native"),
+            ],
+            vec!["test target alpha_native"],
+        ),
+        (
+            "the run passed the target",
+            json!({"groups": {"": ["alpha_native"]}}),
+            vec![check(), alpha()],
+            vec![],
+        ),
+        (
+            "the target needs a feature that the lane lacked",
+            json!({"groups": {"tls": ["alpha_native"]}}),
+            vec![check(), alpha()],
+            vec!["test target alpha_native"],
+        ),
+        (
+            "tests alone, without the default check",
+            json!({"groups": {"": ["alpha_native"]}}),
+            vec![alpha()],
+            vec!["check-default"],
+        ),
+        (
+            "a gated module, and neither a check nor unit tests with its feature",
+            gated.clone(),
+            vec![check(), unit("test-internals", "tls::acceptor")],
+            vec!["a check with feature tls", "unit tests of tls::acceptor"],
+        ),
+        (
+            "a gated module, and unit tests of another one",
+            gated.clone(),
+            vec![check(), gated_check(), unit("tls", "net::tcp")],
+            vec!["unit tests of tls::acceptor"],
+        ),
+        (
+            "a gated module, checked and tested with its feature",
+            gated,
+            vec![check(), gated_check(), unit("tls", "tls::acceptor")],
+            vec![],
+        ),
+        (
+            "a member crate without its lane",
+            json!({"crates": ["asupersync-zstd"]}),
+            vec![check(), alpha()],
+            vec!["tests of crate asupersync-zstd"],
+        ),
+        (
+            "a member crate with its lane",
+            json!({"crates": ["asupersync-zstd"]}),
+            vec![check(), member()],
+            vec![],
+        ),
+        (
+            "a file that nothing compiles",
+            json!({"groups": {"": ["alpha_native"]}, "unmapped": ["src/orphan.rs (no crate root reaches it)"]}),
+            vec![check(), alpha()],
+            vec!["a lane for src/orphan.rs (no crate root reaches it)"],
+        ),
+        (
+            "paths that map to nothing",
+            json!({}),
+            vec![check(), alpha()],
+            vec!["a lane for the paths of this commit"],
+        ),
+        (
+            "a service test that had no service",
+            postgres.clone(),
+            vec![
+                check(),
+                target(&["cargo", "test", "--test", "pg_native"], "pg_native"),
+            ],
+            vec!["test target pg_native with REAL_POSTGRES_TESTS"],
+        ),
+        (
+            "a service test with its service",
+            postgres,
+            vec![
+                check(),
+                target(
+                    &[
+                        "env",
+                        "REAL_POSTGRES_TESTS=true",
+                        "cargo",
+                        "test",
+                        "--test",
+                        "pg_native",
+                    ],
+                    "pg_native",
+                ),
+            ],
+            vec![],
+        ),
+        (
+            "a module without unit tests",
+            json!({"lib_filters": ["util::table"], "lib_untested": ["util::table"]}),
+            vec![check()],
+            vec![],
+        ),
+    ];
+    for (name, owed, lanes, missing) in cases {
+        let run = run_at(9, &json!({"known_reds": {}}), &lanes);
+        for lane in run["receipts"].as_array().expect("receipts") {
+            assert_eq!(lane["verdict"], "green", "{name}: {lane:#}");
+        }
+        let probe = answer(&run["receipts"], 9, &owed, &json!({}));
+        let calls = commands(&probe);
+        let comment = &br_args(&calls[0])[4];
+        if missing.is_empty() {
+            assert_eq!(
+                probe["closures"]["reported"],
+                json!([{"bead": "asupersync-b1", "sha": sha(1), "closed": true}]),
+                "{name}: {probe:#}"
+            );
+            assert_eq!(br_args(&calls[1])[..2], ["close", "asupersync-b1"]);
+            assert_eq!(
+                comment
+                    .contains("Without a unit test, so answered by the checks alone: util::table"),
+                name == "a module without unit tests",
+                "{name}: {comment}"
+            );
+            continue;
+        }
+        assert_eq!(
+            probe["closures"]["reported"],
+            json!([]),
+            "{name}: {probe:#}"
+        );
+        assert_eq!(calls.len(), 1, "{name}: only a comment: {calls:?}");
+        assert!(
+            comment.contains(&format!("did not show {}.", missing.join("; "))),
+            "{name}: the comment names what is missing: {comment}"
+        );
+        assert_eq!(
+            probe["closures"]["filed"],
+            json!({sha(1): "asupersync-b1"}),
+            "{name}"
+        );
+        // The next run that shows no more adds no second comment.
+        let again = answer(&run["receipts"], 9, &owed, &probe["closures"]["gaps"]);
+        assert_eq!(commands(&again), Vec::<Vec<String>>::new(), "{name}");
+    }
+}
+
+/// While a unit test is skipped, the lane is not green. It still decides its batch, and answers
+/// every commit but those that touch the skipped module.
+#[test]
+fn a_lib_run_with_a_skip_list_is_partial() {
+    let mut lane = test_lane(
+        "lib-all",
+        &["cargo", "test", "--lib", "--", "--skip", "net::slow"],
+        &["lib"],
+    );
+    lane["lib_skips"] = json!({"net::slow": "hangs, asupersync-b7"});
+    let log = lib_log(&[("net::fast::tests::works", true)], 3);
+    let run = run_at(
+        9,
+        &json!({"known_reds": {}}),
+        &[(check_lane(), build_green()), (lane, log)],
+    );
+    let lib = receipt(&run, "lib-all");
+    assert_eq!(lib["verdict"], "partial", "{lib:#}");
+    assert!(
+        lib["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("net::slow")),
+        "{lib:#}"
+    );
+    assert_eq!(run["state"]["last_covered"], sha(9), "{run:#}");
+    for (module, missing) in [
+        ("net::fast", None),
+        ("net::slow", Some("unit tests of net::slow (skipped)")),
+        ("net", Some("unit tests of net (skipped)")),
+    ] {
+        let probe = answer(
+            &run["receipts"],
+            9,
+            &json!({"lib_filters": [module]}),
+            &json!({}),
+        );
+        let row = &probe["ledger"]["rows"][0];
+        match missing {
+            None => assert_eq!(row["status"], "green", "{module}: {row:#}"),
+            Some(missing) => assert_eq!(row["missing"], json!([missing]), "{module}: {row:#}"),
+        }
+    }
+}
+
+type Panics<'a> = &'a [(&'a str, &'a str)];
+
+/// The log of `alpha_native` whose tests all fail, each with its panics (place, message).
+fn panics_log(tests: &[(&str, Panics<'_>)]) -> String {
+    let mut log = target_header("alpha_native") + &format!("running {} tests\n", tests.len());
+    for (name, _) in tests {
+        log.push_str(&format!("test {name} ... FAILED\n"));
+    }
+    log.push_str("\nfailures:\n\n");
+    for (name, panics) in tests {
+        log.push_str(&format!("---- {name} stdout ----\n\n"));
+        for (place, message) in *panics {
+            log.push_str(&format!(
+                "thread '{name}' (77) panicked at {place}:5:\n{message}\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+            ));
+        }
+        log.push('\n');
+    }
+    log + &format!(
+        "\ntest result: FAILED. 0 passed; {} failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n  Remote command finished: exit=101 in 1000ms\n",
+        tests.len()
+    )
+}
+
+/// The short format of rustc and clippy prints no lint name, only the message.
+fn lint_log(lints: &[(&str, &str)]) -> String {
+    let mut log = String::new();
+    for (place, message) in lints {
+        log.push_str(&format!("{place}:9: error: {message}\n"));
+    }
+    log + "error: could not compile `asupersync` (lib) due to 1 previous error\n  Remote command finished: exit=101 in 1000ms\n"
+}
+
+/// `lane` is red with `first` at commit 1, which has a bead, and with `second` at commit 2.
+/// `check-default` is green at both, so only this lane decides whether the run answers a commit.
+fn second_run(lane: &Value, first: &str, second: &str, legacy: bool) -> Value {
+    let id = lane["id"].as_str().expect("lane id");
+    let before = run_at(
+        1,
+        &json!({"known_reds": {}}),
+        &[(lane.clone(), first.to_owned())],
+    );
+    let mut state = before["state"].clone();
+    for entry in state["known_reds"][id]
+        .as_object_mut()
+        .expect("known reds")
+        .values_mut()
+    {
+        entry["bead"] = json!("asupersync-known");
+        if legacy {
+            let entry = entry.as_object_mut().expect("entry");
+            entry.remove("forms");
+            entry.remove("key");
+        }
+    }
+    evaluate(&json!({
+        "plan": {"commits": [commit(2, DEV, "two")], "since": sha(1), "lanes": [check_lane(), lane]},
+        "state": state,
+        "now": "2026-09-24T11:00:00+00:00",
+        "lane_logs": {
+            "check-default": {sha(1): {"log": build_green()}, sha(2): {"log": build_green()}},
+            id: {sha(1): {"log": first, "client_exit": 101}, sha(2): {"log": second, "client_exit": 101}},
+        },
+    }))
+}
+
+/// A known red used to cover every other failure of the same test and of the same crate target,
+/// and the run counted as proof for the commit that caused it. 871 of 1,547 hash pins were
+/// stale then, and default clippy was red, so new ones of both kinds stayed unseen.
+#[test]
+fn a_known_red_that_fails_in_another_way_is_new() {
+    let tests = test_lane(
+        "targeted-tests[default]",
+        &["cargo", "test", "--test", "alpha_native"],
+        &["alpha_native"],
+    );
+    let clippy = json!({"id": "clippy-default", "kind": "build", "argv": ["cargo", "clippy"]});
+    let place = "tests/alpha_native.rs:12";
+    let (a, b) = (
+        (place, "pin of a.rs is stale"),
+        (place, "pin of b.rs is stale"),
+    );
+    let echo = ("tests/alpha_native.rs:40", "Disconnected");
+    let unused = ("src/a.rs:10", "unused variable: `x`");
+    let cases = [
+        (
+            "the same failure",
+            &tests,
+            panics_log(&[("t1", &[a])]),
+            panics_log(&[("t1", &[a])]),
+            None,
+        ),
+        (
+            "the same failure on another line, port and address, after another time",
+            &tests,
+            panics_log(&[(
+                "t1",
+                &[(
+                    place,
+                    "127.0.0.1:4711 gave no answer after 12 ms (0xdead10cc)",
+                )],
+            )]),
+            panics_log(&[(
+                "t1",
+                &[(
+                    "tests/alpha_native.rs:99",
+                    "127.0.0.1:58220 gave no answer after 1.5 s (0xbeef01)",
+                )],
+            )]),
+            None,
+        ),
+        (
+            "another message in the same test",
+            &tests,
+            panics_log(&[("t1", &[a])]),
+            panics_log(&[("t1", &[b])]),
+            Some("alpha_native::t1 [tests/alpha_native.rs: pin of b.rs is stale]"),
+        ),
+        (
+            "another panic before the same last one",
+            &tests,
+            panics_log(&[("t1", &[a, echo])]),
+            panics_log(&[("t1", &[b, echo])]),
+            Some("alpha_native::t1 [tests/alpha_native.rs: pin of b.rs is stale]"),
+        ),
+        (
+            "a second test in the same target",
+            &tests,
+            panics_log(&[("t1", &[a])]),
+            panics_log(&[("t1", &[a]), ("t2", &[a])]),
+            Some("alpha_native::t2"),
+        ),
+        (
+            "a second lint in a library that is red already",
+            &clippy,
+            lint_log(&[unused]),
+            lint_log(&[unused, ("src/b.rs:11", "unnested or-patterns")]),
+            Some("asupersync (lib) [src/b.rs: unnested or-patterns]"),
+        ),
+    ];
+    let checks_only = json!({"lib_filters": ["a"], "lib_untested": ["a"]});
+    for (name, lane, first, second, new) in cases {
+        let run = second_run(lane, &first, &second, false);
+        let red = receipt(&run, lane["id"].as_str().expect("lane id"));
+        assert_eq!(red["verdict"], "red", "{name}: {red:#}");
+        assert_eq!(
+            red["new_red"],
+            new.map_or(Value::Null, |new| json!([new])),
+            "{name}: {red:#}"
+        );
+        let payloads = run["bead_payloads"].as_array().expect("payloads");
+        assert_eq!(payloads.len(), usize::from(new.is_some()), "{name}");
+        if new.is_some() {
+            assert_eq!(red["culprit"], sha(2), "{name}: {red:#}");
+        }
+        let probe = answer(&run["receipts"], 2, &checks_only, &json!({}));
+        assert_eq!(
+            probe["ledger"]["rows"][0]["status"] == "green",
+            new.is_none(),
+            "{name}: a run with a new red answers no commit: {probe:#}"
+        );
+    }
+
+    // One of two known panics no longer occurs: the test is still red, and the receipt says so.
+    let run = second_run(
+        &tests,
+        &panics_log(&[("t1", &[a, b])]),
+        &panics_log(&[("t1", &[a])]),
+        false,
+    );
+    let red = receipt(&run, "targeted-tests[default]");
+    assert_eq!(red["new_red"], Value::Null, "{red:#}");
+    assert_eq!(
+        red["gone"],
+        json!(["tests/alpha_native.rs: pin of b.rs is stale"])
+    );
+
+    // A state file from before the failures were recorded cannot say whether this is the known
+    // one. No bead is filed on a guess, and the run answers no commit.
+    let log = panics_log(&[("t1", &[a])]);
+    let run = second_run(&tests, &log, &log, true);
+    let red = receipt(&run, "targeted-tests[default]");
+    assert_eq!(
+        red["unidentified_red"],
+        json!(["alpha_native::t1"]),
+        "{red:#}"
+    );
+    assert_eq!(run["bead_payloads"], json!([]), "{run:#}");
+    let probe = answer(&run["receipts"], 2, &checks_only, &json!({}));
+    assert_ne!(probe["ledger"]["rows"][0]["status"], "green", "{probe:#}");
+}
+
+/// Under the stricter rule one run could file hundreds of beads.
+#[test]
+fn many_unanswered_commits_share_one_bead_and_none_counts_before_the_ledger_starts() {
+    let result = python(
+        r##"
+web = "35050222+Dicklesworthstone@users.noreply.github.com"
+now = dt.datetime(2026, 9, 24, 12, tzinfo=dt.timezone.utc)
+
+def escalate(state, count, hours_old, runs=1):
+    filed, asked = [], []
+    landed = (now - dt.timedelta(hours=hours_old)).isoformat()
+    commits = [{"sha": f"{n:040x}", "author_name": "a", "author_email": web, "committed_at": landed, "subject": f"c{n}",
+                "message": f"c{n}", "paths": ["src/a.rs"], "beads": [], "is_merge": False} for n in range(1, count + 1)]
+    def file_bead(payload):
+        filed.append(payload)
+        return f"asupersync-b{len(filed)}"
+    with patch.object(w, "ledger_commits", lambda since, until: asked.append(since) or commits), \
+         patch.object(w, "open_tracker_issues", lambda: []), patch.object(w, "file_bead", file_bead), \
+         patch.object(w, "git", side_effect=AssertionError("unexpected git access")):
+        for _ in range(runs):
+            w.escalate_overdue_receipts(state, pathlib.Path("no-receipts.jsonl"), now, True)
+    named = sum(f"`{c['sha']}`" in payload["description"] for payload in filed for c in commits)
+    return {"beads": len(filed), "named": named, "asked": asked, "state": sorted(set(state.get("receipt_escalations", {}).values())),
+            "recorded": len(state.get("receipt_escalations", {}))}
+
+print(json.dumps({
+    "no ledger_since": escalate({}, 30, 12),
+    "thirty": escalate({"ledger_since": "base"}, 30, 12, runs=2),
+    "ten": escalate({"ledger_since": "base"}, 10, 12),
+    "young": escalate({"ledger_since": "base"}, 30, 5),
+}))
+"##,
+    );
+    assert_eq!(
+        result["no ledger_since"],
+        json!({"beads": 0, "named": 0, "asked": [], "state": [], "recorded": 0})
+    );
+    assert_eq!(
+        result["thirty"],
+        json!({"beads": 1, "named": 30, "asked": ["base", "base"], "state": ["asupersync-b1"], "recorded": 30}),
+        "one bead that names each commit, and the second run files no other"
+    );
+    assert_eq!(result["ten"]["beads"], 10, "{result:#}");
+    assert_eq!(result["young"]["beads"], 0, "{result:#}");
+}
+
+#[test]
+fn every_batch_runs_the_whole_library_suite() {
+    let result = python(
+        r##"
+def lanes(src_features, skips):
+    mapped = {"groups": {}, "lib_filters": ["net::tcp"], "unmapped": [], "src_features": src_features, "env_gated": {}, "crates": []}
+    with patch.object(w, "targeted_tests", return_value=mapped), patch.object(w, "LIB_SKIPS", skips), \
+         patch.object(w, "git", side_effect=AssertionError("unexpected git access")):
+        planned, _ = w.build_lanes("0" * 40, ["src/net/tcp.rs"], 2, False)
+    return {lane["id"]: lane for lane in planned if "lib" in lane["id"] and lane["kind"] == "test"}
+
+print(json.dumps([lanes([], {}), lanes(["tls"], {}), lanes([], {"net::slow": "hangs, asupersync-b7"})]))
+"##,
+    );
+    // The first three arguments set the environment of the build.
+    let command = |plan: usize, lane: &str| -> Vec<String> {
+        let argv = result[plan][lane]["argv"].as_array().expect("argv");
+        argv[3..]
+            .iter()
+            .map(|arg| arg.as_str().expect("argument").to_owned())
+            .collect()
+    };
+    let whole = [
+        "cargo",
+        "test",
+        "-j",
+        "2",
+        "-p",
+        "asupersync",
+        "--features",
+        "test-internals",
+        "--lib",
+        "--no-fail-fast",
+    ];
+    for (plan, lanes) in [
+        (0, vec!["lib-all"]),
+        (1, vec!["lib-all", "targeted-lib"]),
+        (2, vec!["lib-all"]),
+    ] {
+        let planned = result[plan].as_object().expect("lanes");
+        assert_eq!(
+            planned.keys().collect::<Vec<_>>(),
+            lanes,
+            "without a gated module, a second lane would repeat a part of the first"
+        );
+    }
+    assert_eq!(command(0, "lib-all"), whole);
+    assert_eq!(command(1, "lib-all"), whole);
+    assert!(
+        command(1, "targeted-lib")
+            .iter()
+            .any(|arg| arg.split(',').any(|feature| feature == "tls")),
+        "{result:#}"
+    );
+    let skipping: Vec<&str> = whole
+        .into_iter()
+        .chain(["--", "--skip", "net::slow"])
+        .collect();
+    assert_eq!(command(2, "lib-all"), skipping);
+    // The same passing log: green, and "partial" as soon as the lane skips something.
+    let log = || lib_log(&[("net::x::tests::works", true)], 0);
+    for (plan, verdict) in [(0, "green"), (2, "partial")] {
+        let lane = result[plan]["lib-all"].clone();
+        let run = run_at(9, &json!({"known_reds": {}}), &[(lane, log())]);
+        assert_eq!(receipt(&run, "lib-all")["verdict"], verdict, "{run:#}");
+    }
+
+    // A new red is bisected with its own test, not with the whole suite.
+    let red = lib_log(&[("net::x::tests::new_red", false)], 0);
+    let run = evaluate(&json!({
+        "plan": {
+            "commits": [commit(1, DEV, "one"), commit(2, DEV, "two")],
+            "lanes": [test_lane("lib-all", &whole, &["lib"])],
+        },
+        "lane_logs": {"lib-all": {
+            sha(1): {"log": lib_log(&[("net::x::tests::new_red", true)], 0)},
+            sha(2): {"log": red},
+        }},
+    }));
+    let lib = receipt(&run, "lib-all");
+    assert_eq!(lib["culprit"], sha(2), "{run:#}");
+    assert_eq!(
+        lib["bisect_probes"][0]["command"],
+        format!("{} -- net::x::tests::new_red --exact", whole.join(" "))
+    );
+}
+
+/// One run of `rows` on that day of September, with the state that the run before it left.
+fn periodic_run(
+    state: &Value,
+    day: u8,
+    rows: &Value,
+    limit: Option<u8>,
+    logs: &[(&str, String)],
+) -> Value {
+    let logs: serde_json::Map<String, Value> = logs
+        .iter()
+        .map(|(lane, log)| ((*lane).to_owned(), json!({sha(9): {"log": log}})))
+        .collect();
+    evaluate(&json!({
+        "plan": {"commits": [commit(9, DEV, "head")], "lanes": []},
+        "state": state,
+        "now": format!("2026-09-{day:02}T00:00:00+00:00"),
+        "lane_logs": logs,
+        "periodic": {"rows": rows, "limit": limit},
+    }))
+}
+
+fn lanes_of(run: &Value, part: &str) -> Vec<String> {
+    run["periodic"][part]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|row| {
+            let name = row.get("lane").unwrap_or(row);
+            name.as_str().expect("lane name").to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn a_periodic_lane_runs_when_it_is_due_and_is_named_when_it_is_late() {
+    let rows = json!([
+        {"id": "weekly", "argv": ["cargo", "check"], "every": 168, "kind": "build"},
+        {"id": "daily", "argv": ["cargo", "test"], "every": 24, "kind": "test",
+         "expected_targets": ["alpha_native"], "min_passed": 2},
+    ]);
+    let green = [
+        ("weekly", build_green()),
+        ("daily", test_green("alpha_native", 2)),
+    ];
+    let first = periodic_run(&json!({"known_reds": {}}), 1, &rows, None, &green);
+    assert_eq!(
+        lanes_of(&first, "receipts"),
+        ["daily", "weekly"],
+        "never run, so due: {first:#}"
+    );
+    assert_eq!(lanes_of(&first, "overdue"), [""; 0]);
+
+    let second = periodic_run(&first["state"], 2, &rows, None, &green);
+    assert_eq!(lanes_of(&second, "receipts"), ["daily"], "{second:#}");
+
+    // Seven days on both are due. A run takes at most `limit` of them, and names the rest.
+    let eighth = periodic_run(&second["state"], 8, &rows, Some(1), &green);
+    assert_eq!(lanes_of(&eighth, "receipts"), ["daily"], "{eighth:#}");
+    assert_eq!(lanes_of(&eighth, "waiting"), ["weekly"]);
+    assert_eq!(
+        lanes_of(&eighth, "overdue"),
+        [""; 0],
+        "due today, late only after another day"
+    );
+    let tenth = periodic_run(&eighth["state"], 10, &rows, Some(1), &green);
+    assert_eq!(lanes_of(&tenth, "overdue"), ["weekly"], "{tenth:#}");
+    assert_eq!(
+        tenth["periodic"]["overdue"][0]["last_run"], "2026-09-01T00:00:00+00:00",
+        "{tenth:#}"
+    );
+
+    // Refused, or too few tests: the lane did not run, is not green, and stays due.
+    for (name, logs, verdict) in [
+        ("refused", vec![], "deferred"),
+        (
+            "too few tests",
+            vec![("daily", test_green("alpha_native", 1))],
+            "no-evidence",
+        ),
+    ] {
+        let run = periodic_run(&first["state"], 2, &rows, None, &logs);
+        assert_eq!(
+            run["periodic"]["receipts"][0]["verdict"], verdict,
+            "{name}: {run:#}"
+        );
+        assert_eq!(
+            run["state"]["periodic"]["daily"], first["state"]["periodic"]["daily"],
+            "{name}"
+        );
+        assert_eq!(run["periodic"]["bead_payloads"], json!([]), "{name}");
+    }
+}
+
+/// One broken line of the library turns every row of the feature matrix red: one bead. It is
+/// not filed again, and closes when the rows are green.
+#[test]
+fn red_periodic_lanes_file_one_bead_which_a_green_run_closes() {
+    let row = |id: &str| json!({"id": id, "argv": ["cargo", "check", "--features", id], "every": 24, "kind": "build", "target_dir": "matrix"});
+    let rows = json!([row("kafka"), row("mysql")]);
+    let logs = |log: String| [("kafka", log.clone()), ("mysql", log)];
+    let red = || lint_log(&[("src/a.rs:10", "unused variable: `x`")]);
+    let green = periodic_run(
+        &json!({"known_reds": {}}),
+        1,
+        &rows,
+        None,
+        &logs(build_green()),
+    );
+    let first = periodic_run(&green["state"], 2, &rows, None, &logs(red()));
+    let payloads = first["periodic"]["bead_payloads"]
+        .as_array()
+        .expect("payloads");
+    assert_eq!(payloads.len(), 1, "{first:#}");
+    let (title, text) = (
+        payloads[0]["title"].as_str().expect("title"),
+        payloads[0]["description"].as_str().expect("description"),
+    );
+    assert!(
+        title.contains("PERIODIC RED") && title.contains("+1") && title.contains("unused variable"),
+        "{title}"
+    );
+    for part in [
+        "`kafka`",
+        "`mysql`",
+        "cargo check --features mysql",
+        &format!("green at `{}`", &sha(9)[..9]),
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+
+    let mut state = first["state"].clone();
+    for lane in ["kafka", "mysql"] {
+        for entry in state["known_reds"][lane]
+            .as_object_mut()
+            .expect("known reds")
+            .values_mut()
+        {
+            entry["bead"] = json!("asupersync-p1");
+        }
+    }
+    let same = periodic_run(&state, 3, &rows, None, &logs(red()));
+    assert_eq!(same["periodic"]["bead_payloads"], json!([]), "{same:#}");
+    assert_eq!(
+        same["periodic"]["receipts"][0]["still_red"],
+        json!({"asupersync (lib)": "asupersync-p1"})
+    );
+    // With one of the two green the bead stays open.
+    let half = [("kafka", build_green()), ("mysql", red())];
+    let half = periodic_run(&same["state"], 4, &rows, None, &half);
+    let closed = |run: &Value| -> Vec<Value> {
+        run["bead_heals"]
+            .as_array()
+            .expect("heals")
+            .iter()
+            .map(|heal| heal["close"].clone())
+            .collect()
+    };
+    assert_eq!(closed(&half), [json!(false)], "{half:#}");
+    let healed = periodic_run(&half["state"], 5, &rows, None, &logs(build_green()));
+    assert_eq!(closed(&healed), [json!(true)], "{healed:#}");
+    assert_eq!(healed["state"]["known_reds"], json!({}));
+
+    // It says nothing about what a commit touched, so it neither answers nor blocks one.
+    let mut receipts = run_at(
+        9,
+        &json!({"known_reds": {}}),
+        &[(check_lane(), build_green())],
+    )["receipts"]
+        .clone();
+    let mut periodic = first["periodic"]["receipts"][0].clone();
+    periodic["recorded_at"] = receipts[0]["recorded_at"].clone();
+    receipts.as_array_mut().expect("receipts").push(periodic);
+    let owed = json!({"lib_filters": ["a"], "lib_untested": ["a"]});
+    let probe = answer(&receipts, 9, &owed, &json!({}));
+    assert_eq!(probe["ledger"]["rows"][0]["status"], "green", "{probe:#}");
+}
+
+/// The suite's own summary decides, but only one of this run and of this commit.
+#[test]
+fn a_suite_row_takes_its_verdict_from_the_summary_of_this_run() {
+    let rows = json!([{"id": "suite[demo]", "argv": ["scripts/run_all_e2e.sh", "--suite", "demo"], "every": 24}]);
+    let summary = |changes: Value| {
+        let mut summary = json!({
+            "status": "passed", "failure_class": "none", "commit": sha(9), "overlay_paths": [],
+            "tests_passed": 5, "tests_failed": 0, "failed_scenarios": [], "expected_red": [], "not_run": [],
+        });
+        for (key, value) in changes.as_object().expect("changes") {
+            summary[key] = value.clone();
+        }
+        summary
+    };
+    let waits =
+        json!([{"scenario_id": "E2E-DEMO-02", "reason": "no docker", "waits_for": "a worker"}]);
+    let cases = [
+        (
+            "passed",
+            json!({"result": "PASS", "summary": summary(json!({}))}),
+            "green",
+            "passed, 0 expected red",
+        ),
+        (
+            "an expected red is listed on its own",
+            json!({"result": "PASS", "summary": summary(json!({"expected_red": [{"scenario_id": "E2E-DEMO-03", "bead_id": "asupersync-b3"}]}))}),
+            "green",
+            "passed, 1 expected red",
+        ),
+        (
+            "a machine is missing",
+            json!({"result": "INCOMPLETE", "summary": summary(json!({"status": "failed", "failure_class": "not_run", "not_run": waits}))}),
+            "partial",
+            "0 failed, but not run: E2E-DEMO-02 (no docker)",
+        ),
+        (
+            "a scenario failed",
+            json!({"result": "FAIL", "errors": {"E2E-DEMO-01": ["exit 0 for an empty log"]},
+                   "summary": summary(json!({"status": "failed", "failure_class": "test_failure", "tests_failed": 1, "failed_scenarios": ["E2E-DEMO-01"]}))}),
+            "red",
+            "suite failure",
+        ),
+        (
+            "no summary",
+            json!({"result": "FAIL", "reason": "no summary of this run"}),
+            "no-evidence",
+            "not run: no summary of this run",
+        ),
+        (
+            "ended at its time limit, without a summary",
+            json!({"result": "TIMEOUT", "reason": "no summary of this run"}),
+            "red",
+            "suite failure",
+        ),
+        (
+            "a summary of another commit",
+            json!({"result": "PASS", "summary": summary(json!({"commit": sha(8)}))}),
+            "no-evidence",
+            "not run: the suite tested",
+        ),
+        (
+            "files that are in no commit",
+            json!({"result": "PASS", "summary": summary(json!({"overlay_paths": ["src/a.rs"]}))}),
+            "no-evidence",
+            "not run: the suite tested files that are in no commit: src/a.rs",
+        ),
+    ];
+    for (name, result, verdict, reason) in cases {
+        let log = format!("some output\n=== suite-result {result}\n");
+        let state = json!({"known_reds": {}});
+        let run = periodic_run(&state, 1, &rows, None, &[("suite[demo]", log)]);
+        let lane = &run["periodic"]["receipts"][0];
+        assert_eq!(lane["verdict"], verdict, "{name}: {lane:#}");
+        assert!(
+            lane["reason"]
+                .as_str()
+                .is_some_and(|text| text.starts_with(reason)),
+            "{name}: {lane:#}"
+        );
+        assert_eq!(
+            run["periodic"]["bead_payloads"].as_array().map(Vec::len),
+            Some(usize::from(verdict == "red")),
+            "{name}: only a red files a bead: {run:#}"
+        );
+        assert_eq!(
+            run["state"]["periodic"].get("suite[demo]").is_some(),
+            verdict != "no-evidence",
+            "{name}: a suite that did not run stays due"
+        );
+        if name == "a scenario failed" {
+            assert_eq!(
+                lane["failures"],
+                json!({"demo::E2E-DEMO-01": ["exit 0 for an empty log"]})
+            );
+        }
+        if name == "an expected red is listed on its own" {
+            assert_eq!(lane["expected_red"], json!(["E2E-DEMO-03"]));
+            assert_eq!(lane["counts"]["passed"], 5);
+        }
+    }
+}
+
+/// A suite calls RCH itself, so it needs the commit in its environment. Without that it tests
+/// the shared working tree.
+#[test]
+fn a_suite_is_started_through_the_runner_and_on_the_commit_under_test() {
+    let result = python(
+        r##"
+seen = {}
+
+def run(schema_ok, code):
+    with tempfile.TemporaryDirectory() as folder:
+        root = pathlib.Path(folder)
+        summary = {"status": "failed", "failure_class": "test_failure", "commit": "a" * 40, "overlay_paths": [], "tests_passed": 1,
+                   "tests_failed": 1, "failed_scenarios": ["E2E-DEMO-01"], "expected_red": [], "not_run": []}
+        (root / "summary.json").write_text(json.dumps(summary))
+        rows = [{"scenario_id": "E2E-DEMO-00", "observed_outcome": "passed", "error": ""},
+                {"scenario_id": "E2E-DEMO-01", "observed_outcome": "failed", "error": "exit 0 for an empty log"}]
+        (root / "scenarios.ndjson").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        entries = [{"suite": "other"}, {"suite": "demo", "result": "FAIL", "summary_file": str(root / "summary.json"),
+                    "summary_schema_ok": schema_ok, "summary_schema_reason": "stale" if not schema_ok else "ok"}]
+        (root / "manifest.json").write_text(json.dumps(entries))
+
+        def fake(argv, **options):
+            seen.update(argv=argv, env={key: options["env"].get(key) for key in ("E2E_BASE", "E2E_OVERLAY_PATHS", "E2E_TIMEOUT")})
+            return subprocess.CompletedProcess(argv, code, f"output\n  Report: x\n  Manifest: {root / 'manifest.json'}\n", "")
+
+        lane = {"id": "suite[demo]", "kind": "suite", "argv": ["scripts/run_all_e2e.sh", "--suite", "demo"], "commit": "a" * 40}
+        with patch.object(w.subprocess, "run", fake), patch.dict(os.environ, {"E2E_OVERLAY_PATHS": "src/a.rs", "E2E_TIMEOUT": "9"}):
+            text, client_exit = w.suite_run(lane, "a" * 40)
+        outcome = w.classify_lane_output(text, client_exit, lane)
+        return {key: outcome[key] for key in ("verdict", "reason", "failures")}
+
+print(json.dumps({"red": run(True, 1), "stale": run(False, 1), "seen": seen}))
+"##,
+    );
+    assert_eq!(
+        result["seen"],
+        json!({
+            "argv": ["bash", "scripts/run_all_e2e.sh", "--suite", "demo"],
+            "env": {"E2E_BASE": "a".repeat(40), "E2E_OVERLAY_PATHS": null, "E2E_TIMEOUT": null},
+        })
+    );
+    assert_eq!(
+        result["red"],
+        json!({"verdict": "red", "reason": "suite failure", "failures": {"demo::E2E-DEMO-01": ["exit 0 for an empty log"]}})
+    );
+    assert_eq!(
+        result["stale"],
+        json!({"verdict": "no-evidence", "reason": "not run: stale", "failures": {}}),
+        "a summary that the runner refused decides nothing"
+    );
+}
+
+/// `mysql` did not compile for 25 days: no lane builds a feature that no batch touches.
+#[test]
+fn the_feature_matrix_checks_every_feature_of_the_manifest_or_says_why_not() {
+    let planted = std::env::temp_dir().join(format!(
+        "main_watchdog_contract_features_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&planted).expect("temporary folder");
+    std::fs::write(
+        planted.join("Cargo.toml"),
+        "[features]\nnovel = []\nloom-tests = []\nwasm-browser-dev = []\n",
+    )
+    .expect("planted manifest");
+    let result = evaluate(&json!({
+        "plan": {"commits": [commit(1, DEV, "x")], "lanes": []},
+        "lane_logs": {},
+        "probes": {"feature_matrix": [env!("CARGO_MANIFEST_DIR"), planted]},
+    }));
+    let check = "cargo check -j 4 -p asupersync --lib --message-format=short";
+    assert_eq!(
+        result["probe_results"]["feature_matrix"][1]["rows"],
+        json!([
+            [
+                "feature-matrix[default+novel]",
+                format!("{check} --features novel")
+            ],
+            [
+                "feature-matrix[novel]",
+                format!("{check} --no-default-features --features novel")
+            ],
+            [
+                "feature-matrix[wasm32 wasm-browser-dev]",
+                format!(
+                    "{check} --target wasm32-unknown-unknown --no-default-features --features wasm-browser-dev"
+                )
+            ],
+        ]),
+        "a new feature needs no entry anywhere"
+    );
+
+    let real = &result["probe_results"]["feature_matrix"][0];
+    let strings = |value: &Value| -> Vec<String> {
+        serde_json::from_value(value.clone()).expect("a list of names")
+    };
+    let features = strings(&real["features"]);
+    let exceptions = real["exceptions"].as_object().expect("exceptions");
+    let rows: Vec<(String, String)> = serde_json::from_value(real["rows"].clone()).expect("rows");
+    for feature in &features {
+        let checked = rows
+            .iter()
+            .filter(|(_, command)| command.ends_with(&format!("--features {feature}")))
+            .count();
+        let expected = match (
+            feature.starts_with("wasm-browser-") && feature != "wasm-browser-preview",
+            exceptions.contains_key(feature),
+        ) {
+            (true, true) => 1,
+            (false, true) => 0,
+            _ => 2,
+        };
+        assert_eq!(checked, expected, "{feature}");
+    }
+    for (name, reason) in exceptions {
+        assert!(features.contains(name), "`{name}` is no feature any more");
+        assert!(
+            reason.as_str().is_some_and(|text| text.len() > 10),
+            "{name}: {reason}"
+        );
+    }
+}
+
+/// `summary` always ended with 0 and named no lane, so a watchdog that had stopped looked well.
+#[test]
+fn summary_refuses_a_lane_that_is_too_old_or_had_a_gap() {
+    let result = python(
+        r##"
+import contextlib, io
+now = dt.datetime(2026, 9, 24, 12, tzinfo=dt.timezone.utc)
+limits = {"check-default": dt.timedelta(days=1), "feature-matrix[kafka]": dt.timedelta(days=8)}
+
+def receipt(lane, days_ago, verdict="green"):
+    return {"lane": lane, "sha": "a" * 40, "recorded_at": (now - dt.timedelta(days=days_ago)).isoformat(), "verdict": verdict, "not_run": []}
+
+def summary(receipts, *options):
+    def ages(path, since, until, issues, at, start):
+        return {"lane_ages": w.lane_ages(receipts, limits, now, start)}
+    out, err = io.StringIO(), io.StringIO()
+    with patch.object(w, "summary", ages), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = w.main(["summary", "--since", "x", *options])
+    return {"code": code, "named": err.getvalue().splitlines(), "ages": json.loads(out.getvalue())["lane_ages"]}
+
+week = ["--limits", "--limits-from", "2026-09-17T12:00:00+00:00"]
+matrix = [receipt("feature-matrix[kafka]", 6)]
+daily = [receipt("check-default", days) for days in range(1, 9)]
+print(json.dumps({
+    "stopped eight days ago": summary([receipt("check-default", 8), receipt("feature-matrix[kafka]", 9)], "--limits"),
+    "the same without the option": summary([receipt("check-default", 8)]),
+    "three empty days": summary([r for r in daily if r["recorded_at"][:10] not in ("2026-09-21", "2026-09-22", "2026-09-23")]
+                                + [receipt("check-default", 0)] + matrix, *week),
+    "three empty days, no start": summary([receipt("check-default", 0), receipt("check-default", 4)] + matrix, "--limits"),
+    "no gap": summary(daily + [receipt("check-default", 0), receipt("targeted-lib", 90)] + matrix, *week),
+    "only refused today": summary([receipt("check-default", 0, "deferred"), receipt("check-default", 3)] + matrix, "--limits"),
+    "partial counts": summary([receipt("check-default", 0, "partial")] + matrix, "--limits"),
+}))
+"##,
+    );
+    let outcome = |case: &str| {
+        let ages = &result[case]["ages"];
+        (
+            result[case]["code"].as_i64().expect("exit code"),
+            ages["too_old"].clone(),
+            ages["gaps"].as_array().expect("gaps").len(),
+        )
+    };
+    let named = |case: &str| result[case]["named"].to_string();
+    let both = json!(["check-default", "feature-matrix[kafka]"]);
+    assert_eq!(outcome("stopped eight days ago"), (1, both, 0));
+    assert!(
+        named("stopped eight days ago").contains("check-default: newest receipt 2026-09-16"),
+        "{result:#}"
+    );
+    assert_eq!(outcome("the same without the option").0, 0);
+    assert_eq!(outcome("three empty days"), (1, json!([]), 1), "{result:#}");
+    assert!(
+        named("three empty days").contains("check-default: no receipt for 96.0 h, from 2026-09-20"),
+        "{result:#}"
+    );
+    assert_eq!(outcome("three empty days, no start").0, 0);
+    assert_eq!(
+        outcome("no gap"),
+        (0, json!([]), 0),
+        "a lane that only some batches need has no limit: {result:#}"
+    );
+    assert_eq!(
+        outcome("only refused today"),
+        (1, json!(["check-default"]), 0)
+    );
+    assert_eq!(outcome("partial counts").0, 0, "{result:#}");
+
+    // The limits belong to the lanes that every batch runs, and to the periodic ones.
+    let limits = evaluate(&json!({
+        "plan": {"commits": [commit(1, DEV, "x")], "lanes": []}, "lane_logs": {}, "probes": {"lane_limits": true},
+    }))["probe_results"]["lane_limits"]
+        .clone();
+    for (lane, hours) in [
+        ("check-default", 24.0),
+        ("clippy-default", 24.0),
+        ("lib-all", 24.0),
+        ("native-cancel-contract", 24.0),
+        ("suite[gate-controls]", 48.0),
+    ] {
+        assert_eq!(limits[lane], hours, "{limits:#}");
+    }
+    assert!(limits.get("targeted-lib").is_none(), "{limits:#}");
+}
+
+#[test]
+fn each_lane_leaves_one_line_with_its_times_and_counts() {
+    let log = lib_log(&[("net::x::tests::works", true)], 4).replace("in 1000ms", "in 61000ms");
+    let tests = "  INFO rch::hook: Selected worker: hz3 at ubuntu@host\n".to_owned() + &log;
+    let run = run_at(
+        9,
+        &json!({"known_reds": {}}),
+        &[
+            (
+                check_lane(),
+                "[main-watchdog] lane took 95 s\n".to_owned() + &build_green(),
+            ),
+            (
+                test_lane("lib-all", &["cargo", "test", "--lib"], &["lib"]),
+                "[main-watchdog] lane took 600 s\n".to_owned() + &tests,
+            ),
+        ],
+    );
+    let lines: Vec<Value> = run["lane_lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .map(|line| {
+            let line = line.as_str().expect("text");
+            assert!(!line.contains('\n'), "{line}");
+            serde_json::from_str(line).expect("one JSON document per line")
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            json!({"sha": sha(9), "lane": "check-default", "worker": "hz3", "queued_s": 35, "ran_s": 60,
+                   "selected": null, "passed": null, "failed": null, "ignored": null, "verdict": "green"}),
+            json!({"sha": sha(9), "lane": "lib-all", "worker": "hz3", "queued_s": 539, "ran_s": 61,
+                   "selected": 1, "passed": 1, "failed": 0, "ignored": 0, "verdict": "green"}),
+        ]
+    );
+}
+
+/// RCH ends a lane at its time limit with exit 137, which was read as a red of the code. Only a
+/// test that was still running then, or one that had failed, says something about the commit.
+#[test]
+fn a_lane_that_was_ended_at_its_time_limit_is_red_only_for_a_test_that_hung() {
+    let limit = "[RCH] remote hz3 exceeded its configured deadline (exit 137); not retrying\n";
+    let end = "  Remote command finished: exit=137 in 7200000ms\n".to_owned() + limit;
+    let unit = test_lane("lib-all", &["cargo", "test", "--lib"], &["lib"]);
+    let started = target_header("lib") + "running 2 tests\ntest net::a::tests::works ... ok\n";
+    let slow = "test net::b::tests::waits has been running for over 60 seconds\n";
+    let ended = "test net::b::tests::waits ... ok\n";
+    for (name, lane, log, verdict, failing) in [
+        (
+            "a check",
+            check_lane(),
+            "    Checking asupersync v0.7.0\n".to_owned() + &end,
+            "no-evidence",
+            json!([]),
+        ),
+        (
+            "no test had hung",
+            unit.clone(),
+            started.clone() + &end,
+            "no-evidence",
+            json!([]),
+        ),
+        (
+            "a slow test had ended",
+            unit.clone(),
+            started.clone() + slow + ended + &end,
+            "no-evidence",
+            json!([]),
+        ),
+        (
+            "a test was still running",
+            unit,
+            started + slow + &end,
+            "red",
+            json!(["lib::net::b::tests::waits"]),
+        ),
+    ] {
+        let id = lane["id"].as_str().expect("lane id").to_owned();
+        let run = run_at(9, &json!({"known_reds": {}}), &[(lane, log)]);
+        let lane = receipt(&run, &id);
+        assert_eq!(lane["verdict"], verdict, "{name}: {lane:#}");
+        assert_eq!(lane["failing_targets"], failing, "{name}: {lane:#}");
+    }
+}
+
+/// Without this, nobody runs the targets of a commit again whose bead a green run left open.
+#[test]
+fn the_next_plan_includes_what_a_green_run_did_not_show() {
+    let result = python(
+        r##"
+def record(sha, scan_unsafe=True):
+    return {"sha": sha, "author_email": "dev@example.com", "message": "", "beads": [], "is_merge": False, "unsafe_paths": [],
+            "paths": {"new": ["src/new.rs"], "old": ["tests/old_native.rs"]}[sha]}
+
+def git(*args, check=True):
+    if args[0] == "rev-list":
+        return "new\n"
+    assert args[:2] == ("cat-file", "-t"), args
+    return "commit\n" if args[2] == "old" else ""
+
+planned = []
+with patch.object(w, "git", git), patch.object(w, "commit_record", record), patch.object(w, "phase6_report", lambda c: []), \
+     patch.object(w, "build_lanes", lambda head, paths, jobs, everything: planned.append([head, paths]) or ([], [])):
+    state = {"last_covered": "base", "receipt_gaps": {"old": ["test target old_native"], "rewritten": ["check-default"]}}
+    plan = w.make_plan(None, "main", 25, 2, False, state)
+print(json.dumps({"planned": planned, "commits": [c["sha"] for c in plan["commits"]], "owed": plan["owed_commits"]}))
+"##,
+    );
+    assert_eq!(
+        result,
+        json!({
+            "planned": [["new", ["src/new.rs", "tests/old_native.rs"]]],
+            "commits": ["new"],
+            "owed": ["old"],
+        })
+    );
 }
 
 #[test]
