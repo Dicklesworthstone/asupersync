@@ -916,21 +916,96 @@ fn atp_serve_quic_sigterm_mid_transfer_drains_the_receive() {
 
 // ─── atpd ────────────────────────────────────────────────────────────────────
 
-/// `atpd` with a scratch config path (absent: defaults), PID file and no color.
+/// The config file of every `atpd` in this suite, below its scratch root.
+const ATPD_CONFIG: &str = "config.toml";
+
+/// A complete daemon config. `atpd` refuses to start with a `--config` path that does not exist.
+fn atpd_config(data: &Path, diagnostics: SocketAddr) -> Value {
+    serde_json::json!({
+        "identity": {
+            "peer_id": "peer-uninitialized",
+            "private_key_path": data.join("identity/private.key"),
+            "device_name": "daemon-signal-test",
+            "team_memberships": [],
+        },
+        "network": {
+            "bind_addr": "127.0.0.1:0",
+            "enable_quic": false,
+            "enable_relay": false,
+            "enable_mailbox": false,
+            "discovery": {
+                "enable_local": false,
+                "enable_relay_discovery": false,
+                "relay_servers": [],
+                "bootstrap_peers": [],
+            },
+        },
+        "storage": {
+            "data_dir": data,
+            "cache_dir": data.join("cache"),
+            "max_cache_size": 1048576,
+            "cache_retention_secs": 60,
+            "journal": {
+                "enable": true,
+                "journal_path": data.join("journal"),
+                "max_journal_size": 1048576,
+                "rotation_policy": "daily",
+            },
+        },
+        "transfers": {
+            "max_concurrent": 2,
+            "default_timeout_secs": 30,
+            "max_transfer_size": 1048576,
+            "enable_bandwidth_limit": false,
+        },
+        "service": {
+            "auto_start": false,
+            "restart_policy": "Never",
+            "shutdown_timeout_secs": 2,
+            "health_check": {
+                "enable": false,
+                "interval_secs": 30,
+                "timeout_secs": 1,
+                "failure_threshold": 1,
+            },
+        },
+        "diagnostics": {
+            "enable_metrics": true,
+            "metrics_bind": diagnostics,
+            "enable_debug": false,
+            "logging": { "level": "info", "format": "json" },
+        },
+    })
+}
+
+fn write_atpd_config(root: &Path, config: &Value) -> PathBuf {
+    let path = root.join(ATPD_CONFIG);
+    let text = toml::to_string(config).expect("serialize daemon config");
+    write_file(&path, text.as_bytes());
+    path
+}
+
+/// `atpd` with a scratch config path, PID file and no color.
 fn atpd_command(root: &Path) -> Command {
     let mut command = Command::new(ATPD_BIN);
     command
         .env("NO_COLOR", "1")
         .arg("--config")
-        .arg(root.join("absent-config.toml"))
+        .arg(root.join(ATPD_CONFIG))
         .arg("--pid-file")
         .arg(root.join("atpd.pid"));
     command
 }
 
-/// Runs `atpd init --new-identity` and returns the daemon's data directory.
+/// Writes a config with the daemon's own limits for a drain and a transfer, runs
+/// `atpd init --new-identity` and returns the daemon's data directory.
 fn init_atpd(root: &Path) -> PathBuf {
     let data = root.join("atpd-data");
+    let any = "127.0.0.1:0".parse().expect("loopback address");
+    let mut config = atpd_config(&data, any);
+    config["service"]["shutdown_timeout_secs"] = serde_json::json!(30);
+    config["transfers"]["max_transfer_size"] = serde_json::json!(107_374_182_400_u64);
+    write_atpd_config(root, &config);
     let output = atpd_command(root)
         .args(["init", "--new-identity", "--data-dir"])
         .arg(&data)
@@ -1172,8 +1247,7 @@ fn atpd_failed_reload_mid_transfer_drains_before_failing() {
         dir_entries(&inbox)
     );
 
-    // atpd_command points --config at this path; until now it did not exist.
-    write_file(&root.join("absent-config.toml"), b"service = [not toml");
+    write_file(&root.join(ATPD_CONFIG), b"service = [not toml");
     let stop = stop_atpd(&mut daemon, Signal::SIGHUP, &inbox);
     let send_outcome = sender.finish();
 
@@ -1589,68 +1663,7 @@ mod controller_lifecycle {
             let reservation = std::net::TcpListener::bind("127.0.0.1:0")
                 .expect("reserve controller diagnostics address");
             let diagnostics = reservation.local_addr().expect("diagnostics address");
-            let config = serde_json::json!({
-                "identity": {
-                    "peer_id": "peer-uninitialized",
-                    "private_key_path": data.join("identity/private.key"),
-                    "device_name": "controller-lifecycle-test",
-                    "team_memberships": [],
-                },
-                "network": {
-                    "bind_addr": "127.0.0.1:0",
-                    "enable_quic": false,
-                    "enable_relay": false,
-                    "enable_mailbox": false,
-                    "discovery": {
-                        "enable_local": false,
-                        "enable_relay_discovery": false,
-                        "relay_servers": [],
-                        "bootstrap_peers": [],
-                    },
-                },
-                "storage": {
-                    "data_dir": data,
-                    "cache_dir": data.join("cache"),
-                    "max_cache_size": 1048576,
-                    "cache_retention_secs": 60,
-                    "journal": {
-                        "enable": true,
-                        "journal_path": data.join("journal"),
-                        "max_journal_size": 1048576,
-                        "rotation_policy": "daily",
-                    },
-                },
-                "transfers": {
-                    "max_concurrent": 2,
-                    "default_timeout_secs": 30,
-                    "max_transfer_size": 1048576,
-                    "enable_bandwidth_limit": false,
-                },
-                "service": {
-                    "auto_start": false,
-                    "restart_policy": "Never",
-                    "shutdown_timeout_secs": 2,
-                    "health_check": {
-                        "enable": false,
-                        "interval_secs": 30,
-                        "timeout_secs": 1,
-                        "failure_threshold": 1,
-                    },
-                },
-                "diagnostics": {
-                    "enable_metrics": true,
-                    "metrics_bind": diagnostics,
-                    "enable_debug": false,
-                    "logging": { "level": "info", "format": "json" },
-                },
-            });
-            let config_path = root.join("config.toml");
-            write_file(
-                &config_path,
-                toml::to_string(&config)
-                    .expect("serialize daemon config")
-                    .as_bytes(),
-            );
+            let config_path = write_atpd_config(&root, &atpd_config(&data, diagnostics));
             let runtime = RuntimeBuilder::new()
                 .worker_threads(1)
                 .build()

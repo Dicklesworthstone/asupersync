@@ -277,9 +277,12 @@ impl Process {
                 .events
                 .recv_timeout(WAIT)
                 .unwrap_or_else(|error| {
+                    // The worker that ran the test is out of reach afterwards, and so is the log file.
                     panic!(
-                        "missing {name}: {error}; retained log {}",
-                        self.log.display()
+                        "missing {name}: {error}; {:?}; stderr of {:?}: {}",
+                        self.child.try_wait(),
+                        self.log.file_name(),
+                        std::fs::read_to_string(&self.log).unwrap_or_else(|e| e.to_string())
                     )
                 })
                 .unwrap();
@@ -1161,8 +1164,20 @@ fn a_receiver_left_in_finalizing_completes_only_with_resolve_finalizing() {
     assert_eq!(ready["restored"], true);
     assert_eq!(ready["checkpoint"]["phase"], "committed");
     let records = receiver_records(&wal);
-    assert_eq!(records.len(), kept.len() + 1);
-    assert_eq!(records.last().unwrap()[280], 2);
+    // The resolution adds one Committed record and uses no attempt. Each attempt after `ready` saves its own
+    // count before it accepts anyone, so records with a higher count may already follow.
+    let attempts = |state: &[u8]| u32::from_be_bytes(state[272..276].try_into().unwrap());
+    let before = attempts(&kept[finalizing]);
+    let added: Vec<_> = records[kept.len()..]
+        .iter()
+        .map(|state| (state[280], attempts(state)))
+        .collect();
+    let expected: Vec<_> = (before..)
+        .map(|count| (2, count))
+        .take(added.len())
+        .collect();
+    assert!(!added.is_empty(), "no record of the resolution");
+    assert_eq!(added, expected, "Finalizing was saved in attempt {before}");
     assert!(std::fs::read(&wal).unwrap().starts_with(&stranded));
     assert_eq!(std::fs::read(&data).unwrap(), bytes);
     assert_eq!(std::fs::metadata(&data).unwrap().ino(), inode);
@@ -1225,7 +1240,8 @@ fn killed_before_first_handshake_receiver_can_reopen_empty_inode_and_complete() 
     let data = fixture.inbox.join("transfer.data");
     let bytes = b"one original entry";
     let mut config = fixture.receiver_config(1, bytes.len());
-    config["clients"][0]["max_retained_entries"] = json!(1);
+    // The inbox lock and the one data file. A restart that charged the file again would be refused.
+    config["clients"][0]["max_retained_entries"] = json!(2);
     let mut receiver = fixture.receiver(&config, &wal, &data, Some(32), 25);
     assert!(receiver.until("ready")["checkpoint"].is_null());
     receiver.crash();
@@ -1372,8 +1388,15 @@ fn records_of_an_undisturbed_transfer() -> usize {
     committed + 1
 }
 
+/// The header of a sender's journal, before its first snapshot.
+const SENDER_HEADER: u64 = 48;
+
 /// Kills receiver and sender as soon as the receiver's journal holds `wanted` records, and completes the
 /// transfer with new processes. Returns the number of records that the kill really left, and the phase.
+///
+/// The receiver writes its first record before it answers the handshake, and the sender its first snapshot
+/// after the answer. A pair killed between the two has no transfer in common: `docs/atpd_sender_journal.md`
+/// refuses to resume such a sender, so both sides start again with new files.
 fn kill_and_complete(wanted: usize) -> (usize, u8) {
     let started = Instant::now();
     let fixture = Fixture::new();
@@ -1417,14 +1440,41 @@ fn kill_and_complete(wanted: usize) -> (usize, u8) {
     let inode = std::fs::metadata(&data).unwrap().ino();
     assert!(!sender_was_done || phase == 2, "a proof before the commit");
 
-    let mut command = fixture.receiver_command(&config, &receiver_wal, &data, None, 25);
-    if phase == 1 {
-        command.arg("--resolve-finalizing");
-    }
-    let mut receiver = fixture.launch(command);
-    assert_eq!(receiver.until("ready")["restored"], true);
+    let in_common = std::fs::metadata(&sender_wal).unwrap().len() > SENDER_HEADER;
+    let (receiver_wal, data, sender_wal, inode) = if in_common {
+        (receiver_wal, data, sender_wal, inode)
+    } else {
+        assert_eq!((records.len(), phase, partial.len()), (1, 0, 0));
+        let mut refused = fixture.sender(&sender_config, &sender_wal, &source, false, 25);
+        assert!(!refused.exit().success());
+        assert_eq!(
+            refused.events.try_iter().count(),
+            0,
+            "a refusal before any attempt"
+        );
+        assert_eq!(std::fs::metadata(&sender_wal).unwrap().len(), SENDER_HEADER);
+        // The abandoned file stays in the inbox and counts there.
+        config["clients"][0]["max_retained_entries"] = json!(3);
+        let data = fixture.inbox.join("again.data");
+        (
+            fixture.unique("receiver-wal"),
+            data,
+            fixture.unique("sender-wal"),
+            0,
+        )
+    };
+    let mut receiver = if in_common {
+        let mut command = fixture.receiver_command(&config, &receiver_wal, &data, None, 25);
+        if phase == 1 {
+            command.arg("--resolve-finalizing");
+        }
+        fixture.launch(command)
+    } else {
+        fixture.receiver(&config, &receiver_wal, &data, Some(64), 25)
+    };
+    assert_eq!(receiver.until("ready")["restored"], in_common);
     if !sender_was_done {
-        let mut sender = fixture.sender(&sender_config, &sender_wal, &source, false, 25);
+        let mut sender = fixture.sender(&sender_config, &sender_wal, &source, !in_common, 25);
         let sent = sender.until("send_result");
         assert_eq!(sent["transfer"]["status"], "complete", "{sent}");
         assert_eq!(sent["transfer"]["receipt"]["sha256"], digest);
@@ -1441,10 +1491,13 @@ fn kill_and_complete(wanted: usize) -> (usize, u8) {
     let _ = receiver.exit();
     assert_eq!(ended["durable_receipt"]["sha256"], digest, "{ended}");
     assert_eq!(std::fs::read(&data).unwrap(), bytes);
-    assert_eq!(std::fs::metadata(&data).unwrap().ino(), inode);
-    // The file and its lock: the new process received into the old file.
-    assert_eq!(std::fs::read_dir(&fixture.inbox).unwrap().count(), 2);
-    assert!(std::fs::read(&receiver_wal).unwrap().starts_with(&left));
+    if in_common {
+        assert_eq!(std::fs::metadata(&data).unwrap().ino(), inode);
+        assert!(std::fs::read(&receiver_wal).unwrap().starts_with(&left));
+    }
+    // The file and its lock: the new process received into the old file, unless that one was abandoned.
+    let files = std::fs::read_dir(&fixture.inbox).unwrap().count();
+    assert_eq!(files, if in_common { 2 } else { 3 });
     assert_eq!(receiver_records(&receiver_wal).last().unwrap()[280], 2);
 
     let row = json!({
@@ -1454,7 +1507,7 @@ fn kill_and_complete(wanted: usize) -> (usize, u8) {
         "killed_at": {"wanted_records": wanted, "records": records.len(), "phase": phase,
             "data_bytes": partial.len()},
         "pid": killed_pid, "restarted_pid": restarted_pid, "sender_was_done": sender_was_done,
-        "bytes": bytes.len(), "sha256": digest, "observed_outcome": "passed",
+        "resumed": in_common, "bytes": bytes.len(), "sha256": digest, "observed_outcome": "passed",
         "duration_ms": u64::try_from(started.elapsed().as_millis()).unwrap(),
     });
     println!("E2E_ROW {row}");
