@@ -13,17 +13,33 @@
 #![allow(clippy::result_large_err)]
 
 use crate::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+use super::distribution::SymbolDistributor;
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+use super::encoding::{EncodedState, EncodingError, StateEncoder};
 use super::snapshot::{BudgetSnapshot, RegionSnapshot, TaskSnapshot, TaskState};
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+use super::symbol_service::RemoteSymbolTransport;
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+use super::symbol_service::checkpoint::{
+    CheckpointAuthority, CheckpointConfig, CheckpointError, ReplicatedCheckpoint,
+};
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+use super::symbol_service::recovery::SnapshotIdentity;
 use crate::error::{Error, ErrorKind};
 use crate::record::distributed_region::{
-    ConsistencyLevel, DistributedRegionConfig, DistributedRegionRecord, DistributedRegionState,
-    ReplicaInfo, StateTransition, TransitionReason,
+    ConflictResolutionResult, ConsistencyLevel, DistributedRegionConfig, DistributedRegionRecord,
+    DistributedRegionState, ReplicaInfo, StateTransition, TransitionReason,
 };
 use crate::record::region::{RegionRecord, RegionState};
 use crate::remote::NodeId;
 use crate::security::AuthKey;
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+use crate::security::SecurityContext;
+use crate::trace::distributed::vclock::{CausalOrder, VectorClock};
 use crate::types::budget::Budget;
 use crate::types::cancel::CancelReason;
 use crate::types::{RegionId, TaskId, Time};
@@ -468,6 +484,122 @@ pub enum SyncResult {
 }
 
 // ---------------------------------------------------------------------------
+// Replication over a transport
+// ---------------------------------------------------------------------------
+
+/// What [`RegionBridge::sync_replicas`] works with. The caller owns all of it and sets every limit.
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+pub struct ReplicaSync<'a> {
+    /// Authenticated routes to the replicas. Its owner context carries cancellation and the timer.
+    pub transport: &'a RemoteSymbolTransport,
+    /// Counts the acknowledgements. Its consistency level must be the region's write consistency.
+    pub distributor: &'a mut SymbolDistributor,
+    /// Encodes a new snapshot. A snapshot that is sent again is not encoded again.
+    pub encoder: &'a mut StateEncoder,
+    /// The replicas to write to, at least as many as the region's replication factor.
+    pub replicas: &'a [ReplicaInfo],
+    /// Signs the symbols and names the replicas that may receive them.
+    pub security: &'a SecurityContext,
+    /// Signs the region snapshot itself.
+    pub snapshot_key: &'a AuthKey,
+    /// Signs the recovery manifest.
+    pub manifest_key: &'a AuthKey,
+    /// Bounds and deadline of one publication.
+    pub config: CheckpointConfig,
+}
+
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+impl std::fmt::Debug for ReplicaSync<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplicaSync")
+            .field("replicas", &self.replicas.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What [`RegionBridge::sync_replicas`] achieved.
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ReplicaSyncResult {
+    /// The replicas have acknowledged every local change already.
+    NotNeeded,
+    /// Enough replicas hold this snapshot.
+    Synced {
+        /// Number of the snapshot in the bridge's series.
+        sequence: u64,
+        /// The acknowledgements and the manifest that a later owner needs to recover the snapshot.
+        /// Store the manifest before giving up this state; the bridge does not keep it.
+        checkpoint: Box<ReplicatedCheckpoint>,
+    },
+    /// Too few replicas acknowledged in time, although some may hold the snapshot. The next call
+    /// sends it again unchanged.
+    Pending {
+        /// Number of the snapshot in the bridge's series.
+        sequence: u64,
+        /// What was missing.
+        reason: CheckpointError,
+    },
+}
+
+/// Why [`RegionBridge::sync_replicas`] could not work as called. The local changes stay pending.
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ReplicaSyncError {
+    /// [`RegionBridge::begin_replication`] has not been called.
+    #[error("the bridge has not begun a replication series")]
+    NoSeries,
+    /// The transport speaks for another node than the bridge.
+    #[error("the transport's node is not the bridge's node")]
+    Node,
+    /// A quorum of this call would be weaker than the region's configuration.
+    #[error("the distributor or the replica list does not meet the region's write consistency")]
+    Policy,
+    /// The snapshot could not be encoded.
+    #[error("region snapshot: {0}")]
+    Encoding(#[from] EncodingError),
+    /// The checkpoint path refused, or the owner cancelled.
+    #[error(transparent)]
+    Checkpoint(#[from] CheckpointError),
+}
+
+/// What an inbound snapshot means for the local state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Inbound {
+    /// It replaces the local state.
+    Replaces,
+    /// The local state stays and gains the tasks and children that only the snapshot knows.
+    Adds,
+    /// The local state already contains it.
+    Known,
+}
+
+/// The numbered snapshots that a bridge sends to its replicas. Exports are counted elsewhere, so
+/// they leave no gaps here.
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+#[derive(Debug)]
+struct ReplicationSeries {
+    origin_id: u64,
+    epoch: u64,
+    /// Number of the newest snapshot of the series.
+    sequence: u64,
+    /// Local changes that the newest snapshot does not contain.
+    new_changes: u32,
+    /// Local changes that only `unacknowledged` contains.
+    sent_changes: u32,
+    unacknowledged: Option<EncodedState>,
+}
+
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+impl ReplicationSeries {
+    /// Local changes that no quorum has acknowledged.
+    fn outstanding(&self) -> u32 {
+        self.new_changes.saturating_add(self.sent_changes)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // RegionBridge
 // ---------------------------------------------------------------------------
 
@@ -490,6 +622,12 @@ pub struct RegionBridge {
     snapshot_origin_id: u64,
     /// Monotonic epoch for snapshots emitted by this bridge branch.
     snapshot_epoch: u64,
+    /// Whether [`RegionBridge::set_local_node`] has given the vector clock a name to count under.
+    node_named: bool,
+    /// State and priority of tasks, as reported. The region record holds nothing but their ids.
+    task_states: BTreeMap<TaskId, (TaskState, u8)>,
+    #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+    replication: Option<ReplicationSeries>,
 }
 
 impl RegionBridge {
@@ -501,6 +639,13 @@ impl RegionBridge {
     fn mark_sync_pending(&mut self) {
         self.sync_state.sync_pending = true;
         self.sync_state.pending_ops = self.sync_state.pending_ops.saturating_add(1);
+        if let Some(dist) = self.distributed.as_mut().filter(|_| self.node_named) {
+            dist.vector_clock.increment(&dist.local_node_id);
+        }
+        #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+        if let Some(series) = &mut self.replication {
+            series.new_changes = series.new_changes.saturating_add(1);
+        }
     }
 
     /// Creates a new bridge in local-only mode.
@@ -515,6 +660,10 @@ impl RegionBridge {
             sequence: 0,
             snapshot_origin_id: Self::next_snapshot_origin_id(),
             snapshot_epoch: 1,
+            node_named: false,
+            task_states: BTreeMap::new(),
+            #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+            replication: None,
         }
     }
 
@@ -542,6 +691,10 @@ impl RegionBridge {
             sequence: 0,
             snapshot_origin_id: Self::next_snapshot_origin_id(),
             snapshot_epoch: 1,
+            node_named: false,
+            task_states: BTreeMap::new(),
+            #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+            replication: None,
         }
     }
 
@@ -564,6 +717,10 @@ impl RegionBridge {
                 sequence: 0,
                 snapshot_origin_id: Self::next_snapshot_origin_id(),
                 snapshot_epoch: 1,
+                node_named: false,
+                task_states: BTreeMap::new(),
+                #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+                replication: None,
             },
             RegionMode::Hybrid {
                 replication_factor,
@@ -597,6 +754,10 @@ impl RegionBridge {
                     sequence: 0,
                     snapshot_origin_id: Self::next_snapshot_origin_id(),
                     snapshot_epoch: 1,
+                    node_named: false,
+                    task_states: BTreeMap::new(),
+                    #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+                    replication: None,
                 }
             }
             RegionMode::Distributed {
@@ -820,9 +981,41 @@ impl RegionBridge {
     pub fn remove_task(&mut self, task: TaskId) {
         let before = self.local.task_ids().len();
         self.local.remove_task(task);
+        self.task_states.remove(&task);
         if self.local.task_ids().len() < before {
             self.mark_sync_pending();
         }
+    }
+
+    /// Reports what a task of this region is doing, for the snapshots that follow.
+    ///
+    /// The region record holds only task ids, so the owner of the tasks has to say this. A task
+    /// without a report is exported as running with priority 0. A task that came with an applied
+    /// snapshot keeps the state it had there until a new report.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::TaskNotOwned`] if the region does not hold the task.
+    pub fn set_task_state(
+        &mut self,
+        task: TaskId,
+        state: TaskState,
+        priority: u8,
+    ) -> Result<(), Error> {
+        if !self.local.task_ids().contains(&task) {
+            return Err(Error::new(ErrorKind::TaskNotOwned)
+                .with_message("the region does not hold the task"));
+        }
+        if self.task_states.insert(task, (state, priority)) != Some((state, priority)) {
+            self.mark_sync_pending();
+        }
+        Ok(())
+    }
+
+    /// The reported state and priority of a task, if there is a report.
+    #[must_use]
+    pub fn task_state(&self, task: TaskId) -> Option<(TaskState, u8)> {
+        self.task_states.get(&task).copied()
     }
 
     // =========================================================================
@@ -830,6 +1023,10 @@ impl RegionBridge {
     // =========================================================================
 
     /// Synchronizes local state to distributed replicas (sync test path).
+    ///
+    /// This method has no transport and sends nothing: `Synced` says only that a snapshot was
+    /// numbered. Use `sync_replicas` (feature `tls`) to reach replicas and count their
+    /// acknowledgements.
     ///
     /// Returns [`SyncResult::NotNeeded`] if in local mode or no changes pending.
     pub fn sync(&mut self, now: Time) -> Result<SyncResult, Error> {
@@ -857,26 +1054,42 @@ impl RegionBridge {
             .sequence
             .checked_add(1)
             .expect("distributed bridge snapshot sequence counter exhausted");
+        self.snapshot_as(
+            now,
+            self.snapshot_origin_id,
+            self.snapshot_epoch,
+            self.sequence,
+        )
+    }
 
+    /// The region as it is now, unsigned, under the given snapshot identity.
+    fn snapshot_as(&self, now: Time, origin_id: u64, epoch: u64, sequence: u64) -> RegionSnapshot {
         let tasks: Vec<TaskSnapshot> = self
             .local
             .task_ids()
             .into_iter()
-            .map(|id| TaskSnapshot {
-                task_id: id,
-                state: TaskState::Running,
-                priority: 0,
+            .map(|task_id| {
+                let (state, priority) = self.task_state(task_id).unwrap_or((TaskState::Running, 0));
+                TaskSnapshot {
+                    task_id,
+                    state,
+                    priority,
+                }
             })
             .collect();
+        let vector_clock = match &self.distributed {
+            Some(dist) if self.node_named => dist.vector_clock.clone(),
+            _ => VectorClock::new(),
+        };
 
         RegionSnapshot {
             region_id: self.local.id,
             state: self.local.state(),
             timestamp: now,
-            sequence: self.sequence,
-            vector_clock: crate::trace::distributed::vclock::VectorClock::new(),
-            origin_id: self.snapshot_origin_id,
-            epoch: self.snapshot_epoch,
+            sequence,
+            vector_clock,
+            origin_id,
+            epoch,
             tasks,
             children: self.local.child_ids(),
             finalizer_count: u32::try_from(self.local.finalizer_count()).unwrap_or(u32::MAX),
@@ -905,8 +1118,139 @@ impl RegionBridge {
         self.create_snapshot(now).signed(snapshot_auth_key)
     }
 
+    /// Names the node of this bridge, which makes its snapshots comparable with those of others.
+    ///
+    /// From here on every local change counts in the region's vector clock, snapshots carry that
+    /// clock, and [`Self::apply_snapshot`] compares it with the clock of what arrives. Without a
+    /// name the clock stays out of all this, because every bridge would count under the same name.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidStateTransition`] for a local region, which has no clock, and for a
+    /// second, different name.
+    pub fn set_local_node(&mut self, node: NodeId) -> Result<(), Error> {
+        let Some(dist) = &mut self.distributed else {
+            return Err(Error::new(ErrorKind::InvalidStateTransition)
+                .with_message("a local region has no vector clock"));
+        };
+        if self.node_named {
+            if dist.local_node_id == node {
+                return Ok(());
+            }
+            return Err(Error::new(ErrorKind::InvalidStateTransition)
+                .with_message("the bridge's node already has another name"));
+        }
+        // The record began to count under a placeholder. What a snapshot brought in stays.
+        let mut clock = VectorClock::new();
+        for (name, &count) in dist.vector_clock.iter() {
+            if *name != dist.local_node_id {
+                clock.set(name, count);
+            }
+        }
+        if self.sync_state.sync_pending {
+            clock.increment(&node);
+        }
+        dist.vector_clock = clock;
+        dist.local_node_id = node;
+        self.node_named = true;
+        Ok(())
+    }
+
     /// Applies a recovered snapshot to this bridge.
+    ///
+    /// If the bridge has a node name and the snapshot a vector clock, an older snapshot does not
+    /// replace a newer local state, and [`BridgeConfig::conflict_resolution`] decides between two
+    /// states that do not know of each other: `LocalWins` and `DistributedWins` as they say,
+    /// `Error` refuses and changes nothing, `VectorClockBased` and `HighestSequence` take the
+    /// higher sequence number, then the node name. The loser of a conflict still adds the tasks and
+    /// children that the winner did not know, so both sides end with the same ones. A snapshot that
+    /// loses is accounted for, so the next one of its series is no gap.
+    ///
+    /// A snapshot adds tasks and children and never removes any: report a task as completed before
+    /// you remove it.
     pub fn apply_snapshot(&mut self, snapshot: &RegionSnapshot) -> Result<(), Error> {
+        self.apply_inbound(snapshot, false)
+    }
+
+    /// Compares an inbound snapshot with the local state and takes over what its clock knows.
+    fn classify_inbound(&mut self, snapshot: &RegionSnapshot) -> Result<Inbound, Error> {
+        let local_sequence = self.newest_own_sequence();
+        let Some(dist) = &mut self.distributed else {
+            return Ok(Inbound::Replaces);
+        };
+        if !self.node_named || snapshot.vector_clock.is_zero() {
+            dist.vector_clock.merge_in(&snapshot.vector_clock);
+            return Ok(Inbound::Replaces);
+        }
+        let concurrent =
+            dist.vector_clock.causal_order(&snapshot.vector_clock) == CausalOrder::Concurrent;
+        let replaces = match self.config.conflict_resolution {
+            ConflictResolution::Error if concurrent => {
+                return Err(Error::new(ErrorKind::CoordinationFailed).with_message(
+                    "snapshot conflicts with local changes that its author did not know of",
+                ));
+            }
+            rule @ (ConflictResolution::LocalWins | ConflictResolution::DistributedWins)
+                if concurrent =>
+            {
+                dist.vector_clock.merge_in(&snapshot.vector_clock);
+                rule == ConflictResolution::DistributedWins
+            }
+            _ => {
+                // The resolver counts the receipt as a change of this node. The clock of a bridge
+                // counts changes of the region only; otherwise a mere reader would look like a
+                // second author, and the next snapshot of the first one like a conflict.
+                let clock = dist.vector_clock.merge(&snapshot.vector_clock);
+                let decision = dist.resolve_conflict(
+                    &snapshot.vector_clock,
+                    snapshot.sequence,
+                    local_sequence,
+                    snapshot.timestamp,
+                )?;
+                dist.vector_clock = clock;
+                decision == ConflictResolutionResult::AcceptRemote
+            }
+        };
+        Ok(match (replaces, concurrent) {
+            (true, _) => Inbound::Replaces,
+            (false, true) => Inbound::Adds,
+            (false, false) => Inbound::Known,
+        })
+    }
+
+    /// Adds the tasks and children that only the losing snapshot knows. The other side of the
+    /// conflict unites both sets when it applies the winner. A closed region stays empty.
+    fn add_unknown_work(&mut self, snapshot: &RegionSnapshot) {
+        if self.local.state() == RegionState::Closed {
+            return;
+        }
+        let held = self.local.task_ids();
+        for task in snapshot.tasks.iter().filter(|t| !held.contains(&t.task_id)) {
+            self.task_states
+                .insert(task.task_id, (task.state, task.priority));
+        }
+        self.local.apply_distributed_snapshot(
+            self.local.state(),
+            self.local.budget(),
+            snapshot.children.clone(),
+            snapshot.tasks.iter().map(|t| t.task_id).collect(),
+            self.local.cancel_reason(),
+        );
+        #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+        self.resend_after_inbound();
+    }
+
+    /// The highest number that this bridge has given to a snapshot.
+    fn newest_own_sequence(&self) -> u64 {
+        #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+        if let Some(series) = &self.replication {
+            return self.sequence.max(series.sequence);
+        }
+        self.sequence
+    }
+
+    /// `recovered`: the caller has named exactly this snapshot, so a gap before it is no surprise.
+    fn apply_inbound(&mut self, snapshot: &RegionSnapshot, recovered: bool) -> Result<(), Error> {
         if snapshot.region_id != self.local.id {
             return Err(Error::new(ErrorKind::ObjectMismatch)
                 .with_message("snapshot region ID does not match bridge"));
@@ -934,7 +1278,7 @@ impl RegionBridge {
                 );
             }
             std::cmp::Ordering::Greater
-                if has_applied_inbound_snapshot && snapshot.sequence != 1 =>
+                if has_applied_inbound_snapshot && snapshot.sequence != 1 && !recovered =>
             {
                 return Err(
                     Error::new(ErrorKind::CoordinationFailed).with_message(format!(
@@ -997,7 +1341,7 @@ impl RegionBridge {
                 .last_applied_inbound_sequence
                 .saturating_add(1)
         };
-        if snapshot.sequence > expected_sequence {
+        if snapshot.sequence > expected_sequence && !recovered {
             return Err(
                 Error::new(ErrorKind::CoordinationFailed).with_message(format!(
                     "snapshot sequence gap: expected {expected_sequence}, got {} \
@@ -1009,6 +1353,17 @@ impl RegionBridge {
                         .saturating_add(1),
                 )),
             );
+        }
+
+        let inbound = self.classify_inbound(snapshot)?;
+        if inbound != Inbound::Replaces {
+            if inbound == Inbound::Adds {
+                self.add_unknown_work(snapshot);
+            }
+            self.sync_state.last_applied_inbound_origin_id = snapshot.origin_id;
+            self.sync_state.last_applied_inbound_epoch = snapshot.epoch;
+            self.sync_state.last_applied_inbound_sequence = snapshot.sequence;
+            return Ok(());
         }
 
         // Reconstruct Budget
@@ -1045,6 +1400,12 @@ impl RegionBridge {
 
         // Extract tasks IDs
         let tasks: Vec<TaskId> = snapshot.tasks.iter().map(|t| t.task_id).collect();
+        self.task_states.extend(
+            snapshot
+                .tasks
+                .iter()
+                .map(|t| (t.task_id, (t.state, t.priority))),
+        );
 
         // Apply state from snapshot to local record
         self.local.apply_distributed_snapshot(
@@ -1089,6 +1450,8 @@ impl RegionBridge {
         self.sync_state.last_sync_time = Some(snapshot.timestamp);
         self.sync_state.sync_pending = false;
         self.sync_state.pending_ops = 0;
+        #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+        self.resend_after_inbound();
 
         Ok(())
     }
@@ -1155,8 +1518,623 @@ impl RegionBridge {
 }
 
 // ---------------------------------------------------------------------------
+// Replication over a transport
+// ---------------------------------------------------------------------------
+
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+impl RegionBridge {
+    /// Begins the series of snapshots that [`Self::sync_replicas`] sends, with the region as it is.
+    ///
+    /// `origin_id` and `epoch` name the author. With the region and the sequence number, which
+    /// starts at 1, they identify a snapshot for good, so no two processes may ever use the same
+    /// pair: take them from whatever decides who owns the region, with a higher epoch for every
+    /// new owner. Beginning again gives up a snapshot that is not acknowledged yet; the first
+    /// snapshot of the new series contains its changes.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidStateTransition`] without [`Self::set_local_node`], and for a pair that
+    /// does not come after the current series and after the last applied snapshot: replicas and
+    /// readers would take the new series for an old one.
+    pub fn begin_replication(&mut self, origin_id: u64, epoch: u64) -> Result<(), Error> {
+        if !self.node_named {
+            return Err(Error::new(ErrorKind::InvalidStateTransition)
+                .with_message("replication needs the name of the bridge's node"));
+        }
+        let author = (epoch, origin_id);
+        let current = self.replication.as_ref().map(|s| (s.epoch, s.origin_id));
+        let inbound = (self.sync_state.last_applied_inbound_sequence > 0).then_some((
+            self.sync_state.last_applied_inbound_epoch,
+            self.sync_state.last_applied_inbound_origin_id,
+        ));
+        if current.max(inbound).is_some_and(|last| author <= last) {
+            return Err(Error::new(ErrorKind::InvalidStateTransition)
+                .with_message("a new replication series needs a higher epoch"));
+        }
+        if author == (self.snapshot_epoch, self.snapshot_origin_id) {
+            // Exports have numbers of their own and must not share the name of the series.
+            self.snapshot_origin_id = Self::next_snapshot_origin_id();
+            self.sequence = 0;
+        }
+        let outstanding = self
+            .replication
+            .as_ref()
+            .map_or(self.sync_state.pending_ops, ReplicationSeries::outstanding);
+        self.replication = Some(ReplicationSeries {
+            origin_id,
+            epoch,
+            sequence: 0,
+            new_changes: outstanding,
+            sent_changes: 0,
+            unacknowledged: None,
+        });
+        // No replica has seen this series, so there is something to send even without a change.
+        self.mark_sync_pending();
+        self.report_outstanding();
+        Ok(())
+    }
+
+    /// Sends the region to its replicas and counts their acknowledgements.
+    ///
+    /// Returns [`ReplicaSyncResult::Synced`] only when as many replicas as the region's write
+    /// consistency demands have acknowledged exactly this snapshot. `ConsistencyLevel::Local` asks
+    /// for no acknowledgement and is therefore refused. Until a snapshot is acknowledged, every
+    /// call sends the same bytes under the same number, and only then does
+    /// [`SyncState::pending_ops`] fall. One call sends one snapshot, so after a time without
+    /// replicas the first `Synced` may leave later changes pending.
+    ///
+    /// The call runs under the owner context and the deadline of `replicas`. Dropping its future
+    /// leaves the snapshot unacknowledged.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplicaSyncError`] if the call cannot succeed as made, or the owner cancelled it. Nothing
+    /// is lost by that: the changes stay pending.
+    pub async fn sync_replicas(
+        &mut self,
+        now: Time,
+        replicas: ReplicaSync<'_>,
+    ) -> Result<ReplicaSyncResult, ReplicaSyncError> {
+        let (Some(dist), Some(series)) = (&self.distributed, &self.replication) else {
+            return Err(ReplicaSyncError::NoSeries);
+        };
+        if series.outstanding() == 0 {
+            return Ok(ReplicaSyncResult::NotNeeded);
+        }
+        if *replicas.transport.node() != dist.local_node_id {
+            return Err(ReplicaSyncError::Node);
+        }
+        if replicas.distributor.config().consistency != dist.config.write_consistency
+            || replicas.replicas.len() < dist.config.replication_factor as usize
+        {
+            return Err(ReplicaSyncError::Policy);
+        }
+
+        let (origin_id, epoch) = (series.origin_id, series.epoch);
+        if series.unacknowledged.is_none() {
+            let sequence = series
+                .sequence
+                .checked_add(1)
+                .expect("replication sequence counter exhausted");
+            let snapshot = self
+                .snapshot_as(now, origin_id, epoch, sequence)
+                .signed(replicas.snapshot_key);
+            let encoded = replicas.encoder.encode(&snapshot, now)?;
+            if let Some(series) = &mut self.replication {
+                series.sequence = sequence;
+                series.sent_changes = std::mem::take(&mut series.new_changes);
+                series.unacknowledged = Some(encoded);
+            }
+        }
+        let Some((sequence, encoded)) = self
+            .replication
+            .as_ref()
+            .and_then(|series| Some((series.sequence, series.unacknowledged.as_ref()?)))
+        else {
+            return Err(ReplicaSyncError::NoSeries);
+        };
+
+        let outcome = replicas
+            .transport
+            .replicate_checkpoint(
+                replicas.distributor,
+                encoded,
+                replicas.replicas,
+                replicas.security,
+                CheckpointAuthority {
+                    expected: SnapshotIdentity {
+                        region_id: self.local.id,
+                        origin_id,
+                        epoch,
+                        sequence,
+                    },
+                    snapshot_key: replicas.snapshot_key,
+                    manifest_key: replicas.manifest_key,
+                },
+                replicas.config,
+            )
+            .await;
+        match outcome {
+            Ok(checkpoint) => {
+                if let Some(series) = &mut self.replication {
+                    series.unacknowledged = None;
+                    series.sent_changes = 0;
+                }
+                if let Some(dist) = &mut self.distributed {
+                    dist.last_replicated = Some(now);
+                }
+                self.sync_state.last_synced_sequence = sequence;
+                self.sync_state.last_sync_time = Some(now);
+                self.sync_state.last_sync_error = None;
+                self.report_outstanding();
+                Ok(ReplicaSyncResult::Synced {
+                    sequence,
+                    checkpoint: Box::new(checkpoint),
+                })
+            }
+            Err(reason) => {
+                self.sync_state.last_sync_error = Some(reason.to_string());
+                match reason {
+                    CheckpointError::Quorum { .. }
+                    | CheckpointError::InsufficientCoverage { .. }
+                    | CheckpointError::Deadline => {
+                        Ok(ReplicaSyncResult::Pending { sequence, reason })
+                    }
+                    refused => Err(refused.into()),
+                }
+            }
+        }
+    }
+
+    /// Applies a snapshot that the caller has recovered under exactly this identity.
+    ///
+    /// Works like [`Self::apply_snapshot`], but a missed predecessor is no obstacle: a snapshot is
+    /// the whole state of the region, and naming it exactly is what the gap check stands in for.
+    /// This is how a reader that lost snapshot 5 goes on with snapshot 6. An older snapshot than
+    /// the last applied one is still refused.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::ObjectMismatch`] if the snapshot is not the expected one, otherwise as
+    /// [`Self::apply_snapshot`].
+    pub fn apply_checkpoint(
+        &mut self,
+        snapshot: &RegionSnapshot,
+        expected: SnapshotIdentity,
+    ) -> Result<(), Error> {
+        let identity = SnapshotIdentity {
+            region_id: snapshot.region_id,
+            origin_id: snapshot.origin_id,
+            epoch: snapshot.epoch,
+            sequence: snapshot.sequence,
+        };
+        if identity != expected {
+            return Err(Error::new(ErrorKind::ObjectMismatch)
+                .with_message("snapshot is not the expected checkpoint"));
+        }
+        self.apply_inbound(snapshot, true)
+    }
+
+    /// What another author sent is news to this bridge's own replicas, though no change of its own.
+    fn resend_after_inbound(&mut self) {
+        if let Some(series) = &mut self.replication {
+            series.new_changes = series.new_changes.saturating_add(1);
+        }
+        self.report_outstanding();
+    }
+
+    /// Shows what is not acknowledged in the public synchronization state.
+    fn report_outstanding(&mut self) {
+        if let Some(series) = &self.replication {
+            self.sync_state.pending_ops = series.outstanding();
+            self.sync_state.sync_pending = series.outstanding() > 0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Task states, the vector clock and the replication series. The tests that reach real replicas are
+/// in `tests/distributed_process_e2e.rs`.
+#[cfg(test)]
+mod replication_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const NOW: Time = Time::from_secs(10);
+
+    fn task(index: u32) -> TaskId {
+        TaskId::new_for_test(index, 0)
+    }
+
+    fn unnamed() -> RegionBridge {
+        RegionBridge::new_distributed(
+            RegionId::new_for_test(7, 1),
+            None,
+            Budget::default(),
+            DistributedRegionConfig::default(),
+        )
+    }
+
+    fn named(node: &str) -> RegionBridge {
+        let mut bridge = unnamed();
+        bridge.set_local_node(NodeId::new(node)).expect("name");
+        bridge
+    }
+
+    /// The bridge of NODE with one task of its own, so with one change.
+    fn with_task(node: &str, index: u32) -> RegionBridge {
+        let mut bridge = named(node);
+        bridge.add_task(task(index)).expect("task");
+        bridge
+    }
+
+    /// As `with_task`, and task 9 is known to every rival: its priority shows whose report stands.
+    fn rival(node: &str, index: u32, priority: u8) -> RegionBridge {
+        let mut bridge = with_task(node, index);
+        bridge.add_task(task(9)).expect("task");
+        bridge
+            .set_task_state(task(9), TaskState::Running, priority)
+            .expect("report");
+        bridge
+    }
+
+    /// The tasks with their states, and the children, as a snapshot says them.
+    fn contents(bridge: &RegionBridge) -> (Vec<(TaskId, TaskState, u8)>, Vec<RegionId>) {
+        let snapshot = bridge.snapshot_as(NOW, 0, 0, 0);
+        let mut tasks: Vec<_> = snapshot
+            .tasks
+            .iter()
+            .map(|t| (t.task_id, t.state, t.priority))
+            .collect();
+        tasks.sort_by_key(|entry| entry.0);
+        let mut children = snapshot.children;
+        children.sort_unstable();
+        (tasks, children)
+    }
+
+    fn clock(bridge: &RegionBridge) -> &VectorClock {
+        &bridge.distributed().expect("distributed").vector_clock
+    }
+
+    fn holds(bridge: &RegionBridge, index: u32) -> bool {
+        bridge.local().task_ids().contains(&task(index))
+    }
+
+    #[test]
+    fn reported_task_states_are_exported_and_survive_a_recovery() {
+        let mut author = with_task("a", 1);
+        author.add_task(task(2)).expect("task");
+        author
+            .set_task_state(task(1), TaskState::Completed, 9)
+            .expect("report");
+        let expected = [
+            (task(1), TaskState::Completed, 9),
+            (task(2), TaskState::Running, 0),
+        ];
+        assert_eq!(contents(&author).0, expected);
+
+        let mut heir = named("b");
+        heir.apply_snapshot(&author.create_snapshot(NOW))
+            .expect("recovery");
+        assert_eq!(contents(&heir).0, expected);
+
+        author.remove_task(task(1));
+        assert_eq!(author.task_state(task(1)), None);
+        let refused = author.set_task_state(task(1), TaskState::Completed, 9);
+        assert_eq!(refused.unwrap_err().kind(), ErrorKind::TaskNotOwned);
+    }
+
+    #[test]
+    fn only_a_new_report_is_a_change() {
+        let mut bridge = with_task("a", 1);
+        let before = bridge.sync_state.pending_ops;
+        for _ in 0..3 {
+            bridge
+                .set_task_state(task(1), TaskState::Pending, 1)
+                .expect("report");
+        }
+        assert_eq!(bridge.sync_state.pending_ops, before + 1);
+        assert_eq!(clock(&bridge).get(&NodeId::new("a")), 2);
+    }
+
+    #[test]
+    fn a_bridge_without_a_name_works_as_it_always_has() {
+        let mut bridge = unnamed();
+        bridge.add_task(task(1)).expect("task");
+        assert!(bridge.create_snapshot(NOW).vector_clock.is_zero());
+
+        // Nothing is compared, whatever the rule says and whatever arrives.
+        bridge.config.conflict_resolution = ConflictResolution::Error;
+        let arrived = with_task("b", 2).create_snapshot(NOW);
+        bridge.apply_snapshot(&arrived).expect("applied");
+        assert!(holds(&bridge, 2));
+
+        // The same holds for a bridge with a name when the sender has none.
+        let mut reader = with_task("a", 1);
+        reader.config.conflict_resolution = ConflictResolution::Error;
+        let mut sender = unnamed();
+        sender.add_task(task(3)).expect("task");
+        reader
+            .apply_snapshot(&sender.create_snapshot(NOW))
+            .expect("applied");
+        assert!(holds(&reader, 3));
+    }
+
+    #[test]
+    fn a_name_is_given_once_and_only_to_a_region_with_a_clock() {
+        let mut local =
+            RegionBridge::new_local(RegionId::new_for_test(7, 1), None, Budget::default());
+        assert!(local.set_local_node(NodeId::new("a")).is_err());
+
+        let mut bridge = unnamed();
+        bridge.add_task(task(1)).expect("task");
+        bridge.set_local_node(NodeId::new("a")).expect("name");
+        bridge.set_local_node(NodeId::new("a")).expect("same name");
+        assert!(bridge.set_local_node(NodeId::new("b")).is_err());
+        assert_eq!(*clock(&bridge), VectorClock::for_node(&NodeId::new("a")));
+    }
+
+    #[test]
+    fn two_states_that_do_not_know_of_each_other_are_a_conflict() {
+        let remote = rival("b", 2, 20).create_snapshot(NOW);
+        for (rule, winner) in [
+            (ConflictResolution::LocalWins, 10),
+            (ConflictResolution::DistributedWins, 20),
+        ] {
+            let mut bridge = rival("a", 1, 10);
+            bridge.config.conflict_resolution = rule;
+            bridge.apply_snapshot(&remote).expect("resolved");
+            let expected = [
+                (task(1), TaskState::Running, 0),
+                (task(2), TaskState::Running, 0),
+                (task(9), TaskState::Running, winner),
+            ];
+            assert_eq!(contents(&bridge).0, expected, "{rule:?}");
+            // Either way the next change is newer than both states.
+            bridge
+                .add_child(RegionId::new_for_test(8, 0))
+                .expect("child");
+            assert!(remote.vector_clock.happens_before(clock(&bridge)));
+        }
+
+        let mut bridge = with_task("a", 1);
+        bridge.config.conflict_resolution = ConflictResolution::Error;
+        let clock_before = clock(&bridge).clone();
+        let refused = bridge.apply_snapshot(&remote).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::CoordinationFailed);
+        assert!(!holds(&bridge, 2));
+        assert_eq!(*clock(&bridge), clock_before);
+        assert_eq!(bridge.sync_state.last_applied_inbound_sequence, 0);
+    }
+
+    #[test]
+    fn both_sides_of_a_conflict_choose_the_same_state() {
+        for rule in [
+            ConflictResolution::VectorClockBased,
+            ConflictResolution::HighestSequence,
+        ] {
+            let (mut a, mut b) = (rival("a", 1, 10), rival("b", 2, 20));
+            a.add_child(RegionId::new_for_test(8, 0)).expect("child");
+            b.add_child(RegionId::new_for_test(8, 1)).expect("child");
+            a.config.conflict_resolution = rule;
+            b.config.conflict_resolution = rule;
+            let (from_a, from_b) = (a.create_snapshot(NOW), b.create_snapshot(NOW));
+            assert!(from_a.vector_clock.is_concurrent_with(&from_b.vector_clock));
+            a.apply_snapshot(&from_b).expect("resolved");
+            b.apply_snapshot(&from_a).expect("resolved");
+            // Equal numbers: the later node name decides, on both sides, and no work is lost.
+            assert_eq!(a.task_state(task(9)), Some((TaskState::Running, 20)));
+            assert_eq!(contents(&a), contents(&b), "{rule:?}");
+            assert_eq!(clock(&a), clock(&b), "{rule:?}");
+            assert_eq!((contents(&a).0.len(), contents(&a).1.len()), (3, 2));
+        }
+    }
+
+    #[test]
+    fn a_closed_region_takes_no_work_from_a_conflict() {
+        let mut bridge = named("a");
+        bridge.config.conflict_resolution = ConflictResolution::LocalWins;
+        let record = bridge.distributed.as_mut().expect("distributed");
+        record.state = DistributedRegionState::Active;
+        bridge.begin_close(None, NOW).expect("closing");
+        bridge.begin_drain().expect("draining");
+        bridge.begin_finalize().expect("finalizing");
+        bridge.complete_close(NOW).expect("closed");
+
+        let remote = with_task("b", 2).create_snapshot(NOW);
+        assert!(remote.vector_clock.is_concurrent_with(clock(&bridge)));
+        bridge.apply_snapshot(&remote).expect("resolved");
+        assert_eq!(contents(&bridge), (vec![], vec![]));
+        assert_eq!(bridge.effective_state(), EffectiveState::Closed);
+    }
+
+    proptest! {
+        /// Two bridges change and tell each other in any order. A clock counts exactly the changes
+        /// that its region has heard of, and equal clocks mean equal contents.
+        #[test]
+        fn a_clock_counts_the_changes_that_its_region_knows(
+            steps in prop::collection::vec((0_usize..2, 0_u8..3, 0_u32..4), 0..48)
+        ) {
+            let nodes = [NodeId::new("a"), NodeId::new("b")];
+            let mut bridges = [named("a"), named("b")];
+            let mut known = [[0_u64; 2]; 2];
+            let mut numbers = [0_u64; 2];
+            for (round, (side, action, index)) in (1_u8..).zip(steps) {
+                let other = 1 - side;
+                match action {
+                    0 => {
+                        known[side][side] += u64::from(!holds(&bridges[side], index));
+                        bridges[side].add_task(task(index)).expect("task");
+                    }
+                    1 if holds(&bridges[side], index) => {
+                        known[side][side] += 1;
+                        bridges[side]
+                            .set_task_state(task(index), TaskState::Running, round)
+                            .expect("report");
+                    }
+                    1 => {}
+                    _ => {
+                        numbers[side] += 1;
+                        let author = if side == 0 { 1 } else { 2 };
+                        let told = bridges[side].snapshot_as(NOW, author, 1, numbers[side]);
+                        bridges[other].apply_snapshot(&told).expect("in order");
+                        for (heard, count) in known[side].into_iter().enumerate() {
+                            known[other][heard] = known[other][heard].max(count);
+                        }
+                    }
+                }
+                for (bridge, known) in bridges.iter().zip(known) {
+                    prop_assert_eq!([0, 1].map(|n: usize| clock(bridge).get(&nodes[n])), known);
+                }
+                if known[0] == known[1] {
+                    prop_assert_eq!(contents(&bridges[0]), contents(&bridges[1]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_state_does_not_replace_a_newer_one_and_leaves_no_gap() {
+        let mut author = with_task("a", 1);
+        let first = author.create_snapshot(NOW);
+        let mut heir = named("b");
+        heir.apply_snapshot(&first).expect("recovery");
+        heir.set_task_state(task(1), TaskState::Completed, 0)
+            .expect("report");
+
+        // The same state under a new number: the heir's change came after it.
+        let second = author.create_snapshot(NOW);
+        heir.apply_snapshot(&second).expect("known already");
+        assert_eq!(heir.task_state(task(1)), Some((TaskState::Completed, 0)));
+        assert!(heir.sync_state.sync_pending, "the change is still unsent");
+
+        // The author learns of the change and goes on from there.
+        author
+            .apply_snapshot(&heir.create_snapshot(NOW))
+            .expect("newer");
+        author.add_task(task(3)).expect("task");
+        heir.apply_snapshot(&author.create_snapshot(NOW))
+            .expect("the number after the one that lost");
+        assert!(holds(&heir, 3));
+    }
+
+    #[test]
+    fn a_reader_is_not_taken_for_a_second_author() {
+        let mut author = named("a");
+        let mut reader = named("b");
+        reader.config.conflict_resolution = ConflictResolution::Error;
+        for index in 1..=4 {
+            author.add_task(task(index)).expect("task");
+            reader
+                .apply_snapshot(&author.create_snapshot(NOW))
+                .expect("no conflict without a change of the reader");
+            assert!(holds(&reader, index));
+        }
+        assert_eq!(clock(&reader), clock(&author));
+    }
+
+    #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_checkpoint_named_exactly_may_follow_a_gap() {
+        let mut author = with_task("a", 1);
+        let mut reader = named("b");
+        reader
+            .apply_snapshot(&author.create_snapshot(NOW))
+            .expect("first");
+        let _lost = author.create_snapshot(NOW);
+        author.add_task(task(3)).expect("task");
+        let third = author.create_snapshot(NOW);
+        let identity = SnapshotIdentity {
+            region_id: third.region_id,
+            origin_id: third.origin_id,
+            epoch: third.epoch,
+            sequence: third.sequence,
+        };
+
+        assert!(reader.apply_snapshot(&third).is_err(), "a gap");
+        let other = SnapshotIdentity {
+            sequence: identity.sequence + 1,
+            ..identity
+        };
+        let refused = reader.apply_checkpoint(&third, other).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::ObjectMismatch);
+        assert!(!holds(&reader, 3));
+
+        reader.apply_checkpoint(&third, identity).expect("named");
+        assert!(holds(&reader, 3));
+        assert_eq!(reader.sync_state.last_applied_inbound_sequence, 3);
+        author.add_task(task(4)).expect("task");
+        reader
+            .apply_snapshot(&author.create_snapshot(NOW))
+            .expect("in order again");
+    }
+
+    #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_replication_series_needs_a_name_and_a_newer_author() {
+        let refused = |bridge: &mut RegionBridge, origin_id, epoch| {
+            let error = bridge.begin_replication(origin_id, epoch).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidStateTransition);
+        };
+        refused(&mut unnamed(), 1, 1);
+
+        let mut author = with_task("a", 1);
+        author.begin_replication(5, 2).expect("series");
+        assert!(author.sync_state.sync_pending);
+        refused(&mut author, 5, 2);
+        refused(&mut author, 9, 1);
+        author.begin_replication(5, 3).expect("newer series");
+
+        let mut heir = named("b");
+        let snapshot = author.snapshot_as(NOW, 5, 3, 1);
+        heir.apply_snapshot(&snapshot).expect("recovery");
+        refused(&mut heir, 5, 3);
+        heir.begin_replication(4, 4).expect("newer owner");
+        assert!(snapshot.vector_clock.happens_before(clock(&heir)));
+    }
+
+    #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+    #[test]
+    fn what_another_author_sent_goes_to_the_own_replicas_once() {
+        let mut bridge = with_task("a", 1);
+        bridge.begin_replication(5, 2).expect("series");
+        let series = bridge.replication.as_mut().expect("series");
+        series.new_changes = 0;
+        let arrived = with_task("b", 2).create_snapshot(NOW);
+        for _ in 0..2 {
+            bridge.apply_snapshot(&arrived).expect("applied");
+            assert_eq!(bridge.sync_state.pending_ops, 1);
+            assert!(bridge.sync_state.sync_pending);
+        }
+    }
+
+    #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+    #[test]
+    fn exports_take_neither_numbers_nor_the_name_of_the_series() {
+        let mut bridge = with_task("a", 1);
+        let author = (bridge.snapshot_origin_id, bridge.snapshot_epoch);
+        bridge
+            .begin_replication(author.0, author.1)
+            .expect("series");
+        for number in 1..=3 {
+            let export = bridge.create_snapshot(NOW);
+            assert_eq!(export.sequence, number);
+            assert_ne!((export.origin_id, export.epoch), author);
+        }
+        let series = bridge.replication.as_ref().expect("series");
+        assert_eq!(series.sequence, 0);
+
+        // The old call without a transport sends nothing, so it leaves everything to be sent.
+        let outstanding = series.outstanding();
+        bridge.sync(NOW).expect("sync");
+        let series = bridge.replication.as_ref().expect("series");
+        assert_eq!(series.outstanding(), outstanding);
+        assert!(outstanding > 0);
+    }
+}
 
 #[cfg(all(test, feature = "legacy-internal-test-harnesses"))]
 #[allow(clippy::similar_names)]

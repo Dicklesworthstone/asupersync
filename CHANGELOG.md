@@ -18,6 +18,18 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Region replication that counts acknowledgements
+    (`asupersync-bi2462.249`)**: `RegionBridge::sync` has no transport. It sends
+    nothing and still answers `Synced`; that answer is unchanged, and its
+    documentation now says so. The new `RegionBridge::sync_replicas` (feature
+    `tls`) sends the region through the checkpoint path and answers `Synced` only
+    when the configured quorum has acknowledged that snapshot. Until then it
+    sends the same bytes again. `set_local_node` gives snapshots a vector clock,
+    and `apply_snapshot` then obeys `BridgeConfig::conflict_resolution`, which
+    nothing read before; the losing side of a conflict still adds its tasks and
+    children. `set_task_state` replaces the "running" that every
+    exported task was marked with. Bridges that use none of this behave as
+    before, except that task states from an applied snapshot are kept.
   - **`atpd` builds on macOS (`asupersync-bi2462.21.8`)**: since v0.3.3 the
     daemon did not compile there, because `atpd stop` read an error number
     through a function that only Linux has.

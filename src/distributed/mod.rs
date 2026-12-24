@@ -48,6 +48,8 @@ pub use bridge::{
     BridgeConfig, CloseResult, ConflictResolution, DistributedToLocal, EffectiveState,
     LocalToDistributed, RegionBridge, RegionMode, SyncMode, SyncResult, SyncState, UpgradeResult,
 };
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+pub use bridge::{ReplicaSync, ReplicaSyncError, ReplicaSyncResult};
 pub use computation_schema::{
     ComputationRegistryFingerprint, ComputationSchemaRegistry, ComputationSchemaRegistryError,
     HasSchema, RegisteredComputationSchema, SchemaDescriptor, SchemaFingerprint, SchemaMismatch,

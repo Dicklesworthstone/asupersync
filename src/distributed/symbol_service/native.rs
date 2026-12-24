@@ -103,6 +103,11 @@ impl RemoteSymbolTransport {
         Self { cx, ..self.clone() }
     }
 
+    /// The node that this transport speaks for.
+    pub(crate) fn node(&self) -> &crate::remote::NodeId {
+        self.hello.peer_node()
+    }
+
     /// Bind explicitly authorized replica clients and a V1 registry hello to an owner.
     /// Route labels must be unique, nonempty, and at most 255 bytes; no I/O occurs.
     pub fn new(

@@ -57,6 +57,45 @@ No method applies a snapshot, resurrects arbitrary futures or discovers the
 latest authority. Independently trust the expected identity; do not take it from
 an unverified file or a convenient responding replica.
 
+## Replicate a region
+
+`RegionBridge::sync_replicas` does the steps above for a region: it takes the
+snapshot, numbers, signs and encodes it, and calls `replicate_checkpoint`.
+`RegionBridge::sync` does not; it has no transport and sends nothing.
+
+1. `set_local_node(node)`: the name must be the transport's node name. It also
+   turns on the region's vector clock.
+2. `begin_replication(origin_id, epoch)`: names the author of the series. The
+   pair comes from whatever decides who owns the region. Every new owner needs a
+   higher epoch, and no pair may be used twice.
+3. `set_task_state(task, state, priority)` whenever a task changes. The region
+   holds only task ids; a task without a report is exported as running.
+4. `sync_replicas(now, ReplicaSync { .. })` until it returns `NotNeeded`.
+
+`Synced` carries the `ReplicatedCheckpoint`. Store its `encoded_manifest()`: the
+bridge does not keep it, and a new owner cannot recover without it. `Pending`
+means that too few replicas acknowledged in time. The next call sends the same
+bytes under the same number, so a replica that did store them just acknowledges
+again. Changes made in the meantime get the next number. The distributor must have
+the region's write consistency, and there must be at least as many replicas as its
+replication factor; `ConsistencyLevel::Local` is refused, because it asks for no
+acknowledgement.
+
+A new owner recovers the snapshot from the manifest, applies it with
+`apply_snapshot` and begins a series with a higher epoch. A reader that missed a
+snapshot gets an error from `apply_snapshot` for the next one. It can recover that
+one by its exact identity and pass it to `apply_checkpoint`.
+
+`BridgeConfig::conflict_resolution` decides between two states that do not know of
+each other. The loser still adds the tasks and children that the winner did not
+know. A snapshot never removes a task or child from a region that already had it,
+so report a task as completed before you call `remove_task`.
+
+This does not decide who owns the region, does not stop an old owner that is still
+running, and does not move running tasks.
+
+`tests/distributed_process_e2e.rs` runs all of this with separate processes.
+
 ## Metadata contract and limits
 
 V1 uses the existing domain-framed `AuthenticationTag` primitive. Every field is

@@ -1156,6 +1156,11 @@ path = "tests/distributed_node_native.rs"
 required-features = ["tls", "test-internals"]
 
 [[test]]
+name = "distributed_process_e2e"
+path = "tests/distributed_process_e2e.rs"
+required-features = ["test-internals", "tls"]
+
+[[test]]
 name = "distribution_hedge_process"
 path = "tests/distribution_hedge_process.rs"
 required-features = ["test-internals", "tls"]
