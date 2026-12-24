@@ -2456,6 +2456,7 @@ fn authenticated_input_commits_all_frames_when_stream_wake_requests_cancel() {
         let handle = receiver.connections.get_mut(&cid).unwrap();
         let mut application = super::super::QuicConnection::client(config);
         establish_for_application_data(&cx, application.inner_mut());
+        application.inner_mut().track_peer_address(peer);
         handle.connection = RoutedConnection::Authenticated(application);
         handle.peer_connection_id = Some(peer_cid);
         handle.clock_origin = Some(origin);
@@ -2586,6 +2587,7 @@ async fn add_authenticated_close_test_connection(
     // is covered by the live UDP tests, not by this unit fixture.
     let mut application = super::super::QuicConnection::client(router.config_template);
     establish_for_application_data(cx, application.inner_mut());
+    application.inner_mut().track_peer_address(peer);
     let handle = router.connections.get_mut(&cid).unwrap();
     handle.connection = RoutedConnection::Authenticated(application);
     handle.peer_connection_id = Some(peer_cid);
@@ -3951,4 +3953,21 @@ fn establish_for_application_data(cx: &Cx, connection: &mut NativeQuicConnection
     connection
         .on_handshake_confirmed(cx)
         .expect("handshake confirmed");
+}
+
+/// Only a packet of path validation alone stays out of congestion control. One
+/// that carries anything else is booked like every other packet.
+#[test]
+fn only_pure_path_validation_packets_are_not_in_flight() {
+    let challenge = QuicFrame::PathChallenge { data: [1; 8] };
+    let response = QuicFrame::PathResponse { data: [2; 8] };
+    let padding = QuicFrame::Padding { length: 20 };
+    let datagram = QuicFrame::Datagram {
+        data: Bytes::from_static(b"application"),
+    };
+    assert!(validates_path(&[challenge.clone(), padding.clone()]));
+    assert!(validates_path(&[response, QuicFrame::Ping, padding]));
+    assert!(!validates_path(&[challenge, datagram]));
+    assert!(!validates_path(&[QuicFrame::Ping]));
+    assert!(!validates_path(&[]));
 }

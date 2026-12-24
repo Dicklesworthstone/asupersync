@@ -4645,3 +4645,427 @@ fn next_packet_number_accepts_max_valid_then_rejects_overflow() {
         )
     ));
 }
+
+/// asupersync-bi2462.274: what a driver does with a peer whose address
+/// changes, without sockets. `PATH_OVERHEAD` is a protected 1-RTT packet
+/// without any frame: flags, an 8-byte connection ID, packet number and tag.
+const PATH_OVERHEAD: usize = 1 + 8 + 4 + 16;
+const PATH_PTO: u64 = 1_024_000;
+
+fn at(addr: &str) -> SocketAddr {
+    addr.parse().expect("socket address")
+}
+
+fn tracked_server(peer: SocketAddr) -> NativeQuicConnection {
+    let mut conn = established_server_conn();
+    conn.track_peer_address(peer);
+    conn
+}
+
+/// One datagram of `bytes` with `frames` from `src` that passed decryption.
+fn arrive(
+    conn: &mut NativeQuicConnection,
+    src: SocketAddr,
+    packet_number: u64,
+    bytes: usize,
+    frames: &[QuicFrame],
+    now_micros: u64,
+) {
+    let cx = test_cx();
+    assert!(conn.admits_packet_from(src, true));
+    let mut payload = BytesMut::new();
+    NativeQuicConnection::encode_frames(frames, &mut payload).expect("encode");
+    conn.process_packet_payload(
+        &cx,
+        PacketNumberSpace::ApplicationData,
+        packet_number,
+        &payload,
+        now_micros,
+    )
+    .expect("packet");
+    conn.on_packet_from(&cx, src, bytes, packet_number, now_micros);
+}
+
+/// Every path packet that is due: destination, datagram size and frames.
+fn path_output(
+    conn: &mut NativeQuicConnection,
+    cx: &Cx,
+) -> Vec<(SocketAddr, usize, Vec<QuicFrame>)> {
+    std::iter::from_fn(|| conn.next_path_packet(cx, PATH_OVERHEAD))
+        .map(|packet| {
+            let mut payload = BytesMut::new();
+            NativeQuicConnection::encode_frames(&packet.frames, &mut payload).expect("encode");
+            (
+                packet.dst_addr,
+                PATH_OVERHEAD + payload.len(),
+                packet.frames,
+            )
+        })
+        .collect()
+}
+
+fn challenge_data(frames: &[QuicFrame]) -> [u8; 8] {
+    match frames[0] {
+        QuicFrame::PathChallenge { data } => data,
+        ref other => panic!("expected PATH_CHALLENGE, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_new_address_gets_three_times_its_bytes_until_it_answers() {
+    let (old, new) = (at("192.0.2.1:4000"), at("192.0.2.1:5000"));
+    let cx = test_cx();
+    let mut conn = tracked_server(old);
+    assert!(conn.path_admits_output());
+    let space = PacketNumberSpace::ApplicationData;
+    conn.on_packet_sent(&cx, space, 1_200, true, true, 500)
+        .expect("send");
+    let probe_at = conn.pto_deadline_micros(&cx, 1_000).unwrap();
+    assert!(probe_at.is_some());
+    arrive(&mut conn, new, 10, 700, &[QuicFrame::Ping], 1_000);
+    assert_eq!(conn.peer_destination(), Some(new));
+    assert_eq!(conn.validated_peer_address(), Some(old));
+
+    let sent = path_output(&mut conn, &cx);
+    let sizes: Vec<_> = sent.iter().map(|(dst, bytes, _)| (*dst, *bytes)).collect();
+    assert_eq!(
+        sizes,
+        [(new, 1_200), (old, 1_200)],
+        "one full challenge to each address"
+    );
+    let answer = challenge_data(&sent[0].2);
+    assert_ne!(answer, challenge_data(&sent[1].2), "fresh data per frame");
+
+    // 2,100 bytes are allowed and 1,200 are used: no other packet fits.
+    assert!(!conn.path_admits_output());
+    assert_eq!(
+        conn.pto_deadline_micros(&cx, 1_000).unwrap(),
+        None,
+        "a probe that may not leave is not timed"
+    );
+    arrive(&mut conn, new, 11, 200, &[QuicFrame::Ping], 1_100);
+    assert!(conn.path_admits_output(), "2,700 allowed, 1,500 left");
+    conn.on_path_output(1_200);
+    assert!(!conn.path_admits_output());
+
+    let response = [QuicFrame::PathResponse { data: answer }];
+    arrive(&mut conn, new, 12, 1_200, &response, 1_200);
+    assert_eq!(conn.peer_destination(), Some(new));
+    assert_eq!(conn.validated_peer_address(), Some(new));
+    assert!(conn.path_admits_output());
+    assert_eq!(conn.pto_deadline_micros(&cx, 1_200).unwrap(), probe_at);
+    assert_eq!(conn.path_deadline_micros(), None);
+    assert!(path_output(&mut conn, &cx).is_empty());
+    assert_eq!(
+        conn.path_validation_stats(),
+        PathValidationStats {
+            challenges_sent: 2,
+            responses_matched: 1,
+            addresses_validated: 1,
+            addresses_abandoned: 0,
+        }
+    );
+}
+
+/// RFC 9000 section 8.2.1: a challenge that the limit kept small proves the
+/// address, and a second full one proves that the path carries QUIC.
+#[test]
+fn a_small_challenge_is_followed_by_a_full_one() {
+    let (old, new) = (at("192.0.2.1:4000"), at("192.0.2.1:5000"));
+    let cx = test_cx();
+    let mut conn = tracked_server(old);
+    arrive(&mut conn, new, 10, 30, &[QuicFrame::Ping], 1_000);
+    let first = path_output(&mut conn, &cx);
+    assert_eq!((first[0].0, first[0].1), (new, PATH_OVERHEAD + 9));
+    assert!(first[0].1 <= 3 * 30);
+
+    let small = [QuicFrame::PathResponse {
+        data: challenge_data(&first[0].2),
+    }];
+    arrive(&mut conn, new, 11, 38, &small, 2_000);
+    assert_eq!(
+        conn.validated_peer_address(),
+        Some(old),
+        "the size is not validated yet"
+    );
+    assert!(conn.path_admits_output(), "but the address is proven");
+    let second = path_output(&mut conn, &cx);
+    assert_eq!(second.len(), 1);
+    assert_eq!((second[0].0, second[0].1), (new, 1_200));
+
+    let full = [QuicFrame::PathResponse {
+        data: challenge_data(&second[0].2),
+    }];
+    arrive(&mut conn, new, 12, 1_200, &full, 3_000);
+    assert_eq!(conn.validated_peer_address(), Some(new));
+    let stats = conn.path_validation_stats();
+    assert_eq!((stats.challenges_sent, stats.responses_matched), (3, 2));
+    assert_eq!(
+        (stats.addresses_validated, stats.addresses_abandoned),
+        (1, 0)
+    );
+}
+
+/// RFC 9000 sections 8.2.4 and 9.3.2.
+#[test]
+fn a_silent_new_address_is_asked_twice_and_given_up_after_three_probe_timeouts() {
+    let (old, new) = (at("192.0.2.1:4000"), at("192.0.2.1:5000"));
+    let cx = test_cx();
+    let mut conn = tracked_server(old);
+    arrive(&mut conn, new, 10, 1_200, &[QuicFrame::Ping], 1_000);
+    let first = path_output(&mut conn, &cx);
+    assert_eq!(first.len(), 2);
+
+    assert_eq!(conn.path_deadline_micros(), Some(1_000 + PATH_PTO));
+    assert!(!conn.on_path_deadline(&cx, 999 + PATH_PTO));
+    assert!(path_output(&mut conn, &cx).is_empty());
+    assert!(conn.on_path_deadline(&cx, 1_000 + PATH_PTO));
+    let second = path_output(&mut conn, &cx);
+    let sizes: Vec<_> = second.iter().map(|(dst, size, _)| (*dst, *size)).collect();
+    assert_eq!(sizes, [(new, 1_200), (old, 1_200)]);
+    assert_ne!(challenge_data(&first[0].2), challenge_data(&second[0].2));
+
+    let end = 1_000 + 3 * PATH_PTO;
+    assert_eq!(conn.path_deadline_micros(), Some(end));
+    assert!(!conn.on_path_deadline(&cx, end - 1));
+    assert_eq!(conn.peer_destination(), Some(new));
+    assert!(conn.on_path_deadline(&cx, end));
+    assert_eq!(conn.peer_destination(), Some(old));
+    assert_eq!(conn.path_deadline_micros(), None);
+    assert!(conn.path_admits_output());
+    assert!(path_output(&mut conn, &cx).is_empty());
+
+    // The answer to a validation that is over changes nothing.
+    let late = [QuicFrame::PathResponse {
+        data: challenge_data(&second[0].2),
+    }];
+    arrive(&mut conn, new, 11, 1_200, &late, end + 1);
+    assert_eq!(conn.peer_destination(), Some(old));
+    let stats = conn.path_validation_stats();
+    assert_eq!((stats.challenges_sent, stats.responses_matched), (4, 0));
+    assert_eq!(
+        (stats.addresses_validated, stats.addresses_abandoned),
+        (0, 1)
+    );
+}
+
+/// Forged sources cannot pile up, and the answer of one address never counts
+/// for another.
+#[test]
+fn a_newer_address_replaces_the_one_on_trial() {
+    let (old, second, third) = (
+        at("192.0.2.1:4000"),
+        at("192.0.2.1:5000"),
+        at("192.0.2.1:6000"),
+    );
+    let cx = test_cx();
+    let mut conn = tracked_server(old);
+    arrive(&mut conn, second, 10, 1_200, &[QuicFrame::Ping], 1_000);
+    let to_second = path_output(&mut conn, &cx);
+    arrive(&mut conn, third, 11, 30, &[QuicFrame::Ping], 1_100);
+    assert_eq!(conn.peer_destination(), Some(third));
+    assert_eq!(conn.path_validation_stats().addresses_abandoned, 1);
+    assert!(
+        !conn.path_admits_output(),
+        "the limit starts anew with the address"
+    );
+
+    let answer = [QuicFrame::PathResponse {
+        data: challenge_data(&to_second[0].2),
+    }];
+    arrive(&mut conn, third, 12, 30, &answer, 1_200);
+    assert_eq!(conn.validated_peer_address(), Some(old));
+    assert_eq!(conn.path_validation_stats().responses_matched, 0);
+}
+
+/// RFC 9000 sections 9.1 and 9.3: neither a probe nor a late packet moves the
+/// peer. The probe is answered where it came from, within three times its own
+/// size.
+#[test]
+fn probes_and_late_packets_do_not_move_the_peer() {
+    let (old, new) = (at("192.0.2.1:4000"), at("198.51.100.7:5000"));
+    let cx = test_cx();
+    let mut conn = tracked_server(old);
+    arrive(&mut conn, old, 20, 60, &[QuicFrame::Ping], 1_000);
+
+    let probe = [
+        QuicFrame::PathChallenge { data: [7; 8] },
+        QuicFrame::Padding { length: 11 },
+    ];
+    arrive(&mut conn, new, 21, 50, &probe, 1_100);
+    assert_eq!(conn.peer_destination(), Some(old));
+    let answers = path_output(&mut conn, &cx);
+    assert_eq!(answers.len(), 1);
+    assert_eq!((answers[0].0, answers[0].1), (new, PATH_OVERHEAD + 9));
+    assert!(matches!(
+        answers[0].2[..],
+        [QuicFrame::PathResponse { data }] if data == [7; 8]
+    ));
+
+    // Reordered on its way from the former address.
+    arrive(&mut conn, new, 19, 60, &[QuicFrame::Ping], 1_300);
+    assert_eq!(conn.peer_destination(), Some(old));
+    assert!(path_output(&mut conn, &cx).is_empty());
+    assert_eq!(conn.path_validation_stats(), PathValidationStats::default());
+}
+
+/// RFC 9000 section 9.3.3: somebody forwards a packet of the peer from another
+/// address. The challenge to the former address makes the peer send a newer
+/// packet, and that ends the move.
+#[test]
+fn a_newer_packet_from_the_former_address_ends_a_move_that_somebody_else_caused() {
+    let (peer, stranger) = (at("192.0.2.1:4000"), at("198.51.100.7:5000"));
+    let cx = test_cx();
+    let mut conn = tracked_server(peer);
+    arrive(&mut conn, stranger, 10, 30, &[QuicFrame::Ping], 1_000);
+    let sent = path_output(&mut conn, &cx);
+    assert_eq!((sent[0].0, sent[1].0), (stranger, peer));
+
+    // The peer's own answer proves its address but is a probe on its own.
+    let answer = QuicFrame::PathResponse {
+        data: challenge_data(&sent[1].2),
+    };
+    arrive(&mut conn, peer, 11, 1_200, &[answer], 1_100);
+    assert_eq!(conn.peer_destination(), Some(stranger));
+    assert_eq!(conn.path_validation_stats().responses_matched, 1);
+    arrive(&mut conn, peer, 12, 40, &[QuicFrame::Ping], 1_200);
+    assert_eq!(conn.peer_destination(), Some(peer));
+    assert_eq!(conn.path_deadline_micros(), None);
+    assert!(path_output(&mut conn, &cx).is_empty());
+    assert_eq!(conn.path_validation_stats().addresses_abandoned, 1);
+
+    // Asked the same question, this side answers with more than a probe.
+    let challenge = [QuicFrame::PathChallenge { data: [3; 8] }];
+    arrive(&mut conn, peer, 13, 1_200, &challenge, 1_300);
+    let answers = path_output(&mut conn, &cx);
+    assert_eq!(
+        (answers.len(), answers[0].0, answers[0].1),
+        (1, peer, 1_200)
+    );
+    assert!(answers[0].2.contains(&QuicFrame::Ping));
+}
+
+#[test]
+fn path_answers_are_bounded_and_go_where_each_challenge_came_from() {
+    let peer = at("192.0.2.1:4000");
+    let cx = test_cx();
+    let mut conn = tracked_server(peer);
+    for index in 0..6_u8 {
+        let challenge = [QuicFrame::PathChallenge { data: [index; 8] }];
+        let src = SocketAddr::new(peer.ip(), 5_000 + u16::from(index));
+        arrive(
+            &mut conn,
+            src,
+            10 + u64::from(index),
+            1_200,
+            &challenge,
+            1_000,
+        );
+    }
+    let answers: Vec<_> = path_output(&mut conn, &cx)
+        .into_iter()
+        .map(|(dst, _, frames)| match frames[0] {
+            QuicFrame::PathResponse { data } => (dst.port(), data[0]),
+            ref other => panic!("expected PATH_RESPONSE, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(answers, [(5_002, 2), (5_003, 3), (5_004, 4), (5_005, 5)]);
+}
+
+/// RFC 9000 section 9: a client drops packets from an unknown server address.
+/// A server follows only 1-RTT packets on a confirmed, open connection.
+#[test]
+fn only_an_open_server_reads_packets_from_another_address() {
+    let (peer, other) = (at("192.0.2.1:4000"), at("192.0.2.1:5000"));
+    let mut client = established_conn();
+    client.track_peer_address(peer);
+    assert!(client.admits_packet_from(peer, true));
+    assert!(!client.admits_packet_from(other, true));
+
+    let mut fresh = NativeQuicConnection::new(NativeQuicConnectionConfig {
+        role: StreamRole::Server,
+        ..NativeQuicConnectionConfig::default()
+    });
+    fresh.track_peer_address(peer);
+    assert!(fresh.admits_packet_from(peer, false));
+    assert!(!fresh.admits_packet_from(other, true));
+
+    let mut server = tracked_server(peer);
+    assert!(server.admits_packet_from(other, true));
+    assert!(!server.admits_packet_from(other, false));
+    server.begin_close(&test_cx(), 1_000, 0).expect("close");
+    assert!(!server.admits_packet_from(other, true));
+    assert!(server.admits_packet_from(peer, true));
+}
+
+/// RFC 9000 section 9.4.
+#[test]
+fn a_validated_ip_address_starts_congestion_control_anew_and_a_port_does_not() {
+    let old = at("192.0.2.1:4000");
+    for (new, resets) in [
+        (at("192.0.2.1:5000"), false),
+        (at("198.51.100.7:4000"), true),
+    ] {
+        let cx = test_cx();
+        let space = PacketNumberSpace::ApplicationData;
+        let mut conn = tracked_server(old);
+        let initial = conn.transport().congestion_window_bytes();
+        for number in 0..4 {
+            conn.on_packet_sent(&cx, space, 1_200, true, true, 1_000)
+                .expect("send");
+            conn.on_ack_received(&cx, space, &[number], 0, 41_000)
+                .expect("ack");
+        }
+        let grown = conn.transport().congestion_window_bytes();
+        assert!(grown > initial);
+        assert_eq!(conn.transport().rtt().smoothed_rtt_micros(), Some(40_000));
+
+        arrive(&mut conn, new, 10, 1_200, &[QuicFrame::Ping], 50_000);
+        let sent = path_output(&mut conn, &cx);
+        assert_eq!(
+            conn.transport().congestion_window_bytes(),
+            grown,
+            "nothing is known about the new address yet"
+        );
+        let answer = [QuicFrame::PathResponse {
+            data: challenge_data(&sent[0].2),
+        }];
+        arrive(&mut conn, new, 11, 1_200, &answer, 60_000);
+        assert_eq!(conn.validated_peer_address(), Some(new));
+        let (window, rtt) = if resets {
+            (initial, None)
+        } else {
+            (grown, Some(40_000))
+        };
+        assert_eq!(conn.transport().congestion_window_bytes(), window, "{new}");
+        assert_eq!(conn.transport().rtt().smoothed_rtt_micros(), rtt, "{new}");
+    }
+}
+
+#[test]
+fn an_address_that_cannot_be_sent_to_is_given_up_at_once() {
+    let (old, new) = (at("192.0.2.1:4000"), at("192.0.2.1:0"));
+    let cx = test_cx();
+    let mut conn = tracked_server(old);
+    assert!(
+        !conn.on_unsendable_address(old),
+        "there is no other address"
+    );
+    arrive(&mut conn, new, 10, 1_200, &[QuicFrame::Ping], 1_000);
+    assert!(conn.on_unsendable_address(old), "the new address is left");
+    assert_eq!(conn.peer_destination(), Some(new));
+    assert!(conn.on_unsendable_address(new));
+    assert_eq!(conn.peer_destination(), Some(old));
+    assert!(path_output(&mut conn, &cx).is_empty());
+    assert_eq!(conn.path_validation_stats().addresses_abandoned, 1);
+}
+
+#[test]
+fn a_close_packet_keeps_the_limit_of_an_address_on_trial() {
+    let (old, new) = (at("192.0.2.1:4000"), at("192.0.2.1:5000"));
+    let mut conn = tracked_server(old);
+    assert_eq!(conn.close_destination(60), Some(old));
+    arrive(&mut conn, new, 10, 30, &[QuicFrame::Ping], 1_000);
+    assert_eq!(conn.close_destination(60), Some(new), "90 bytes allowed");
+    assert_eq!(conn.close_destination(60), Some(old), "30 bytes left");
+}

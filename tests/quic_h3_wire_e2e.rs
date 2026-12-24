@@ -22,8 +22,8 @@ use asupersync::net::quic_native::handshake_driver::{
 };
 use asupersync::net::quic_native::{
     ManagedEndpointConfig, ManagedQuicEndpoint, NativeQuicConnectionConfig,
-    NativeQuicConnectionError, NativeQuicUdpConnection, QuicConnection, QuicConnectionState,
-    QuicUdpEndpoint, QuicUdpEndpointConfig, StreamId, StreamTableError,
+    NativeQuicConnectionError, NativeQuicUdpConnection, PathValidationStats, QuicConnection,
+    QuicConnectionState, QuicUdpEndpoint, QuicUdpEndpointConfig, StreamId, StreamTableError,
 };
 use asupersync::time::{sleep, timeout};
 use futures_lite::future::zip;
@@ -46,9 +46,10 @@ const DOWNLOAD: usize = 1 << 20;
 const REPLY: usize = 600;
 /// The client has received this much when its packet leaves from the stranger.
 const DETOUR_AFTER: usize = 100_000;
-/// How long the stranger waits for an answer that must not come.
+/// How long the stranger collects what it gets, or waits for an answer that
+/// must not come.
 const SILENCE: Duration = Duration::from_millis(500);
-const IDLE: Duration = Duration::from_secs(2);
+const IDLE: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(5);
 const SCENARIO_LIMIT: Duration = Duration::from_secs(40);
 
@@ -65,6 +66,10 @@ enum Step {
     /// stranger, then the client is silent.
     DetourArmed,
     ClientSilent(Instant),
+    /// The same detour, but the client stays silent until the test says so.
+    LongDetourArmed,
+    ClientHeld,
+    ReleaseClient,
     /// The server's packets are held back; the one with the reply reaches the
     /// client from the stranger.
     HoldServer,
@@ -205,7 +210,12 @@ fn relay(
                     send(stranger, &mut now.stranger, packet, server);
                     now.step = Step::ClientSilent(Instant::now());
                 }
-                Step::ClientSilent(_) => held.push_back(packet.to_vec()),
+                Step::LongDetourArmed if armed => {
+                    now.delivered_before = now.front.sent;
+                    send(stranger, &mut now.stranger, packet, server);
+                    now.step = Step::ClientHeld;
+                }
+                Step::ClientSilent(_) | Step::ClientHeld => held.push_back(packet.to_vec()),
                 Step::PortChangeArmed if armed => {
                     now.delivered_before = now.front.sent;
                     send(stranger, &mut now.stranger, packet, server);
@@ -245,9 +255,10 @@ fn relay(
             }
         }
         match now.step {
-            Step::ClientSilent(since)
-                if now.stranger.received > 0 || since.elapsed() >= SILENCE =>
-            {
+            Step::ClientSilent(since) if since.elapsed() >= SILENCE => {
+                now.step = Step::ReleaseClient;
+            }
+            Step::ReleaseClient => {
                 for packet in held.drain(..) {
                     send(leg, &mut now.leg, &packet, server);
                 }
@@ -340,22 +351,11 @@ impl Owner {
         }
     }
 
-    /// The error that the application gets from an ended connection.
-    fn refusal(&mut self, cx: &Cx) -> String {
+    /// What this owner's connection did to verify the peer's address.
+    fn path(&mut self) -> PathValidationStats {
         match self {
-            Self::Single(owner) => owner
-                .connection_mut()
-                .open_bidi_stream(cx)
-                .expect_err("an ended connection opens no stream")
-                .to_string(),
-            Self::Managed(endpoint, cid) => {
-                match endpoint.with_connection_mut(cx, *cid, |held| held.open_bidi_stream(cx)) {
-                    Ok(opened) => opened
-                        .expect_err("an ended connection opens no stream")
-                        .to_string(),
-                    Err(error) => error.to_string(),
-                }
-            }
+            Self::Single(owner) => owner.connection_mut().path_validation_stats(),
+            Self::Managed(endpoint, _) => endpoint.path_validation_stats(),
         }
     }
 }
@@ -551,12 +551,13 @@ async fn download(cx: &Cx, client: &mut Owner, done: &AtomicBool) -> (Vec<u8>, R
 }
 
 /// Answers the request once, then drives the connection until the client is
-/// done.
+/// done. `watch` sees the path validation in every round.
 async fn serve(
     cx: &Cx,
     server: &mut Owner,
     body: &Bytes,
     before_answer: impl Fn(),
+    watch: impl Fn(PathValidationStats),
     done: &AtomicBool,
 ) -> Result<(), String> {
     let mut asked = Vec::new();
@@ -573,6 +574,7 @@ async fn serve(
                     answered = true;
                 }
             }
+            watch(connection.path_validation_stats());
             done.load(Ordering::Acquire).then_some(())
         })
         .await
@@ -591,7 +593,15 @@ fn body(length: usize) -> Bytes {
 // Scenarios
 // ---------------------------------------------------------------------------
 
-fn row(scenario: &str, kind: Kind, step: &str, expected: &str, passed: bool, relay: &Relay) {
+fn row(
+    scenario: &str,
+    kind: Kind,
+    step: &str,
+    expected: &str,
+    passed: bool,
+    relay: &Relay,
+    path: PathValidationStats,
+) {
     let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
     let traffic = relay.traffic();
     let count = |address: SocketAddr, bytes: Bytes2Way| {
@@ -605,7 +615,7 @@ fn row(scenario: &str, kind: Kind, step: &str, expected: &str, passed: bool, rel
         "E2E_ROW {}",
         serde_json::json!({
             "schema_version": 1,
-            "bead_id": "asupersync-bi2462.274.1",
+            "bead_id": "asupersync-bi2462.274",
             "scenario_id": scenario,
             "endpoint": format!("{kind:?}"),
             "step": step,
@@ -614,6 +624,12 @@ fn row(scenario: &str, kind: Kind, step: &str, expected: &str, passed: bool, rel
             "server_side": count(relay.leg, traffic.leg),
             "stranger": count(relay.stranger, traffic.stranger),
             "delivered_before": traffic.delivered_before,
+            "path": {
+                "challenges_sent": path.challenges_sent,
+                "responses_matched": path.responses_matched,
+                "addresses_validated": path.addresses_validated,
+                "addresses_abandoned": path.addresses_abandoned,
+            },
             "expected_outcome": expected,
             "observed_outcome": if passed { "passed" } else { "failed" },
         })
@@ -637,7 +653,9 @@ where
 }
 
 /// A stranger repeats nothing and forges nothing: it sends the client's own
-/// next packet before the client does. The server must not answer it.
+/// next packet before the client does, and never answers. The server may ask it
+/// for its address, with at most three times the bytes that it sent (RFC 9000
+/// section 8), and goes on with the client when that speaks again.
 async fn stranger_speaks_to_the_server(cx: Cx, kind: Kind) {
     const ID: &str = "E2E-QUIC-01";
     let listener = Listener::bind(&cx, kind, None).await;
@@ -652,14 +670,18 @@ async fn stranger_speaks_to_the_server(cx: Cx, kind: Kind) {
     relay.set(Step::DetourArmed);
     let ((received, client_end), server_end) = zip(
         download(&cx, &mut client, &done),
-        serve(&cx, &mut server, &body, || {}, &done),
+        serve(&cx, &mut server, &body, || {}, |_| {}, &done),
     )
     .await;
     let seen = relay.traffic();
-    let silent = seen.stranger.received == 0;
+    let path = server.path();
+    let limited = (1..=3 * seen.stranger.sent).contains(&seen.stranger.received);
+    let kept = (path.addresses_validated, path.addresses_abandoned) == (0, 1);
     let complete = received == body[..];
-    row(ID, kind, "stranger", "no byte", silent, &relay);
-    row(ID, kind, "download", "complete", complete, &relay);
+    let row = |step, expected, passed| row(ID, kind, step, expected, passed, &relay, path);
+    row("stranger", "asked, at most three times its bytes", limited);
+    row("path", "stranger abandoned", kept);
+    row("download", "complete", complete);
     assert_eq!(client_end, Ok(()));
     assert_eq!(server_end, Ok(()));
     assert!(seen.stranger.sent > 0, "the stranger spoke");
@@ -668,19 +690,20 @@ async fn stranger_speaks_to_the_server(cx: Cx, kind: Kind) {
         "most of the download was unsent when the stranger spoke: {seen:?}"
     );
     assert!(
-        silent,
-        "the server answered an unverified address: {seen:?}"
+        limited,
+        "not between one challenge and three times its bytes: {seen:?}"
     );
+    assert!(kept, "{path:?}");
     assert!(complete, "{} of {DOWNLOAD} bytes", received.len());
 }
 
 #[test]
-fn e2e_quic_01_single_server_does_not_answer_a_stranger() {
+fn e2e_quic_01_single_server_sends_a_stranger_at_most_three_times_its_bytes() {
     run(|cx| stranger_speaks_to_the_server(cx, Kind::Single));
 }
 
 #[test]
-fn e2e_quic_01_managed_server_does_not_answer_a_stranger() {
+fn e2e_quic_01_managed_server_sends_a_stranger_at_most_three_times_its_bytes() {
     run(|cx| stranger_speaks_to_the_server(cx, Kind::Managed));
 }
 
@@ -741,17 +764,20 @@ async fn stranger_speaks_to_the_client(cx: Cx, kind: Kind) {
             &mut server,
             &body,
             || relay.set(Step::HoldServer),
+            |_| {},
             &done,
         ),
     )
     .await;
     let seen = relay.traffic();
-    let silent = seen.stranger.received == 0;
+    let path = client.path();
+    let silent = seen.stranger.received == 0 && path == PathValidationStats::default();
     let unread = read_too_early == Some(0);
     let complete = received == body[..] && read_from_copy == Some(REPLY);
-    row(ID, kind, "stranger", "no byte", silent, &relay);
-    row(ID, kind, "application", "no data", unread, &relay);
-    row(ID, kind, "genuine copy", "accepted", complete, &relay);
+    let row = |step, expected, passed| row(ID, kind, step, expected, passed, &relay, path);
+    row("stranger", "no byte", silent);
+    row("application", "no data", unread);
+    row("genuine copy", "accepted", complete);
     assert_eq!(client_end, Ok(()));
     assert_eq!(server_end, Ok(()));
     assert!(seen.stranger.sent > REPLY, "the stranger spoke");
@@ -773,14 +799,12 @@ fn e2e_quic_02_managed_client_does_not_follow_a_stranger() {
     run(|cx| stranger_speaks_to_the_client(cx, Kind::Managed));
 }
 
-/// First part of E2E-QUIC-03. Until addresses are verified
-/// (asupersync-bi2462.274), a client whose NAT gives it a new port loses its
-/// connection at the idle timeout, as in v0.7.0, and connects again.
+/// A client whose NAT gives it a new port in the middle of a download gets the
+/// rest there, once it has answered the server's challenge from there.
 async fn client_port_changes(cx: Cx, kind: Kind) {
     const ID: &str = "E2E-QUIC-03";
     let listener = Listener::bind(&cx, kind, Some(IDLE)).await;
-    let address = listener.address();
-    let relay = Relay::start(address);
+    let relay = Relay::start(listener.address());
     let (mut client, mut server) = zip(
         connect(&cx, Kind::Single, relay.front, Some(IDLE)),
         listener.accept(&cx, Some(IDLE)),
@@ -788,58 +812,106 @@ async fn client_port_changes(cx: Cx, kind: Kind) {
     .await;
     let body = body(DOWNLOAD);
     let done = AtomicBool::new(false);
-    // The server must find out by itself.
-    let client_done = AtomicBool::new(false);
     relay.set(Step::PortChangeArmed);
-    let started = Instant::now();
     let ((received, client_end), server_end) = zip(
-        download(&cx, &mut client, &client_done),
-        serve(&cx, &mut server, &body, || {}, &done),
+        download(&cx, &mut client, &done),
+        serve(&cx, &mut server, &body, || {}, |_| {}, &done),
     )
     .await;
     let seen = relay.traffic();
-    let silent = seen.stranger.received == 0;
-    let ended = client_end.is_err() && server_end.is_err();
-    row(ID, kind, "new port", "no byte", silent, &relay);
-    row(ID, kind, "both ends", "idle timeout", ended, &relay);
-    assert!(seen.stranger.sent > 0, "the client went on at its new port");
-    assert!(
-        silent,
-        "the server followed an unverified address: {seen:?}"
-    );
-    assert!(ended, "client {client_end:?}, server {server_end:?}");
-    assert!(received.len() < DOWNLOAD);
-    assert!(started.elapsed() >= IDLE, "ended before the idle timeout");
-    let refusals = (client.refusal(&cx), server.refusal(&cx));
-    println!("client: {}; server: {}", refusals.0, refusals.1);
-
-    // A single connection owns its socket and ends with it. A managed server
-    // admits the same client again.
-    let Owner::Managed(endpoint, _) = server else {
-        return;
-    };
-    let (mut client, mut server) = zip(
-        connect(&cx, Kind::Single, address, Some(IDLE)),
-        Listener::Managed(endpoint).accept(&cx, Some(IDLE)),
-    )
-    .await;
-    let ((received, client_end), server_end) = zip(
-        download(&cx, &mut client, &done),
-        serve(&cx, &mut server, &body, || {}, &done),
-    )
-    .await;
+    let path = server.path();
+    let validated = (path.addresses_validated, path.addresses_abandoned) == (1, 0)
+        && path.responses_matched > 0;
     let complete = received == body[..];
-    row(ID, kind, "new connection", "complete", complete, &relay);
+    let row = |step, expected, passed| row(ID, kind, step, expected, passed, &relay, path);
+    row("new port", "validated once", validated);
+    row("download", "complete at the new port", complete);
+    assert!(
+        complete,
+        "{} of {DOWNLOAD} bytes, client {client_end:?}, server {server_end:?}: {seen:?}",
+        received.len()
+    );
     assert_eq!((client_end, server_end), (Ok(()), Ok(())));
-    assert!(complete, "{} of {DOWNLOAD} bytes", received.len());
+    assert!(validated, "{path:?}");
+    assert!(
+        (DETOUR_AFTER..DOWNLOAD / 2).contains(&seen.delivered_before)
+            && seen.stranger.received > DOWNLOAD / 2,
+        "most of the download came to the new port: {seen:?}"
+    );
+    if let Owner::Single(owner) = &server {
+        assert_eq!(owner.peer_addr(), relay.stranger);
+    }
 }
 
 #[test]
-fn e2e_quic_03_single_server_ends_a_connection_whose_port_changed() {
+fn e2e_quic_03_single_server_follows_a_client_to_its_new_port() {
     run(|cx| client_port_changes(cx, Kind::Single));
 }
 
 #[test]
-fn e2e_quic_03_managed_server_ends_a_connection_whose_port_changed() {
+fn e2e_quic_03_managed_server_follows_a_client_to_its_new_port() {
     run(|cx| client_port_changes(cx, Kind::Managed));
+}
+
+/// One packet of the client comes from an address that never answers, and the
+/// client says nothing more. The server has to give the address up by itself
+/// (RFC 9000 sections 8.2.4 and 9.3.2); only then does the client speak again.
+async fn new_address_never_answers(cx: Cx, kind: Kind) {
+    const ID: &str = "E2E-QUIC-03";
+    let listener = Listener::bind(&cx, kind, None).await;
+    let relay = Relay::start(listener.address());
+    let (mut client, mut server) = zip(
+        connect(&cx, Kind::Single, relay.front, None),
+        listener.accept(&cx, None),
+    )
+    .await;
+    let body = body(DOWNLOAD);
+    let done = AtomicBool::new(false);
+    let gave_up_alone = AtomicBool::new(false);
+    relay.set(Step::LongDetourArmed);
+    let ((received, client_end), server_end) = zip(
+        download(&cx, &mut client, &done),
+        serve(
+            &cx,
+            &mut server,
+            &body,
+            || {},
+            |path| {
+                if path.addresses_abandoned == 1 && relay.traffic().step == Step::ClientHeld {
+                    gave_up_alone.store(true, Ordering::Release);
+                    relay.set(Step::ReleaseClient);
+                }
+            },
+            &done,
+        ),
+    )
+    .await;
+    let seen = relay.traffic();
+    let path = server.path();
+    let returned = gave_up_alone.load(Ordering::Acquire)
+        && (path.addresses_validated, path.addresses_abandoned) == (0, 1);
+    let limited = (1..=3 * seen.stranger.sent).contains(&seen.stranger.received);
+    let complete = received == body[..];
+    let row = |step, expected, passed| row(ID, kind, step, expected, passed, &relay, path);
+    row(
+        "silent address",
+        "asked, at most three times its bytes",
+        limited,
+    );
+    row("path", "back at the old address", returned);
+    row("download", "complete", complete);
+    assert_eq!((client_end, server_end), (Ok(()), Ok(())));
+    assert!(limited, "{seen:?}");
+    assert!(returned, "{path:?}");
+    assert!(complete, "{} of {DOWNLOAD} bytes", received.len());
+}
+
+#[test]
+fn e2e_quic_03_single_server_returns_from_an_address_that_never_answers() {
+    run(|cx| new_address_never_answers(cx, Kind::Single));
+}
+
+#[test]
+fn e2e_quic_03_managed_server_returns_from_an_address_that_never_answers() {
+    run(|cx| new_address_never_answers(cx, Kind::Managed));
 }

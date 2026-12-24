@@ -448,15 +448,18 @@ artifacts.
   one from a combinator with a waker table of its own, the loop never ended and
   held its worker thread. Registration now clones the waker at most once per
   poll. Affects 0.7.0.
-- **Native QUIC stays on the address that its handshake verified.**
-  The unreleased interoperability work of GitHub #104 let a connection follow
-  the source address of any valid packet, without asking that address whether
-  it is there. One packet with a stranger's source address could aim a download
-  at the stranger. Packets from another address are dropped before decryption
-  again, as in 0.7.0. `ManagedQuicEndpoint::configure_authenticated_server`,
-  and with it `NativeH3Listener`, now advertises `disable_active_migration`. A
-  client whose NAT gives it a new port ends at its idle timeout and has to
-  connect again; that remains so until path validation exists.
+- **A native QUIC server follows a client to a new address, and verifies it.**
+  0.7.0 dropped every packet from another address, so a client whose NAT gave it
+  a new port lost its connection at the idle timeout. `ManagedQuicEndpoint`,
+  `NativeQuicUdpConnection` and `NativeH3Listener` now go on at the new address.
+  They ask it with a PATH_CHALLENGE and send it at most three times the bytes
+  that came from it until it has answered; without an answer they return to the
+  old address (RFC 9000 sections 8.2 and 9). A client still drops packets from
+  any address but its server's. `NativeQuicUdpConnection::peer_addr` is the last
+  verified address, so on a server it can change during a connection.
+  `path_validation_stats` on the endpoint and the connection counts challenges,
+  answers and addresses. Servers go on advertising `disable_active_migration`,
+  because they offer no connection IDs to migrate with.
 - **A literal address no longer needs the blocking pool.**
   `TcpListener::bind("127.0.0.1:0")` and every other call that resolves a
   string through `net::lookup_all` or `net::lookup_one` started blocking work

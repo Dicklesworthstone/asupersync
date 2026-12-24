@@ -1650,3 +1650,60 @@ fn pto_deadline_requires_ack_eliciting_packets() {
 
     assert!(t.pto_deadline_micros(20_000).is_none());
 }
+
+/// RFC 9000 section 9.4 (asupersync-bi2462.274): packets that went to a former
+/// address of the peer are still acknowledged and declared lost, but neither
+/// feed nor fill the congestion window of the new path, nor time it.
+#[test]
+fn a_new_path_ignores_what_the_former_one_says() {
+    let space = PacketNumberSpace::ApplicationData;
+    let packet = |number, sent_at| SentPacketMeta {
+        bytes: 1_200,
+        ..sent(space, number, sent_at)
+    };
+    let mut t = QuicTransportMachine::new();
+    let initial = t.congestion_window_bytes();
+    for number in 0..10 {
+        t.on_packet_sent(packet(number, 1_000));
+    }
+    t.on_ack_received(space, &[0], 0, 21_000);
+    assert!(t.congestion_window_bytes() > initial);
+    assert!(t.rtt().smoothed_rtt_micros().is_some());
+
+    t.start_new_path(10);
+    assert_eq!(t.congestion_window_bytes(), initial);
+    assert_eq!(t.rtt().smoothed_rtt_micros(), None);
+    assert_eq!(t.bytes_in_flight(), 9 * 1_200, "the ledger stays");
+    assert!(t.can_send(initial), "the whole window is free");
+    assert!(!t.can_send(initial + 1));
+
+    // Acknowledged: no growth, no RTT sample. Lost: no reduction.
+    let event = t.on_ack_received(space, &[9], 0, 400_000);
+    assert_eq!(event.acked_packets, 1);
+    assert_eq!(event.lost_packets, 8);
+    assert_eq!(t.congestion_window_bytes(), initial);
+    assert_eq!(t.rtt().smoothed_rtt_micros(), None);
+    assert_eq!(t.bytes_in_flight(), 0);
+
+    // The new path's own packets do both.
+    t.on_packet_sent(packet(10, 500_000));
+    assert!(!t.can_send(initial), "its packets fill its window");
+    t.on_ack_received(space, &[10], 0, 530_000);
+    assert_eq!(t.rtt().smoothed_rtt_micros(), Some(30_000));
+    assert!(t.congestion_window_bytes() > initial);
+}
+
+/// A PATH_CHALLENGE may have left on another path than its acknowledgement
+/// says anything about.
+#[test]
+fn path_validation_packets_do_not_time_the_path_in_use() {
+    let space = PacketNumberSpace::ApplicationData;
+    let mut t = QuicTransportMachine::new();
+    t.on_packet_sent(SentPacketMeta {
+        in_flight: false,
+        ..sent(space, 0, 1_000)
+    });
+    let event = t.on_ack_received(space, &[0], 0, 900_000);
+    assert_eq!(event.acked_packets, 1);
+    assert_eq!(t.rtt().smoothed_rtt_micros(), None);
+}

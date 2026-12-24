@@ -281,6 +281,12 @@ struct LossRecovery {
     /// packets sent before any RTT estimate existed (e.g. early handshake
     /// flights) can never collapse the window. `None` until the first sample.
     first_rtt_sample_micros: Option<u64>,
+    /// RFC 9000 section 9.4: application packets below this number went to a
+    /// former IP address of the peer. They are still acknowledged, declared
+    /// lost and retransmitted, but say nothing about the present path.
+    path_first_packet_number: u64,
+    /// The part of `bytes_in_flight` that those packets hold.
+    former_path_bytes_in_flight: u64,
 }
 
 impl Default for LossRecovery {
@@ -303,6 +309,8 @@ impl Default for LossRecovery {
             max_datagram_size: 1_200,
             congestion_recovery_start_time: None,
             first_rtt_sample_micros: None,
+            path_first_packet_number: 0,
+            former_path_bytes_in_flight: 0,
         }
     }
 }
@@ -323,6 +331,37 @@ impl LossRecovery {
         self.pto_rearmed_at_micros = None;
         self.congestion_recovery_start_time = None;
         self.first_rtt_sample_micros = None;
+        self.former_path_bytes_in_flight = 0;
+    }
+
+    /// Start congestion control and the RTT estimate from their initial values
+    /// (RFC 9000 section 9.4). What is in flight stays in the ledger, so its
+    /// data is still recovered and its probe timeout still armed.
+    fn start_new_path(&mut self, first_packet_number: u64) {
+        let initial = Self::default();
+        self.rtt = initial.rtt;
+        self.congestion_window_bytes = initial.congestion_window_bytes;
+        self.ssthresh_bytes = initial.ssthresh_bytes;
+        self.congestion_recovery_start_time = None;
+        self.first_rtt_sample_micros = None;
+        self.pto_count = 0;
+        self.pto_rearmed_at_micros = None;
+        self.path_first_packet_number = first_packet_number;
+        self.former_path_bytes_in_flight = self.bytes_in_flight;
+    }
+
+    fn is_former_path(&self, pkt: &SentPacketMeta) -> bool {
+        pkt.space == PacketNumberSpace::ApplicationData
+            && pkt.packet_number < self.path_first_packet_number
+    }
+
+    /// `pkt` leaves the flight: acknowledged, lost or discarded.
+    fn release_in_flight(&mut self, pkt: &SentPacketMeta) {
+        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(pkt.bytes);
+        if self.is_former_path(pkt) {
+            self.former_path_bytes_in_flight =
+                self.former_path_bytes_in_flight.saturating_sub(pkt.bytes);
+        }
     }
 
     pub fn discard_space(&mut self, space: PacketNumberSpace) {
@@ -332,7 +371,7 @@ impl LossRecovery {
         while let Some(pkt) = self.sent_packets.pop_front() {
             if pkt.space == space {
                 if pkt.in_flight {
-                    self.bytes_in_flight = self.bytes_in_flight.saturating_sub(pkt.bytes);
+                    self.release_in_flight(&pkt);
                 }
             } else {
                 retained.push_back(pkt);
@@ -439,14 +478,15 @@ impl LossRecovery {
             let acked = pkt.space == space && acked_set.contains(pkt.packet_number);
             if acked {
                 event.acked_packets += 1;
+                let former_path = self.is_former_path(&pkt);
                 acked_sent_times.push(pkt.time_sent_micros);
                 if pkt.in_flight {
                     event.acked_bytes = event.acked_bytes.saturating_add(pkt.bytes);
-                    self.bytes_in_flight = self.bytes_in_flight.saturating_sub(pkt.bytes);
+                    self.release_in_flight(&pkt);
                     let in_recovery = self
                         .congestion_recovery_start_time
                         .is_some_and(|t| pkt.time_sent_micros <= t);
-                    if !in_recovery {
+                    if !in_recovery && !former_path {
                         acked_bytes_for_growth = acked_bytes_for_growth.saturating_add(pkt.bytes);
                     }
                 }
@@ -454,7 +494,12 @@ impl LossRecovery {
                 if largest_newly_acked_pn.is_none_or(|pn| pkt.packet_number > pn) {
                     largest_newly_acked_pn = Some(pkt.packet_number);
                 }
-                if Some(pkt.packet_number) == largest_acked_pn {
+                // Path validation is ack-eliciting but not in flight: it may
+                // have taken another path, so it does not time this one.
+                if Some(pkt.packet_number) == largest_acked_pn
+                    && !former_path
+                    && (pkt.in_flight || !pkt.ack_eliciting)
+                {
                     largest_acked_time = Some(pkt.time_sent_micros);
                 }
                 newly_acked_ack_eliciting |= pkt.ack_eliciting;
@@ -534,6 +579,11 @@ impl LossRecovery {
             }
             event.lost_packets += 1;
             self.newly_lost_packet_numbers[space.idx()].push(pkt.packet_number);
+            event.lost_bytes = event.lost_bytes.saturating_add(pkt.bytes);
+            self.release_in_flight(&pkt);
+            if self.is_former_path(&pkt) {
+                continue;
+            }
             if pkt.ack_eliciting {
                 lost_ae_sent_times.push(pkt.time_sent_micros);
             }
@@ -541,8 +591,6 @@ impl LossRecovery {
                 newest_lost_packet_sent_micros
                     .map_or(pkt.time_sent_micros, |seen| seen.max(pkt.time_sent_micros)),
             );
-            event.lost_bytes = event.lost_bytes.saturating_add(pkt.bytes);
-            self.bytes_in_flight = self.bytes_in_flight.saturating_sub(pkt.bytes);
         }
         self.sent_packets = survivors;
 
@@ -772,11 +820,13 @@ impl LossRecovery {
                 event.lost_packets += 1;
                 self.newly_lost_packet_numbers[space.idx()].push(pkt.packet_number);
                 event.lost_bytes = event.lost_bytes.saturating_add(pkt.bytes);
-                self.bytes_in_flight = self.bytes_in_flight.saturating_sub(pkt.bytes);
-                newest_lost_packet_sent_micros = Some(
-                    newest_lost_packet_sent_micros
-                        .map_or(pkt.time_sent_micros, |seen| seen.max(pkt.time_sent_micros)),
-                );
+                self.release_in_flight(&pkt);
+                if !self.is_former_path(&pkt) {
+                    newest_lost_packet_sent_micros = Some(
+                        newest_lost_packet_sent_micros
+                            .map_or(pkt.time_sent_micros, |seen| seen.max(pkt.time_sent_micros)),
+                    );
+                }
             } else {
                 retained.push_back(pkt);
             }
@@ -923,8 +973,15 @@ impl QuicTransportMachine {
     pub fn can_send(&self, in_flight_bytes: u64) -> bool {
         self.recovery
             .bytes_in_flight
+            .saturating_sub(self.recovery.former_path_bytes_in_flight)
             .saturating_add(in_flight_bytes)
             <= self.recovery.congestion_window_bytes
+    }
+
+    /// The peer has another IP address: packets from `first_packet_number` on
+    /// go there. See [`LossRecovery::start_new_path`].
+    pub(crate) fn start_new_path(&mut self, first_packet_number: u64) {
+        self.recovery.start_new_path(first_packet_number);
     }
 
     /// Begin handshake progression.

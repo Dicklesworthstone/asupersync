@@ -14,6 +14,7 @@ use crate::net::atp::protocol::varint::{VARINT_MAX, VarInt};
 use crate::net::quic_core::TransportParameters;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::task::{Context as TaskContext, Poll, Waker};
 
 use super::streams::{
@@ -446,6 +447,222 @@ const fn stream_direction_index(direction: StreamDirection) -> usize {
     }
 }
 
+/// RFC 9000 section 8.2.1: a datagram this large shows that a path can carry
+/// QUIC. It is also the largest packet that this stack builds.
+const FULL_DATAGRAM_BYTES: u64 = 1_200;
+/// PATH_CHALLENGE and PATH_RESPONSE: one type byte and eight bytes of data.
+const PATH_FRAME_BYTES: u64 = 9;
+/// The smallest datagram with a PATH_CHALLENGE, for the longest connection ID.
+const SMALL_CHALLENGE_BYTES: u64 = 1 + 20 + 4 + PATH_FRAME_BYTES + 16;
+/// An address that nothing has validated gets at most this many times the
+/// bytes that came from it (RFC 9000 section 8).
+const AMPLIFICATION_FACTOR: u64 = 3;
+/// The probe timeout of a path without an RTT sample, before the peer's
+/// `max_ack_delay`: 333 ms and four times half of it (RFC 9002 section 6.2).
+const INITIAL_PTO_MICROS: u64 = 999_000;
+/// Answers to PATH_CHALLENGE kept until they are sent, one for each address.
+/// A peer that probes faster than answers leave loses the oldest.
+const MAX_PENDING_PATH_ANSWERS: usize = 4;
+
+/// What path validation has done on one connection (RFC 9000 section 8.2).
+///
+/// Returned by [`NativeQuicConnection::path_validation_stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PathValidationStats {
+    /// PATH_CHALLENGE frames sent, to new addresses and to the one that a new
+    /// address seemed to replace.
+    pub challenges_sent: u64,
+    /// PATH_RESPONSE frames received that carried the data of one of them.
+    pub responses_matched: u64,
+    /// New addresses that answered and became the peer's address.
+    pub addresses_validated: u64,
+    /// New addresses given up: they did not answer in time, the system refused
+    /// to send there, or the peer went on from another address.
+    pub addresses_abandoned: u64,
+}
+
+impl PathValidationStats {
+    pub(crate) fn add(&mut self, other: Self) {
+        self.challenges_sent += other.challenges_sent;
+        self.responses_matched += other.responses_matched;
+        self.addresses_validated += other.addresses_validated;
+        self.addresses_abandoned += other.addresses_abandoned;
+    }
+}
+
+/// One validation: a challenge now, a second one after a probe timeout, and
+/// the end after three (RFC 9000 section 8.2.4).
+#[derive(Debug, Clone)]
+struct PathChallenge {
+    /// The data of each challenge sent, and whether its datagram was full.
+    sent: Vec<([u8; 8], bool)>,
+    due: bool,
+    repeat_at_micros: Option<u64>,
+    give_up_at_micros: u64,
+}
+
+impl PathChallenge {
+    fn new(now_micros: u64, pto_micros: u64) -> Self {
+        Self {
+            sent: Vec::new(),
+            due: true,
+            repeat_at_micros: Some(now_micros.saturating_add(pto_micros)),
+            give_up_at_micros: now_micros.saturating_add(pto_micros.saturating_mul(3)),
+        }
+    }
+
+    fn deadline_micros(&self) -> u64 {
+        self.repeat_at_micros.unwrap_or(self.give_up_at_micros)
+    }
+
+    /// Whether this validation still runs at `now_micros`.
+    fn runs_at(&mut self, now_micros: u64) -> bool {
+        if self.repeat_at_micros.is_some_and(|at| at <= now_micros) {
+            self.repeat_at_micros = None;
+            self.due = true;
+        }
+        now_micros < self.give_up_at_micros
+    }
+
+    /// Fresh random data for every frame, so that an answer names its datagram.
+    fn frame(&mut self, cx: &Cx, full: bool) -> QuicFrame {
+        let mut data = [0; 8];
+        cx.random_bytes(&mut data);
+        self.due = false;
+        self.sent.push((data, full));
+        QuicFrame::PathChallenge { data }
+    }
+
+    /// Whether the datagram that `data` answers was full; `None` for data that
+    /// was never sent.
+    fn answered_by(&self, data: &[u8; 8]) -> Option<bool> {
+        self.sent
+            .iter()
+            .find_map(|(sent, full)| (sent == data).then_some(*full))
+    }
+}
+
+/// The address that the peer's newest packet came from, on trial.
+#[derive(Debug, Clone)]
+struct NewPeerAddress {
+    addr: SocketAddr,
+    received: u64,
+    sent: u64,
+    /// The peer has answered from the other end of this path, but not yet to a
+    /// full datagram. Its address is proven, the path's size is not.
+    proven: bool,
+    challenge: PathChallenge,
+}
+
+impl NewPeerAddress {
+    fn allowance(&self) -> u64 {
+        if self.proven {
+            return u64::MAX;
+        }
+        self.received
+            .saturating_mul(AMPLIFICATION_FACTOR)
+            .saturating_sub(self.sent)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PathAnswer {
+    addr: SocketAddr,
+    data: [u8; 8],
+    /// What the datagram with the challenge allows on its own.
+    allowance: u64,
+}
+
+/// Where the peer is, and what its address still has to prove.
+///
+/// A client keeps the server's address. A server follows the newest packet
+/// that is more than a probe, at most three times the received bytes until the
+/// new address has answered a challenge, and goes back to `validated` when it
+/// does not (RFC 9000 sections 8.2 and 9). The peer's connection ID stays the
+/// same, which section 9.5 allows when only the peer's address changed.
+#[derive(Debug, Clone)]
+struct PeerPath {
+    /// The last address that the handshake or a PATH_RESPONSE validated.
+    validated: SocketAddr,
+    /// At most one: a newer address replaces it, so forged ones cannot pile up.
+    new: Option<NewPeerAddress>,
+    /// Asks `validated` whether the peer is still there while `new` is on
+    /// trial. A peer that is answers with a newer packet, and that packet ends
+    /// a move which somebody else caused (RFC 9000 section 9.3.3).
+    recheck: Option<PathChallenge>,
+    newest_non_probing: Option<u64>,
+    answers: VecDeque<PathAnswer>,
+    /// The IP address that congestion window and RTT were measured with.
+    measured_ip: IpAddr,
+    /// What `process_packet_frames` saw in the packet, for `on_packet_from`. A
+    /// copy of a packet gets to neither: packet protection refuses it.
+    packet_is_probe: bool,
+    packet_challenge: Option<[u8; 8]>,
+    stats: PathValidationStats,
+}
+
+impl PeerPath {
+    fn destination(&self) -> SocketAddr {
+        self.new.as_ref().map_or(self.validated, |new| new.addr)
+    }
+
+    fn return_to_validated(&mut self) {
+        self.recheck = None;
+        if let Some(new) = self.new.take() {
+            self.answers.retain(|answer| answer.addr != new.addr);
+            self.stats.addresses_abandoned += 1;
+        }
+    }
+}
+
+/// One datagram of path validation. It leaves on its own, to its own address.
+pub(crate) struct PathPacket {
+    pub(crate) dst_addr: SocketAddr,
+    pub(crate) frames: Vec<QuicFrame>,
+}
+
+/// The frame, a PING if asked for, and padding to a full datagram if
+/// `allowance` permits one. `None` when it does not even permit a small one.
+fn path_datagram(
+    frame: impl FnOnce(bool) -> QuicFrame,
+    ping: bool,
+    overhead: u64,
+    allowance: u64,
+) -> Option<(Vec<QuicFrame>, u64)> {
+    let small = overhead + PATH_FRAME_BYTES + u64::from(ping);
+    if allowance < small {
+        return None;
+    }
+    let full = allowance >= FULL_DATAGRAM_BYTES;
+    let mut frames = vec![frame(full)];
+    if ping {
+        frames.push(QuicFrame::Ping);
+    }
+    if !full {
+        return Some((frames, small));
+    }
+    let padding = FULL_DATAGRAM_BYTES.saturating_sub(small);
+    if padding > 0 {
+        frames.push(QuicFrame::Padding {
+            length: padding as usize,
+        });
+    }
+    Some((frames, small + padding))
+}
+
+/// RFC 9000 section 9.1: a packet with nothing else is a probe and moves
+/// nothing.
+fn is_probing_frame(frame: &QuicFrame) -> bool {
+    matches!(
+        frame,
+        QuicFrame::PathChallenge { .. }
+            | QuicFrame::PathResponse { .. }
+            | QuicFrame::NewConnectionId { .. }
+            | QuicFrame::Padding { .. }
+    )
+}
+
 /// Cx-integrated native QUIC connection machine.
 #[derive(Debug, Clone)]
 pub struct NativeQuicConnection {
@@ -491,6 +708,10 @@ pub struct NativeQuicConnection {
     anti_amplification_bytes_received: u64,
     anti_amplification_bytes_sent: u64,
     pending_control_frames: VecDeque<QuicFrame>,
+    /// `Some` once a driver that owns the peer's socket address has handed it
+    /// over with `track_peer_address`. Without it the driver decides alone
+    /// where packets go, and PATH_CHALLENGE is answered as a control frame.
+    peer_path: Option<Box<PeerPath>>,
     /// One managed PTO may commit one PING packet outside cwnd. This permit
     /// never admits ordinary control, STREAM, or DATAGRAM frames.
     pending_pto_probe: bool,
@@ -679,6 +900,7 @@ impl NativeQuicConnection {
             anti_amplification_bytes_received: 0,
             anti_amplification_bytes_sent: 0,
             pending_control_frames: VecDeque::new(),
+            peer_path: None,
             pending_pto_probe: false,
             internal_retransmission_tracking: true,
             in_flight_retransmittable_frames: std::array::from_fn(|_| BTreeMap::new()),
@@ -2122,6 +2344,359 @@ impl NativeQuicConnection {
         Ok(self.migration_events)
     }
 
+    /// What path validation has done so far. All zero for a client, and for a
+    /// connection whose driver decides alone where packets go.
+    #[must_use]
+    pub fn path_validation_stats(&self) -> PathValidationStats {
+        self.peer_path
+            .as_ref()
+            .map_or_else(PathValidationStats::default, |path| path.stats)
+    }
+
+    /// Hand the address that the handshake verified to this connection. From
+    /// then on its driver sends to [`Self::peer_destination`], sends what
+    /// [`Self::next_path_packet`] returns before anything else, and asks
+    /// [`Self::path_admits_output`] before it builds any other packet.
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
+    pub(crate) fn track_peer_address(&mut self, addr: SocketAddr) {
+        self.peer_path = Some(Box::new(PeerPath {
+            validated: addr,
+            new: None,
+            recheck: None,
+            newest_non_probing: None,
+            answers: VecDeque::new(),
+            measured_ip: addr.ip(),
+            packet_is_probe: true,
+            packet_challenge: None,
+            stats: PathValidationStats::default(),
+        }));
+    }
+
+    /// Whether a packet from an address other than [`Self::peer_destination`]
+    /// may be decrypted. A client must drop it (RFC 9000 section 9), and so
+    /// does a server before the handshake is confirmed or while it closes.
+    pub(crate) fn follows_peer_address(&self) -> bool {
+        self.role == StreamRole::Server
+            && self.peer_path.is_some()
+            && self.tls.handshake_confirmed()
+            && self.can_send_1rtt()
+    }
+
+    /// Whether a packet from `src_addr` may be read at all. A valid packet
+    /// proves who wrote it, not that its source address can receive. So this
+    /// is decided before decryption, and a refused packet leaves its number
+    /// free for the genuine copy.
+    #[cfg(any(test, feature = "tls"))]
+    pub(crate) fn admits_packet_from(&self, src_addr: SocketAddr, one_rtt: bool) -> bool {
+        self.validated_peer_address() == Some(src_addr) || (one_rtt && self.follows_peer_address())
+    }
+
+    /// Where packets go now.
+    pub(crate) fn peer_destination(&self) -> Option<SocketAddr> {
+        self.peer_path.as_ref().map(|path| path.destination())
+    }
+
+    /// The last address that the handshake or a PATH_RESPONSE validated.
+    pub(crate) fn validated_peer_address(&self) -> Option<SocketAddr> {
+        self.peer_path.as_ref().map(|path| path.validated)
+    }
+
+    /// RFC 9000 section 8.2.4: the larger of the current probe timeout and the
+    /// one of a path that has no RTT sample yet.
+    fn path_pto_micros(&self) -> u64 {
+        (self.transport.idle_timeout_floor_micros() / 3)
+            .max(INITIAL_PTO_MICROS.saturating_add(self.peer_max_ack_delay_micros))
+    }
+
+    /// RFC 9000 section 9.4: another IP address has its own congestion window
+    /// and RTT. Another port alone is mostly a NAT and keeps them.
+    fn measure_path_to(&mut self, ip: IpAddr) {
+        let Some(path) = &mut self.peer_path else {
+            return;
+        };
+        if path.measured_ip == ip {
+            return;
+        }
+        path.measured_ip = ip;
+        let first =
+            self.next_packet_numbers[packet_number_space_idx(PacketNumberSpace::ApplicationData)];
+        self.transport.start_new_path(first);
+    }
+
+    /// Account for a packet whose frames `process_packet_payload` has just
+    /// applied: `datagram_bytes` came from `src_addr`.
+    pub(crate) fn on_packet_from(
+        &mut self,
+        cx: &Cx,
+        src_addr: SocketAddr,
+        datagram_bytes: usize,
+        packet_number: u64,
+        now_micros: u64,
+    ) {
+        let follows = self.follows_peer_address();
+        let pto_micros = self.path_pto_micros();
+        let Some(path) = &mut self.peer_path else {
+            return;
+        };
+        let bytes = datagram_bytes as u64;
+        let challenge = path.packet_challenge.take();
+        let is_probe = path.packet_is_probe;
+        if let Some(new) = path.new.as_mut().filter(|new| new.addr == src_addr) {
+            new.received = new.received.saturating_add(bytes);
+        }
+        // Section 9.3: only the newest packet that is more than a probe moves
+        // the peer, or a late one from its former address would move it back.
+        if !is_probe
+            && path
+                .newest_non_probing
+                .is_none_or(|newest| packet_number > newest)
+        {
+            path.newest_non_probing = Some(packet_number);
+            if follows && src_addr != path.destination() {
+                path.return_to_validated();
+                if src_addr == path.validated {
+                    cx.trace(&format!("QUIC peer is back at {src_addr}"));
+                } else {
+                    cx.trace(&format!(
+                        "QUIC peer moved from {} to {src_addr}; validating",
+                        path.validated
+                    ));
+                    path.new = Some(NewPeerAddress {
+                        addr: src_addr,
+                        received: bytes,
+                        sent: 0,
+                        proven: false,
+                        challenge: PathChallenge::new(now_micros, pto_micros),
+                    });
+                    path.recheck = Some(PathChallenge::new(now_micros, pto_micros));
+                }
+            }
+        }
+        if let Some(data) = challenge {
+            path.answers.retain(|answer| answer.addr != src_addr);
+            if path.answers.len() == MAX_PENDING_PATH_ANSWERS {
+                path.answers.pop_front();
+            }
+            path.answers.push_back(PathAnswer {
+                addr: src_addr,
+                data,
+                allowance: bytes.saturating_mul(AMPLIFICATION_FACTOR),
+            });
+        }
+        self.measure_settled_path();
+    }
+
+    /// Without an address on trial, the measured path is the validated one.
+    fn measure_settled_path(&mut self) {
+        if let Some(path) = &self.peer_path
+            && path.new.is_none()
+        {
+            self.measure_path_to(path.validated.ip());
+        }
+    }
+
+    /// RFC 9000 section 8.2.3: an answer counts on whatever path it arrives,
+    /// for the path that carried its challenge.
+    fn on_path_response(&mut self, cx: &Cx, data: &[u8; 8], now_micros: u64) {
+        let pto_micros = self.path_pto_micros();
+        let Some(path) = &mut self.peer_path else {
+            return;
+        };
+        if path
+            .recheck
+            .as_ref()
+            .is_some_and(|recheck| recheck.answered_by(data).is_some())
+        {
+            // The peer still has its former address. That alone moves nothing.
+            path.recheck = None;
+            path.stats.responses_matched += 1;
+            return;
+        }
+        let Some(new) = &mut path.new else {
+            return;
+        };
+        let Some(full) = new.challenge.answered_by(data) else {
+            return;
+        };
+        let addr = new.addr;
+        path.stats.responses_matched += 1;
+        path.recheck = None;
+        if full {
+            cx.trace(&format!("QUIC peer address {addr} validated"));
+            path.validated = addr;
+            path.new = None;
+            path.stats.addresses_validated += 1;
+            self.active_path_id = self.active_path_id.wrapping_add(1);
+            self.migration_events = self.migration_events.saturating_add(1);
+        } else {
+            // Section 8.2.1: the limit did not permit a full datagram, so a
+            // second validation has to show that the path carries one.
+            new.proven = true;
+            new.challenge = PathChallenge::new(now_micros, pto_micros);
+        }
+        self.measure_path_to(addr.ip());
+    }
+
+    /// The next datagram of path validation, if one is due and permitted.
+    /// `overhead` is the size of a protected packet without any frame. The
+    /// packet counts as sent.
+    pub(crate) fn next_path_packet(&mut self, cx: &Cx, overhead: usize) -> Option<PathPacket> {
+        if !self.can_send_1rtt() {
+            return None;
+        }
+        let path = self.peer_path.as_mut()?;
+        let overhead = overhead as u64;
+        if let Some(new) = path.new.as_mut().filter(|new| new.challenge.due) {
+            let allowance = new.allowance();
+            let challenge = &mut new.challenge;
+            if let Some((frames, bytes)) =
+                path_datagram(|full| challenge.frame(cx, full), false, overhead, allowance)
+            {
+                new.sent = new.sent.saturating_add(bytes);
+                path.stats.challenges_sent += 1;
+                return Some(PathPacket {
+                    dst_addr: new.addr,
+                    frames,
+                });
+            }
+        }
+        if let Some(recheck) = path.recheck.as_mut().filter(|recheck| recheck.due)
+            && let Some((frames, _)) =
+                path_datagram(|full| recheck.frame(cx, full), false, overhead, u64::MAX)
+        {
+            path.stats.challenges_sent += 1;
+            return Some(PathPacket {
+                dst_addr: path.validated,
+                frames,
+            });
+        }
+        while let Some(PathAnswer {
+            addr,
+            data,
+            allowance,
+        }) = path.answers.pop_front()
+        {
+            // Section 9.3.3: on the path in use the answer is more than a
+            // probe, which ends a move that somebody else caused.
+            let ping = addr == path.destination();
+            let mut new = path.new.as_mut().filter(|new| new.addr == addr);
+            let allowance = match &new {
+                Some(new) => new.allowance(),
+                None if addr == path.validated => u64::MAX,
+                None => allowance,
+            };
+            if let Some((frames, bytes)) = path_datagram(
+                |_| QuicFrame::PathResponse { data },
+                ping,
+                overhead,
+                allowance,
+            ) {
+                if let Some(new) = &mut new {
+                    new.sent = new.sent.saturating_add(bytes);
+                }
+                return Some(PathPacket {
+                    dst_addr: addr,
+                    frames,
+                });
+            }
+        }
+        None
+    }
+
+    /// Whether a packet that is not part of path validation may leave now. An
+    /// address on trial gets one only if a full datagram fits its limit, with
+    /// room left for the second challenge.
+    pub(crate) fn path_admits_output(&self) -> bool {
+        self.peer_path
+            .as_ref()
+            .and_then(|path| path.new.as_ref())
+            .is_none_or(|new| new.allowance() >= FULL_DATAGRAM_BYTES + SMALL_CHALLENGE_BYTES)
+    }
+
+    /// Count a packet that [`Self::path_admits_output`] admitted.
+    pub(crate) fn on_path_output(&mut self, bytes: usize) {
+        if let Some(new) = self.peer_path.as_mut().and_then(|path| path.new.as_mut()) {
+            new.sent = new.sent.saturating_add(bytes as u64);
+        }
+    }
+
+    /// Where a CONNECTION_CLOSE of `bytes` goes. An address on trial whose
+    /// limit is used up gets none, the validated one does.
+    pub(crate) fn close_destination(&mut self, bytes: usize) -> Option<SocketAddr> {
+        let path = self.peer_path.as_mut()?;
+        match &mut path.new {
+            Some(new) if new.allowance() >= bytes as u64 => {
+                new.sent = new.sent.saturating_add(bytes as u64);
+                Some(new.addr)
+            }
+            _ => Some(path.validated),
+        }
+    }
+
+    /// When [`Self::on_path_deadline`] has something to do.
+    pub(crate) fn path_deadline_micros(&self) -> Option<u64> {
+        let path = self.peer_path.as_ref()?;
+        if !self.can_send_1rtt() {
+            return None;
+        }
+        [
+            path.new.as_ref().map(|new| &new.challenge),
+            path.recheck.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(PathChallenge::deadline_micros)
+        .min()
+    }
+
+    /// Repeat challenges that got no answer, or give the new address up.
+    /// Returns whether there is anything new to send.
+    pub(crate) fn on_path_deadline(&mut self, cx: &Cx, now_micros: u64) -> bool {
+        if self
+            .path_deadline_micros()
+            .is_none_or(|deadline| deadline > now_micros)
+        {
+            return false;
+        }
+        let Some(path) = &mut self.peer_path else {
+            return false;
+        };
+        if let Some(recheck) = &mut path.recheck
+            && !recheck.runs_at(now_micros)
+        {
+            path.recheck = None;
+        }
+        if let Some(new) = &mut path.new
+            && !new.challenge.runs_at(now_micros)
+        {
+            cx.trace(&format!(
+                "QUIC peer address {} did not answer; back to {}",
+                new.addr, path.validated
+            ));
+            path.return_to_validated();
+        }
+        self.measure_settled_path();
+        true
+    }
+
+    /// The system refuses to send to `addr`. Returns whether the connection
+    /// has another address to go on with.
+    pub(crate) fn on_unsendable_address(&mut self, addr: SocketAddr) -> bool {
+        let Some(path) = &mut self.peer_path else {
+            return false;
+        };
+        if addr == path.validated {
+            path.recheck = None;
+            return path.new.is_some();
+        }
+        path.answers.retain(|answer| answer.addr != addr);
+        if path.new.as_ref().is_some_and(|new| new.addr == addr) {
+            path.return_to_validated();
+            self.measure_settled_path();
+        }
+        true
+    }
+
     /// Track transport metadata for a sent packet and return its assigned packet
     /// number.
     ///
@@ -2270,6 +2845,10 @@ impl NativeQuicConnection {
         now_micros: u64,
     ) -> Result<Option<u64>, NativeQuicConnectionError> {
         checkpoint(cx)?;
+        if !self.path_admits_output() {
+            // RFC 9002 section 6.2.2.1: no probe may leave, so none is timed.
+            return Ok(None);
+        }
         Ok(self.transport.pto_deadline_micros(now_micros))
     }
 
@@ -2317,8 +2896,7 @@ impl NativeQuicConnection {
         cx: &Cx,
         now_micros: u64,
     ) -> Result<Option<u64>, NativeQuicConnectionError> {
-        checkpoint(cx)?;
-        let Some(deadline) = self.transport.pto_deadline_micros(now_micros) else {
+        let Some(deadline) = self.pto_deadline_micros(cx, now_micros)? else {
             self.pending_pto_probe = false;
             return Ok(None);
         };
@@ -3003,6 +3581,10 @@ impl NativeQuicConnection {
             ));
         }
         let ack_eliciting = frames.iter().any(frame_is_ack_eliciting);
+        if let Some(path) = &mut self.peer_path {
+            path.packet_is_probe = frames.iter().all(is_probing_frame);
+            path.packet_challenge = None;
+        }
 
         let mut index = 0usize;
         while index < frames.len() {
@@ -3227,6 +3809,10 @@ impl NativeQuicConnection {
                 Ok(())
             }
             QuicFrame::PathChallenge { data } => {
+                if let Some(path) = &mut self.peer_path {
+                    path.packet_challenge = Some(*data);
+                    return Ok(());
+                }
                 // Answer the newest challenge only: a peer that streams
                 // challenges faster than we send must not grow the control
                 // queue without bound (asupersync-bi2462.107).
@@ -3236,10 +3822,9 @@ impl NativeQuicConnection {
                     .push_back(QuicFrame::PathResponse { data: *data });
                 Ok(())
             }
-            QuicFrame::PathResponse { .. } => {
-                // This endpoint never sends PATH_CHALLENGE, so no response can
-                // match one; it must not validate the peer's address
-                // (RFC 9000 §8.2.3). The handshake validates it instead.
+            QuicFrame::PathResponse { data } => {
+                // Data that this endpoint never sent validates nothing.
+                self.on_path_response(cx, data, now_micros);
                 Ok(())
             }
             QuicFrame::ConnectionClose { error_code, .. } => {

@@ -65,7 +65,9 @@ use super::handshake_driver::{
     client_handshake_over_udp_with_early_data, connection_refused_initial,
     server_handshake_over_udp_with_early_data,
 };
-use super::managed_endpoint::{ManagedEndpointConfig, ManagedEndpointError, ManagedQuicEndpoint};
+use super::managed_endpoint::{
+    ManagedEndpointConfig, ManagedEndpointError, ManagedQuicEndpoint, send_error_blames_destination,
+};
 use super::streams::{StreamRole, StreamWindows};
 use super::transport::{PacketNumberSpace, QuicConnectionState};
 
@@ -191,6 +193,7 @@ pub struct NativeQuicUdpConnection {
     protection: AtpPacketProtection,
     local_cid: ConnectionId,
     peer_cid: ConnectionId,
+    // The peer's address in the handshake. `connection` tracks later ones.
     peer_addr: SocketAddr,
     negotiated_alpn: Vec<u8>,
     final_handshake_flight: Vec<OutgoingPacket>,
@@ -537,11 +540,13 @@ impl NativeQuicUdpConnection {
     /// a multi-connection listener is responsible for inspecting and routing
     /// that first datagram before calling this single-connection API.
     ///
-    /// The connection stays on the address the client used in the handshake.
-    /// Application packets from another address are dropped before decryption
-    /// and without an answer. Set `disable_active_migration` in the driver's
-    /// transport parameters to tell the client so; a driver without it is
-    /// accepted and behaves the same.
+    /// A client whose NAT gives it a new address keeps its connection. This
+    /// owner follows it there, sends at most three times the bytes received
+    /// from there until the address has answered a PATH_CHALLENGE, and goes
+    /// back when it does not answer (RFC 9000 sections 8.2 and 9). Set
+    /// `disable_active_migration` in the driver's transport parameters: this
+    /// owner offers a client no connection IDs to migrate with. A driver
+    /// without it is accepted and behaves the same.
     pub async fn accept(
         cx: &Cx,
         endpoint: QuicUdpEndpoint,
@@ -650,13 +655,14 @@ impl NativeQuicUdpConnection {
         role: StreamRole,
         early_one_rtt_packets: Vec<ReceivedPacket>,
     ) -> Result<Self, NativeQuicUdpConnectionError> {
-        let parts = Self::finish_authenticated_handshake(
+        let mut parts = Self::finish_authenticated_handshake(
             cx,
             driver,
             connection_config,
             required_alpn,
             role,
         )?;
+        parts.connection.inner_mut().track_peer_address(peer_addr);
         let now = Instant::now();
         Ok(Self {
             connection: parts.connection,
@@ -814,10 +820,17 @@ impl NativeQuicUdpConnection {
         self.endpoint.local_addr()
     }
 
-    /// Authenticated peer UDP address.
+    /// The peer's UDP address as the handshake or a later path validation
+    /// proved it. A client's is the server address it connected to. A server's
+    /// changes when the client has answered from a new address; until then
+    /// this is still the old one, even while packets already go to the new
+    /// one.
     #[must_use]
     pub fn peer_addr(&self) -> SocketAddr {
-        self.peer_addr
+        self.connection
+            .inner()
+            .validated_peer_address()
+            .unwrap_or(self.peer_addr)
     }
 
     /// Connection ID the peer uses as its short-header destination.
@@ -905,9 +918,14 @@ impl NativeQuicUdpConnection {
                 false,
             )
             .await?;
+            let dst_addr = self
+                .connection
+                .inner_mut()
+                .close_destination(data.len())
+                .unwrap_or(self.peer_addr);
             self.local_close = Some(LocalClosePacket {
                 packet: OutgoingPacket {
-                    dst_addr: self.peer_addr,
+                    dst_addr,
                     data,
                     send_time: Some(now),
                 },
@@ -1038,9 +1056,22 @@ impl NativeQuicUdpConnection {
             0
         };
         for _ in 0..packet_budget {
+            let path_packet = if acks_only {
+                None
+            } else {
+                self.connection
+                    .inner_mut()
+                    .next_path_packet(cx, protected_1rtt_packet_len(self.peer_cid, 0))
+            };
+            if path_packet.is_none() && !self.connection.inner().path_admits_output() {
+                break;
+            }
+            let (path_addr, path_frames) = path_packet
+                .map(|packet| (packet.dst_addr, packet.frames))
+                .unzip();
             // A due PTO permits one PING even when the original flight fills
             // cwnd. It must not drain application frames or declare them lost.
-            let probe_frames = if acks_only {
+            let probe_frames = if acks_only || path_frames.is_some() {
                 Vec::new()
             } else {
                 self.connection
@@ -1048,7 +1079,9 @@ impl NativeQuicUdpConnection {
                     .generate_pto_probe_frames(cx, max_frame_bytes)?
             };
             let pto_probe = !probe_frames.is_empty();
-            let frames = if pto_probe {
+            let frames = if let Some(frames) = path_frames {
+                frames
+            } else if pto_probe {
                 probe_frames
             } else if acks_only {
                 self.connection
@@ -1089,10 +1122,17 @@ impl NativeQuicUdpConnection {
                     return Err(error.into());
                 }
             };
+            let connection = self.connection.inner_mut();
+            if path_addr.is_none() {
+                connection.on_path_output(data.len());
+            }
+            let dst_addr = path_addr
+                .or_else(|| connection.peer_destination())
+                .unwrap_or(self.peer_addr);
             self.pending_outgoing.push(RoutedOutgoingPacket {
                 connection_id: self.local_cid,
                 packet: OutgoingPacket {
-                    dst_addr: self.peer_addr,
+                    dst_addr,
                     data,
                     send_time: Some(now),
                 },
@@ -1134,6 +1174,18 @@ impl NativeQuicUdpConnection {
                     }
                     std::task::Poll::Ready(Ok(report)) => report,
                     std::task::Poll::Ready(Err(error)) => {
+                        let dst_addr = self.pending_outgoing[0].packet.dst_addr;
+                        let connection = self.connection.inner_mut();
+                        if send_error_blames_destination(&error)
+                            && connection.follows_peer_address()
+                            && connection.on_unsendable_address(dst_addr)
+                        {
+                            // The peer is reachable elsewhere. What was in
+                            // these packets is recovered like any other loss.
+                            self.pending_outgoing
+                                .retain(|packet| packet.packet.dst_addr != dst_addr);
+                            continue;
+                        }
                         return std::task::Poll::Ready(Err(
                             if error.kind() == std::io::ErrorKind::Interrupted {
                                 NativeQuicUdpConnectionError::Cancelled
@@ -1156,6 +1208,21 @@ impl NativeQuicUdpConnection {
                 drop(self.pending_outgoing.drain(..report.packets_processed));
                 sent += report.packets_processed;
                 if let Some(error) = report.error {
+                    let peer_addr = self.peer_addr();
+                    let connection = self.connection.inner();
+                    if report.packets_processed > 0
+                        && connection.follows_peer_address()
+                        && (connection.peer_destination() != Some(peer_addr)
+                            || self
+                                .pending_outgoing
+                                .iter()
+                                .any(|packet| packet.packet.dst_addr != peer_addr))
+                    {
+                        // Only the text of the error came with the sent
+                        // prefix. Sending the rest again tells its kind, and
+                        // with it whether one of several addresses is at fault.
+                        continue;
+                    }
                     return std::task::Poll::Ready(Err(NativeQuicUdpConnectionError::BatchSend(
                         error,
                     )));
@@ -1343,12 +1410,12 @@ impl NativeQuicUdpConnection {
                 progress.receive_timed_out = true;
                 return Ok(progress);
             }
-            // Before decryption: a valid packet proves who wrote it, not that
-            // its source address can receive (RFC 9000 section 9.3). Until
-            // PATH_CHALLENGE validation exists, following the source would aim
-            // this connection's output at a stranger, and using up the packet
-            // number would refuse the genuine copy.
-            if packet.src_addr != self.peer_addr {
+            let one_rtt = packet.data.first().is_some_and(|byte| byte & 0x80 == 0);
+            if !self
+                .connection
+                .inner()
+                .admits_packet_from(packet.src_addr, one_rtt)
+            {
                 progress.packets_dropped = progress.packets_dropped.saturating_add(1);
                 self.refuse_foreign_initial(cx, &packet).await;
                 continue;
@@ -1373,9 +1440,11 @@ impl NativeQuicUdpConnection {
                     )
                     .max(Duration::from_millis(1));
                     if let Some(close) = &mut self.local_close {
-                        if close.last_sent.is_none_or(|last| {
-                            packet.receive_time.saturating_duration_since(last) >= interval
-                        }) {
+                        if close.packet.dst_addr == packet.src_addr
+                            && close.last_sent.is_none_or(|last| {
+                                packet.receive_time.saturating_duration_since(last) >= interval
+                            })
+                        {
                             close.pending = true;
                         }
                     }
@@ -1500,6 +1569,13 @@ impl NativeQuicUdpConnection {
                 }
                 return Err(error.into());
             }
+            self.connection.inner_mut().on_packet_from(
+                cx,
+                packet.src_addr,
+                packet.data.len(),
+                header.packet_number,
+                now_micros,
+            );
             self.last_activity = self.last_activity.max(packet.receive_time);
             self.sent_since_receive = false;
             progress.packets_received = progress.packets_received.saturating_add(1);
@@ -1676,10 +1752,14 @@ impl NativeQuicUdpConnection {
             // forever would turn an existing drive loop into a busy loop.
             QuicConnectionState::Closed => return Ok(requested),
             _ if !loss_timer => None,
-            _ => self
-                .connection
-                .inner_mut()
-                .pto_deadline_micros(cx, now_micros)?,
+            _ => {
+                let connection = self.connection.inner();
+                connection
+                    .pto_deadline_micros(cx, now_micros)?
+                    .into_iter()
+                    .chain(connection.path_deadline_micros())
+                    .min()
+            }
         };
         let recovery_wait = deadline.map(|deadline_micros| {
             Duration::from_micros(deadline_micros.saturating_sub(now_micros))
@@ -1707,6 +1787,7 @@ impl NativeQuicUdpConnection {
             self.connection.inner_mut().poll(cx, now_micros)?;
             return Ok(());
         }
+        self.connection.inner_mut().on_path_deadline(cx, now_micros);
         let Some(deadline) = self
             .connection
             .inner_mut()

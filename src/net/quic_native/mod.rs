@@ -30,7 +30,7 @@ pub mod tls_conformance_harness;
 
 pub use connection::{
     NativeQuicConnection, NativeQuicConnectionConfig, NativeQuicConnectionError,
-    NativeQuicStreamSendError, NativeQuicStreamSendPermit,
+    NativeQuicStreamSendError, NativeQuicStreamSendPermit, PathValidationStats,
 };
 pub use connection_manager::{
     AcceptedNativeQuicConnection, ConnectionRouter, ConnectionRouterError, ConnectionRouterStats,

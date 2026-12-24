@@ -59,7 +59,7 @@ use std::task::{Context as TaskContext, Poll};
 
 use super::connection::{
     NativeQuicConnection, NativeQuicConnectionConfig, NativeQuicConnectionError,
-    NativeQuicStreamSendPermit,
+    NativeQuicStreamSendPermit, PathValidationStats,
 };
 use super::streams::{StreamId, StreamReadiness, StreamRole};
 use super::transport::{PacketNumberSpace, QuicConnectionState};
@@ -671,6 +671,12 @@ impl QuicConnection {
             packets_lost: transport.packets_lost_total(),
             loss_rate: transport.packet_loss_rate(),
         }
+    }
+
+    /// What this connection has done to verify a changed peer address.
+    #[must_use]
+    pub fn path_validation_stats(&self) -> PathValidationStats {
+        self.inner.path_validation_stats()
     }
 
     // -- close ---------------------------------------------------------------

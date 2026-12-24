@@ -384,11 +384,18 @@ fn a_missing_source_cid_is_logged_by_client_and_server_and_accepted() {
     assert_eq!(*server, tracing::Level::DEBUG);
 }
 
-/// The kernel refuses to send to port 0. When the connection followed the
+/// A destination that every system refuses: the sockets have no `SO_BROADCAST`.
+/// Port 0 is no substitute, because macOS reports success for it.
+fn unsendable_address() -> SocketAddr {
+    SocketAddr::from(([255, 255, 255, 255], 9))
+}
+
+/// The kernel refuses to send to some addresses. When the connection followed the
 /// source of a valid packet (bf892e787), one packet from there ended it, and
-/// the managed endpoint removed it. No socket can own that address, so the
-/// packet arrives through the buffer of early packets, which both owners feed
-/// into their ordinary receive path.
+/// the managed endpoint removed it. Now the refused PATH_CHALLENGE takes the
+/// connection back to the address that the handshake verified. No socket can
+/// own such an address, so the packet arrives through the buffer of early
+/// packets, which both owners feed into their ordinary receive path.
 #[test]
 fn packet_from_an_unsendable_address_neither_ends_nor_moves_the_connection() {
     for managed in [false, true] {
@@ -425,7 +432,7 @@ fn packet_from_an_unsendable_address_neither_ends_nor_moves_the_connection() {
             };
             server
                 .early_one_rtt_packets
-                .push(arrival("127.0.0.1:0".parse().unwrap()));
+                .push(arrival(unsendable_address()));
             // Output is due, so a wrong destination is used at once.
             server.connection.inner_mut().queue_ping(&cx).unwrap();
             if managed {
@@ -451,26 +458,45 @@ fn packet_from_an_unsendable_address_neither_ends_nor_moves_the_connection() {
                     .await
                     .unwrap();
                 assert_eq!(endpoint.connection_stats().active_connections, 1);
-                let open = endpoint
-                    .with_connection_mut(&cx, server_cid, |held| held.can_send_app_data())
+                let (open, destination) = endpoint
+                    .with_connection_mut(&cx, server_cid, |held| {
+                        (held.can_send_app_data(), held.inner().peer_destination())
+                    })
                     .expect("a foreign packet must not remove the connection");
                 assert!(open);
+                assert_eq!(destination, Some(peer));
+                let path = endpoint.path_validation_stats();
+                assert_eq!((path.addresses_validated, path.addresses_abandoned), (0, 1));
                 return;
             }
-            let foreign = server
-                .drive_io_once(&cx, Duration::from_millis(100))
-                .await
-                .expect("a foreign packet must not end the connection");
-            assert_eq!((foreign.packets_received, foreign.packets_dropped), (0, 1));
-            assert!(foreign.packets_sent > 0, "the due PING left");
-            assert_eq!(server.peer_addr, peer);
-            // The dropped packet did not use up its number.
-            server.early_one_rtt_packets.push(arrival(peer));
-            let genuine = server
+            let mut received = 0;
+            for _ in 0..3 {
+                let progress = server
+                    .drive_io_once(&cx, Duration::from_millis(100))
+                    .await
+                    .expect("a foreign packet must not end the connection");
+                assert_eq!(progress.packets_dropped, 0);
+                received += progress.packets_received;
+            }
+            assert_eq!(received, 1);
+            assert_eq!(server.peer_addr(), peer);
+            assert!(server.pending_outgoing.is_empty());
+            let connection = server.connection.inner();
+            assert_eq!(connection.peer_destination(), Some(peer));
+            let path = connection.path_validation_stats();
+            assert_eq!((path.addresses_validated, path.addresses_abandoned), (0, 1));
+            // A copy of the packet is refused wherever it comes from.
+            server
+                .early_one_rtt_packets
+                .push(arrival("127.0.0.1:1".parse().unwrap()));
+            let copy = server
                 .drive_io_once(&cx, Duration::from_millis(100))
                 .await
                 .unwrap();
-            assert_eq!((genuine.packets_received, genuine.packets_dropped), (1, 0));
+            assert_eq!((copy.packets_received, copy.packets_dropped), (0, 1));
+            let connection = server.connection.inner();
+            assert_eq!(connection.peer_destination(), Some(peer));
+            assert_eq!(connection.path_validation_stats(), path);
         }));
     }
 }
@@ -1003,7 +1029,8 @@ fn udp_local_close_retains_ciphertext_and_stops_at_drain_deadline() {
             final_handshake_flight: false,
             ack_eliciting: true,
         });
-        client.peer_addr.set_port(0);
+        let unsendable = SocketAddr::new(peer.ip(), 0);
+        client.connection.inner_mut().track_peer_address(unsendable);
         assert!(client.close(&cx, 42).await.is_err());
         assert!(client.pending_outgoing.is_empty());
         let retained = client.local_close.as_ref().unwrap().packet.data.clone();
@@ -1021,7 +1048,7 @@ fn udp_local_close_retains_ciphertext_and_stops_at_drain_deadline() {
             .expect_err("closing owner must retain standalone output")
             .into_connection();
         assert_eq!(client.local_close.as_ref().unwrap().packet.data, retained);
-        client.peer_addr = peer;
+        client.connection.inner_mut().track_peer_address(peer);
         client.local_close.as_mut().unwrap().packet.dst_addr = peer;
         assert_eq!(client.flush(&cx).await.unwrap(), 1);
         assert_eq!(client.flush(&cx).await.unwrap(), 0);

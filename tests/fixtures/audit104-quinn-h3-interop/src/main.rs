@@ -37,7 +37,8 @@ use asupersync::net::quic_native::handshake_driver::{
 use asupersync::net::quic_native::managed_endpoint::RetryPolicy;
 use asupersync::net::quic_native::{
     ManagedEndpointConfig, ManagedQuicEndpoint, NativeQuicConnectionConfig,
-    NativeQuicUdpConnection, QuicConnectionState, QuicUdpEndpoint, QuicUdpEndpointConfig,
+    NativeQuicUdpConnection, PathValidationStats, QuicConnectionState, QuicUdpEndpoint,
+    QuicUdpEndpointConfig,
 };
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::types::CancelKind;
@@ -267,7 +268,7 @@ fn spawn_asup_managed_echo_server(
     tokio::sync::oneshot::Receiver<SocketAddr>,
     Arc<AtomicBool>,
     Arc<AtomicUsize>,
-    tokio::task::JoinHandle<Result<(usize, usize), String>>,
+    tokio::task::JoinHandle<Result<(usize, usize, PathValidationStats), String>>,
 ) {
     let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<SocketAddr>();
     let stop = Arc::new(AtomicBool::new(false));
@@ -375,7 +376,11 @@ fn spawn_asup_managed_echo_server(
                 }
             }
             let _ = ep.shutdown(&cx).await;
-            Ok::<(usize, usize), String>((stats.active_connections, still_established))
+            Ok::<_, String>((
+                stats.active_connections,
+                still_established,
+                ep.path_validation_stats(),
+            ))
         })
     });
 
@@ -640,7 +645,7 @@ async fn case_quic_quinn_clients_to_asup_managed(
     if let Ok(poke) = StdUdpSocket::bind("127.0.0.1:0") {
         let _ = poke.send_to(b"poke", server_addr);
     }
-    let (active, established) = srv_handle.await.map_err(|e| format!("srv join: {e}"))??;
+    let (active, established, _) = srv_handle.await.map_err(|e| format!("srv join: {e}"))??;
     if established != 0 {
         return Err(format!("expected established_connections==0 after peer close, got {established}"));
     }
@@ -776,14 +781,14 @@ async fn case_quic_loss_and_reordering_proxy() -> Result<String, String> {
 // QUIC-5: Peer address change (NAT rebinding) + spoofed source drop.
 //
 // A valid packet does not prove that its source address can receive, so the
-// server must not send to the new port before a path validation (RFC 9000
-// §9.3). Until asupersync has one (asupersync-bi2462.274) the connection ends
-// at its idle timeout. With path validation, stream 2 has to complete here.
+// server asks the new port with a PATH_CHALLENGE (RFC 9000 §8.2, §9.3). quinn
+// answers it, and stream 2 completes there. The proxy sees ciphertext only;
+// what was asked and answered comes from the endpoint's own counters.
 // ---------------------------------------------------------------------------
-async fn case_quic_address_change_ends_at_idle_timeout() -> Result<String, String> {
-    const IDLE: Duration = Duration::from_secs(2);
+async fn case_quic_address_change_is_validated() -> Result<String, String> {
+    const IDLE: Duration = Duration::from_secs(5);
     let (addr_rx, stop, _served, srv_handle) =
-        spawn_asup_managed_echo_server(RetryPolicy::Never, Some(2_000));
+        spawn_asup_managed_echo_server(RetryPolicy::Never, Some(5_000));
     let server_addr = addr_rx.await.map_err(|_| "srv bind failed".to_string())?;
 
     let proxy_front = Arc::new(
@@ -913,16 +918,29 @@ async fn case_quic_address_change_ends_at_idle_timeout() -> Result<String, Strin
 
     // Now switch the NAT mapping from port_a -> port_b.
     migrated.store(true, Ordering::Release);
-    let changed_at = Instant::now();
 
-    // Stream 2 leaves from the NEW source port B. Nothing may come back there.
-    let (mut s2, _r2) = conn.open_bi().await.map_err(|e| format!("s2 open: {e}"))?;
-    s2.write_all(b"after-nat-rebind").await.unwrap();
-    s2.finish().unwrap();
-    let ended = tokio::time::timeout(IDLE * 4, conn.closed())
-        .await
-        .map_err(|_| "the connection outlived its idle timeout".to_string())?;
-    let ended_after = changed_at.elapsed();
+    // Two streams leave from the NEW source port B, and their echoes come back
+    // there. The first may arrive before quinn has answered the full-size
+    // challenge; the second request leaves after that answer.
+    let mut echoed_at_b = 0;
+    for request in [&b"after-nat-rebind"[..], &b"still-there"[..]] {
+        let (mut s, mut r) = conn
+            .open_bi()
+            .await
+            .map_err(|e| format!("open at b: {e}"))?;
+        s.write_all(request).await.unwrap();
+        s.finish().unwrap();
+        let echo = tokio::time::timeout(IDLE, r.read_to_end(1024))
+            .await
+            .map_err(|_| "echo at b: timeout".to_string())?
+            .map_err(|e| format!("echo at b: {e}"))?;
+        if echo != request {
+            return Err("echo at b: mismatch".into());
+        }
+        echoed_at_b += echo.len();
+    }
+    conn.close(0_u32.into(), b"done");
+    client_ep.wait_idle().await;
 
     fwd_task.abort();
     back_a.abort();
@@ -931,7 +949,7 @@ async fn case_quic_address_change_ends_at_idle_timeout() -> Result<String, Strin
     if let Ok(poke) = StdUdpSocket::bind("127.0.0.1:0") {
         let _ = poke.send_to(b"poke", server_addr);
     }
-    let (active, established) = srv_handle.await.map_err(|e| format!("srv join: {e}"))??;
+    let (_, _, path) = srv_handle.await.map_err(|e| format!("srv join: {e}"))??;
 
     let mut answer = [0u8; 2048];
     if let Ok((n, _)) = spoofer.recv_from(&mut answer) {
@@ -940,22 +958,16 @@ async fn case_quic_address_change_ends_at_idle_timeout() -> Result<String, Strin
         ));
     }
     let rx_b = back_b_packets.load(Ordering::Acquire);
-    if rx_b != 0 {
-        return Err(format!(
-            "the server sent {rx_b} packets to an unverified address"
-        ));
+    if rx_b == 0 {
+        return Err("nothing came to the new port".into());
     }
-    if !matches!(ended, quinn::ConnectionError::TimedOut) {
-        return Err(format!("expected the idle timeout, got {ended}"));
-    }
-    if active != 0 || established != 0 {
-        return Err(format!(
-            "the server kept the connection: active={active} established={established}"
-        ));
+    if (path.addresses_validated, path.addresses_abandoned) != (1, 0) || path.responses_matched == 0
+    {
+        return Err(format!("the new port was not validated once: {path:?}"));
     }
     Ok(format!(
-        "port={port_a}->{port_b} server_packets_to_new_port={rx_b} answers_to_forged_packet=0 idle_timeout_after_ms={}",
-        ended_after.as_millis()
+        "port={port_a}->{port_b} echo_at_new_port={echoed_at_b}B server_packets_to_new_port={rx_b} answers_to_forged_packet=0 challenges_sent={} responses_matched={} addresses_validated={}",
+        path.challenges_sent, path.responses_matched, path.addresses_validated,
     ))
 }
 
@@ -1012,7 +1024,7 @@ async fn case_quic_idle_close_and_reconnect() -> Result<String, String> {
     if let Ok(poke) = StdUdpSocket::bind("127.0.0.1:0") {
         let _ = poke.send_to(b"poke", server_addr);
     }
-    let (active, established) = srv_handle.await.map_err(|e| format!("srv join: {e}"))??;
+    let (active, established, _) = srv_handle.await.map_err(|e| format!("srv join: {e}"))??;
     if active > 1 || established != 0 {
         return Err(format!(
             "idle connection not reaped cleanly: active={active} established={established}"
@@ -2347,8 +2359,8 @@ async fn main() {
             case_quic_loss_and_reordering_proxy().await,
         ),
         (
-            "quinn_to_asup_address_change_ends_at_idle_timeout_and_spoof_drop",
-            case_quic_address_change_ends_at_idle_timeout().await,
+            "quinn_to_asup_address_change_is_validated_and_spoof_drop",
+            case_quic_address_change_is_validated().await,
         ),
         (
             "quinn_to_asup_idle_close_and_reconnect",

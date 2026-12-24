@@ -16,8 +16,8 @@ use crate::net::quic_native::connection_manager::{
 };
 use crate::net::quic_native::{
     ConnectionRouter, ConnectionRouterError, ConnectionRouterStats, NativeQuicConnectionConfig,
-    OutgoingPacket, QuicTimerScheduler, QuicUdpEndpoint, QuicUdpEndpointConfig,
-    QuicUdpEndpointError, RoutingResult,
+    OutgoingPacket, PathValidationStats, QuicTimerScheduler, QuicUdpEndpoint,
+    QuicUdpEndpointConfig, QuicUdpEndpointError, RoutingResult,
 };
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -129,7 +129,7 @@ fn send_error_is_resource_shortage(error: &std::io::Error) -> bool {
 
 /// Only an error the OS reported for a send can blame its destination.
 /// Errors the endpoint synthesizes from local validation never retire a peer.
-fn send_error_blames_destination(error: &std::io::Error) -> bool {
+pub(super) fn send_error_blames_destination(error: &std::io::Error) -> bool {
     use std::io::ErrorKind;
     error.raw_os_error().is_some()
         && matches!(
@@ -1101,11 +1101,13 @@ impl ManagedQuicEndpoint {
     /// endpoint may be reconfigured only if it already has authenticated-only
     /// routing; existing connections retain their negotiated configuration.
     /// Automatic admission does not enable the legacy unauthenticated path,
-    /// address migration, or acceptance of 0-RTT application data. The endpoint
-    /// therefore always advertises `disable_active_migration`. A connection
-    /// stays on the address of its handshake: packets from another address are
-    /// dropped before decryption and without an answer, and a client whose NAT
-    /// gives it a new port has to connect again.
+    /// migration that a client starts itself, or acceptance of 0-RTT
+    /// application data. The endpoint therefore always advertises
+    /// `disable_active_migration`. A client whose NAT gives it a new address
+    /// keeps its connection: the endpoint follows it there, sends at most three
+    /// times the bytes received from there until the address has answered a
+    /// PATH_CHALLENGE, and goes back when it does not answer (RFC 9000 sections
+    /// 8.2 and 9). [`Self::path_validation_stats`] counts this.
     #[cfg(feature = "tls")]
     pub fn configure_authenticated_server(
         &mut self,
@@ -1431,10 +1433,11 @@ impl ManagedQuicEndpoint {
     /// output is additionally limited to three times authenticated input bytes.
     /// A blocked flight stays owned while established peers continue progressing.
     ///
-    /// The connection stays on `expected_peer`: packets from another address
-    /// are dropped before decryption and without an answer. Set
-    /// `disable_active_migration` in the driver's transport parameters to tell
-    /// the client so; a driver without it is accepted and behaves the same.
+    /// The connection follows a peer whose address changes later, but verifies
+    /// the new address first, as [`Self::configure_authenticated_server`]
+    /// describes. Set `disable_active_migration` in the driver's transport
+    /// parameters: this endpoint offers a client no connection IDs to migrate
+    /// with. A driver without it is accepted and behaves the same.
     #[cfg(feature = "tls")]
     pub fn begin_authenticated_accept(
         &mut self,
@@ -2184,6 +2187,13 @@ impl ManagedQuicEndpoint {
     /// Get connection router statistics.
     pub fn connection_stats(&self) -> ConnectionRouterStats {
         self.connection_router.connection_stats()
+    }
+
+    /// What this endpoint has done to verify changed peer addresses, summed
+    /// over its present and former connections.
+    #[must_use]
+    pub fn path_validation_stats(&self) -> PathValidationStats {
+        self.connection_router.path_validation_stats()
     }
 
     /// Get UDP endpoint packet and byte counters.

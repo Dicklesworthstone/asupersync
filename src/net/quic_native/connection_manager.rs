@@ -16,8 +16,8 @@ use crate::net::quic_core::{
     remove_header_protection,
 };
 use crate::net::quic_native::{
-    NativeQuicConnection, NativeQuicConnectionConfig, OutgoingPacket, QuicConnectionState,
-    ReceivedPacket,
+    NativeQuicConnection, NativeQuicConnectionConfig, OutgoingPacket, PathValidationStats,
+    QuicConnectionState, ReceivedPacket,
 };
 use crate::net::quic_native::{
     NativeQuicConnectionError, PacketNumberSpace, PacketProtectionRequest, PacketProtectionSpace,
@@ -54,6 +54,8 @@ pub struct ConnectionRouter {
     pending_deferred_packets: Vec<RoutedOutgoingPacket>,
     /// Last serviced CID, used to rotate deterministic deferred-output order.
     deferred_cursor: Option<ConnectionId>,
+    /// Path validation of connections that are gone.
+    retired_path_validation: PathValidationStats,
     /// Local idle policy, which peer negotiation may shorten but never extend.
     idle_timeout_micros: Option<u64>,
 }
@@ -92,7 +94,8 @@ pub struct ConnectionHandle {
     connection: RoutedConnection,
     /// Packet-protection provider for 1-RTT UDP handoff.
     packet_protection: Option<ConnectionPacketProtection>,
-    /// Remote peer address.
+    /// Remote peer address. An authenticated connection tracks changes itself
+    /// ([`NativeQuicConnection::peer_destination`]).
     peer_addr: SocketAddr,
     /// Last activity timestamp for connection timeout tracking.
     last_activity: Instant,
@@ -373,6 +376,7 @@ impl ConnectionRouter {
         cx.checkpoint()
             .map_err(|_| ConnectionRouterError::Cancelled)?;
         self.validate_authenticated_cids(initial_cid, local_cid)?;
+        parts.connection.inner_mut().track_peer_address(peer_addr);
         let deadline = parts
             .connection
             .inner_mut()
@@ -678,6 +682,7 @@ impl ConnectionRouter {
             pending_timer_packets: Vec::new(),
             pending_deferred_packets: Vec::new(),
             deferred_cursor: None,
+            retired_path_validation: PathValidationStats::default(),
             idle_timeout_micros: None,
         }
     }
@@ -739,12 +744,11 @@ impl ConnectionRouter {
             });
             #[cfg(feature = "tls")]
             if let Some(authenticated) = &mut handle.authenticated {
-                // Before decryption: a valid packet proves who wrote it, not
-                // that its source address can receive (RFC 9000 section 9.3).
-                // Until PATH_CHALLENGE validation exists, following the source
-                // would aim this connection's output at a stranger, and using
-                // up the packet number would refuse the genuine copy.
-                if packet.src_addr != handle.peer_addr {
+                let one_rtt = routing_info.kind == PacketRoutingKind::OneRtt;
+                if !handle
+                    .connection
+                    .admits_packet_from(packet.src_addr, one_rtt)
+                {
                     return Ok(RoutingResult::Drop {
                         reason: "packet source does not match the authenticated peer".to_string(),
                     });
@@ -919,6 +923,13 @@ impl ConnectionRouter {
                             reason: error.to_string(),
                         });
                     }
+                    handle.connection.on_packet_from(
+                        cx,
+                        packet.src_addr,
+                        packet.data.len(),
+                        unprotected.header.packet_number,
+                        now_micros,
+                    );
                     handle.last_activity = handle.last_activity.max(packet.receive_time);
                     handle.sent_since_receive = false;
                     handle.deferred_spaces[packet_space_index(routing_info.space)] = true;
@@ -1284,7 +1295,9 @@ impl ConnectionRouter {
             return Err(ConnectionRouterError::Cancelled);
         }
 
-        if self.connections.remove(&connection_id).is_some() {
+        if let Some(handle) = self.connections.remove(&connection_id) {
+            self.retired_path_validation
+                .add(handle.connection.path_validation_stats());
             self.purge_retained_output(connection_id);
             cx.trace(&format!("Removed connection {connection_id:?}"));
             Ok(())
@@ -1357,20 +1370,56 @@ impl ConnectionRouter {
         self.take_connection(cx, connection_id).map(Some)
     }
 
-    /// Close and remove every active connection.
+    /// The system refuses to send to `peer`. Remove the connections that have
+    /// no other address. One whose peer merely seemed to move there goes on
+    /// where the peer was last proven to be.
     pub(crate) fn discard_peer_connections(&mut self, peer: SocketAddr) -> usize {
         let previous = self.connections.len();
-        self.connections
-            .retain(|_, handle| handle.peer_addr != peer);
-        self.pending_timer_packets
-            .retain(|routed| self.connections.contains_key(&routed.connection_id));
-        self.pending_deferred_packets
-            .retain(|routed| self.connections.contains_key(&routed.connection_id));
+        let retired = &mut self.retired_path_validation;
+        self.connections.retain(|_, handle| {
+            let destination = handle.connection.peer_destination();
+            let kept = if let Some(close) = &handle.retained_local_close {
+                close.packet.dst_addr != peer
+            } else if destination.is_some() {
+                handle.connection.on_unsendable_address(peer)
+            } else {
+                handle.peer_addr != peer
+            };
+            if destination == Some(peer) {
+                // What the new address blocked may leave now, and the drain
+                // sets the probe timeout again.
+                handle.deferred_spaces[packet_space_index(PacketNumberSpace::ApplicationData)] =
+                    true;
+            }
+            if !kept {
+                retired.add(handle.connection.path_validation_stats());
+            }
+            kept
+        });
+        for pending in [
+            &mut self.pending_timer_packets,
+            &mut self.pending_deferred_packets,
+        ] {
+            pending.retain(|routed| {
+                routed.packet.dst_addr != peer
+                    && self.connections.contains_key(&routed.connection_id)
+            });
+        }
         previous - self.connections.len()
+    }
+
+    /// Path validation of all connections, removed ones included.
+    pub(crate) fn path_validation_stats(&self) -> PathValidationStats {
+        let mut total = self.retired_path_validation;
+        for handle in self.connections.values() {
+            total.add(handle.connection.path_validation_stats());
+        }
+        total
     }
 
     /// Terminal local ownership cleanup, including after the context is cancelled.
     pub(crate) fn discard_all(&mut self) {
+        self.retired_path_validation = self.path_validation_stats();
         self.connections.clear();
         self.pending_timer_packets.clear();
         self.pending_deferred_packets.clear();
@@ -1497,10 +1546,20 @@ impl ConnectionRouter {
         kind: PacketRoutingKind,
         router_origin: Instant,
     ) {
+        // RFC 9000 section 10.2.1: a closing endpoint may simply ignore an
+        // address that is not validated, and so may its close packet.
+        let proven = handle
+            .connection
+            .validated_peer_address()
+            .unwrap_or(handle.peer_addr);
         if handle.connection.state() != QuicConnectionState::Draining
             || handle.connection.close_was_peer_initiated()
             || handle.local_close_output != Some(LocalCloseOutput::Sent)
-            || packet.src_addr != handle.peer_addr
+            || packet.src_addr != proven
+            || handle
+                .retained_local_close
+                .as_ref()
+                .is_some_and(|close| close.packet.dst_addr != proven)
             || kind != PacketRoutingKind::OneRtt
         {
             return;
@@ -1570,7 +1629,13 @@ impl ConnectionRouter {
                 ))
                 .then_some(handle.next_timer_deadline)
                 .flatten();
-                [recovery, self.lifecycle_deadline(handle)]
+                let path = handle.connection.path_deadline_micros().and_then(|micros| {
+                    handle
+                        .clock_origin
+                        .unwrap_or(self.clock_origin)
+                        .checked_add(Duration::from_micros(micros))
+                });
+                [recovery, path, self.lifecycle_deadline(handle)]
                     .into_iter()
                     .flatten()
             })
@@ -1724,6 +1789,15 @@ impl ConnectionRouter {
                 continue;
             }
             let origin = handle.clock_origin.unwrap_or(origin);
+            if handle
+                .connection
+                .on_path_deadline(cx, instant_micros_from(origin, current_time))
+            {
+                // The deferred drain sends what is due and sets the probe
+                // timeout again, which a blocked address had suspended.
+                handle.deferred_spaces[packet_space_index(PacketNumberSpace::ApplicationData)] =
+                    true;
+            }
             if let Some(deadline) = handle.next_timer_deadline {
                 if current_time >= deadline {
                     cx.trace(&format!(
@@ -2178,7 +2252,10 @@ async fn prepare_local_close_packet(
     )
     .await?;
     let packet = OutgoingPacket {
-        dst_addr: handle.peer_addr,
+        dst_addr: handle
+            .connection
+            .close_destination(data.len())
+            .unwrap_or(handle.peer_addr),
         data,
         send_time: Some(now),
     };
@@ -2242,7 +2319,21 @@ async fn drain_connection_frames_inner(
         // assembler enforces (GH#66).
         handle.connection.set_one_rtt_frame_budget(max_frame_bytes);
     }
-    let frames = if pto_probe {
+    let path_packet = if space == PacketNumberSpace::ApplicationData && !pto_probe {
+        handle
+            .connection
+            .next_path_packet(cx, protected_1rtt_packet_len(destination_cid, 0))
+    } else {
+        None
+    };
+    let mut dst_addr = handle.connection.peer_destination().unwrap_or(dst_addr);
+    let ordinary = path_packet.is_none();
+    let frames = if let Some(path_packet) = path_packet {
+        dst_addr = path_packet.dst_addr;
+        Ok(path_packet.frames)
+    } else if !handle.connection.path_admits_output() {
+        Ok(Vec::new())
+    } else if pto_probe {
         handle
             .connection
             .generate_pto_probe_frames(cx, max_frame_bytes)
@@ -2306,6 +2397,9 @@ async fn drain_connection_frames_inner(
             return Err(error);
         }
     };
+    if ordinary {
+        handle.connection.on_path_output(data.len());
+    }
 
     Ok(vec![RoutedOutgoingPacket {
         connection_id,
@@ -2409,6 +2503,18 @@ fn prepare_one_rtt_send_key(
         });
     }
     Ok(())
+}
+
+/// A packet of path validation. RFC 9000 section 9.4 lets a sender keep such a
+/// packet out of congestion control: it is small in number, its loss says
+/// nothing about the path in use, and a full window must not hold it back.
+fn validates_path(frames: &[QuicFrame]) -> bool {
+    matches!(
+        frames.first(),
+        Some(QuicFrame::PathChallenge { .. } | QuicFrame::PathResponse { .. })
+    ) && frames[1..]
+        .iter()
+        .all(|frame| matches!(frame, QuicFrame::Ping | QuicFrame::Padding { .. }))
 }
 
 pub(crate) async fn assemble_protected_1rtt_packet_inner(
@@ -2543,7 +2649,7 @@ pub(crate) async fn assemble_protected_1rtt_packet_inner(
             PacketNumberSpace::ApplicationData,
             packet_len as u64,
             ack_eliciting,
-            ack_eliciting,
+            ack_eliciting && !validates_path(frames),
             now_micros,
             frames,
         )
