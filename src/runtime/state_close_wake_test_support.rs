@@ -232,6 +232,11 @@ impl RetirementProbe {
         probe
     }
 
+    pub(crate) fn assert_pending(&self) {
+        assert_eq!(self.wakes.load(Ordering::SeqCst), 0);
+        assert_eq!(self.drops.load(Ordering::SeqCst), 0);
+    }
+
     pub(crate) fn assert_delivered(&self) {
         assert_eq!(self.wakes.load(Ordering::SeqCst), 1);
         assert_eq!(self.drops.load(Ordering::SeqCst), 1);

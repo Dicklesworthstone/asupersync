@@ -693,12 +693,13 @@ impl TaskTable {
 
     /// Recycles a previously detached [`TaskRecord`] whose user-owned fields
     /// have already been retired outside runtime locks.
+    ///
+    /// The caller holds the table lock, and the retiring task's `Cx` may still
+    /// be installed. Asking for the time here would call that task's clock, so
+    /// the record keeps its creation time until its next admission stamps it.
     #[inline]
-    pub(crate) fn recycle_detached_record(
-        &mut self,
-        record: TaskRecord,
-        trace_now: Option<crate::types::Time>,
-    ) {
+    pub(crate) fn recycle_detached_record(&mut self, record: TaskRecord) {
+        let trace_now = Some(record.created_at);
         if self
             .task_record_pool
             .put_recycled_with(record, |record| record.reset_at(trace_now))

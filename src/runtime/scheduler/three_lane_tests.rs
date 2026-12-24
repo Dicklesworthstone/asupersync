@@ -1047,6 +1047,122 @@ fn test_try_timed_work_checks_deadline() {
     assert_eq!(result, Some(task_id), "task should be ready after deadline");
 }
 
+/// While a pending task's future is back in the table, another worker may take
+/// it and finish it. Its acknowledgement has to be on record by then, or the
+/// trace shows it after the end of the task, or not at all.
+#[test]
+fn a_cancel_acknowledgement_is_on_record_once_another_worker_can_take_the_task() {
+    use crate::record::task::TaskState;
+    use crate::trace::{LifecycleEventKind, LifecycleObserverHandle, SlotIdentity};
+
+    fn cancel_events(observer: &LifecycleObserverHandle, task: TaskId) -> Vec<&'static str> {
+        let subject = SlotIdentity::from_task(task);
+        let events = observer.snapshot().events;
+        events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                LifecycleEventKind::TaskCancelRequested { task, .. } if *task == subject => {
+                    Some("requested")
+                }
+                LifecycleEventKind::TaskCancelAcknowledged { task, .. } if *task == subject => {
+                    Some("acknowledged")
+                }
+                LifecycleEventKind::TaskCompleted { task, .. } if *task == subject => {
+                    Some("completed")
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Looks at the runtime as another worker could, each time it is asked for
+    /// the time without the runtime lock.
+    #[derive(Debug)]
+    struct Onlooker {
+        target: Mutex<
+            Option<(
+                Weak<ContendedMutex<RuntimeState>>,
+                LifecycleObserverHandle,
+                TaskId,
+            )>,
+        >,
+        looks: AtomicUsize,
+        unreported: AtomicUsize,
+    }
+
+    impl crate::time::TimeSource for Onlooker {
+        fn now(&self) -> crate::types::Time {
+            let target = self.target.lock().clone();
+            if let Some((state, observer, task)) = target
+                && let Some(state) = state.upgrade()
+                && let Ok(state) = state.try_lock()
+            {
+                self.looks.fetch_add(1, Ordering::SeqCst);
+                let acknowledged = state
+                    .task(task)
+                    .is_some_and(|record| matches!(record.state, TaskState::Cancelling { .. }));
+                if acknowledged && !cancel_events(&observer, task).contains(&"acknowledged") {
+                    self.unreported.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            crate::types::Time::from_secs(1)
+        }
+    }
+
+    let clock = Arc::new(Onlooker {
+        target: Mutex::new(None),
+        looks: AtomicUsize::new(0),
+        unreported: AtomicUsize::new(0),
+    });
+    let mut runtime = RuntimeState::new();
+    runtime.set_timer_driver(TimerDriverHandle::new(Arc::new(
+        crate::time::TimerDriver::with_clock(Arc::clone(&clock)),
+    )));
+    let observer = runtime.enable_lifecycle_observation(
+        crate::trace::LifecycleRuntimeKind::Native,
+        None,
+        crate::trace::LifecycleObservationConfig::default(),
+    );
+    let root = runtime.create_root_region(Budget::INFINITE);
+    let (task, _handle) = runtime
+        .create_task(root, Budget::INFINITE, async {
+            let cx = crate::Cx::current().expect("scheduled task Cx");
+            assert!(cx.checkpoint().is_err(), "cancelled before its first poll");
+            crate::runtime::yield_now().await;
+        })
+        .unwrap();
+    let subject = runtime.task(task).unwrap().cx.clone().unwrap();
+    let state = Arc::new(ContendedMutex::new("runtime_state", runtime));
+    let mut scheduler = ThreeLaneScheduler::new(1, &state);
+    scheduler.attach_lifecycle_observer(observer.clone());
+    let mut worker = scheduler.take_workers().pop().unwrap();
+
+    // Only the Cx knows of the request. The poll itself puts both the request
+    // and its acknowledgement on record.
+    subject.set_cancel_reason(CancelReason::user("stop"));
+    *clock.target.lock() = Some((Arc::downgrade(&state), observer.clone(), task));
+    worker.execute(task);
+    assert!(
+        clock.looks.load(Ordering::SeqCst) > 0,
+        "the clock looked on"
+    );
+    assert_eq!(
+        cancel_events(&observer, task),
+        ["requested", "acknowledged"]
+    );
+
+    worker.execute(task);
+    assert_eq!(
+        cancel_events(&observer, task),
+        ["requested", "acknowledged", "completed"]
+    );
+    assert_eq!(
+        clock.unreported.load(Ordering::SeqCst),
+        0,
+        "the table showed an acknowledgement that was not on record yet"
+    );
+}
+
 #[test]
 fn test_worker_has_timer_driver_from_state() {
     use crate::time::{TimerDriverHandle, VirtualClock};
@@ -13408,8 +13524,8 @@ fn external_only_finalizer_budget_activation_wakes_and_retires_actual_cleanup() 
         worker.drain_region_commands();
         assert!(mailbox.region_commands_are_empty());
         assert!(
-            worker.schedule_ready_finalizers(),
-            "real close schedules cleanup"
+            !worker.schedule_ready_finalizers(),
+            "the close command itself has already scheduled its cleanup"
         );
         let finalizer = {
             let table = table

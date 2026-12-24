@@ -3,7 +3,8 @@
 use super::*;
 use crate::lab::{LabConfig, LabRuntime};
 use crate::remote::NodeId;
-use crate::trace::distributed::{CausalOrder, LogicalClockMode};
+use crate::time::TimeSource;
+use crate::trace::distributed::{CausalOrder, HybridClock, HybridTime, LogicalClockMode};
 use crate::trace::{TraceData, TraceEventKind};
 use crate::types::Budget;
 use std::future::Future;
@@ -42,6 +43,40 @@ fn retirement_evidence_is_frozen_at_open_and_not_exposed_while_closed() {
     let joined = consumer.logical_tick();
     assert_eq!(completed.causal_order(&joined), CausalOrder::Before);
     assert_eq!(later.causal_order(&joined), CausalOrder::Concurrent);
+}
+
+/// Native completion opens the barrier under the runtime lock. A time source
+/// is foreign code there: one that looks at the runtime would wait for itself.
+#[test]
+fn a_commit_under_the_runtime_lock_does_not_ask_the_time_source() {
+    struct Asked(std::sync::atomic::AtomicUsize);
+    impl TimeSource for Asked {
+        fn now(&self) -> Time {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Time::from_nanos(3)
+        }
+    }
+    let physical = Arc::new(Asked(std::sync::atomic::AtomicUsize::new(0)));
+    let clock = Arc::new(HybridClock::new(physical.clone()));
+    let source = Cx::for_testing()
+        .with_logical_clock(LogicalClockHandle::Hybrid(clock))
+        .with_task_causality_runtime(Some(97));
+    let barrier = RetirementBarrier::pending();
+    barrier.attach_task_causality(&source);
+    let before = physical.0.load(Ordering::SeqCst);
+
+    barrier.open_committed(Time::from_nanos(5));
+    barrier.open_and_wake();
+
+    assert_eq!(physical.0.load(Ordering::SeqCst), before);
+    assert_eq!(
+        barrier.causality.get().and_then(|it| it.retired.get()),
+        Some(&LogicalTime::Hybrid(HybridTime::new(
+            Time::from_nanos(5),
+            0
+        ))),
+        "the evidence carries the time sampled before the lock"
+    );
 }
 
 #[test]

@@ -159,6 +159,111 @@ fn run_close_wakes(
     assert!(runtime.region(root).unwrap().task_ids().is_empty());
 }
 
+/// A region publishes its close under the runtime lock. Another worker can read
+/// that before the completing one has dispatched a single wake. A closed region
+/// has no running child, so its last task has to be joinable by then.
+#[test]
+fn a_region_closes_only_after_its_last_task_is_joinable() {
+    for sharded in [false, true] {
+        for panicked in [false, true] {
+            let mut runtime = RuntimeState::new();
+            let root = runtime.create_root_region(Budget::INFINITE);
+            let child = runtime.create_child_region(root, Budget::INFINITE).unwrap();
+            let state = Arc::new(ContendedMutex::new("runtime_state", runtime));
+            let shards = sharded.then(|| {
+                let mut runtime = state.lock().unwrap();
+                let shards = Arc::new(crate::runtime::ShardedState::new(
+                    runtime.trace_handle(),
+                    runtime.metrics_provider(),
+                    runtime.sharded_construction_config(),
+                ));
+                runtime.install_shard_tables(Arc::clone(&shards));
+                shards
+            });
+            let task_table = shards.as_ref().map(|shards| shards.task_shard_handle());
+            let (task, _handle, barrier, notify, effects) = {
+                let mut runtime = state.lock().unwrap();
+                let mut target = task_table
+                    .as_ref()
+                    .map_or(AdmissionTaskTarget::Embedded, |table| {
+                        AdmissionTaskTarget::External(table.lock().unwrap())
+                    });
+                let (task, handle, effects) = runtime
+                    .create_task_with_deferred_spawn_effects_in(
+                        child,
+                        Budget::INFINITE,
+                        async {},
+                        &mut target,
+                        &AdmissionRegionTarget::Embedded,
+                    )
+                    .unwrap();
+                let record = match &mut target {
+                    AdmissionTaskTarget::Embedded => runtime.task_mut(task).unwrap(),
+                    AdmissionTaskTarget::External(table) => table.task_mut(task).unwrap(),
+                };
+                // The pending barrier that mailbox admission installs.
+                let barrier = crate::runtime::task_handle::RetirementBarrier::pending();
+                record
+                    .cx
+                    .as_ref()
+                    .unwrap()
+                    .install_retirement_barrier(Arc::clone(&barrier));
+                drop(target);
+                let region = runtime.region(child).unwrap();
+                assert!(region.begin_close(None));
+                let notify = Arc::clone(&region.close_notify);
+                (task, handle, barrier, notify, effects)
+            };
+            effects.dispatch();
+            let consumer = RetirementProbe::arm(&barrier, ClosePanic::None);
+            let mut scheduler = match &shards {
+                Some(shards) => ThreeLaneScheduler::new_with_sharded_state(
+                    1,
+                    &state,
+                    shards,
+                    DEFAULT_CANCEL_STREAK_LIMIT,
+                    false,
+                    32,
+                ),
+                None => ThreeLaneScheduler::new_with_options(
+                    1,
+                    &state,
+                    DEFAULT_CANCEL_STREAK_LIMIT,
+                    false,
+                    32,
+                ),
+            };
+            let worker = scheduler.take_workers().pop().unwrap();
+            drop(worker.with_task_table(|table| {
+                table.update_task(task, crate::record::task::TaskRecord::start_running);
+                table.remove_stored_future(task)
+            }));
+            assert!(!notify.lock().closed);
+            assert!(!barrier.is_open());
+
+            let completion = if panicked {
+                PolledCompletion::Panicked(crate::types::Outcome::Panicked(
+                    crate::types::outcome::PanicPayload::new("last task panics"),
+                ))
+            } else {
+                PolledCompletion::Ready(crate::types::Outcome::Ok(()))
+            };
+            let mut observers = crate::runtime::state::LifecycleObserverBatch::default();
+            let artifacts = worker.complete_polled_task_ordered(task, completion, &mut observers);
+
+            // The runtime lock is free again and nothing has been dispatched.
+            assert!(notify.lock().closed, "the last task closes its region");
+            assert!(
+                barrier.is_open(),
+                "sharded={sharded} panicked={panicked}: the region is closed, its last task still running"
+            );
+            consumer.assert_pending();
+            artifacts.dispatch_post_lock(&worker);
+            consumer.assert_delivered();
+        }
+    }
+}
+
 #[test]
 fn native_close_wakers_reenter_after_retirement_and_survive_callback_panics() {
     for sharded in [false, true] {

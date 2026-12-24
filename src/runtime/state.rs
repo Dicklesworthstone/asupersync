@@ -1710,7 +1710,8 @@ struct NativeCompletionProgress {
     /// Installing the fallback before sampling also records a failed attempt.
     time: Option<Time>,
     task: Option<(TaskId, RegionId)>,
-    retirement_cx_inner: Option<Arc<crate::sync::pl::RwLock<CxInner>>>,
+    /// Opened when the task commits as retired, woken by the dispatch.
+    retirement_barrier: Option<Arc<super::task_handle::RetirementBarrier>>,
     waiters: SmallVec<[TaskId; 4]>,
     cancel_targets: SmallVec<[Arc<CancelWaker>; 4]>,
     watch_effects: SmallVec<[crate::monitor::WatchEffects; 1]>,
@@ -1727,10 +1728,16 @@ impl NativeCompletionProgress {
             self.task = Some(identity);
         }
         self.waiters.append(&mut task.waiters);
-        if self.retirement_cx_inner.is_none() {
-            // An Arc clone only: read the Cx/barrier after releasing runtime
-            // locks, including when the embedded record has been recycled.
-            self.retirement_cx_inner = task.cx_inner.clone();
+    }
+
+    /// Keeps the barrier read while completion took the task's cancel wakers.
+    /// A retry that no longer finds the record keeps the first one.
+    fn stage_retirement_barrier(
+        &mut self,
+        barrier: Option<Arc<super::task_handle::RetirementBarrier>>,
+    ) {
+        if self.retirement_barrier.is_none() {
+            self.retirement_barrier = barrier;
         }
     }
 
@@ -1755,6 +1762,13 @@ impl NativeCompletionProgress {
         // only publish retained progress, not repeat the completion core.
         // Arbitrary heap/subscriber panics are outside this recovery boundary.
         self.retired = true;
+        // The owner region may close next, and its close is visible to other
+        // workers before this one dispatches anything. A closed region has no
+        // running child, so its last task must be joinable by then.
+        if let Some(barrier) = &self.retirement_barrier {
+            // A logical clock never goes back, so a missing sample is harmless.
+            barrier.open_committed(self.time.unwrap_or(Time::ZERO));
+        }
     }
 
     fn is_retired(&self, task_id: TaskId) -> bool {
@@ -1774,17 +1788,12 @@ impl NativeCompletionProgress {
         if !self.retired {
             return;
         }
-        let Some(inner) = self.retirement_cx_inner.take() else {
-            return;
-        };
-        let barrier = inner.read().retirement_barrier.clone();
-        if let Some(barrier) = barrier {
-            // The ordinary native artifact may already have opened it. The
+        if let Some(barrier) = self.retirement_barrier.take() {
+            // The ordinary native artifact may already have woken it. The
             // captured handle also covers a retry that finds no task record.
             contain_metrics_hook(|| barrier.open_and_wake());
             contain_metrics_hook(|| drop(barrier));
         }
-        contain_metrics_hook(|| drop(inner));
     }
 
     fn dispatch(mut self) {
@@ -1808,8 +1817,8 @@ impl Drop for NativeCompletionProgress {
         // A failed cleanup can abandon the guard while runtime locks are
         // still owned. Do not invoke foreign destructors or falsely open a
         // retirement barrier for an uncommitted task.
-        if let Some(inner) = self.retirement_cx_inner.take() {
-            std::mem::forget(inner);
+        if let Some(barrier) = self.retirement_barrier.take() {
+            std::mem::forget(barrier);
         }
         for target in self.cancel_targets.drain(..) {
             std::mem::forget(target);
@@ -10714,6 +10723,7 @@ impl RuntimeState {
                 _ => TaskEvent::Complete,
             };
             let protocol_violation = self.live_task_protocol_violation(task_id, task_event);
+            let mut retirement_barrier = None;
             let mut retired_cancel_wakers = if let Some(inner) = task.cx_inner.as_ref() {
                 // br-asupersync-xgujaf — single write-lock; the previous
                 // read-then-write split had a TOCTOU window where a concurrent
@@ -10726,6 +10736,7 @@ impl RuntimeState {
                 // the guard scope.
                 TaskCompletionRetirements::new({
                     let mut guard = inner.write();
+                    retirement_barrier.clone_from(&guard.retirement_barrier);
                     guard.take_cancel_wakers()
                 })
             } else {
@@ -10735,6 +10746,9 @@ impl RuntimeState {
                 observers
                     .completion
                     .stage_cancel_targets(&mut retired_cancel_wakers);
+                observers
+                    .completion
+                    .stage_retirement_barrier(retirement_barrier);
             }
 
             let mut observer = self.prepare_task_completion_observer(task, waiter_count);
@@ -10890,17 +10904,20 @@ impl RuntimeState {
             );
         }
 
+        let mut retirement_barrier = None;
         let mut retired_cancel_wakers =
             task.cx_inner
                 .as_ref()
                 .map_or_else(TaskCompletionRetirements::empty, |inner| {
                     TaskCompletionRetirements::new({
                         let mut guard = inner.write();
+                        retirement_barrier.clone_from(&guard.retirement_barrier);
                         guard.take_cancel_wakers()
                     })
                 });
         if let Some(progress) = completion_progress.as_deref_mut() {
             progress.stage_cancel_targets(&mut retired_cancel_wakers);
+            progress.stage_retirement_barrier(retirement_barrier);
         }
         let mut observer = self.prepare_task_completion_observer(task, waiter_count);
         observer.lifecycle = lifecycle;

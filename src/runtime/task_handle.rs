@@ -7,7 +7,7 @@ use crate::channel::oneshot;
 use crate::cx::Cx;
 use crate::sync::pl::{Mutex, RwLock};
 use crate::trace::distributed::{LogicalClockHandle, LogicalTime};
-use crate::types::{CancelReason, CxInner, PanicPayload, TaskId};
+use crate::types::{CancelReason, CxInner, PanicPayload, TaskId, Time};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -23,8 +23,10 @@ use std::sync::{Arc, OnceLock, Weak};
 /// (br-asupersync-yhueis).
 ///
 /// The barrier lets consumers *see* a received terminal result only once the
-/// scheduler has opened it in the post-lock completion dispatch, after the
-/// record terminal transition. It gates the DATA, not merely a wake: while the
+/// record is terminal and has left its region. Native completion opens it at
+/// that point, still under the runtime lock, and wakes the consumer after the
+/// lock: a region that reports its close then has no task that still looks
+/// running. It gates the DATA, not merely a wake: while the
 /// barrier is closed a join handle does not poll its oneshot receiver at all,
 /// so an early terminal is never consumed or surfaced. A parked consumer
 /// registers its waker here (register-before-recheck to avoid a lost wake
@@ -37,6 +39,9 @@ use std::sync::{Arc, OnceLock, Weak};
 /// surface immediately and never wait for a retirement that will not happen.
 pub(crate) struct RetirementBarrier {
     open: AtomicBool,
+    /// The parked consumer has been taken for its one wake. Opening and waking
+    /// are two steps: the first runs under the runtime lock, the second after it.
+    woken: AtomicBool,
     shutdown: AtomicBool,
     /// A destroyed local future cannot publish through its typed result
     /// sender. Preserve its authoritative failure after the task Cx retires.
@@ -68,6 +73,7 @@ impl RetirementBarrier {
     pub(crate) fn pending() -> Arc<Self> {
         Arc::new(Self {
             open: AtomicBool::new(false),
+            woken: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             closed_error: OnceLock::new(),
             waker: Mutex::new(None),
@@ -86,6 +92,7 @@ impl RetirementBarrier {
             std::sync::LazyLock::new(|| {
                 Arc::new(RetirementBarrier {
                     open: AtomicBool::new(true),
+                    woken: AtomicBool::new(true),
                     shutdown: AtomicBool::new(false),
                     closed_error: OnceLock::new(),
                     waker: Mutex::new(None),
@@ -183,20 +190,36 @@ impl RetirementBarrier {
         }
     }
 
-    /// Opens the barrier and wakes any parked consumer. Called by the scheduler
-    /// in the post-lock completion dispatch, after the record terminal is
-    /// committed. Idempotent and cheap on the already-open path.
-    pub(crate) fn open_and_wake(&self) {
+    /// Opens the barrier without waking anybody. Native completion calls this
+    /// under the runtime lock, once the record and its region membership are
+    /// gone and before the region can report that it is closed. Whoever reads
+    /// that close can then join the task at once. `now` was sampled before the
+    /// lock, because a hybrid clock would otherwise call its time source here,
+    /// and that may be foreign code. The caller owes [`Self::open_and_wake`]
+    /// after releasing the lock.
+    pub(crate) fn open_committed(&self, now: Time) {
+        self.publish_open(|clock| clock.tick_at(now));
+    }
+
+    fn publish_open(&self, tick: impl FnOnce(&LogicalClockHandle) -> LogicalTime) {
         // Freeze before publishing open and before any foreign wake. Retained
         // copies of the child's Cx may advance later; those later events must
         // not become ancestors of a consumer of this retirement signal.
         if let Some(causality) = self.causality.get() {
-            causality.retired.get_or_init(|| causality.clock.tick());
+            causality.retired.get_or_init(|| tick(&causality.clock));
         }
+        self.open.store(true, Ordering::Release);
+    }
+
+    /// Opens the barrier and wakes any parked consumer. Called by the scheduler
+    /// in the post-lock completion dispatch, after the record terminal is
+    /// committed. Idempotent and cheap once the consumer has been woken.
+    pub(crate) fn open_and_wake(&self) {
         // Publish `open` before taking the waker so a consumer that registered
         // its waker before this store is either observed as open by its own
         // recheck or has its registered waker taken and woken here.
-        if self.open.swap(true, Ordering::Release) {
+        self.publish_open(LogicalClockHandle::tick);
+        if self.woken.swap(true, Ordering::AcqRel) {
             return;
         }
         // Take the waker out under the lock, then release it before invoking
@@ -247,13 +270,14 @@ impl RetirementBarrier {
     }
 
     /// Clears any registered waker without opening the barrier or waking it.
-    /// Called when the waiting handle or future is dropped. An open barrier
-    /// holds no waker (see `register_and_is_open`), so the common case takes
-    /// no lock. The displaced waker is a foreign value dropped on the
-    /// caller's `Drop` path: a panicking destructor is contained, and its
-    /// payload leaked, instead of unwinding through the caller.
+    /// Called when the waiting handle or future is dropped. A barrier whose
+    /// consumer has been woken holds no waker (see `register_and_is_open`), so
+    /// the common case takes no lock. The displaced waker is a foreign value
+    /// dropped on the caller's `Drop` path: a panicking destructor is
+    /// contained, and its payload leaked, instead of unwinding through the
+    /// caller.
     pub(crate) fn clear_waker(&self) {
-        if self.is_open() {
+        if self.woken.load(Ordering::Acquire) {
             return;
         }
         let displaced = self.waker.lock().take();

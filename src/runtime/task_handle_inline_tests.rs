@@ -1729,6 +1729,60 @@ fn destroyed_local_future_failure_survives_on_every_join_surface() {
     }
 }
 
+/// Native completion opens the barrier under the runtime lock and wakes after
+/// it. In between, the result can be taken and a parked consumer can leave.
+#[test]
+fn a_committed_retirement_is_joinable_before_its_single_wake() {
+    struct Wakes(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    for consumer_leaves in [false, true] {
+        let (tx, rx) = task_result_channel::<i32>();
+        let barrier = RetirementBarrier::pending();
+        let mut handle = handle_with_barrier(
+            TaskId::from_arena(ArenaIndex::new(42, 11)),
+            rx,
+            Weak::new(),
+            Arc::clone(&barrier),
+        );
+        publish_terminal_result(tx, Ok(42));
+        let wakes = Arc::new(Wakes(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        assert!(
+            handle
+                .poll_join(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert!(barrier.has_waker());
+
+        barrier.open_committed(Time::ZERO);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0, "no wake under the lock");
+        assert!(barrier.has_waker(), "the consumer is still owed its wake");
+        assert_eq!(handle.try_join(), Ok(Some(42)));
+        if consumer_leaves {
+            drop(handle);
+            assert!(
+                !barrier.has_waker(),
+                "a dropped handle takes its waker back"
+            );
+        }
+
+        barrier.open_and_wake();
+        barrier.open_and_wake();
+        assert_eq!(
+            wakes.0.load(Ordering::SeqCst),
+            usize::from(!consumer_leaves)
+        );
+        assert!(!barrier.has_waker());
+        assert!(barrier.register_and_is_open(&waker));
+        assert!(!barrier.has_waker(), "an open barrier parks nobody");
+    }
+}
+
 #[test]
 fn closed_channel_fallback_does_not_replace_a_published_result() {
     let (tx, rx) = task_result_channel::<i32>();

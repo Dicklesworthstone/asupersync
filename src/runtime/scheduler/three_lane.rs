@@ -4791,7 +4791,7 @@ impl WorkerHotScratch {
     fn flush_recycled_into_table(&mut self, tt: &mut TaskTable) {
         let records = self.recycled_records.get_mut();
         for record in records.drain(..) {
-            tt.recycle_detached_record(record, None);
+            tt.recycle_detached_record(record);
         }
     }
 }
@@ -5996,6 +5996,30 @@ impl ThreeLaneWorker {
                 },
             );
         }
+    }
+
+    /// Consumes the acknowledgement of a pending poll and puts it on record.
+    ///
+    /// The caller holds the task-table lock under which it gives the future
+    /// back. From then on another worker may finish the task: a cancel lane
+    /// entry can have been waiting since the middle of the poll. Its report of
+    /// the end must not overtake this one. `observed_at` is `None` when nobody
+    /// observes; the caller reads the clock before it takes the lock.
+    fn consume_and_record_cancel_ack(
+        &self,
+        task: TaskId,
+        record: &mut crate::record::task::TaskRecord,
+        observed_at: Option<Time>,
+    ) -> crate::types::task_context::CancellationEffects<
+        Option<crate::record::task::CheckpointCancelAck>,
+    > {
+        let (receipt, wakes) = record.consume_checkpoint_cancel_ack().into_parts();
+        if let (Some(receipt), Some(now)) = (receipt.as_ref(), observed_at) {
+            self.record_lifecycle_cancel_ack(task, receipt, now);
+            #[cfg(feature = "full-runtime")]
+            self.capture_cancel_ack(task, receipt, now);
+        }
+        crate::types::task_context::CancellationEffects::new(receipt, wakes)
     }
 
     fn record_lifecycle_cancel_ack(
@@ -10284,7 +10308,7 @@ impl ThreeLaneWorker {
             };
             let merged = self.with_task_table(|tt| {
                 for rec in recycled_batch.drain(..) {
-                    tt.recycle_detached_record(rec, None);
+                    tt.recycle_detached_record(rec);
                 }
                 let global_stored = tt.remove_stored_future(task_id)?;
                 tt.update_task(task_id, |record| {
@@ -10757,15 +10781,19 @@ impl ThreeLaneWorker {
                 // Move waker into cache (not clone) since it is not needed after this point.
                 // Store task, cache wakers, and reconcile the checkpoint ack in
                 // one bookkeeping-aware task-table update.
+                let worker = guard.worker;
+                let observed_at = (eager_cancel_capture
+                    || worker.lifecycle_observer.get().is_some())
+                .then(|| worker.capture_now());
                 let cancel_effects = match guard.stored.take().expect("pending task storage") {
-                    AnyStoredTask::Global(t) => self.with_task_table(move |tt| {
+                    AnyStoredTask::Global(t) => worker.with_task_table(move |tt| {
                         tt.store_spawned_task(task_id, t);
                         tt.update_task(task_id, |record| {
                             // Inspector poll counts (asupersync-bi2462.116).
                             record.increment_polls();
                             record.cached_waker = Some((waker, priority));
                             record.cached_cancel_waker = cancel_waker_for_cache;
-                            record.consume_checkpoint_cancel_ack()
+                            worker.consume_and_record_cancel_ack(task_id, record, observed_at)
                         })
                         .unwrap_or_else(|| {
                             crate::types::task_context::CancellationEffects::ready(None)
@@ -10775,12 +10803,12 @@ impl ThreeLaneWorker {
                         crate::runtime::local::store_local_task(task_id, t);
                         // For local tasks, we also want to cache wakers in the global record
                         // (since record is global).
-                        self.with_task_table(move |tt| {
+                        worker.with_task_table(move |tt| {
                             tt.update_task(task_id, |record| {
                                 record.increment_polls();
                                 record.cached_waker = Some((waker, priority));
                                 record.cached_cancel_waker = cancel_waker_for_cache;
-                                record.consume_checkpoint_cancel_ack()
+                                worker.consume_and_record_cancel_ack(task_id, record, observed_at)
                             })
                             .unwrap_or_else(|| {
                                 crate::types::task_context::CancellationEffects::ready(None)
@@ -10789,37 +10817,31 @@ impl ThreeLaneWorker {
                     }
                 };
                 let (cancel_ack, mut cancel_wakes) = cancel_effects.into_parts();
-                if let Some(receipt) = cancel_ack.as_ref() {
-                    let ack_now = self.capture_now();
-                    self.record_lifecycle_cancel_ack(task_id, receipt, ack_now);
-                    #[cfg(feature = "full-runtime")]
-                    if self.schedule_capture.get().is_some() {
-                        self.capture_cancel_ack(task_id, receipt, ack_now);
-                    }
-                    if cfg!(any(test, debug_assertions)) {
-                        let state = self
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if self.task_table.is_some() {
-                            if let Some(validation_result) = state
-                                .external_checkpoint_cancel_materialization_violation(
-                                    task_id, receipt, false,
-                                )
-                            {
-                                cancel_wakes.push_cancel_protocol_violation(
-                                    "external-shard checkpoint cancellation materialization",
-                                    validation_result,
-                                );
-                            }
-                        } else if let Some(validation_result) =
-                            state.checkpoint_cancel_materialization_violation(task_id, receipt)
+                if cfg!(any(test, debug_assertions))
+                    && let Some(receipt) = cancel_ack.as_ref()
+                {
+                    let state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if self.task_table.is_some() {
+                        if let Some(validation_result) = state
+                            .external_checkpoint_cancel_materialization_violation(
+                                task_id, receipt, false,
+                            )
                         {
                             cancel_wakes.push_cancel_protocol_violation(
-                                "checkpoint cancellation materialization",
+                                "external-shard checkpoint cancellation materialization",
                                 validation_result,
                             );
                         }
+                    } else if let Some(validation_result) =
+                        state.checkpoint_cancel_materialization_violation(task_id, receipt)
+                    {
+                        cancel_wakes.push_cancel_protocol_violation(
+                            "checkpoint cancellation materialization",
+                            validation_result,
+                        );
                     }
                 }
                 let needs_cancel_poll = cancel_ack
@@ -11594,7 +11616,7 @@ impl ThreeLaneWorker {
             let mut batch = std::mem::take(records);
             self.with_task_table(|tt| {
                 for rec in batch.drain(..) {
-                    tt.recycle_detached_record(rec, None);
+                    tt.recycle_detached_record(rec);
                 }
             });
             *self.hot_scratch.recycled_records.get_mut() = batch;
@@ -11623,7 +11645,7 @@ impl ThreeLaneWorker {
         match cleaned {
             Ok(record) => {
                 if self.task_table.is_some() {
-                    self.with_task_table(|tt| tt.recycle_detached_record(record, None));
+                    self.with_task_table(|tt| tt.recycle_detached_record(record));
                 }
             }
             Err(payload) => {
