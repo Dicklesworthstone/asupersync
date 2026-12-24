@@ -6995,6 +6995,8 @@ async fn connect(
     .await
     {
         Ok(Ok(_)) => {}
+        // The handshake reports a cancelled socket operation like a failed one.
+        Ok(Err(_)) if cx.checkpoint().is_err() => return Err(QuicTransportError::Cancelled),
         Ok(Err(err)) => return Err(map_tls_error(err)),
         Err(_elapsed) => {
             return Err(QuicTransportError::Timeout {

@@ -1101,12 +1101,13 @@ fn checkpoint_cancellation_fences_an_active_native_send_and_preserves_uncertaint
                     .await
                     .expect("actual native attempt drains after cancellation");
             match joined {
-                Ok(Ok(attempt)) => assert!(matches!(
-                    attempt.outcome,
-                    Err(NativeCheckpointError::Native(
-                        NativeTransferError::Transport(QuicTransportError::Cancelled)
-                    ))
-                )),
+                Ok(Ok(attempt))
+                    if matches!(
+                        attempt.outcome,
+                        Err(NativeCheckpointError::Native(
+                            NativeTransferError::Transport(QuicTransportError::Cancelled)
+                        ))
+                    ) => {}
                 Err(JoinError::Cancelled(_)) => {}
                 other => panic!("unexpected cancelled sender terminal: {other:?}"),
             }
