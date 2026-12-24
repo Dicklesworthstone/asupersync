@@ -63,8 +63,8 @@ The STREAM type byte is `0x08` plus optional flags:
 0x08 | (OFF ? 0x04 : 0) | (LEN ? 0x02 : 0) | (FIN ? 0x01 : 0)
 ```
 
-The encoder sets LEN whenever the payload is non-empty (so the frame is
-self-delimiting and can be followed by other frames). A STREAM frame with no LEN
+The encoder always sets LEN, also for an empty payload, so that other frames can
+follow. A STREAM frame with no LEN
 bit consumes the rest of the packet, so it must be the last frame.
 
 ### CONNECTION_CLOSE forms
@@ -79,8 +79,8 @@ Decoding returns `Result<Option<QuicFrame>, QuicFrameError>`:
 
 * `Ok(None)` — the buffer was empty (clean end of packet payload);
 * `Ok(Some(frame))` — a frame was parsed and the cursor advanced;
-* `Err(QuicFrameError::UnexpectedEof)` — a field or declared payload ran past the
-  end of the buffer (no over-allocation: `remaining()` is checked before copying);
+* `Err(QuicFrameError::UnexpectedEof)` — the frame type, a field or a declared
+  payload ran past the end of the buffer (no over-allocation: `remaining()` is checked before copying);
 * `Err(QuicFrameError::UnknownFrameType(code))` — an unsupported type byte;
 * `Err(QuicFrameError::PayloadTooLarge { size })` / `InvalidFormat(..)` /
   `VarInt(..)` — other malformed inputs.

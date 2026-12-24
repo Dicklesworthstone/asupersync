@@ -103,9 +103,10 @@ PROOF_LANES = {
         "full": True,
         "release": True,
         "guarantees": [
-            "the QUIC frame decoder neither panics nor hangs on 20,000 random buffers, "
-            "and a DATAGRAM frame comes out as it went in",
-            "not proven: round trips of the other frames, the packet header decoder"
+            "every QUIC frame type and packet header comes back unchanged, and is refused when "
+            "cut short (except a Retry header, which has no length); the frame decoder neither "
+            "panics nor hangs on 20,000 random buffers",
+            "not proven: coverage-guided fuzzing"
         ],
     },
 

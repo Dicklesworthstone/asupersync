@@ -679,6 +679,11 @@ artifacts.
   asynchronous checkpointing. Queued cancellation and hard drop use the same
   operation-admission guard as statements, and completed close retains its
   result when cancellation arrives later.
+- **A QUIC packet that ends inside a frame type is refused
+  (`asupersync-bi2462.234`).** `QuicFrame::decode` returned `Ok(None)`, which
+  means "no more frames", when only the beginning of a multi-byte frame type was
+  left. The connection then ignored these bytes. The decoder now returns
+  `UnexpectedEof`, as for every other frame that is cut short. Affects 0.7.0.
 
 ## [v0.7.0] - 2026-11-21
 

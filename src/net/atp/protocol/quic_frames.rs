@@ -655,17 +655,18 @@ impl QuicFrame {
         Ok(())
     }
 
-    /// Decode frame from buffer
+    /// Decode the next frame and advance `buf` past it.
+    ///
+    /// `Ok(None)` means that `buf` is empty. A `buf` that ends inside a frame, or
+    /// inside its type, is an error.
     pub fn decode<B: Buf>(buf: &mut B) -> Result<Option<Self>, QuicFrameError> {
         if !buf.has_remaining() {
             return Ok(None);
         }
 
         // Decode frame type
-        let frame_type_varint = match VarInt::decode_from_buf(buf)? {
-            Some(vint) => vint,
-            None => return Ok(None),
-        };
+        let frame_type_varint =
+            VarInt::decode_from_buf(buf)?.ok_or(QuicFrameError::UnexpectedEof)?;
 
         let frame_type_value = frame_type_varint.value();
 
