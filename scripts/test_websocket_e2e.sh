@@ -12,6 +12,9 @@
 #   RUST_LOG       - tracing filter (default: asupersync=debug)
 #   RUST_BACKTRACE - 1 to enable backtraces (default: 1)
 #   TEST_SEED      - deterministic seed override (default: 0xDEADBEEF)
+#   SUITE_TIMEOUT  - seconds for build and run together (the runner sets it)
+#   E2E_BASE       - commit under test (default: HEAD)
+#   E2E_OVERLAY_PATHS - own files on top of it while developing, separated by colons
 #   RCH_BIN        - remote compilation helper executable (default: rch)
 #   CARGO_BIN      - Cargo executable routed through rch (default: cargo)
 #
@@ -27,6 +30,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+source "${SCRIPT_DIR}/e2e_suite_lib.sh"
 OUTPUT_DIR="${PROJECT_ROOT}/target/e2e-results/websocket"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 RUN_STARTED_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -53,6 +57,8 @@ export TEST_LOG_LEVEL="${TEST_LOG_LEVEL:-trace}"
 export RUST_LOG="${RUST_LOG:-asupersync=debug}"
 export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
 export TEST_SEED="${TEST_SEED:-0xDEADBEEF}"
+
+suite_select_commit "$PROJECT_ROOT"
 
 mkdir -p "$OUTPUT_DIR" "$ARTIFACT_DIR"
 
@@ -84,15 +90,6 @@ record_local_fallbacks() {
     fi
 }
 
-run_or_print() {
-    if [[ "${DRY_RUN}" -eq 1 ]]; then
-        format_command "$@"
-        printf '\n'
-        return 0
-    fi
-    "$@"
-}
-
 echo "==================================================================="
 echo "              Asupersync WebSocket E2E Tests                       "
 echo "==================================================================="
@@ -102,6 +99,8 @@ echo "  TEST_LOG_LEVEL:  ${TEST_LOG_LEVEL}"
 echo "  RUST_LOG:        ${RUST_LOG}"
 echo "  TEST_SEED:       ${TEST_SEED}"
 echo "  Timestamp:       ${TIMESTAMP}"
+echo "  Timeout:         ${SUITE_TIMEOUT}s"
+echo "  Commit:          ${SUITE_COMMIT:-unknown}"
 echo "  Output:          ${LOG_FILE}"
 echo "  Artifacts:       ${ARTIFACT_DIR}"
 echo "  Runner:          ${RCH_BIN} exec"
@@ -111,37 +110,9 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
 fi
 echo ""
 
-# --- Section: Build Check ---
-echo ">>> [1/4] Pre-flight: checking compilation..."
-CHECK_COMMAND=(
-    "${RCH_BIN}"
-    exec
-    --
-    env
-    "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
-    "RUST_LOG=${RUST_LOG}"
-    "RUST_BACKTRACE=${RUST_BACKTRACE}"
-    "TEST_SEED=${TEST_SEED}"
-    "${CARGO_BIN}"
-    check
-    --test
-    e2e_websocket
-    --all-features
-)
-if ! run_or_print "${CHECK_COMMAND[@]}" 2>"${ARTIFACT_DIR}/compile_errors.log"; then
-    echo "  FATAL: compilation failed — see ${ARTIFACT_DIR}/compile_errors.log"
-    exit 1
-fi
-record_local_fallbacks "${ARTIFACT_DIR}/compile_errors.log" "compile local fallback"
-if [[ "$LOCAL_FALLBACKS" -ne 0 ]]; then
-    echo "  FATAL: rch local fallback detected during pre-flight; refusing local cargo execution"
-    exit 86
-fi
-echo "  OK"
-
 # --- Section: Run Tests ---
 echo ""
-echo ">>> [2/4] Running WebSocket E2E tests..."
+echo ">>> [1/3] Running WebSocket E2E tests..."
 
 TEST_RESULT=0
 CARGO_ARGS=(--test e2e_websocket --all-features)
@@ -152,10 +123,7 @@ if [ -n "$TEST_FILTER" ]; then
 fi
 
 TEST_COMMAND=(
-    "${RCH_BIN}"
-    exec
-    --
-    env
+    "${RCH_BIN}" exec "${SUITE_SOURCE[@]}" -- env
     "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
     "TEST_LOG_LEVEL=${TEST_LOG_LEVEL}"
     "RUST_LOG=${RUST_LOG}"
@@ -172,7 +140,7 @@ pushd "$PROJECT_ROOT" >/dev/null
 if [[ "${DRY_RUN}" -eq 1 ]]; then
     format_command "${TEST_COMMAND[@]}" | tee "$LOG_FILE"
     TEST_RESULT=0
-elif timeout 180 "${TEST_COMMAND[@]}" 2>&1 | tee "$LOG_FILE"; then
+elif run_in_time "${TEST_COMMAND[@]}" 2>&1 | tee "$LOG_FILE"; then
     TEST_RESULT=0
 else
     TEST_RESULT=$?
@@ -186,7 +154,7 @@ fi
 
 # --- Section: Failure Pattern Analysis ---
 echo ""
-echo ">>> [3/4] Checking output for failure patterns..."
+echo ">>> [2/3] Checking output for failure patterns..."
 
 PATTERN_FAILURES=0
 
@@ -211,20 +179,23 @@ check_pattern "deadlock"            "potential deadlock"
 check_pattern "hung"                "potential hang"
 check_pattern "timed out"           "timeout detected"
 
+if ! suite_bind_commit "$LOG_FILE"; then
+    ((PATTERN_FAILURES++)) || true
+fi
+
 if [ "$PATTERN_FAILURES" -eq 0 ] && [ "$LOCAL_FALLBACKS" -eq 0 ]; then
     echo "  No failure patterns found"
 fi
 
 # --- Section: Artifact Collection ---
 echo ""
-echo ">>> [4/4] Collecting artifacts..."
+echo ">>> [3/3] Collecting artifacts..."
 
-PASSED=$({ grep -c "^test .* ok$" "$LOG_FILE" 2>/dev/null || true; } | awk '{s+=$1} END {print s+0}')
-FAILED=$({ grep -c "^test .* FAILED$" "$LOG_FILE" 2>/dev/null || true; } | awk '{s+=$1} END {print s+0}')
+read -r PASSED FAILED <<< "$(suite_test_counts "$LOG_FILE")"
 SUITE_ID="websocket_e2e"
 SCENARIO_ID="E2E-SUITE-WEBSOCKET"
 SUMMARY_FILE="${ARTIFACT_DIR}/summary.json"
-REPRO_COMMAND="TEST_LOG_LEVEL=${TEST_LOG_LEVEL} RUST_LOG=${RUST_LOG} TEST_SEED=${TEST_SEED} RCH_BIN=${RCH_BIN} CARGO_TARGET_DIR=${CARGO_TARGET_DIR} bash ${SCRIPT_DIR}/$(basename "$0")"
+REPRO_COMMAND="${SUITE_COMMIT:+E2E_BASE=${SUITE_COMMIT} }TEST_LOG_LEVEL=${TEST_LOG_LEVEL} RUST_LOG=${RUST_LOG} TEST_SEED=${TEST_SEED} RCH_BIN=${RCH_BIN} CARGO_TARGET_DIR=${CARGO_TARGET_DIR} bash ${SCRIPT_DIR}/$(basename "$0")"
 RUN_ENDED_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 SUITE_STATUS="failed"
 if [ "$TEST_RESULT" -eq 0 ] && [ "$PATTERN_FAILURES" -eq 0 ] && [ "$LOCAL_FALLBACKS" -eq 0 ]; then
@@ -244,6 +215,9 @@ elif [ "$SUITE_STATUS" = "planned" ]; then
     FAILURE_CLASS="none"
 elif [ "$LOCAL_FALLBACKS" -ne 0 ]; then
     FAILURE_CLASS="rch_local_fallback"
+fi
+if [ "$TEST_RESULT" -eq 124 ]; then
+    FAILURE_CLASS="time_limit"
 fi
 RCH_ROUTED_JSON=true
 if [[ "$LOCAL_FALLBACKS" -ne 0 ]]; then
@@ -277,6 +251,7 @@ cat > "${SUMMARY_FILE}" << ENDJSON
   "artifact_dir": "$(json_escape "${ARTIFACT_DIR}")"
 }
 ENDJSON
+suite_add_fields "$SUMMARY_FILE"
 
 grep -oE "seed[= ]+0x[0-9a-fA-F]+" "$LOG_FILE" > "${ARTIFACT_DIR}/seeds.txt" 2>/dev/null || true
 grep -oE "trace_fingerprint[= ]+[a-f0-9]+" "$LOG_FILE" > "${ARTIFACT_DIR}/traces.txt" 2>/dev/null || true
@@ -308,6 +283,9 @@ echo "==================================================================="
 
 echo "  Diagnostic artifacts are retained for auditability, including empty files."
 
+if [ "$TEST_RESULT" -eq 124 ]; then
+    exit 124
+fi
 if [ "$TEST_RESULT" -ne 0 ] || [ "$PATTERN_FAILURES" -ne 0 ] || [ "$LOCAL_FALLBACKS" -ne 0 ]; then
     exit 1
 fi

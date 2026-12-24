@@ -407,6 +407,12 @@ Trace/replay artifacts follow one explicit lifecycle contract for local and CI w
     - `WASM_FAULT_MATRIX_MODE=reduced` (default gate profile)
     - `WASM_FAULT_MATRIX_MODE=full` (expanded network-fault matrix)
 
+#### What a suite and the runner agree on
+
+`scripts/e2e_suite_lib.sh` holds the suite's side, and
+`scripts/e2e_test_template.sh` is a suite that uses it. Copy the template for a
+new suite and register the copy in the tables of `scripts/run_all_e2e.sh`.
+
 When a suite passes:
 - It exits 0, and its `summary.json` has `"status": "passed"` and a
   `tests_passed` number above 0. A filter that matches no test is a failure.
@@ -417,8 +423,55 @@ When a suite passes:
   names them with the reason; `--suite <suite>` runs them. `--verify-matrix`
   fails when a registered suite is in neither list.
 - Shell scripts count log lines with `count_matches` from
-  `scripts/count_matches.sh`. `grep -c ... || echo 0` prints two numbers when
-  nothing matches, which breaks the summary of a green run.
+  `scripts/count_matches.sh`, and passed and failed tests with
+  `suite_test_counts` from the library. `grep -c ... || echo 0` prints two
+  numbers when nothing matches, which breaks the summary of a green run.
+
+Exit codes:
+
+| Code | A suite | The runner |
+| --- | --- | --- |
+| 0 | nothing failed, and every scenario ran | every suite ended so |
+| 1 | something failed | a suite failed, ran out of time, or none was selected |
+| 2 | – | a suite left no valid summary of this run |
+| 3 | nothing failed, but a scenario did not run | the same: `INCOMPLETE` |
+| 124 | its time limit | – |
+
+With several suites 2 wins over 1, and 1 over 3.
+
+Scenarios: a test prints each step as one line `E2E_ROW {json}`, with
+`scenario_id`, `step` and `observed_outcome` (`passed`, `failed` or `not_run`). A
+failed row has the text of the failure in `error` and the name of its Cargo test
+in `test`. `suite_judge` copies the rows to `scenarios.ndjson` and sorts the
+scenarios into four groups, which are optional fields of `summary.json`:
+- `scenarios_passed` counts the green ones; `scenarios_selected` is the sum of
+  all four groups.
+- `failed_scenarios` lists the red ones, `scenarios_failed` counts them. A
+  declared scenario without a row is one of them.
+- `expected_red` lists `scenario_id`, `bead_id` and `expected_text`: red until
+  the bead is closed. When it passes, or fails with another text, it has failed.
+- `not_run` lists `scenario_id`, `reason` and `waits_for`: a server, a host or an
+  API is missing. `status` is then `failed` with `failure_class` `not_run`.
+
+A Cargo test that fails without a row that names it is a failure of the suite,
+and so is a test program that a signal ended. In a suite with rows, panics in the
+log and Cargo's exit code alone decide nothing: an expected red causes both.
+
+Time: `SUITE_TIMEOUTS` in the runner holds the limit of a suite for its build and
+its run together. An `E2E_TIMEOUT` of the caller wins over it. The runner passes
+on `SUITE_TIMEOUT`, a little less than its own limit, and the script starts each
+step with `run_in_time`. So the script ends first and still writes its summary.
+
+Commit: all suites of a run test one commit, `E2E_BASE` or else `HEAD`, and not
+the unfinished edits in the working tree. While developing, put your own files on
+top of it with `E2E_OVERLAY_PATHS=path:path`. `commit` in the summary is the one
+in RCH's receipt, `overlay_paths` lists those files. The runner prints
+`(no commit)` behind a result without a commit or with such files. It proves
+nothing about a commit and closes no bead. Suites that still call plain
+`rch exec --` always end so.
+
+`bash scripts/run_all_e2e.sh --suite gate-controls` checks these rules with
+planted suites (E2E-GATE-03).
 
 CI privacy constraints (release blocking):
 - CI redaction modes are restricted to `metadata_only` or `strict`

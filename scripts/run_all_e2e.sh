@@ -16,7 +16,12 @@
 #   RUST_LOG       - tracing filter (default: asupersync=info)
 #   RUST_BACKTRACE - 1 to enable backtraces (default: 1)
 #   TEST_SEED      - deterministic seed (default: 0xDEADBEEF)
-#   E2E_TIMEOUT    - per-suite timeout in seconds (default: 300)
+#   E2E_TIMEOUT    - limit in seconds for every suite, instead of SUITE_TIMEOUTS
+#   E2E_BASE       - commit that the suites test (default: HEAD)
+#   E2E_OVERLAY_PATHS - own files on top of it while developing, separated by colons
+#
+# Exit codes: 0 all passed, 1 something failed, 2 a suite left no valid summary,
+# 3 nothing failed, but a suite did not run all of its scenarios.
 
 set -euo pipefail
 
@@ -34,7 +39,7 @@ export TEST_LOG_LEVEL="${TEST_LOG_LEVEL:-info}"
 export RUST_LOG="${RUST_LOG:-asupersync=info}"
 export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
 export TEST_SEED="${TEST_SEED:-0xDEADBEEF}"
-E2E_TIMEOUT="${E2E_TIMEOUT:-300}"
+E2E_TIMEOUT="${E2E_TIMEOUT:-}"
 LOG_QUALITY_MIN_SCORE="${LOG_QUALITY_MIN_SCORE:-80}"
 ARTIFACT_RETENTION_DAYS_LOCAL="${ARTIFACT_RETENTION_DAYS_LOCAL:-14}"
 ARTIFACT_RETENTION_DAYS_CI="${ARTIFACT_RETENTION_DAYS_CI:-30}"
@@ -117,6 +122,10 @@ is_json_file() {
 validate_suite_summary_contract() {
     local summary_file="$1"
     jq -e '
+        def name: type == "string" and length > 0;
+        def count: type == "number" and . >= 0 and floor == .;
+        def optional($field; ok): (has($field) | not) or (.[$field] | ok);
+        . as $summary |
         (.schema_version | type == "string" and . == "e2e-suite-summary-v3") and
         (.suite_id | type == "string" and length > 0) and
         (.scenario_id | type == "string" and length > 0) and
@@ -128,8 +137,47 @@ validate_suite_summary_contract() {
         (.ended_ts | type == "string" and length > 0) and
         (.status | type == "string" and (. == "passed" or . == "failed")) and
         (.repro_command | type == "string" and length > 0) and
-        (.artifact_path | type == "string" and length > 0)
+        (.artifact_path | type == "string" and length > 0) and
+        optional("commit"; type == "string" and test("^[0-9a-f]{40}$")) and
+        optional("overlay_paths"; type == "array" and all(.[]; name)) and
+        optional("scenarios_selected"; count) and
+        optional("scenarios_passed"; count) and
+        optional("scenarios_failed"; count) and
+        optional("failed_scenarios"; type == "array" and all(.[]; name) and
+            length == ($summary.scenarios_failed // length)) and
+        optional("expected_red"; type == "array" and
+            all(.[]; type == "object" and
+                (.scenario_id | name) and (.bead_id | name) and (.expected_text | name))) and
+        optional("not_run"; type == "array" and
+            all(.[]; type == "object" and
+                (.scenario_id | name) and (.reason | name) and (.waits_for | name))) and
+        optional("scenarios_selected"; . ==
+            ($summary.scenarios_passed // 0) + ($summary.scenarios_failed // 0) +
+            ($summary.expected_red // [] | length) + ($summary.not_run // [] | length))
     ' "$summary_file" >/dev/null 2>&1
+}
+
+# Prints the commit that a summary proves something about: none when it names no
+# commit, or when files lay on top of it.
+summary_commit() {
+    jq -r 'if (.overlay_paths // [] | length) == 0 then .commit // "" else "" end' "$1"
+}
+
+# Prints the limit in seconds for the build and the run of a suite together.
+suite_limit() {
+    printf '%s' "${E2E_TIMEOUT:-${SUITE_TIMEOUTS[$1]:-$SUITE_DEFAULT_TIMEOUT}}"
+}
+
+# Prints the command that repeats a suite. It names a limit only when the caller
+# set one: otherwise a copied command would override SUITE_TIMEOUTS.
+suite_replay_command() {
+    local name="$1"
+    printf '%s' "TEST_LOG_LEVEL=${TEST_LOG_LEVEL} RUST_LOG=${RUST_LOG} TEST_SEED=${TEST_SEED}"
+    printf '%s' "${E2E_TIMEOUT:+ E2E_TIMEOUT=${E2E_TIMEOUT}}"
+    if [[ "$name" == "wasm-cross-framework" ]]; then
+        printf '%s' " WASM_FAULT_MATRIX_MODE=${WASM_FAULT_MATRIX_MODE}"
+    fi
+    printf '%s' " bash ${SCRIPT_DIR}/run_all_e2e.sh --suite ${name}"
 }
 
 artifact_environment_class() {
@@ -184,6 +232,11 @@ validate_artifact_lifecycle_inputs() {
     esac
     if [[ -n "${CI:-}" && "$ARTIFACT_REDACTION_MODE" == "none" ]]; then
         echo "ARTIFACT_REDACTION_MODE=none is forbidden in CI (use metadata_only or strict)" >&2
+        return 1
+    fi
+    # `timeout 0` would mean no limit at all.
+    if [[ -n "$E2E_TIMEOUT" && ! "$E2E_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+        echo "E2E_TIMEOUT must be a number of seconds above 0" >&2
         return 1
     fi
     case "$WASM_FAULT_MATRIX_MODE" in
@@ -335,6 +388,7 @@ declare -A SUITES=(
     [server-stack]="run_server_stack_e2e.sh"
     [agent-dx]="run_agent_dx_e2e.sh"
     [api-v2-journey]="run_api_v2_e2e.sh"
+    [gate-controls]="test_gate_controls_e2e.sh"
     # sched-perf is registered but deliberately absent from SUITE_ORDER
     # (same posture as server-stack/agent-dx, br-asupersync-1do8g1): its
     # S1 regression stage is the full Phase-6 methodology_baselines bench
@@ -379,7 +433,53 @@ declare -A SUITE_ARTIFACT_ROOTS=(
     [server-stack]="target/e2e-results/server_stack"
     [agent-dx]="target/e2e-results/agent_dx"
     [api-v2-journey]="target/e2e-results/api_v2"
+    [gate-controls]="target/e2e-results/gate_controls/gate-controls"
     [sched-perf]="target/e2e-results/sched_perf"
+)
+
+# Limit in seconds for the build and the run of a suite together: the runner sees
+# one process. A caller's E2E_TIMEOUT wins over it.
+#
+# 2400: the script builds test targets of this crate. On 2026-12-23 a cold remote
+# build and run of three targets took 1404 s. h2-security builds two feature sets.
+# gate-controls took 276 s and 409 s on a busy host. The other values are what the
+# steps of a script may take by its own limits. An entry here is no reason to put a
+# suite into SUITE_ORDER.
+SUITE_DEFAULT_TIMEOUT=300
+declare -A SUITE_TIMEOUTS=(
+    [websocket]=2400
+    [http]=2400
+    [messaging]=2400
+    [fabric]=2400
+    [transport]=2400
+    [database]=2400
+    [distributed]=2400
+    [h2-security]=3600
+    [net-hardening]=2400
+    [redis]=2400
+    [combinators]=2400
+    [cancel-attribution]=2400
+    [scheduler]=3000
+    [stable-rust-lane]=2400
+    [dependency-sovereignty]=960
+    [wasm-packaged-bootstrap]=2400
+    [wasm-packaged-cancellation]=2400
+    [wasm-cross-framework]=2400
+    [wasm-incident-forensics]=2400
+    [wasm-qa-evidence-smoke]=1260
+    [doctor-workspace-scan]=2400
+    [doctor-replay-launcher]=2400
+    [doctor-orchestration-state-machine]=2400
+    [doctor-scenario-coverage-packs]=2400
+    [doctor-stress-soak]=2400
+    [doctor-frankensuite-export]=2400
+    [doctor-e2e-proof-lane]=2400
+    [phase6]=9060
+    [server-stack]=2400
+    [agent-dx]=2400
+    [api-v2-journey]=3660
+    [sched-perf]=3600
+    [gate-controls]=900
 )
 
 # Summary file patterns used to discover suite artifacts deterministically.
@@ -416,6 +516,7 @@ declare -A SUITE_SUMMARY_GLOBS=(
     [server-stack]="summary.json"
     [agent-dx]="summary.json"
     [api-v2-journey]="summary.json"
+    [gate-controls]="summary.json"
     [sched-perf]="summary.json"
 )
 
@@ -453,6 +554,7 @@ declare -A SUITE_ARTIFACT_DIR_GLOBS=(
     [server-stack]="20*"
     [agent-dx]="20*"
     [api-v2-journey]="run_*"
+    [gate-controls]="20*"
     [sched-perf]="20*"
 )
 
@@ -490,6 +592,7 @@ declare -A SUITE_CANONICAL_SCENARIO_ID=(
     [server-stack]="E2E-SUITE-SERVER-STACK"
     [agent-dx]="E2E-SUITE-AGENT-DX-AFFORDANCE"
     [api-v2-journey]="E2E-SUITE-API-V2-USER-JOURNEY"
+    [gate-controls]="E2E-SUITE-GATE-CONTROLS"
     [sched-perf]="E2E-SUITE-SCHED-PERF-INVARIANT-FLOOR"
 )
 
@@ -514,6 +617,7 @@ SUITE_ORDER=(
     doctor-frankensuite-export doctor-e2e-proof-lane
     phase6
     api-v2-journey
+    gate-controls
 )
 
 # Registered suites that a run without --suite leaves out, with the reason.
@@ -575,6 +679,10 @@ verify_matrix_gate() {
         for name in "${SUITE_ORDER[@]}" "${!SUITE_ON_DEMAND[@]}"; do
             times_listed[$name]=$((${times_listed[$name]:-0} + 1))
         done
+        # A limit for a name that no suite has is a typing error.
+        for name in "${!SUITE_TIMEOUTS[@]}"; do
+            times_listed[$name]=$((${times_listed[$name]:-0}))
+        done
         local -a all_suites=("${SUITE_ORDER[@]}")
         while IFS= read -r name; do
             if [[ " ${SUITE_ORDER[*]} " != *" ${name} "* ]]; then
@@ -600,7 +708,8 @@ verify_matrix_gate() {
             local artifact_route_configured=0
             local replay_route_configured=0
             local row_ok=1
-            local replay_command="TEST_LOG_LEVEL=${TEST_LOG_LEVEL} RUST_LOG=${RUST_LOG} TEST_SEED=${TEST_SEED} E2E_TIMEOUT=${E2E_TIMEOUT} bash ${SCRIPT_DIR}/run_all_e2e.sh --suite ${name}"
+            local replay_command
+            replay_command="$(suite_replay_command "$name")"
             local fault_matrix_mode=""
 
             if [[ -f "$script_path" ]]; then
@@ -619,7 +728,6 @@ verify_matrix_gate() {
 
             if [[ "$name" == "wasm-cross-framework" ]]; then
                 fault_matrix_mode="${WASM_FAULT_MATRIX_MODE}"
-                replay_command="TEST_LOG_LEVEL=${TEST_LOG_LEVEL} RUST_LOG=${RUST_LOG} TEST_SEED=${TEST_SEED} E2E_TIMEOUT=${E2E_TIMEOUT} WASM_FAULT_MATRIX_MODE=${WASM_FAULT_MATRIX_MODE} bash ${SCRIPT_DIR}/run_all_e2e.sh --suite ${name}"
             fi
 
             if [[ "$listed_once" -eq 0 || -z "$scenario_id" || "$script_exists" -eq 0 || "$script_executable" -eq 0 || "$artifact_route_configured" -eq 0 || "$replay_route_configured" -eq 0 ]]; then
@@ -633,7 +741,7 @@ verify_matrix_gate() {
             else
                 echo ","
             fi
-            printf '    {"scenario_id":"%s","suite":"%s","on_demand_reason":"%s","listed_once":%s,"script":"%s","script_exists":%s,"script_executable":%s,"artifact_root":"%s","summary_glob":"%s","artifact_dir_glob":"%s","artifact_route_configured":%s,"fault_matrix_mode":"%s","replay_command":"%s","replay_route_configured":%s,"row_ok":%s}' \
+            printf '    {"scenario_id":"%s","suite":"%s","on_demand_reason":"%s","listed_once":%s,"script":"%s","script_exists":%s,"script_executable":%s,"artifact_root":"%s","summary_glob":"%s","artifact_dir_glob":"%s","artifact_route_configured":%s,"fault_matrix_mode":"%s","replay_command":"%s","replay_route_configured":%s,"timeout_s":%d,"row_ok":%s}' \
                 "$(json_escape "$scenario_id")" \
                 "$(json_escape "$name")" \
                 "$(json_escape "${SUITE_ON_DEMAND[$name]:-}")" \
@@ -648,6 +756,7 @@ verify_matrix_gate() {
                 "$(json_escape "$fault_matrix_mode")" \
                 "$(json_escape "$replay_command")" \
                 "$(json_bool "$replay_route_configured")" \
+                "$(suite_limit "$name")" \
                 "$(json_bool "$row_ok")"
         done
         echo ""
@@ -825,6 +934,20 @@ fi
 
 validate_artifact_lifecycle_inputs
 
+# All suites of a run test one commit, also when HEAD moves meanwhile.
+SUITE_BASE=""
+if [[ "$VERIFY_MATRIX_ONLY" -eq 0 ]]; then
+    SUITE_BASE="$(git -C "$PROJECT_ROOT" rev-parse --verify --quiet "${E2E_BASE:-HEAD}^{commit}" 2>/dev/null)" ||
+        SUITE_BASE=""
+    if [[ -z "$SUITE_BASE" && "${E2E_BASE:-}" =~ ^[0-9a-f]{40}$ ]]; then
+        SUITE_BASE="$E2E_BASE"
+    fi
+    if [[ -z "$SUITE_BASE" && -n "${E2E_BASE:-}" ]]; then
+        echo "E2E_BASE names no commit of this repository: ${E2E_BASE}" >&2
+        exit 1
+    fi
+fi
+
 mkdir -p "$REPORT_DIR"
 : > "$MANIFEST_NDJSON"
 
@@ -844,7 +967,12 @@ echo "  TEST_SEED:       ${TEST_SEED}"
 echo "  LOG_QUALITY_MIN_SCORE: ${LOG_QUALITY_MIN_SCORE}"
 echo "  WASM_FAULT_MATRIX_MODE: ${WASM_FAULT_MATRIX_MODE}"
 echo "  Scenario:        ${SCENARIO_FILTER:-suite-default}"
-echo "  Timeout:         ${E2E_TIMEOUT}s per suite"
+echo "  Commit:          ${SUITE_BASE:-unknown, no Git checkout and no E2E_BASE}"
+if [[ -n "$E2E_TIMEOUT" ]]; then
+    echo "  Timeout:         ${E2E_TIMEOUT}s for each suite (E2E_TIMEOUT)"
+else
+    echo "  Timeout:         per suite, ${SUITE_DEFAULT_TIMEOUT}s without an entry in SUITE_TIMEOUTS"
+fi
 echo "  Timestamp:       ${TIMESTAMP}"
 echo "  Report:          ${REPORT_DIR}"
 echo ""
@@ -853,6 +981,7 @@ echo "-------------------------------------------------------------------"
 TOTAL=0
 PASS=0
 FAIL=0
+INCOMPLETE=0
 REPLAY_UNVERIFIED=0
 ARTIFACT_INCOMPLETE=0
 FAILURE_CONTRACT_VIOLATIONS=0
@@ -862,6 +991,8 @@ SELF_SYNTAX_OK=1
 declare -A RESULTS
 declare -A EXIT_CODES
 declare -A DURATION_MS
+# What stands behind the result: expected reds, "no commit".
+declare -A RESULT_NOTES
 declare -a FAILURE_VIOLATION_LINES=()
 declare -a LOG_QUALITY_VIOLATION_LINES=()
 
@@ -880,14 +1011,24 @@ for name in "${SELECTED_SUITES[@]}"; do
     suite_id="${name}_e2e"
     scenario_id="${SUITE_CANONICAL_SCENARIO_ID[$name]:-}"
     suite_args=()
-    replay_command="TEST_LOG_LEVEL=${TEST_LOG_LEVEL} RUST_LOG=${RUST_LOG} TEST_SEED=${TEST_SEED} E2E_TIMEOUT=${E2E_TIMEOUT} bash ${SCRIPT_DIR}/run_all_e2e.sh --suite ${name}"
-    if [[ "$name" == "wasm-cross-framework" ]]; then
-        replay_command="TEST_LOG_LEVEL=${TEST_LOG_LEVEL} RUST_LOG=${RUST_LOG} TEST_SEED=${TEST_SEED} E2E_TIMEOUT=${E2E_TIMEOUT} WASM_FAULT_MATRIX_MODE=${WASM_FAULT_MATRIX_MODE} bash ${SCRIPT_DIR}/run_all_e2e.sh --suite ${name}"
-    fi
+    replay_command="${SUITE_BASE:+E2E_BASE=${SUITE_BASE} }${E2E_OVERLAY_PATHS:+E2E_OVERLAY_PATHS=${E2E_OVERLAY_PATHS} }$(suite_replay_command "$name")"
     if [[ "$name" == "dependency-sovereignty" && -n "$SCENARIO_FILTER" ]]; then
         scenario_id="$SCENARIO_FILTER"
         suite_args=(--scenario "$SCENARIO_FILTER")
-        replay_command="RCH_REQUIRE_REMOTE=1 TEST_LOG_LEVEL=${TEST_LOG_LEVEL} RUST_LOG=${RUST_LOG} TEST_SEED=${TEST_SEED} E2E_TIMEOUT=${E2E_TIMEOUT} bash ${SCRIPT_DIR}/run_all_e2e.sh --suite ${name} --scenario ${SCENARIO_FILTER}"
+        replay_command="RCH_REQUIRE_REMOTE=1 ${replay_command} --scenario ${SCENARIO_FILTER}"
+    fi
+    limit="$(suite_limit "$name")"
+    # The script gets a little less, so that it ends first and writes its summary.
+    script_limit=$((limit - 60))
+    if [[ "$limit" -lt 120 ]]; then
+        script_limit=$(((limit + 1) / 2))
+    fi
+    suite_env=("SUITE_TIMEOUT=${script_limit}")
+    if [[ -n "$SUITE_BASE" ]]; then
+        suite_env+=("E2E_BASE=${SUITE_BASE}")
+    fi
+    if [[ "$name" == "wasm-cross-framework" ]]; then
+        suite_env+=("FAULT_MATRIX_MODE=${WASM_FAULT_MATRIX_MODE}")
     fi
     suite_start_s="$(date +%s)"
     suite_exit_code=0
@@ -905,7 +1046,7 @@ for name in "${SELECTED_SUITES[@]}"; do
 
         artifact_root_rel="${SUITE_ARTIFACT_ROOTS[$name]:-}"
         artifact_root_abs="$(normalize_path "$artifact_root_rel")"
-        printf -v manifest_json '{"schema_version":"e2e-orchestrator-artifact-entry-v1","suite":"%s","suite_id":"%s","scenario_id":"%s","script":"%s","result":"%s","exit_code":%d,"duration_ms":%d,"suite_log":"%s","artifact_root":"%s","artifact_dir":"","summary_file":"","suite_log_found":false,"suite_log_nonempty":false,"artifact_dir_found":false,"summary_found":false,"summary_schema_required":true,"summary_schema_ok":false,"summary_schema_reason":"script_not_executable","artifact_complete":false,"log_quality_score":0,"log_quality_threshold":%d,"log_quality_gate_ok":false,"replay_command":"%s","replay_script_exists":false,"replay_script_executable":false,"replay_script_syntax_ok":false,"replay_verified":false,"failure_contract_ok":false}' \
+        printf -v manifest_json '{"schema_version":"e2e-orchestrator-artifact-entry-v1","suite":"%s","suite_id":"%s","scenario_id":"%s","script":"%s","result":"%s","exit_code":%d,"duration_ms":%d,"commit":"","suite_log":"%s","artifact_root":"%s","artifact_dir":"","summary_file":"","suite_log_found":false,"suite_log_nonempty":false,"artifact_dir_found":false,"summary_found":false,"summary_schema_required":true,"summary_schema_ok":false,"summary_schema_reason":"script_not_executable","artifact_complete":false,"log_quality_score":0,"log_quality_threshold":%d,"log_quality_gate_ok":false,"replay_command":"%s","replay_script_exists":false,"replay_script_executable":false,"replay_script_syntax_ok":false,"replay_verified":false,"failure_contract_ok":false}' \
             "$(json_escape "$name")" \
             "$(json_escape "$suite_id")" \
             "$(json_escape "$scenario_id")" \
@@ -926,11 +1067,7 @@ for name in "${SELECTED_SUITES[@]}"; do
     : > "$run_marker"
 
     set +e
-    if [[ "$name" == "wasm-cross-framework" ]]; then
-        timeout "$E2E_TIMEOUT" env FAULT_MATRIX_MODE="${WASM_FAULT_MATRIX_MODE}" bash "$script_path" "${suite_args[@]}" > "$suite_log" 2>&1
-    else
-        timeout "$E2E_TIMEOUT" bash "$script_path" "${suite_args[@]}" > "$suite_log" 2>&1
-    fi
+    timeout --kill-after=60 "$limit" env "${suite_env[@]}" bash "$script_path" "${suite_args[@]}" > "$suite_log" 2>&1
     rc=$?
     set -e
     suite_exit_code="$rc"
@@ -1056,29 +1193,62 @@ for name in "${SELECTED_SUITES[@]}"; do
         fi
     fi
 
+    tested_commit=""
+    if [[ "$summary_schema_ok" -eq 1 ]]; then
+        tested_commit="$(summary_commit "$summary_path")"
+    fi
+
     # A suite passes when it exits 0 and its own summary says so and counts at
     # least one passed test. A summary that breaks the contract is judged below.
-    if [ "$suite_exit_code" -eq 124 ]; then
+    if [[ "$suite_exit_code" -eq 124 || ( "$suite_exit_code" -eq 137 && "$suite_duration_ms" -ge $((limit * 1000)) ) ]]; then
         RESULTS[$name]="TIMEOUT"
-        echo "TIMEOUT (${E2E_TIMEOUT}s)"
+        echo "TIMEOUT (${limit}s)"
+    elif [[ "$suite_exit_code" -eq 3 && "$summary_schema_ok" -eq 1 ]] && jq -e '
+            .status == "failed" and .failure_class == "not_run" and
+            (.not_run // [] | length) > 0 and (.failed_scenarios // [] | length) == 0
+        ' "$summary_path" >/dev/null; then
+        RESULTS[$name]="INCOMPLETE"
+        echo "INCOMPLETE ($(jq -r '.not_run | "\(length) not run: " + (map(.scenario_id) | join(", "))' "$summary_path"))"
     elif [ "$suite_exit_code" -ne 0 ]; then
         RESULTS[$name]="FAIL"
         echo "FAIL (exit $suite_exit_code)"
+    elif [[ -n "$tested_commit" && -n "$SUITE_BASE" && "$tested_commit" != "$SUITE_BASE" ]]; then
+        RESULTS[$name]="FAIL"
+        echo "FAIL (tested ${tested_commit}, not ${SUITE_BASE})"
+    elif [[ "$summary_schema_ok" -eq 1 ]] && ! jq -e '
+            (.failed_scenarios // [] | length) == 0 and (.not_run // [] | length) == 0
+        ' "$summary_path" >/dev/null; then
+        RESULTS[$name]="FAIL"
+        echo "FAIL (exit 0, but its summary lists scenarios that failed or did not run)"
     elif [[ "$summary_schema_ok" -eq 1 ]] && ! jq -e '.status == "passed"' "$summary_path" >/dev/null; then
         RESULTS[$name]="FAIL"
         echo "FAIL (exit 0, but its summary says failed)"
-    elif [[ "$summary_schema_ok" -eq 1 ]] && ! jq -e '(.tests_passed | type) == "number" and .tests_passed > 0' "$summary_path" >/dev/null; then
+    elif [[ "$summary_schema_ok" -eq 1 ]] && ! jq -e '
+            # An expected red ran as well: it stands there only for a step that failed.
+            ((.tests_passed | type) == "number" and .tests_passed > 0) or (.expected_red // [] | length) > 0
+        ' "$summary_path" >/dev/null; then
         RESULTS[$name]="FAIL"
         echo "FAIL (its summary counts no passed test)"
     else
         RESULTS[$name]="PASS"
-        echo "PASS"
+        note=""
+        if [[ "$summary_schema_ok" -eq 1 ]]; then
+            expected_reds="$(jq -r '.expected_red // [] | length' "$summary_path")"
+            if [[ "$expected_reds" -gt 0 ]]; then
+                note=" (${expected_reds} expected red)"
+            fi
+        fi
+        echo "PASS${note}"
+        RESULT_NOTES[$name]="$note"
     fi
-    if [[ "${RESULTS[$name]}" == "PASS" ]]; then
-        PASS=$((PASS + 1))
-    else
-        FAIL=$((FAIL + 1))
+    if [[ -z "$tested_commit" ]]; then
+        RESULT_NOTES[$name]="${RESULT_NOTES[$name]:-} (no commit)"
     fi
+    case "${RESULTS[$name]}" in
+        PASS) PASS=$((PASS + 1)) ;;
+        INCOMPLETE) INCOMPLETE=$((INCOMPLETE + 1)) ;;
+        *) FAIL=$((FAIL + 1)) ;;
+    esac
 
     contract_violation=0
     if [[ "$summary_schema_ok" -eq 0 ]]; then
@@ -1128,7 +1298,7 @@ for name in "${SELECTED_SUITES[@]}"; do
         ARTIFACT_INCOMPLETE=$((ARTIFACT_INCOMPLETE + 1))
     fi
 
-    printf -v manifest_json '{"schema_version":"e2e-orchestrator-artifact-entry-v1","suite":"%s","suite_id":"%s","scenario_id":"%s","script":"%s","result":"%s","exit_code":%d,"duration_ms":%d,"suite_log":"%s","artifact_root":"%s","artifact_dir":"%s","summary_file":"%s","suite_log_found":%s,"suite_log_nonempty":%s,"artifact_dir_found":%s,"summary_found":%s,"summary_schema_required":%s,"summary_schema_ok":%s,"summary_schema_reason":"%s","artifact_complete":%s,"log_quality_score":%d,"log_quality_threshold":%d,"log_quality_gate_ok":%s,"replay_command":"%s","replay_script_exists":%s,"replay_script_executable":%s,"replay_script_syntax_ok":%s,"replay_verified":%s,"failure_contract_ok":%s}' \
+    printf -v manifest_json '{"schema_version":"e2e-orchestrator-artifact-entry-v1","suite":"%s","suite_id":"%s","scenario_id":"%s","script":"%s","result":"%s","exit_code":%d,"duration_ms":%d,"commit":"%s","suite_log":"%s","artifact_root":"%s","artifact_dir":"%s","summary_file":"%s","suite_log_found":%s,"suite_log_nonempty":%s,"artifact_dir_found":%s,"summary_found":%s,"summary_schema_required":%s,"summary_schema_ok":%s,"summary_schema_reason":"%s","artifact_complete":%s,"log_quality_score":%d,"log_quality_threshold":%d,"log_quality_gate_ok":%s,"replay_command":"%s","replay_script_exists":%s,"replay_script_executable":%s,"replay_script_syntax_ok":%s,"replay_verified":%s,"failure_contract_ok":%s}' \
         "$(json_escape "$name")" \
         "$(json_escape "$suite_id")" \
         "$(json_escape "$scenario_id")" \
@@ -1136,6 +1306,7 @@ for name in "${SELECTED_SUITES[@]}"; do
         "$(json_escape "${RESULTS[$name]}")" \
         "$suite_exit_code" \
         "$suite_duration_ms" \
+        "$tested_commit" \
         "$(json_escape "$suite_log")" \
         "$(json_escape "$artifact_root_abs")" \
         "$(json_escape "$artifact_dir")" \
@@ -1239,7 +1410,9 @@ fi
     echo "  \"total\": ${TOTAL},"
     echo "  \"passed\": ${PASS},"
     echo "  \"failed\": ${FAIL},"
+    echo "  \"incomplete\": ${INCOMPLETE},"
     echo "  \"skipped\": 0,"
+    echo "  \"commit\": \"${SUITE_BASE}\","
     echo "  \"log_quality_min_score\": ${LOG_QUALITY_MIN_SCORE},"
     echo "  \"log_quality_violations\": ${LOG_QUALITY_VIOLATIONS},"
     echo "  \"manifest_ndjson\": \"$(json_escape "$MANIFEST_NDJSON")\","
@@ -1272,10 +1445,11 @@ echo "  Seed:     ${TEST_SEED}"
 echo "  Suites:   ${TOTAL} total"
 echo "  Passed:   ${PASS}"
 echo "  Failed:   ${FAIL}"
+echo "  Incomplete: ${INCOMPLETE}"
 echo ""
 
 for name in "${SELECTED_SUITES[@]}"; do
-    printf "  %-25s %s\n" "$name" "${RESULTS[$name]}"
+    printf "  %-25s %s%s\n" "$name" "${RESULTS[$name]}" "${RESULT_NOTES[$name]:-}"
 done
 
 echo ""
@@ -1292,10 +1466,16 @@ if [ "$FAILURE_CONTRACT_VIOLATIONS" -gt 0 ]; then
     exit 2
 fi
 
-if [ "$FAIL" -gt 0 ] || [ "$PASS" -eq 0 ]; then
+if [ "$FAIL" -gt 0 ] || [ $((PASS + INCOMPLETE)) -eq 0 ]; then
     echo "  Status: FAILED"
     echo "==================================================================="
     exit 1
+fi
+
+if [ "$INCOMPLETE" -gt 0 ]; then
+    echo "  Status: INCOMPLETE"
+    echo "==================================================================="
+    exit 3
 fi
 
 echo "  Status: PASSED"

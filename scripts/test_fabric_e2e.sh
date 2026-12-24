@@ -12,6 +12,9 @@
 #   RUST_LOG       - tracing filter (default: asupersync=debug)
 #   RUST_BACKTRACE - 1 to enable backtraces (default: 1)
 #   TEST_SEED      - deterministic seed override (default: 0xDEADBEEF)
+#   SUITE_TIMEOUT  - seconds for build and run together (the runner sets it)
+#   E2E_BASE       - commit under test (default: HEAD)
+#   E2E_OVERLAY_PATHS - own files on top of it while developing, separated by colons
 #   RCH_BIN        - rch executable used for all Cargo commands (default: rch)
 #   RCH_TARGET_DIR - remote Cargo target directory
 
@@ -19,7 +22,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
-source "${SCRIPT_DIR}/count_matches.sh"
+source "${SCRIPT_DIR}/e2e_suite_lib.sh"
 OUTPUT_DIR="${PROJECT_ROOT}/target/e2e-results/fabric"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 RUN_STARTED_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -44,23 +47,12 @@ if ! command -v "$RCH_BIN" >/dev/null 2>&1; then
 fi
 RUN_WITH_RCH_BOOL="true"
 
+suite_select_commit "$PROJECT_ROOT"
+
+# All stages build the same commit and share one time limit.
 run_cargo() {
-    "$RCH_BIN" exec -- env CARGO_TARGET_DIR="$RCH_TARGET_DIR" cargo "$@"
-}
-
-run_timeout_cargo() {
-    local timeout_sec="$1"
-    shift
-    timeout "$timeout_sec" "$RCH_BIN" exec -- env CARGO_TARGET_DIR="$RCH_TARGET_DIR" cargo "$@"
-}
-
-reject_rch_local_fallback_log() {
-    local log_path="$1"
-    if grep -Eq '^\[RCH\] local \(|falling back to local' "$log_path" 2>/dev/null; then
-        echo "  FATAL: rch local fallback detected; refusing local cargo execution"
-        echo "rch local fallback detected; refusing local cargo execution" > "${ARTIFACT_DIR}/rch_local_fallback.txt"
-        return 86
-    fi
+    run_in_time "$RCH_BIN" exec "${SUITE_SOURCE[@]}" -- \
+        env CARGO_TARGET_DIR="$RCH_TARGET_DIR" cargo "$@"
 }
 
 mkdir -p "$OUTPUT_DIR" "$ARTIFACT_DIR"
@@ -73,6 +65,8 @@ echo "Config:"
 echo "  TEST_LOG_LEVEL:  ${TEST_LOG_LEVEL}"
 echo "  RUST_LOG:        ${RUST_LOG}"
 echo "  TEST_SEED:       ${TEST_SEED}"
+echo "  Timeout:         ${SUITE_TIMEOUT}s"
+echo "  Commit:          ${SUITE_COMMIT:-unknown}"
 echo "  Timestamp:       ${TIMESTAMP}"
 echo "  Output:          ${LOG_FILE}"
 echo "  Artifacts:       ${ARTIFACT_DIR}"
@@ -84,16 +78,8 @@ echo "  RCH target dir:  ${RCH_TARGET_DIR}"
 echo "  RCH mode:        enabled"
 echo ""
 
-echo ">>> [1/4] Pre-flight: checking compilation..."
-if ! run_cargo check --test fabric_e2e --features "${FABRIC_FEATURES}" >"${ARTIFACT_DIR}/compile_errors.log" 2>&1; then
-    echo "  FATAL: compilation failed — see ${ARTIFACT_DIR}/compile_errors.log"
-    exit 1
-fi
-reject_rch_local_fallback_log "${ARTIFACT_DIR}/compile_errors.log"
-echo "  OK"
-
 echo ""
-echo ">>> [2/4] Running FABRIC E2E tests..."
+echo ">>> [1/3] Running FABRIC E2E tests..."
 
 TEST_RESULT=0
 CARGO_ARGS=(--test fabric_e2e --features "${FABRIC_FEATURES}")
@@ -104,7 +90,7 @@ if [ -n "$TEST_FILTER" ]; then
 fi
 
 pushd "$PROJECT_ROOT" >/dev/null
-if run_timeout_cargo 180 test "${CARGO_ARGS[@]}" -- "${RUN_ARGS[@]}" 2>&1 | tee "$LOG_FILE"; then
+if run_cargo test "${CARGO_ARGS[@]}" -- "${RUN_ARGS[@]}" 2>&1 | tee "$LOG_FILE"; then
     TEST_RESULT=0
 else
     TEST_RESULT=$?
@@ -112,7 +98,7 @@ fi
 popd >/dev/null
 
 echo ""
-echo ">>> [3/4] Checking output for failure patterns..."
+echo ">>> [2/3] Checking output for failure patterns..."
 
 PATTERN_FAILURES=0
 
@@ -139,21 +125,24 @@ if grep -Eq '^\[RCH\] local \(|falling back to local' "$LOG_FILE" 2>/dev/null; t
     ((PATTERN_FAILURES++)) || true
 fi
 
+if ! suite_bind_commit "$LOG_FILE"; then
+    ((PATTERN_FAILURES++)) || true
+fi
+
 if [ "$PATTERN_FAILURES" -eq 0 ]; then
     echo "  No failure patterns found"
 fi
 
 echo ""
-echo ">>> [4/4] Collecting artifacts..."
+echo ">>> [3/3] Collecting artifacts..."
 
-PASSED="$(count_matches "^test .* ok$" "$LOG_FILE")"
-FAILED="$(count_matches "^test .* FAILED$" "$LOG_FILE")"
+read -r PASSED FAILED <<< "$(suite_test_counts "$LOG_FILE")"
 SUITE_ID="fabric_e2e"
 SCENARIO_ID="E2E-SUITE-FABRIC"
 SUMMARY_FILE="${ARTIFACT_DIR}/summary.json"
 SCENARIO_SUMMARY_LOG="${ARTIFACT_DIR}/scenario_summaries.log"
 AGGREGATED_REPORT_LOG="${ARTIFACT_DIR}/aggregated_report.log"
-REPRO_COMMAND="WORKLOAD_ID=${WORKLOAD_ID} RUNTIME_PROFILE=${RUNTIME_PROFILE} FABRIC_FEATURES='${FABRIC_FEATURES}' RCH_TARGET_DIR='${RCH_TARGET_DIR}' WORKLOAD_CONFIG_REF='${WORKLOAD_CONFIG_REF}' TEST_LOG_LEVEL=${TEST_LOG_LEVEL} RUST_LOG=${RUST_LOG} TEST_SEED=${TEST_SEED} RCH_BIN=${RCH_BIN} bash ${SCRIPT_DIR}/$(basename "$0")${TEST_FILTER:+ ${TEST_FILTER}}"
+REPRO_COMMAND="${SUITE_COMMIT:+E2E_BASE=${SUITE_COMMIT} }WORKLOAD_ID=${WORKLOAD_ID} RUNTIME_PROFILE=${RUNTIME_PROFILE} FABRIC_FEATURES='${FABRIC_FEATURES}' RCH_TARGET_DIR='${RCH_TARGET_DIR}' WORKLOAD_CONFIG_REF='${WORKLOAD_CONFIG_REF}' TEST_LOG_LEVEL=${TEST_LOG_LEVEL} RUST_LOG=${RUST_LOG} TEST_SEED=${TEST_SEED} RCH_BIN=${RCH_BIN} bash ${SCRIPT_DIR}/$(basename "$0")${TEST_FILTER:+ ${TEST_FILTER}}"
 RUN_ENDED_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 SUITE_STATUS="failed"
 if [ "$TEST_RESULT" -eq 0 ] && [ "$PATTERN_FAILURES" -eq 0 ]; then
@@ -162,6 +151,9 @@ fi
 FAILURE_CLASS="test_or_pattern_failure"
 if [ "$SUITE_STATUS" = "passed" ]; then
     FAILURE_CLASS="none"
+fi
+if [ "$TEST_RESULT" -eq 124 ]; then
+    FAILURE_CLASS="time_limit"
 fi
 
 grep -n "fabric e2e scenario summary" "$LOG_FILE" > "$SCENARIO_SUMMARY_LOG" 2>/dev/null || true
@@ -199,6 +191,7 @@ cat > "${SUMMARY_FILE}" << ENDJSON
   "aggregated_report_log": "${AGGREGATED_REPORT_LOG}"
 }
 ENDJSON
+suite_add_fields "$SUMMARY_FILE"
 
 grep -oE "seed[= ]+0x[0-9a-fA-F]+" "$LOG_FILE" > "${ARTIFACT_DIR}/seeds.txt" 2>/dev/null || true
 grep -oE "trace_fingerprint[= ]+[a-f0-9]+" "$LOG_FILE" > "${ARTIFACT_DIR}/traces.txt" 2>/dev/null || true
@@ -224,6 +217,9 @@ else
 fi
 echo "==================================================================="
 
+if [ "$TEST_RESULT" -eq 124 ]; then
+    exit 124
+fi
 if [ "$TEST_RESULT" -ne 0 ] || [ "$PATTERN_FAILURES" -ne 0 ]; then
     exit 1
 fi

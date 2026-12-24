@@ -13,20 +13,22 @@
 #   RUST_LOG       - tracing filter (default: asupersync=debug)
 #   RUST_BACKTRACE - 1 to enable backtraces (default: 1)
 #   TEST_SEED      - deterministic seed override (default: 0xDEADBEEF)
-#   SUITE_TIMEOUT  - per-suite timeout in seconds (default: 180)
+#   SUITE_TIMEOUT  - seconds for build and run together (the runner sets it)
+#   E2E_BASE       - commit under test (default: HEAD)
+#   E2E_OVERLAY_PATHS - own files on top of it while developing, separated by colons
 #   RCH_BIN        - rch executable used for all Cargo commands (default: rch)
-#   RCH_TARGET_ROOT - base target directory for remote Cargo builds
+#   RCH_TARGET_ROOT - target directory for remote Cargo builds
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+source "${SCRIPT_DIR}/e2e_suite_lib.sh"
 OUTPUT_DIR="${PROJECT_ROOT}/target/e2e-results/h2_security"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 RUN_STARTED_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ARTIFACT_DIR="${OUTPUT_DIR}/artifacts_${TIMESTAMP}"
 LOG_DIR="${ARTIFACT_DIR}/logs"
-SUITE_TIMEOUT="${SUITE_TIMEOUT:-180}"
 RCH_BIN="${RCH_BIN:-rch}"
 RCH_TARGET_ROOT="${RCH_TARGET_ROOT:-${TMPDIR:-/tmp}/rch_target_h2_security_${TIMESTAMP}}"
 
@@ -34,6 +36,8 @@ export TEST_LOG_LEVEL="${TEST_LOG_LEVEL:-trace}"
 export RUST_LOG="${RUST_LOG:-asupersync=debug}"
 export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
 export TEST_SEED="${TEST_SEED:-0xDEADBEEF}"
+
+suite_select_commit "$PROJECT_ROOT"
 
 mkdir -p "$OUTPUT_DIR" "$ARTIFACT_DIR" "$LOG_DIR"
 
@@ -46,6 +50,7 @@ echo "  TEST_LOG_LEVEL:  ${TEST_LOG_LEVEL}"
 echo "  RUST_LOG:        ${RUST_LOG}"
 echo "  TEST_SEED:       ${TEST_SEED}"
 echo "  Timeout:         ${SUITE_TIMEOUT}s"
+echo "  Commit:          ${SUITE_COMMIT:-unknown}"
 echo "  RCH_BIN:         ${RCH_BIN}"
 echo "  RCH_TARGET_ROOT: ${RCH_TARGET_ROOT}"
 echo "  Timestamp:       ${TIMESTAMP}"
@@ -58,43 +63,21 @@ if ! command -v "$RCH_BIN" >/dev/null 2>&1; then
     exit 1
 fi
 
+# All stages build the same commit in one target directory and share one time limit.
 run_cargo() {
-    local label="$1"
-    shift
-    local safe_label="${label//[^A-Za-z0-9_]/_}"
-    local target_dir="${RCH_TARGET_ROOT}/${safe_label}"
-
-    timeout "$SUITE_TIMEOUT" "$RCH_BIN" exec -- env \
-        "CARGO_TARGET_DIR=${target_dir}" \
+    run_in_time "$RCH_BIN" exec "${SUITE_SOURCE[@]}" -- env \
+        "CARGO_TARGET_DIR=${RCH_TARGET_ROOT}" \
         cargo "$@"
 }
 
-reject_rch_local_fallback_log() {
-    local log_path="$1"
-    if grep -Eq '^\[RCH\] local \(|falling back to local' "$log_path" 2>/dev/null; then
-        echo "  FATAL: rch local fallback detected; refusing local cargo execution"
-        echo "rch local fallback detected; refusing local cargo execution" > "${ARTIFACT_DIR}/rch_local_fallback.txt"
-        return 86
-    fi
-}
-
-# --- [1/4] Pre-flight: compilation check ---
-echo ">>> [1/4] Pre-flight: checking compilation..."
-if ! run_cargo compile_check check --tests --all-features >"${ARTIFACT_DIR}/compile_errors.log" 2>&1; then
-    reject_rch_local_fallback_log "${ARTIFACT_DIR}/compile_errors.log" || exit $?
-    echo "  FATAL: compilation failed — see ${ARTIFACT_DIR}/compile_errors.log"
-    exit 1
-fi
-reject_rch_local_fallback_log "${ARTIFACT_DIR}/compile_errors.log"
-echo "  OK"
-
-# --- [2/4] Run suites ---
+# --- [1/3] Run suites ---
 echo ""
-echo ">>> [2/4] Running HTTP/2 security suites..."
+echo ">>> [1/3] Running HTTP/2 security suites..."
 
 TOTAL_SUITES=0
 PASSED_SUITES=0
 FAILED_SUITES=0
+TIME_OVER=0
 
 run_suite() {
     local name="$1"
@@ -104,7 +87,7 @@ run_suite() {
 
     echo "[$TOTAL_SUITES] Running ${name}..."
     set +e
-    run_cargo "$name" "$@" 2>&1 | tee "$log_file"
+    run_cargo "$@" 2>&1 | tee "$log_file"
     local rc=${PIPESTATUS[0]}
     set -e
 
@@ -114,6 +97,9 @@ run_suite() {
     else
         echo "    FAIL (exit $rc)"
         FAILED_SUITES=$((FAILED_SUITES + 1))
+    fi
+    if [ "$rc" -eq 124 ]; then
+        TIME_OVER=1
     fi
 }
 
@@ -130,9 +116,9 @@ else
     echo "[skip] Fuzz seed validation"
 fi
 
-# --- [3/4] Failure pattern analysis ---
+# --- [2/3] Failure pattern analysis ---
 echo ""
-echo ">>> [3/4] Checking output for failure patterns..."
+echo ">>> [2/3] Checking output for failure patterns..."
 
 PATTERN_FAILURES=0
 
@@ -148,10 +134,10 @@ check_pattern() {
 
 check_pattern "panicked at"     "panic detected"
 check_pattern "assertion failed" "assertion failure"
-check_pattern "overflow"         "overflow detected"
+check_pattern "attempt to .* with overflow" "arithmetic overflow"
 check_pattern "out of bounds"    "out of bounds"
 check_pattern "index out of range" "index out of range"
-check_pattern "stack overflow"   "stack overflow"
+check_pattern "has overflowed its stack" "stack overflow"
 
 if grep -rEq '^\[RCH\] local \(|falling back to local' "$LOG_DIR"/*.log 2>/dev/null; then
     echo "  ERROR: rch local fallback detected"
@@ -159,24 +145,34 @@ if grep -rEq '^\[RCH\] local \(|falling back to local' "$LOG_DIR"/*.log 2>/dev/n
     ((PATTERN_FAILURES++)) || true
 fi
 
+if ! suite_bind_commit "$LOG_DIR"/*.log; then
+    ((PATTERN_FAILURES++)) || true
+fi
+
 if [ "$PATTERN_FAILURES" -eq 0 ]; then
     echo "  No failure patterns found"
 fi
 
-# --- [4/4] Artifact collection ---
+# --- [3/3] Artifact collection ---
 echo ""
-echo ">>> [4/4] Collecting artifacts..."
+echo ">>> [3/3] Collecting artifacts..."
 
-PASSED_TESTS=$({ grep -h -c "^test .* ok$" "$LOG_DIR"/*.log 2>/dev/null || true; } | awk '{s+=$1} END {print s+0}')
-FAILED_TESTS=$({ grep -h -c "^test .* FAILED$" "$LOG_DIR"/*.log 2>/dev/null || true; } | awk '{s+=$1} END {print s+0}')
+read -r PASSED_TESTS FAILED_TESTS <<< "$(suite_test_counts "$LOG_DIR"/*.log)"
 SUITE_ID="h2-security_e2e"
 SCENARIO_ID="E2E-SUITE-H2-SECURITY"
 SUMMARY_FILE="${ARTIFACT_DIR}/summary.json"
-REPRO_COMMAND="TEST_LOG_LEVEL=${TEST_LOG_LEVEL} RUST_LOG=${RUST_LOG} TEST_SEED=${TEST_SEED} bash ${SCRIPT_DIR}/$(basename "$0")"
+REPRO_COMMAND="${SUITE_COMMIT:+E2E_BASE=${SUITE_COMMIT} }TEST_LOG_LEVEL=${TEST_LOG_LEVEL} RUST_LOG=${RUST_LOG} TEST_SEED=${TEST_SEED} bash ${SCRIPT_DIR}/$(basename "$0")"
 RUN_ENDED_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 SUITE_STATUS="failed"
 if [ "$FAILED_SUITES" -eq 0 ] && [ "$PATTERN_FAILURES" -eq 0 ]; then
     SUITE_STATUS="passed"
+fi
+FAILURE_CLASS="test_or_pattern_failure"
+if [ "$SUITE_STATUS" = "passed" ]; then
+    FAILURE_CLASS="none"
+fi
+if [ "$TIME_OVER" -ne 0 ]; then
+    FAILURE_CLASS="time_limit"
 fi
 
 cat > "${SUMMARY_FILE}" << ENDJSON
@@ -188,6 +184,7 @@ cat > "${SUMMARY_FILE}" << ENDJSON
   "started_ts": "${RUN_STARTED_TS}",
   "ended_ts": "${RUN_ENDED_TS}",
   "status": "${SUITE_STATUS}",
+  "failure_class": "${FAILURE_CLASS}",
   "repro_command": "${REPRO_COMMAND}",
   "artifact_path": "${SUMMARY_FILE}",
   "suite": "${SUITE_ID}",
@@ -205,6 +202,7 @@ cat > "${SUMMARY_FILE}" << ENDJSON
   "skip_fuzz": ${SKIP_FUZZ:-0}
 }
 ENDJSON
+suite_add_fields "$SUMMARY_FILE"
 
 grep -r -oE "seed[= ]+0x[0-9a-fA-F]+" "$LOG_DIR"/*.log > "${ARTIFACT_DIR}/seeds.txt" 2>/dev/null || true
 grep -r -oE "trace_fingerprint[= ]+[a-f0-9]+" "$LOG_DIR"/*.log > "${ARTIFACT_DIR}/traces.txt" 2>/dev/null || true
@@ -231,6 +229,9 @@ else
 fi
 echo "==================================================================="
 
+if [ "$TIME_OVER" -ne 0 ]; then
+    exit 124
+fi
 if [ "$FAILED_SUITES" -ne 0 ] || [ "$PATTERN_FAILURES" -ne 0 ]; then
     exit 1
 fi

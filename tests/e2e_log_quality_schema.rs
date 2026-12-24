@@ -116,6 +116,8 @@ fn validate_suite_summary_v3(summary: &Value) -> Vec<String> {
         }
     }
 
+    errors.extend(validate_optional_fields(summary));
+
     // If status is failed, we require non-empty failure context.
     if let Some(Value::String(status)) = summary.get("status") {
         if status == "failed" {
@@ -131,6 +133,69 @@ fn validate_suite_summary_v3(summary: &Value) -> Vec<String> {
         }
     }
 
+    errors
+}
+
+/// The fields that bind a summary to a commit and split its scenarios into four
+/// groups. A suite may leave them out; what is there has to have the right shape.
+/// `validate_suite_summary_contract` in scripts/run_all_e2e.sh checks the same.
+fn validate_optional_fields(summary: &Value) -> Vec<String> {
+    let mut errors = Vec::new();
+    let name = |value: &Value| value.as_str().is_some_and(|text| !text.is_empty());
+
+    if let Some(commit) = summary.get("commit") {
+        let hash = commit.as_str().is_some_and(|text| {
+            text.len() == 40 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+        if !hash {
+            errors.push(format!("commit must be a full hash (got {commit})"));
+        }
+    }
+    for field in ["overlay_paths", "failed_scenarios"] {
+        if let Some(list) = summary.get(field) {
+            if !list.as_array().is_some_and(|list| list.iter().all(name)) {
+                errors.push(format!("{field} must be a list of names"));
+            }
+        }
+    }
+    for (field, keys) in [
+        ("expected_red", ["scenario_id", "bead_id", "expected_text"]),
+        ("not_run", ["scenario_id", "reason", "waits_for"]),
+    ] {
+        if let Some(list) = summary.get(field) {
+            let complete = |entry: &Value| keys.iter().all(|key| name(&entry[*key]));
+            if !list
+                .as_array()
+                .is_some_and(|list| list.iter().all(complete))
+            {
+                errors.push(format!("each entry of {field} needs {}", keys.join(", ")));
+            }
+        }
+    }
+
+    let count = |field: &str| summary.get(field).map(Value::as_u64);
+    for field in ["scenarios_selected", "scenarios_passed", "scenarios_failed"] {
+        if count(field) == Some(None) {
+            errors.push(format!("{field} must be a count"));
+        }
+    }
+    let listed = |field: &str| summary[field].as_array().map_or(0, Vec::len) as u64;
+    let number = |field: &str| count(field).flatten().unwrap_or(0);
+    if count("scenarios_selected").is_some()
+        && number("scenarios_selected")
+            != number("scenarios_passed")
+                + number("scenarios_failed")
+                + listed("expected_red")
+                + listed("not_run")
+    {
+        errors.push("scenarios_selected must be the sum of the four groups".to_string());
+    }
+    if summary.get("failed_scenarios").is_some()
+        && count("scenarios_failed").is_some()
+        && number("scenarios_failed") != listed("failed_scenarios")
+    {
+        errors.push("scenarios_failed must count failed_scenarios".to_string());
+    }
     errors
 }
 
@@ -175,6 +240,83 @@ fn suite_summary_v3_accepts_valid_payload() {
         errors.is_empty(),
         "unexpected validation errors: {errors:?}"
     );
+}
+
+#[test]
+fn suite_summary_v3_checks_the_optional_fields_that_are_there() {
+    let good = serde_json::json!({
+        "schema_version": "e2e-suite-summary-v3",
+        "suite_id": "http_e2e",
+        "scenario_id": "E2E-SUITE-HTTP",
+        "seed": "0xDEADBEEF",
+        "started_ts": "2026-12-23T03:00:00Z",
+        "ended_ts": "2026-12-23T03:00:30Z",
+        "status": "failed",
+        "failure_class": "test_or_pattern_failure",
+        "repro_command": "bash scripts/test_http_e2e.sh",
+        "artifact_path": "target/e2e-results/http/artifacts_1/summary.json",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "overlay_paths": [],
+        "scenarios_selected": 4,
+        "scenarios_passed": 1,
+        "scenarios_failed": 1,
+        "failed_scenarios": ["E2E-HTTP-02"],
+        "expected_red": [
+            {"scenario_id": "E2E-HTTP-03", "bead_id": "asupersync-x", "expected_text": "reset"}
+        ],
+        "not_run": [
+            {"scenario_id": "E2E-HTTP-04", "reason": "no server", "waits_for": "asupersync-y"}
+        ],
+    });
+    assert_eq!(validate_suite_summary_v3(&good), Vec::<String>::new());
+
+    for (field, value, complaint) in [
+        ("commit", serde_json::json!("main"), "full hash"),
+        (
+            "overlay_paths",
+            serde_json::json!("src/lib.rs"),
+            "overlay_paths must be",
+        ),
+        (
+            "failed_scenarios",
+            serde_json::json!([2]),
+            "failed_scenarios must be",
+        ),
+        (
+            "failed_scenarios",
+            serde_json::json!([]),
+            "must count failed_scenarios",
+        ),
+        (
+            "scenarios_passed",
+            serde_json::json!("1"),
+            "scenarios_passed must be a count",
+        ),
+        (
+            "scenarios_selected",
+            serde_json::json!(5),
+            "sum of the four groups",
+        ),
+        (
+            "expected_red",
+            serde_json::json!([{"scenario_id": "E2E-HTTP-03", "bead_id": "asupersync-x"}]),
+            "each entry of expected_red needs",
+        ),
+        (
+            "not_run",
+            serde_json::json!(["E2E-HTTP-04"]),
+            "each entry of not_run needs",
+        ),
+    ] {
+        let mut bad = good.clone();
+        bad[field] = value;
+        let errors = validate_suite_summary_v3(&bad);
+        assert!(
+            errors.iter().any(|error| error.contains(complaint)),
+            "{field} = {}: {errors:?}",
+            bad[field]
+        );
+    }
 }
 
 #[test]
@@ -880,14 +1022,24 @@ exit "$code"
         let project = tempfile::tempdir().expect("create project");
         let root = project.path();
         fs::create_dir(root.join("scripts")).expect("create scripts");
-        copy_script(root, "count_matches.sh");
+        copy_script(root, "e2e_suite_lib.sh");
         let rch = root.join("fake_rch.sh");
         write_executable(
             &rch,
-            "#!/usr/bin/env bash\nprintf '%s\\n' 'running 2 tests' 'test one::a ... ok' \
-             'test one::b ... ok' 'test result: ok. 2 passed; 0 failed; 0 ignored'\n",
+            "#!/usr/bin/env bash\nprintf '%s\\n' 'running 3 tests' 'test one::a ... ok' \
+             'test one::b ... ok' 'test one::c ... ok' \
+             'test result: ok. 3 passed; 0 failed; 0 ignored'\n",
         );
-        for suite in ["distributed", "fabric", "http", "messaging", "transport"] {
+        for suite in [
+            "database",
+            "distributed",
+            "fabric",
+            "h2_security",
+            "http",
+            "messaging",
+            "transport",
+            "websocket",
+        ] {
             let script = format!("test_{suite}_e2e.sh");
             copy_script(root, &script);
             let output = Command::new("bash")
@@ -1045,7 +1197,7 @@ fn dependency_sovereignty_runner_is_registered_and_fail_closed() {
         "Unknown dependency sovereignty scenario",
         "suite_args=(--scenario \"$SCENARIO_FILTER\")",
         "bash \"$script_path\" \"${suite_args[@]}\"",
-        "replay_command=\"RCH_REQUIRE_REMOTE=1 TEST_LOG_LEVEL=",
+        "replay_command=\"RCH_REQUIRE_REMOTE=1 ${replay_command} --scenario ${SCENARIO_FILTER}\"",
     ] {
         assert!(
             orchestrator.contains(token),
