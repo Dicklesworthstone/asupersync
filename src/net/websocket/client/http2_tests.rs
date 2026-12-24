@@ -396,6 +396,61 @@ fn dropped_receive_can_resume_and_report_server_close_once_after_both_half_close
     });
 }
 
+#[test]
+fn handler_that_never_returns_after_a_clean_close_is_cancelled_after_the_drain_grace() {
+    native(|driver, owner| async move {
+        let (entered, mut entering) = oneshot::channel();
+        let entered = Arc::new(Mutex::new(Some(entered)));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let observed_cancelled = Arc::clone(&cancelled);
+        let handler = move |request: StreamingServerRequest| {
+            assert_request(&request, "http", "/stay");
+            let entered = entered.lock().unwrap().take().unwrap();
+            let cancelled = Arc::clone(&observed_cancelled);
+            async move {
+                WebSocketAcceptor::new()
+                    .protocol("chat")
+                    .ping_interval(None)
+                    .close_timeout(WATCHDOG)
+                    .accept_http2(request, move |cx, mut socket| async move {
+                        entered.send_blocking(cx.clone()).unwrap();
+                        let message = socket.recv(&cx).await?;
+                        assert!(matches!(message, Some(Message::Close(_))));
+                        let receipt = socket.finish(&cx).await?;
+                        let (_never, mut waiting) = oneshot::channel::<()>();
+                        assert!(waiting.recv(&cx).await.is_err());
+                        assert!(cx.is_cancel_requested());
+                        cancelled.fetch_add(1, Ordering::SeqCst);
+                        Ok(receipt)
+                    })
+                    .unwrap()
+            }
+        };
+        exercise(
+            driver,
+            handler,
+            ListenerMode::Plain,
+            move |address, controls| async move {
+                let client = Http2Client::new().timeout(WATCHDOG);
+                let socket = Http2ClientWebSocket::connect(
+                    &owner,
+                    &client,
+                    &format!("ws://{address}/stay"),
+                    options(),
+                    tunnel(),
+                )
+                .await
+                .unwrap();
+                let request = entering.recv(&controls.driver).await.unwrap();
+                socket.finish(&owner).await.unwrap();
+                wait_retired(&request, &controls.in_flight).await;
+                assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+            },
+        )
+        .await;
+    });
+}
+
 struct CountWrites {
     stream: TcpStream,
     written: Arc<AtomicUsize>,

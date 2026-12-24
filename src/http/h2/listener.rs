@@ -4240,6 +4240,9 @@ where
     #[cfg(feature = "http2-streaming")]
     let mut incoming = streaming
         .map(|dispatch| StreamingRequests::new(dispatch, Arc::clone(&stats.streaming_body_budget)));
+    // Tunnels that had ended in both directions when the peer hung up.
+    #[cfg(feature = "http2-streaming")]
+    let mut ended_tunnels: BTreeMap<u32, ActiveProducedBody> = BTreeMap::new();
     let result = async {
         let mut preface = [0u8; CLIENT_PREFACE.len()];
         let preface_read = crate::time::timeout(
@@ -4732,7 +4735,26 @@ where
                     );
                 }
                 DriverEvent::Frame(None) => {
-                    // Peer closed the transport.
+                    // Peer closed the transport. A tunnel that had already
+                    // ended in both directions loses nothing by that: its
+                    // request may still return and clean up.
+                    #[cfg(feature = "http2-streaming")]
+                    if let Some(incoming) = &incoming {
+                        let ended: Vec<u32> = produced_bodies
+                            .iter()
+                            .filter(|(stream_id, state)| {
+                                state.cancellation.half_closed
+                                    && incoming.input_ended(**stream_id)
+                                    && !conn.has_pending_frames_for_stream(**stream_id)
+                            })
+                            .map(|(stream_id, _)| *stream_id)
+                            .collect();
+                        for stream_id in ended {
+                            if let Some(state) = produced_bodies.remove(&stream_id) {
+                                ended_tunnels.insert(stream_id, state);
+                            }
+                        }
+                    }
                     for stream_id in pending_requests.keys().copied() {
                         record_h2_body_diagnostic(
                             stream_id,
@@ -5523,6 +5545,25 @@ where
         } else {
             crate::http::h1::stream::IncomingBodyError::ClientAborted
         };
+        if !ended_tunnels.is_empty() {
+            let ended: Vec<u32> = ended_tunnels.keys().copied().collect();
+            let retiring = crate::time::timeout(
+                task_cx.now(),
+                request_drain_grace,
+                incoming.retire_ended(&ended, &error),
+            );
+            let retired = matches!(
+                race_force_close(&shutdown_signal, retiring).await,
+                Some(Ok(()))
+            );
+            for state in ended_tunnels.values_mut() {
+                if retired {
+                    state.cancellation.disarm();
+                } else {
+                    state.cancel("HTTP/2 tunnel request outlived its connection");
+                }
+            }
+        }
         incoming.close(error).await;
     }
     let closed = request_owners.close(closing_reason).await;

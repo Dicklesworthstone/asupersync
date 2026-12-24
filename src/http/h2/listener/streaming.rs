@@ -508,6 +508,13 @@ impl StreamingRequests {
         })
     }
 
+    /// Whether the peer ended this request's input and nothing failed it.
+    pub(super) fn input_ended(&self, stream_id: u32) -> bool {
+        self.entries
+            .get(&stream_id)
+            .is_some_and(|entry| entry.end_stream && !entry.failed)
+    }
+
     pub(super) fn fail(&mut self, stream_id: u32, error: IncomingBodyError) {
         self.early_response_stops.remove(&stream_id);
         if let Some(entry) = self.entries.get_mut(&stream_id) {
@@ -1209,6 +1216,47 @@ impl StreamingRequests {
             false
         });
         reset_queued
+    }
+
+    /// Fail every request except those in `ended`, then wait until these have
+    /// returned and closed their regions.
+    ///
+    /// The caller bounds the wait. [`Self::close`] cancels what still runs.
+    pub(super) async fn retire_ended(&mut self, ended: &[u32], error: &IncomingBodyError) {
+        for (stream_id, entry) in &mut self.entries {
+            if !ended.contains(stream_id) {
+                entry.fail(error.clone());
+            }
+        }
+        std::future::poll_fn(|poll_cx| {
+            for stream_id in ended {
+                let Some(entry) = self.entries.get_mut(stream_id) else {
+                    continue;
+                };
+                // Also hands over input that the handler had not read yet.
+                loop {
+                    match entry.poll(poll_cx) {
+                        Ok((false, 0)) => break,
+                        Ok(_) => {}
+                        // The handler is done with its request body.
+                        Err(error) => entry.abandon(error),
+                    }
+                }
+                if entry.coordinator.is_none() {
+                    entry.completion_seen = true;
+                    if let Some(source) = &mut entry.source {
+                        source.cancel_on_drop = false;
+                    }
+                    self.entries.remove(stream_id);
+                }
+            }
+            if ended.iter().any(|id| self.entries.contains_key(id)) {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
     }
 
     pub(super) async fn close(&mut self, error: IncomingBodyError) {
