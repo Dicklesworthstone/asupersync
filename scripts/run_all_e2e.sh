@@ -442,9 +442,9 @@ declare -A SUITE_ARTIFACT_ROOTS=(
 #
 # 2400: the script builds test targets of this crate. On 2026-12-23 a cold remote
 # build and run of three targets took 1404 s. h2-security builds two feature sets.
-# gate-controls took 276 s and 409 s on a busy host. The other values are what the
-# steps of a script may take by its own limits. An entry here is no reason to put a
-# suite into SUITE_ORDER.
+# gate-controls took 53 s on a busy host, and up to 409 s while its parts ran one
+# after another. The other values are what the steps of a script may take by its own
+# limits. An entry here is no reason to put a suite into SUITE_ORDER.
 SUITE_DEFAULT_TIMEOUT=300
 declare -A SUITE_TIMEOUTS=(
     [websocket]=2400

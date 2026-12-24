@@ -3,12 +3,14 @@
 # with 0, planted input with the right exit code and the name of the culprit
 # (asupersync-bi2462.294.4).
 #
-# This is part A, the scenarios without a Cargo job. So far it holds one:
+# This is part A, the scenarios without a Cargo job. So far it holds two:
+#   E2E-GATE-02  scripts/main_watchdog.py tests-ran, which tells gate scripts whether
+#                the tests that they name have run (asupersync-bi2462.184)
 #   E2E-GATE-03  scripts/run_all_e2e.sh and the suite's side of its contract,
 #                scripts/e2e_suite_lib.sh (asupersync-bi2462.291)
 #
 # The scripts under test come from one commit, not from the working tree. They run
-# in a folder of their own, where stubs stand in for all suites.
+# in folders of their own, where stubs stand in for all suites.
 #
 # Usage:
 #   ./scripts/test_gate_controls_e2e.sh
@@ -29,7 +31,6 @@ ARTIFACT_DIR="${PROJECT_ROOT}/target/e2e-results/gate_controls/gate-controls/${R
 LOG_FILE="${ARTIFACT_DIR}/gate-controls.log"
 SUMMARY_FILE="${ARTIFACT_DIR}/summary.json"
 RUN_STARTED_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-BEAD=asupersync-bi2462.291
 mkdir -p "$ARTIFACT_DIR"
 
 suite_select_commit "$PROJECT_ROOT"
@@ -120,9 +121,6 @@ make_project() {
     done < <(suites_of "${project}/scripts/run_all_e2e.sh")
 }
 
-PROJECT="${ARTIFACT_DIR}/project"
-make_project "$PROJECT"
-
 # plant [SCRIPT]: the stub SCRIPT behaves as the text on stdin says, all others are green.
 plant() {
     local file
@@ -146,7 +144,7 @@ step() {
     local got_exit=0 ran error="" began=$SECONDS
     shift 5
     : > "${PROJECT}/ran.txt"
-    OUTPUT="$(cd "$PROJECT" && env -u CI -u E2E_TIMEOUT -u E2E_OVERLAY_PATHS -u SUITE_TIMEOUT \
+    OUTPUT="$(cd "$PROJECT" && run_in_time env -u CI -u E2E_TIMEOUT -u E2E_OVERLAY_PATHS -u SUITE_TIMEOUT \
         "E2E_BASE=${SUITE_COMMIT}" "${STEP_ENV[@]}" \
         bash scripts/run_all_e2e.sh "$@" 2>&1)" || got_exit=$?
     ran="$(cut -d ' ' -f 1 "${PROJECT}/ran.txt" | tr '\n' ' ')"
@@ -160,7 +158,9 @@ step() {
     record "$name" "$input" "$got_exit" "$text" "$error" $((SECONDS - began))
 }
 
-# record NAME INPUT EXIT TEXT ERROR SECONDS: prints the row of a step.
+# record NAME INPUT EXIT TEXT ERROR SECONDS: prints the row of a step of SCENARIO,
+# with ROW_FIELDS in it.
+ROW_FIELDS='{}'
 record() {
     local outcome=passed
     if [[ -n "$5" ]]; then
@@ -169,11 +169,12 @@ record() {
     fi
     echo "E2E_ROW $(jq -cn --arg bead "$BEAD" --arg commit "$SUITE_COMMIT" --arg step "$1" \
         --arg input "$2" --argjson exit "$3" --arg culprit "$4" --arg error "$5" \
-        --argjson seconds "$6" --arg outcome "$outcome" '{
-            schema_version: 1, bead_id: $bead, scenario_id: "E2E-GATE-03",
-            gate: "scripts/run_all_e2e.sh", step: $step, input: $input, commit: $commit,
+        --argjson seconds "$6" --arg outcome "$outcome" --arg scenario "$SCENARIO" \
+        --arg gate "$GATE" --argjson fields "$ROW_FIELDS" '{
+            schema_version: 1, bead_id: $bead, scenario_id: $scenario,
+            gate: $gate, step: $step, input: $input, commit: $commit,
             exit_code: $exit, named_culprit: $culprit, duration_s: $seconds,
-            observed_outcome: $outcome} + if $error == "" then {} else {error: $error} end')"
+            observed_outcome: $outcome} + $fields + if $error == "" then {} else {error: $error} end')"
 }
 
 # check NAME VALUE EXPECTED: another fact about the step before.
@@ -186,18 +187,121 @@ check() {
 }
 
 # ---------------------------------------------------------------------------
+# E2E-GATE-02
+# ---------------------------------------------------------------------------
+
+# cargo_log "TARGET PASSED IGNORED FILTERED"...: what Cargo prints for test targets
+# in which nothing fails.
+cargo_log() {
+    local block target passed ignored filtered i
+    for block in "$@"; do
+        read -r target passed ignored filtered <<< "$block"
+        printf '     Running tests/%s.rs (/t/debug/deps/%s-0123456789abcdef)\n\n' "$target" "$target"
+        printf 'running %s tests\n' $((passed + ignored))
+        for ((i = 1; i <= passed; i++)); do
+            printf 'test case_%s ... ok\n' "$i"
+        done
+        for ((i = 1; i <= ignored; i++)); do
+            printf 'test slow_%s ... ignored\n' "$i"
+        done
+        printf '\ntest result: ok. %s passed; 0 failed; %s ignored; 0 measured; %s filtered out; finished in 0.01s\n\n' \
+            "$passed" "$ignored" "$filtered"
+    done
+}
+
+# remote_end EXIT: the line in which RCH reports the exit code of the remote command.
+remote_end() {
+    printf '  2026-01-01T00:00:00Z  INFO rch::hook: Remote command finished: exit=%s in 1000ms\n' "$1"
+}
+
+# verdict NAME INPUT BLAMED TEXT LOG_EXIT [ARGUMENT...]
+#
+# Gives the log on stdin to `main_watchdog.py tests-ran`, as a gate script does.
+# LOG_EXIT is the exit code of the command that wrote it. The report has to blame
+# exactly the targets in BLAMED, none for good input, and to contain TEXT.
+verdict() {
+    local name="$1" input="$2" want_blamed="$3" text="$4" log_exit="$5"
+    local log="${ARTIFACT_DIR}/tests_ran/${1// /_}.log"
+    local got_exit=0 want_exit=1 blamed error="" began=$SECONDS
+    shift 5
+    cat > "$log"
+    if [[ "$input" == good ]]; then
+        want_exit=0
+    fi
+    OUTPUT="$(run_in_time python3 "${ARTIFACT_DIR}/tests_ran/scripts/main_watchdog.py" tests-ran \
+        --log "$log" --exit-code "$log_exit" "$@" 2>&1)" || got_exit=$?
+    ROW_FIELDS="$(jq -c --arg log "$log" '{planted_file: $log, verdict} +
+        (.targets | {selected: map(.selected) | add, passed: map(.passed) | add,
+            failed: map(.failed) | add, ignored: map(.ignored) | add, filtered: map(.filtered) | add})' \
+        <<< "$OUTPUT" 2>/dev/null)" || ROW_FIELDS='{}'
+    blamed="$(jq -r '[.targets[] | select(.verdict != "pass") | .target] | join(" ")' <<< "$OUTPUT" 2>/dev/null)" ||
+        blamed="(no report)"
+    if [[ "$got_exit" -ne "$want_exit" ]]; then
+        error="exit code ${got_exit} instead of ${want_exit}"
+    elif [[ "$blamed" != "$want_blamed" ]]; then
+        error="blames '${blamed}' instead of '${want_blamed}'"
+    elif [[ "$OUTPUT" != *"$text"* ]]; then
+        error="does not say: ${text}"
+    fi
+    record "$name" "$input" "$got_exit" "${want_blamed:-none}" "$error" $((SECONDS - began))
+    ROW_FIELDS='{}'
+}
+
+gate_02() {
+    BEAD=asupersync-bi2462.184 SCENARIO=E2E-GATE-02 GATE="scripts/main_watchdog.py tests-ran"
+    mkdir -p "${ARTIFACT_DIR}/tests_ran/scripts"
+    from_commit "${ARTIFACT_DIR}/tests_ran" scripts/main_watchdog.py
+
+    { cargo_log "alpha 3 0 0" "beta 2 0 0"; remote_end 0; } |
+        verdict "complete log" good "" '"verdict": "pass"' 0 --target alpha --target beta
+    { cargo_log "alpha 1 1 4"; remote_end 0; } |
+        verdict "declared filter and ignored test" good "" '"verdict": "pass"' 0 \
+            --target alpha --filter case --ignored alpha=1
+    { cargo_log "alpha 0 0 5"; remote_end 0; } |
+        verdict "the filter matches nothing" planted alpha "alpha (0 selected" 0 \
+            --target alpha --filter nothing
+    { printf 'error: no test target named `gamma` in default-run packages\n'; remote_end 101; } |
+        verdict "a target does not exist" planted "alpha gamma" 'no target `gamma`' 101 \
+            --target alpha --target gamma
+    { cargo_log "alpha 3 0 0" "beta 0 0 0"; remote_end 0; } |
+        verdict "an empty target among green ones" planted beta "beta (0 selected" 0 \
+            --target alpha --target beta
+    { cargo_log "alpha 3 0 0" "beta 0 4 0"; remote_end 0; } |
+        verdict "all tests ignored" planted beta "beta (4 selected, 4 ignored)" 0 \
+            --target alpha --target beta
+    cargo_log "alpha 3 0 0" "beta 4 0 0" | sed '/case_4/,$d' |
+        verdict "cut off before the summary" planted "alpha beta" "no remote exit in log" 0 \
+            --target alpha --target beta
+    { cargo_log "alpha 3 0 0" "beta 4 0 0" | sed '/case_4/,$d'; remote_end 0; } |
+        verdict "cut off, but the command ended with 0" planted beta "the output ends before the test summary of: beta" 0 \
+            --target alpha --target beta
+}
+
+# ---------------------------------------------------------------------------
 # E2E-GATE-03
 # ---------------------------------------------------------------------------
 
-gate_03() {
-    local name script rows http=test_http_e2e.sh redis=test_redis_e2e.sh fabric=test_fabric_e2e.sh
-    local runner="${PROJECT}/scripts/run_all_e2e.sh"
+http=test_http_e2e.sh redis=test_redis_e2e.sh fabric=test_fabric_e2e.sh
 
-    # --- which suites run ---
+# start_part NAME [SUITE_ORDER]: a project of its own for a part of E2E-GATE-03.
+start_part() {
+    BEAD=asupersync-bi2462.291 SCENARIO=E2E-GATE-03 GATE=scripts/run_all_e2e.sh
+    PROJECT="${ARTIFACT_DIR}/project_$1"
+    shift
+    make_project "$PROJECT" "$@"
     plant
+}
+
+gate_03_names() {
+    local name script
+    start_part names
     while read -r name script; do
         step "--suite ${name}" good 0 "$script" "Status: PASSED" --suite "$name"
-    done < <(suites_of "$runner")
+    done < <(suites_of "${PROJECT}/scripts/run_all_e2e.sh")
+}
+
+gate_03_refused() {
+    start_part refused
     step "complete tables" good 0 "" "Scenario matrix completeness: PASSED" --verify-matrix
     step "unknown name" planted 1 "" "Unknown suite: nonsense" --suite nonsense
 
@@ -221,8 +325,12 @@ gate_03() {
     plant "$http" <<< 'write=0'
     step "exit 0 without a summary, an older green one lies there" planted 2 "$http" \
         "Artifact contract: FAILED" --suite http
+}
 
-    # --- the four groups of scenarios ---
+# The four groups of scenarios, and the commit.
+gate_03_groups() {
+    local rows
+    start_part groups
     plant "$http" << 'END'
 SCENARIOS=(E2E-X-01 E2E-X-02)
 judge 0 'test a ... E2E_ROW {"scenario_id":"E2E-X-01","step":"one","observed_outcome":"passed"}
@@ -274,8 +382,10 @@ test result: ok. 1 passed; 0 failed; 0 ignored' | plant "$http"
     step "another commit than asked for" planted 1 "$http" "FAIL (tested 0123456789" --suite http
     plant "$http" <<< 'fields="{\"tests_passed\":3,\"commit\":\"main\"}"'
     step "a commit that is no hash" planted 2 "$http" "Artifact contract: FAILED" --suite http
+}
 
-    # --- time limits ---
+gate_03_limits() {
+    start_part limits
     plant "$http" <<< 'sleep 30'
     STEP_ENV=(E2E_TIMEOUT=2)
     step "over the limit, no summary" planted 2 "$http" "TIMEOUT (2s)" --suite http
@@ -294,14 +404,14 @@ test result: ok. 1 passed; 0 failed; 0 ignored' | plant "$http"
     STEP_ENV=()
     step "limit of the table" good 0 "$http" "Status: PASSED" --suite http
     check "limit of the table, for the script" "$(cut -d ' ' -f 2 "${PROJECT}/ran.txt")" \
-        "$(($(sed -n '/^declare -A SUITE_TIMEOUTS=(/,/^)/s/^ *\[http\]=//p' "$runner") - 60))"
+        "$(($(sed -n '/^declare -A SUITE_TIMEOUTS=(/,/^)/s/^ *\[http\]=//p' "${PROJECT}/scripts/run_all_e2e.sh") - 60))"
     check "replay command names no limit" \
         "$(jq -r '.[0].replay_command | contains("E2E_TIMEOUT")' "$(manifest)")" false
+}
 
-    # --- several suites: 2 before 1 before 3 before 0 ---
-    PROJECT="${ARTIFACT_DIR}/project_three"
-    make_project "$PROJECT" "http redis fabric"
-    plant
+# Several suites in one run: 2 before 1 before 3 before 0.
+gate_03_several() {
+    start_part three "http redis fabric"
     step "three green suites" good 0 "${http} ${redis} ${fabric}" "Status: PASSED"
     printf 'NOT_RUN=("E2E-X-02|no server|asupersync-y")\njudge 0 %q\n' \
         'test result: ok. 1 passed; 0 failed; 0 ignored' | plant "$http"
@@ -312,14 +422,14 @@ test result: ok. 1 passed; 0 failed; 0 ignored' | plant "$http"
     step "one incomplete, one failed, one without a summary" planted 2 \
         "${http} ${redis} ${fabric}" "Artifact contract: FAILED"
 
-    PROJECT="${ARTIFACT_DIR}/project_none"
-    make_project "$PROJECT" ""
-    plant
+    start_part none ""
     step "nothing selected" planted 1 "" "No suite selected"
+}
 
-    # --- the suite scripts themselves, and a copy of the template in place of http ---
-    PROJECT="${ARTIFACT_DIR}/project_real"
-    make_project "$PROJECT"
+# The suite scripts themselves, and a copy of the template in place of http.
+gate_03_scripts() {
+    local name
+    start_part real
     for name in websocket messaging fabric transport database distributed h2-security redis; do
         from_commit "$PROJECT" "scripts/test_${name//-/_}_e2e.sh"
     done
@@ -383,8 +493,20 @@ manifest() {
     printf '%s/artifact_manifest.json' "$newest"
 }
 
+# Each part has folders of its own, so all of them run at the same time.
+PARTS=(gate_02 gate_03_names gate_03_refused gate_03_groups gate_03_limits gate_03_several gate_03_scripts)
 gate_exit=0
-gate_03 > "$LOG_FILE" 2>&1 || gate_exit=$?
+pids=()
+for part in "${PARTS[@]}"; do
+    "$part" > "${ARTIFACT_DIR}/${part}.log" 2>&1 &
+    pids+=($!)
+done
+for pid in "${pids[@]}"; do
+    wait "$pid" || gate_exit=$?
+done
+for part in "${PARTS[@]}"; do
+    cat "${ARTIFACT_DIR}/${part}.log"
+done > "$LOG_FILE"
 cat "$LOG_FILE"
 
 # ---------------------------------------------------------------------------
@@ -392,7 +514,7 @@ cat "$LOG_FILE"
 # ---------------------------------------------------------------------------
 
 echo ""
-SCENARIOS=(E2E-GATE-03)
+SCENARIOS=(E2E-GATE-02 E2E-GATE-03)
 suite_judge "$LOG_FILE" "$gate_exit" "$ARTIFACT_DIR"
 rows="$(grep -c '^' "${ARTIFACT_DIR}/scenarios.ndjson" || true)"
 passed="$(jq -s 'map(select(.observed_outcome == "passed")) | length' "${ARTIFACT_DIR}/scenarios.ndjson")"
@@ -400,7 +522,7 @@ jq -n --argjson fields "$SUITE_FIELDS" --arg status "$SUITE_STATUS" --arg class 
     --arg started "$RUN_STARTED_TS" --arg ended "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --arg path "$SUMMARY_FILE" --arg log "$LOG_FILE" --arg commit "$SUITE_COMMIT" \
     --arg repro "E2E_BASE=${SUITE_COMMIT} bash ${SCRIPT_DIR}/test_gate_controls_e2e.sh" \
-    --argjson overlays "$(suite_json_list "${SUITE_OVERLAYS[@]+"${SUITE_OVERLAYS[@]}"}")" \
+    --argjson overlays "$(suite_json_list "${SUITE_OVERLAYS[@]}")" \
     --argjson passed "$passed" --argjson rows "$rows" --argjson duration "$SECONDS" '{
         schema_version: "e2e-suite-summary-v3", suite_id: "gate_controls_e2e",
         scenario_id: "E2E-SUITE-GATE-CONTROLS", seed: "0", started_ts: $started, ended_ts: $ended,
