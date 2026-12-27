@@ -18,6 +18,11 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Setting the system clock no longer moves the deadlines of a browser
+    runtime (`asupersync-bi2462.313`)**: on `wasm32` the runtime's clock was
+    `Date.now()`. Set back by an hour, it stood still for an hour, and no
+    sleep or timeout ended; set forward, they all ended at once. It is now
+    `performance.now()`. Affected: v0.5.0 to v0.7.0.
   - **A Rust task in a browser wakes from a sleep (`asupersync-bi2462.217`)**:
     on `wasm32`, a runtime that had nothing left to run never asked the host for
     a timer. A task that only slept, or a timeout around a future that never

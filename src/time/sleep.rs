@@ -60,13 +60,30 @@ pub fn process_epoch() -> Instant {
 }
 
 #[cfg(target_arch = "wasm32")]
+mod host_clock {
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = performance, js_name = now, catch)]
+        fn performance_now() -> Result<f64, JsValue>;
+    }
+
+    /// The host's monotonic clock in milliseconds. Windows and workers have it. A
+    /// host without `performance` gets the wall clock, which moves when it is set.
+    pub(super) fn now_ms() -> f64 {
+        performance_now().unwrap_or_else(|_| js_sys::Date::now())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 /// Returns monotonic nanoseconds since first call on wasm32 targets.
 #[must_use]
 pub(crate) fn wasm_monotonic_nanos() -> u64 {
     static START_MS: OnceLock<f64> = OnceLock::new();
     static LAST_NANOS: crate::sync::atomic::AtomicU64 = crate::sync::atomic::AtomicU64::new(0);
-    let start = *START_MS.get_or_init(js_sys::Date::now);
-    let elapsed_ms = (js_sys::Date::now() - start).max(0.0);
+    let start = *START_MS.get_or_init(host_clock::now_ms);
+    let elapsed_ms = (host_clock::now_ms() - start).max(0.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let nanos = (elapsed_ms * 1_000_000.0) as u64;
     LAST_NANOS.fetch_max(nanos, Ordering::Relaxed).max(nanos)

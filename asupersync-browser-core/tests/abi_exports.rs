@@ -1882,6 +1882,10 @@ mod wasm32_runtime_host_timer {
                 this.live = () => live.size;
                 this.fire_early = () => [...live.keys()].forEach(run);
                 this.sleep = ms => new Promise(done => set(done, ms));
+                const wall = Date.now;
+                this.move_wall_clock = hours => {
+                    Date.now = hours ? () => wall() + hours * 3_600_000 : wall;
+                };
                 this.restore = () => {
                     globalThis.setTimeout = set;
                     globalThis.clearTimeout = clear;
@@ -1905,6 +1909,8 @@ mod wasm32_runtime_host_timer {
         fn fire_early(this: &HostTimerLog);
         #[wasm_bindgen(method)]
         fn sleep(this: &HostTimerLog, ms: i32) -> Promise;
+        #[wasm_bindgen(method)]
+        fn move_wall_clock(this: &HostTimerLog, hours: i32);
         #[wasm_bindgen(method)]
         fn restore(this: &HostTimerLog);
     }
@@ -2137,6 +2143,36 @@ mod wasm32_runtime_host_timer {
         let task = runtime.spawn_local(async { sleep(now(), Duration::from_millis(900)).await });
         assert_eq!(within(&timers, 5_000, task).await, Some(()));
         assert_on_time("a sleep above 250 ms", &timers, start, 900.0);
+        timers.restore();
+    }
+
+    /// bi2462.313: the runtime's clock was `Date.now()`, which jumps when the system's
+    /// clock is set. Set back by an hour, it stood still for an hour.
+    #[wasm_bindgen_test]
+    async fn a_sleep_ends_on_time_when_the_wall_clock_is_set_back() {
+        sleep_while_the_wall_clock_moves(-1).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_sleep_ends_on_time_when_the_wall_clock_is_set_forward() {
+        sleep_while_the_wall_clock_moves(1).await;
+    }
+
+    async fn sleep_while_the_wall_clock_moves(hours: i32) {
+        let timers = HostTimerLog::new();
+        let runtime = runtime();
+        let start = timers.now();
+        let task = runtime.spawn_local(async { sleep(now(), Duration::from_millis(300)).await });
+        host_sleep(&timers, 50).await;
+        timers.move_wall_clock(hours);
+        // Another task's turn reads the clock before the sleep is over.
+        let turn = runtime.spawn_local(async { now() });
+        let turned = within(&timers, 2_000, turn).await.is_some();
+        let ended = within(&timers, 2_000, task).await;
+        timers.move_wall_clock(0);
+        assert!(turned);
+        assert_eq!(ended, Some(()), "a sleep of 300 ms had not ended after 2 s");
+        assert_on_time("a sleep while the wall clock moves", &timers, start, 300.0);
         timers.restore();
     }
 }

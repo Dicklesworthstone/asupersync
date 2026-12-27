@@ -298,6 +298,8 @@ Timer backend adaptation contract (`asupersync-umelq.5.2`) binds this to explici
 - Small sub-floor jitter deltas are accumulated, then released deterministically.
 - Large forward deltas are capped per observation via `max_forward_step`, with remaining debt drained across subsequent observations.
 - The clock that a `wasm32` runtime builds for itself samples the host on every read and has no such cap. The next read would take the next step within the same host turn, so a cap would spread nothing; it would only leave the clock behind after an idle gap, and deadlines computed from it would pass too early. The pump's burst limit bounds the work that follows a gap.
+- That clock reads `performance.now()`, so setting the system clock does not move it. Only a host without `performance` gives it `Date.now()`.
+- While the machine sleeps, `performance.now()` runs on in browsers on Windows and stands still in browsers on macOS and Linux ([MDN](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now#ticking_during_sleep)). `std::time::Instant` stands still there too, so a deadline set before the sleep passes that much later, as it does in a native runtime.
 - Visibility suspend/resume must call clock suspend/resume so hidden-tab gaps do not explode timer deadlines in a single turn.
 
 ### F4 Capability Denial
