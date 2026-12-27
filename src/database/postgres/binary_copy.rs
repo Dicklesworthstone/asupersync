@@ -601,9 +601,10 @@ fn encode_typed_row(
             continue;
         }
         let sent_oid = value.type_oid();
+        // The binary form of these types is their text, and a string calls its format text.
         let text_family = sent_oid == oid::TEXT
             && matches!(expected_oid, oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::NAME);
-        if value.format() != Format::Binary
+        if (value.format() != Format::Binary && !text_family)
             || sent_oid == 0
             || (sent_oid != expected_oid && !text_family)
         {

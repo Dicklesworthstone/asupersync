@@ -9169,6 +9169,10 @@ impl MySqlTransaction<'_> {
             return Outcome::Err(Self::server_ended_error());
         }
         trace_database_transaction(cx, "mysql", "rollback", "start");
+        // A savepoint that was dropped owes exactly the ROLLBACK that follows. Left in place, the
+        // debt would be paid by another one before it. Unless the server acknowledges this one,
+        // `Drop` or the retirement of the connection puts the debt back.
+        self.conn.inner.needs_rollback = false;
         let cleanup_grace = self.conn.transaction_cleanup_grace();
         let result =
             crate::database::transaction::run_transaction_cleanup(cx, cleanup_grace, async {

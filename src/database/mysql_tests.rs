@@ -6866,12 +6866,15 @@ mod tests {
                             // owns partial framing, not just an empty read.
                             drop(pending);
                             assert!(stream.read_in_progress);
-                            assert!(matches!(
-                                stream.next(&cx).await,
-                                Outcome::Err(MySqlError::Protocol(message))
-                                    if message.contains("abandoned")
-                            ));
-                            assert!(stream.next(&cx).await.unwrap().is_none());
+                            // The second answer must not look like the end of the rows either
+                            // (5c81d6f84).
+                            for _ in 0..2 {
+                                assert!(matches!(
+                                    stream.next(&cx).await,
+                                    Outcome::Err(MySqlError::Protocol(message))
+                                        if message.contains("abandoned")
+                                ));
+                            }
                             drop(stream);
                             assert!(connection.inner.closed);
                             assert!(connection.inner.query_in_flight.load(Ordering::Acquire));

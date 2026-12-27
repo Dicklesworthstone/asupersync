@@ -14593,7 +14593,8 @@ mod tests {
             assert_eq!(conn.inner.pending_session_reset, !server_ok, "{case}");
         }
 
-        let mut conn = make_test_connection();
+        // The peer has to stay: a connection whose server has gone is not valid.
+        let (mut conn, _peer) = make_test_connection_with_peer();
         assert!(!conn.inner.pending_session_reset);
         assert!(run(mgr.reset_on_return(&cx, &mut conn)), "nothing to reset");
         assert!(run(mgr.is_valid(&cx, &mut conn)), "nothing to reset");
