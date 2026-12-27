@@ -11,6 +11,7 @@
 
 use super::graded::{GradedObligation, Resolution};
 use crate::record::{ObligationKind, ObligationState};
+use bounds::{Bounds, Without};
 use std::panic;
 
 /// Conformance test result for graded types requirements.
@@ -110,7 +111,7 @@ impl GradedConformanceHarness {
                 id: "GRAD-006",
                 description: "Clone is intentionally unavailable to preserve linearity",
                 level: RequirementLevel::Should,
-                test_fn: test_clone_preserves_state,
+                test_fn: test_clone_unavailable,
             },
             GradedConformanceTest {
                 id: "GRAD-007",
@@ -122,7 +123,7 @@ impl GradedConformanceHarness {
                 id: "GRAD-008",
                 description: "Send + Sync if inner type supports it",
                 level: RequirementLevel::Should,
-                test_fn: test_send_sync_conditional,
+                test_fn: test_send_sync,
             },
         ];
 
@@ -431,21 +432,51 @@ fn test_obligation_kinds_distinguishable() -> GradedConformanceResult {
     }
 }
 
-/// GRAD-006: Verify clone preserves obligation state correctly.
-fn test_clone_preserves_state() -> GradedConformanceResult {
-    let ob = GradedObligation::reserve(ObligationKind::Lease, "test_no_clone");
-    let raw = ob.into_raw();
+/// What the compiler decides about a type, as values. An inherent constant exists only
+/// for a type with its bound, and then it wins over the constant of the trait. That
+/// holds for a concrete type, not for a generic parameter.
+#[allow(dead_code)] // of each two constants, the one that loses is never read
+mod bounds {
+    pub(super) struct Bounds<T>(std::marker::PhantomData<T>);
 
+    pub(super) trait Without {
+        const CLONE: bool = false;
+        const SEND: bool = false;
+        const SYNC: bool = false;
+    }
+
+    impl<T> Without for Bounds<T> {}
+
+    impl<T: Clone> Bounds<T> {
+        pub(super) const CLONE: bool = true;
+    }
+
+    impl<T: Send> Bounds<T> {
+        pub(super) const SEND: bool = true;
+    }
+
+    impl<T: Sync> Bounds<T> {
+        pub(super) const SYNC: bool = true;
+    }
+}
+
+/// GRAD-006: Verify that an obligation cannot be cloned and then resolved twice.
+fn test_clone_unavailable() -> GradedConformanceResult {
+    clone_unavailable(Bounds::<GradedObligation>::CLONE)
+}
+
+fn clone_unavailable(clone: bool) -> GradedConformanceResult {
     GradedConformanceResult {
         requirement_id: "GRAD-006",
         description: "Clone unavailable preserves linearity",
         level: RequirementLevel::Should,
-        status: TestStatus::Pass,
-        evidence: format!(
-            "GradedObligation intentionally exposes no Clone impl; raw escape kept metadata kind={:?}, description={}",
-            raw.kind, raw.description
-        ),
-        confidence: 0.9,
+        status: if clone {
+            TestStatus::Fail
+        } else {
+            TestStatus::Pass
+        },
+        evidence: format!("GradedObligation: Clone = {clone}"),
+        confidence: 1.0,
     }
 }
 
@@ -488,27 +519,27 @@ fn test_debug_output_informative() -> GradedConformanceResult {
     }
 }
 
-/// GRAD-008: Verify Send + Sync traits are conditional.
-fn test_send_sync_conditional() -> GradedConformanceResult {
-    // This is a compile-time test, so we can only verify it doesn't panic
-    // In a real implementation, this would test the trait bounds
+/// GRAD-008: Verify that an obligation can move to and be shared with other threads.
+/// It holds no value of a user's type, so nothing excuses a missing bound.
+fn test_send_sync() -> GradedConformanceResult {
+    send_and_sync(
+        Bounds::<GradedObligation>::SEND,
+        Bounds::<GradedObligation>::SYNC,
+    )
+}
 
-    let ob = GradedObligation::reserve(ObligationKind::SendPermit, "test_send_sync");
-
-    // Try to use in a way that would require Send (simplified test)
-    let ob_moved = ob;
-
-    // Clean up
-    let _ = ob_moved.resolve(Resolution::Commit);
-
-    // If we get here, the basic usage works
+fn send_and_sync(send: bool, sync: bool) -> GradedConformanceResult {
     GradedConformanceResult {
         requirement_id: "GRAD-008",
-        description: "Send + Sync conditional",
+        description: "Send + Sync",
         level: RequirementLevel::Should,
-        status: TestStatus::Pass,
-        evidence: "Basic Send usage works".to_string(),
-        confidence: 0.8,
+        status: if send && sync {
+            TestStatus::Pass
+        } else {
+            TestStatus::Fail
+        },
+        evidence: format!("GradedObligation: Send = {send}, Sync = {sync}"),
+        confidence: 1.0,
     }
 }
 

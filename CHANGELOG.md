@@ -18,6 +18,10 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **The graded-obligation report can fail (`asupersync-bi2462.233`)**:
+    GRAD-006 (an obligation cannot be cloned) and GRAD-008 (it is `Send` and
+    `Sync`) passed whatever the type was. They now ask the compiler about
+    `GradedObligation`. Affected: v0.4.3 to v0.7.0.
   - **Setting the system clock no longer moves the deadlines of a browser
     runtime (`asupersync-bi2462.313`)**: on `wasm32` the runtime's clock was
     `Date.now()`. Set back by an hour, it stood still for an hour, and no
