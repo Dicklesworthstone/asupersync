@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 fn build_pg_frame(tag: u8, payload: &[u8]) -> Vec<u8> {
-    let len = (payload.len() + 4) as i32;
+    let len = i32::try_from(payload.len() + 4).unwrap();
     let mut frame = Vec::with_capacity(5 + payload.len());
     frame.push(tag);
     frame.extend_from_slice(&len.to_be_bytes());
@@ -118,7 +118,7 @@ fn pg_row_one_int(val: &str) -> Vec<u8> {
 
     let mut dr = Vec::new();
     dr.extend_from_slice(&1i16.to_be_bytes());
-    dr.extend_from_slice(&(val.len() as i32).to_be_bytes());
+    dr.extend_from_slice(&i32::try_from(val.len()).unwrap().to_be_bytes());
     dr.extend_from_slice(val.as_bytes());
     out.extend_from_slice(&build_pg_frame(b'D', &dr));
     out.extend_from_slice(&pg_command_complete("SELECT 1"));
@@ -245,7 +245,7 @@ fn pg_deadlock_40p01_retried_under_replay_safe_not_replay_unsafe_and_never_repla
                         let mut deadlock_fired = false;
                         while !stop_c.load(Ordering::Acquire) {
                             match read_pg_client_message(&mut stream) {
-                                Ok(Some((b'X', _))) | Ok(None) => break,
+                                Ok(Some((b'X', _)) | None) => break,
                                 Ok(Some((b'Q', body))) => {
                                     let sql = String::from_utf8_lossy(&body)
                                         .trim_end_matches('\0')
@@ -502,7 +502,8 @@ fn pg_pool_is_valid_restart_eof_notices_fatal_error_and_blackhole_ping() {
                             return;
                         }
                         let mut hs = pg_auth_ok();
-                        hs.extend_from_slice(&pg_backend_key_data(conn_num as i32, 99));
+                        let pid = i32::try_from(conn_num).unwrap();
+                        hs.extend_from_slice(&pg_backend_key_data(pid, 99));
                         hs.extend_from_slice(&pg_ready_for_query(b'I'));
                         if stream.write_all(&hs).is_err() {
                             return;
@@ -535,7 +536,7 @@ fn pg_pool_is_valid_restart_eof_notices_fatal_error_and_blackhole_ping() {
                                 continue;
                             }
                             match read_pg_client_message(&mut stream) {
-                                Ok(Some((b'X', _))) | Ok(None) => return,
+                                Ok(Some((b'X', _)) | None) => return,
                                 Ok(Some((b'S', _))) => {
                                     if stream.write_all(&pg_ready_for_query(b'I')).is_err() {
                                         return;
@@ -958,6 +959,7 @@ struct AlwaysFailAsyncManager {
     timestamps: Arc<std::sync::Mutex<Vec<u64>>>,
 }
 
+#[allow(clippy::unused_async_trait_impl)]
 impl AsyncConnectionManager for AlwaysFailAsyncManager {
     type Connection = ();
     type Error = Error;

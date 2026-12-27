@@ -2473,10 +2473,10 @@ mod tests {
         let reader = thread::spawn(move || {
             let mut saw_after_cancel = false;
             for _ in 0..4_096 {
+                // Asked before the lookup, or a result from before the cancellation counts too.
+                let cancelled = reader_flag.load(AtomicOrdering::Acquire);
                 let result = sl_reader.lookup(&reader_subject);
-                if reader_flag.load(AtomicOrdering::Acquire)
-                    && result.subscribers.contains(&cancelled_id)
-                {
+                if cancelled && result.subscribers.contains(&cancelled_id) {
                     saw_after_cancel = true;
                     break;
                 }
@@ -2554,11 +2554,11 @@ mod tests {
         let reader = thread::spawn(move || {
             let mut saw_after_cancel = false;
             for _ in 0..4_096 {
+                // Asked before the lookup, or a result from before the cancellation counts too.
+                let cancelled = reader_flag.load(AtomicOrdering::Acquire);
                 let result =
                     sl_reader.lookup_with_link_cache(&reader_subject, &mut reader_link_cache);
-                if reader_flag.load(AtomicOrdering::Acquire)
-                    && result.subscribers.contains(&cancelled_id)
-                {
+                if cancelled && result.subscribers.contains(&cancelled_id) {
                     saw_after_cancel = true;
                     break;
                 }

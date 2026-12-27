@@ -1,5 +1,6 @@
 //! ATP pushes through an owned SSH command channel or a loopback forward.
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 use std::io;
 use std::os::fd::OwnedFd;

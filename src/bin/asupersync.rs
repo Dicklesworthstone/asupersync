@@ -14930,12 +14930,13 @@ fn program_cancel_before_first_poll<'a>(cx: &'a Cx, region: &'a ChildRegion) -> 
                 seen.fetch_add(1, Ordering::AcqRel);
             }
         });
-        let mut joined_as_cancelled = false;
-        if let Ok(mut subject) = subject {
+        let joined_as_cancelled = if let Ok(mut subject) = subject {
             subject.abort_with_reason(CancelReason::user("lab differential"));
             let joined = subject.join(cx).await;
-            joined_as_cancelled = matches!(joined, Err(JoinError::Cancelled(_)));
-        }
+            matches!(joined, Err(JoinError::Cancelled(_)))
+        } else {
+            false
+        };
         vec![
             ("cancelled_at_start", counted(&cancelled_at_start)),
             ("joined_as_cancelled", i64::from(joined_as_cancelled)),

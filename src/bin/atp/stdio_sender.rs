@@ -1,5 +1,6 @@
 //! Send a selected tree on the authenticated SSH command's standard streams.
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 #[derive(clap::Args)]

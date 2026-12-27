@@ -392,8 +392,8 @@ fn pull_requires_client_certificates_and_never_falls_back_to_push_or_missing_alp
             .await;
             assert!(matches!(
                 report.outcome,
-                Err(LiveStreamError::Tls(_))
-                    | Err(LiveStreamError::Protocol("live ALPN was not negotiated"))
+                Err(LiveStreamError::Tls(_)
+                    | LiveStreamError::Protocol("live ALPN was not negotiated"))
             ));
             assert!(report.prefix.is_none());
             assert_eq!(reads.load(Ordering::SeqCst), 0);

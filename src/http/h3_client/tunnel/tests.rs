@@ -291,7 +291,7 @@ fn receive_fin_is_independent_and_connect_ignores_response_content_length() {
                 break;
             }
             Poll::Pending => {}
-            _ => panic!("unexpected tunnel progress"),
+            Poll::Ready(_) => panic!("unexpected tunnel progress"),
         }
     }
     assert!(read_closed);

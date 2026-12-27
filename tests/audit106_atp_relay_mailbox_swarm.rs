@@ -1392,11 +1392,11 @@ fn one_sender_cannot_use_up_the_relay() {
         let answer = mallory.begin(&numbered_transfer(number), &[chunk], b"manifest");
         assert!(answer["error"]["QuotaExceeded"].is_object(), "{answer}");
     };
-    refused(0, &[7; 40_000]);
+    refused(0, &vec![7; 40_000]);
     mallory.reserve(&numbered_transfer(1), &[b"x"]);
     mallory.reserve(&numbered_transfer(2), &[b"x"]);
     refused(3, b"x");
-    alice_at(&relay).deposit(&numbered_transfer(4), &[&[7; 30_000]]);
+    alice_at(&relay).deposit(&numbered_transfer(4), &[&vec![7; 30_000]]);
 
     mallory.ask("cancel_transfer", &numbered_transfer(1));
     mallory.reserve(&numbered_transfer(5), &[b"x"]);
@@ -3314,7 +3314,7 @@ fn a_second_run_fetches_only_what_is_missing() {
     // The file is there, so nobody has to be asked.
     let again: RemoteTransferReceipt = parse_json_stdout(&get.output().unwrap());
     assert_eq!(again, receipt);
-    assert!(gate.take("swarm_describe").len() == 2);
+    assert_eq!(gate.take("swarm_describe").len(), 2);
 }
 
 /// If all donors fail, the command says why, and what each one did.

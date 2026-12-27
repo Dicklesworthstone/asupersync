@@ -102,25 +102,19 @@ impl SseBodySender for Http2BodySender {
 
 #[cfg(all(feature = "http3", not(target_arch = "wasm32")))]
 impl SseBodySender for Http3BodySender {
-    fn send_bytes<'a>(
-        &'a mut self,
-        cx: &'a Cx,
-        bytes: Bytes,
-    ) -> impl Future<Output = Result<(), HttpError>> + Send + 'a {
-        async move {
-            let max_frame_bytes = self.max_frame_bytes().get();
-            if bytes.len() <= max_frame_bytes {
-                return Http3BodySender::send_bytes(self, cx, bytes).await;
-            }
-            // SSE validates the entire serialized event before this send and
-            // commits its accounting only after every fragment is admitted.
-            // Copy each fragment so a queued DATA frame cannot retain the
-            // allocation for an otherwise much larger prepared event.
-            for fragment in bytes.chunks(max_frame_bytes) {
-                Http3BodySender::send_bytes(self, cx, Bytes::copy_from_slice(fragment)).await?;
-            }
-            Ok(())
+    async fn send_bytes<'a>(&'a mut self, cx: &'a Cx, bytes: Bytes) -> Result<(), HttpError> {
+        let max_frame_bytes = self.max_frame_bytes().get();
+        if bytes.len() <= max_frame_bytes {
+            return Http3BodySender::send_bytes(self, cx, bytes).await;
         }
+        // SSE validates the entire serialized event before this send and
+        // commits its accounting only after every fragment is admitted.
+        // Copy each fragment so a queued DATA frame cannot retain the
+        // allocation for an otherwise much larger prepared event.
+        for fragment in bytes.chunks(max_frame_bytes) {
+            Http3BodySender::send_bytes(self, cx, Bytes::copy_from_slice(fragment)).await?;
+        }
+        Ok(())
     }
 
     fn finish(&mut self, cx: &Cx) -> Result<(), HttpError> {

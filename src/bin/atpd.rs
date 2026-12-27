@@ -2792,7 +2792,7 @@ impl Drop for ListenerAttached {
         };
         self.shutdown.returned.notify_all();
         if failed && let Some((sender, listener)) = &self.exit_notification {
-            let _ = sender.send(DaemonSignal::ListenerExited(*listener));
+            let _ = sender.send(DaemonSignal::ListenerExited(listener));
         }
     }
 }

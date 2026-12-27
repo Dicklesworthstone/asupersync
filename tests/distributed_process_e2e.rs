@@ -1307,7 +1307,8 @@ fn e2e_dist_05_a_revoked_parent_stops_new_work_in_another_process() {
     worker.tell(&serde_json::to_string(&tokens).unwrap());
 
     let sign = |set: &RevocationSet, key: &AuthKey, age: Duration| {
-        let issued_at = (wall_clock() - age).as_millis().try_into().unwrap();
+        let issued_at = wall_clock().checked_sub(age).unwrap();
+        let issued_at = issued_at.as_millis().try_into().unwrap();
         set.sign_epoch(key, issued_at).unwrap()
     };
     let mut step = |name: &str, queued: bool, epoch: Option<&[u8]>, expected: &str| {

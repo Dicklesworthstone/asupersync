@@ -276,7 +276,7 @@ fn gzip_publishes_decodable_data_before_eof_and_validates_footer_before_trailers
                 decoder.decompress(bytes.chunk(), &mut decoded).unwrap();
             }
             Poll::Pending => break,
-            other => panic!("unexpected pre-EOF result: {other:?}"),
+            other @ Poll::Ready(_) => panic!("unexpected pre-EOF result: {other:?}"),
         }
     }
     assert_eq!(
@@ -316,7 +316,9 @@ fn gzip_publishes_decodable_data_before_eof_and_validates_footer_before_trailers
                 decoder.decompress(bytes.chunk(), &mut decoded).unwrap()
             }
             Poll::Pending => break,
-            other => panic!("trailers cannot precede successful source EOF: {other:?}"),
+            other @ Poll::Ready(_) => {
+                panic!("trailers cannot precede successful source EOF: {other:?}")
+            }
         }
     }
     assert_eq!(decoded, b"hello world");

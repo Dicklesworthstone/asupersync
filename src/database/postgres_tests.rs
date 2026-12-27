@@ -4188,7 +4188,7 @@ mod tests {
                         );
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) => panic!("read recovery request: {error}"),
                 }
             }
@@ -4423,7 +4423,7 @@ mod tests {
                         );
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) => panic!("read managed control request: {error}"),
                 }
             }
@@ -5398,7 +5398,7 @@ mod tests {
                     ManagedControlCase::Commit,
                     ManagedControlCase::Rollback,
                 ] {
-                    for status in [b'I', b'T', b'E'] {
+                    for status in *b"ITE" {
                         for dirty in [false, true] {
                             let (mut conn, mut peer) = make_orphan_recovery_connection_with_peer();
                             conn.inner.needs_discard = dirty;
@@ -6082,7 +6082,7 @@ mod tests {
                     let (kind, parse) = read_frontend_frame(&mut peer);
                     assert_eq!(kind, b'P');
                     assert_eq!(parse[0], 0, "use the unnamed statement");
-                    assert_eq!(&parse[1..1 + sql.len()], sql.as_bytes());
+                    assert_eq!(&parse[1..=sql.len()], sql.as_bytes());
                     let (kind, bind) = read_frontend_frame(&mut peer);
                     assert_eq!(kind, b'B');
                     assert!(bind.windows(b"parameter".len()).any(|part| part == b"parameter"));
@@ -6815,7 +6815,7 @@ mod tests {
                 let rollback = command_complete_message("ROLLBACK");
                 let idle = ready_for_query(b'I');
                 let mut cases = Vec::new();
-                for status in [b'I', b'T', b'E'] {
+                for status in *b"ITE" {
                     cases.push((
                         format!("server error before ready {status:?}"),
                         [

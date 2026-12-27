@@ -1460,7 +1460,7 @@ mod tests {
             ));
             assert_eq!(decoder.active_stream_xid(), None);
         }
-        for tag in [b'b', b'P', b'K', b'r', b'p'] {
+        for tag in *b"bPKrp" {
             assert_eq!(
                 decoder.decode(&[tag]),
                 Err(PgOutputError::UnsupportedMessage { offset: 0, tag })

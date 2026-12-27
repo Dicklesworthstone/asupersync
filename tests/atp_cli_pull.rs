@@ -30,7 +30,7 @@ const ATP_BIN: &str = env!("CARGO_BIN_EXE_atp");
 // must cancel the local receiver rather than waiting out that budget.
 const COMMAND_LIMIT: Duration = Duration::from_secs(45);
 
-const SSH_SHIM: &str = r#"#!/usr/bin/env python3
+const SSH_SHIM: &str = r"#!/usr/bin/env python3
 import json
 import os
 from pathlib import Path
@@ -151,7 +151,7 @@ if mode in ('after-commit-fail', 'command-late-fail') and status == 0:
     print('fixture: SSH failed after sender acknowledgement', file=sys.stderr)
     sys.exit(42)
 sys.exit(status if status >= 0 else 128 - status)
-"#;
+";
 
 struct Fixture {
     root: PathBuf,

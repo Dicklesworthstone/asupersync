@@ -4068,7 +4068,7 @@ mod imp {
                 idle.is_empty(),
                 "a re-armed idle socket must stay quiet: {idle:?}"
             );
-            for (delivery, byte) in [b'x', b'y'].into_iter().enumerate() {
+            for (delivery, byte) in b"xy".iter().copied().enumerate() {
                 std::io::Write::write_all(&mut right, &[byte]).expect("write should succeed");
                 if delivery > 0 && !multishot {
                     let quiet = readiness_for(reactor, key, EDGE_QUIET, false);

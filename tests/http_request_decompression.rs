@@ -254,7 +254,7 @@ mod progressive {
                     early.extend_from_slice(chunk.chunk());
                 }
                 Poll::Pending => break,
-                other => panic!("unexpected pre-footer result: {other:?}"),
+                other @ Poll::Ready(_) => panic!("unexpected pre-footer result: {other:?}"),
             }
         }
         assert_eq!(

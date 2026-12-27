@@ -4839,6 +4839,7 @@ mod extended_connect {
         .unwrap()
     }
 
+    #[allow(clippy::fn_params_excessive_bools)]
     fn fixture(
         cx: &Cx,
         server: bool,

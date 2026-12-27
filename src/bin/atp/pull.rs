@@ -5,6 +5,7 @@
 //! endpoints bind/dial loopback. No public receiver or plaintext fallback is
 //! introduced. (br-asupersync-bi2462.63)
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 #[derive(Parser)]
