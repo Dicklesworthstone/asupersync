@@ -2450,11 +2450,13 @@ mod http_request_decoding {
                             }
                         }
                         assert!(wire.len() <= 65536);
+                        // Asked here: when this thread ends, the listener stops, and that may
+                        // replace the reason.
+                        assert_eq!(owner.cancel_reason().unwrap().kind, CancelKind::User);
                         owner
                     },
                 );
                 assert_eq!(calls.load(Ordering::SeqCst), 0);
-                assert_eq!(owner.cancel_reason().unwrap().kind, CancelKind::User);
                 assert!(owner.inner.read().cancel_waker_registrations.is_empty());
             }
         }

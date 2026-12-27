@@ -9435,7 +9435,15 @@ fn parallel_encode_region_error_drains_claimed_and_queued_pool_work() {
     );
     assert_eq!(pool.pending_count(), 0, "pool queue remains drained");
     assert_eq!(pool.busy_threads(), 0, "pool has no orphaned encode work");
-    assert!(runtime.is_quiescent(), "runtime returns to quiescence");
+    // `block_on` returns with the result, and the worker retires the task after that.
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !runtime.is_quiescent() {
+        assert!(
+            std::time::Instant::now() < until,
+            "runtime returns to quiescence"
+        );
+        std::thread::yield_now();
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

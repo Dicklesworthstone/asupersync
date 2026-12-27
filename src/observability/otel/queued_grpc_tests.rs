@@ -407,7 +407,11 @@ fn managed_all_signal_drain_preserves_owned_bytes_and_counts_partial_receipts() 
             "managed task exclusively owns delivery"
         );
         let report = service.join(&cx).await.unwrap();
-        assert!(matches!(report.delivery, Some(ManagedOtlpOutcome::Drained)));
+        assert!(
+            matches!(report.delivery, Some(ManagedOtlpOutcome::Drained)),
+            "{:?}",
+            report.delivery
+        );
         assert!(report.task.is_ok());
         assert_ne!(report.region_id, cx.region_id());
         let stats = queue.queue_stats();
@@ -582,7 +586,10 @@ fn continuous_consumer_wakes_for_admission_and_cancels_when_idle() {
         queue
             .enqueue_encoded(OtlpGrpcSignal::Logs, Vec::new())
             .unwrap();
-        drain.recv(&cx).await.unwrap();
+        if drain.recv(&cx).await.is_err() {
+            let end = running.join(&cx).await;
+            panic!("the consumer ended early: {end:?}");
+        }
         boundary
             .cancel(CancelReason::user("stop idle native queue"))
             .unwrap();

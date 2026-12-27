@@ -162,7 +162,13 @@ where
             received.extend_from_slice(chunk);
             data.advance(chunk.len());
         }
-        assert!(received.len() <= expected.len());
+        // Compared as it arrives: a wrong byte has to fail here, and not as a wait for the rest.
+        assert!(
+            expected.starts_with(&received),
+            "received {:?}, expected {:?}",
+            String::from_utf8_lossy(&received),
+            String::from_utf8_lossy(expected)
+        );
     }
     assert_eq!(received, expected);
 }
@@ -552,7 +558,7 @@ async fn idle_sse_cancellation_truncates_tls(cx: Cx) {
     }));
     read_data(
         &mut response.body,
-        b"event: update\ndata: owned TLS event\n\n",
+        b"event:update\ndata:owned TLS event\n\n",
     )
     .await;
     // Require both a decrypted event at the peer and a real source Pending.

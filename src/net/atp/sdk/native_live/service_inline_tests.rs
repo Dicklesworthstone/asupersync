@@ -125,20 +125,22 @@ fn stop_and_cancel_contain_wake_and_final_retirement_panics() {
 
 #[test]
 fn replacement_and_clear_retire_broken_waiters_outside_the_lock() {
+    struct Next(AtomicUsize);
+    impl Wake for Next {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
     let control = LiveStreamServiceControl::default();
     let replaced = register_broken_waiter(&control, false, true);
-    assert!(catch_unwind(AssertUnwindSafe(|| control.register(Waker::noop()))).is_ok());
+    let next = Arc::new(Next(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&next));
+    assert!(catch_unwind(AssertUnwindSafe(|| control.register(&waker))).is_ok());
     assert_eq!(replaced.wakes.load(Ordering::SeqCst), 0);
     assert_eq!(replaced.drops.load(Ordering::SeqCst), 1);
-    assert!(
-        control
-            .state
-            .lock()
-            .waiter
-            .as_ref()
-            .unwrap()
-            .will_wake(Waker::noop())
-    );
+    let registered = control.state.lock().waiter.clone();
+    registered.expect("the new waiter").wake();
+    assert_eq!(next.0.load(Ordering::SeqCst), 1);
 
     let cleared = register_broken_waiter(&control, false, true);
     assert!(catch_unwind(AssertUnwindSafe(|| control.clear_waiter())).is_ok());

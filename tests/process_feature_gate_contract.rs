@@ -1,7 +1,8 @@
 //! Feature membership contract for the `process` module gate and the slim runtime profile, plus two smoke checks.
 //!
 //! `process` is the host child-process module (`asupersync::process`): a real module gate, unlike the empty
-//! `runtime-core` / `native-runtime` markers. The module is built on native targets when the explicit
+//! `runtime-core` marker. It implies `native-runtime`, which carries the crates that reach the operating
+//! system, and nothing else. The module is built on native targets when the explicit
 //! `slim-runtime-profile` is not selected, or when `process` is selected as well. So the default, desktop and
 //! cross-platform groups keep it, a bare `--no-default-features` consumer keeps it for compatibility, and only a
 //! deliberate slim selection without `process` omits it. It is never part of a wasm profile (the module does not
@@ -51,9 +52,10 @@ fn enables(group: &str, feature: &str) -> bool {
 
 #[test]
 fn process_is_a_plain_gate_that_the_default_desktop_and_ci_groups_keep() {
-    assert!(
-        members("process").is_empty(),
-        "`process` must imply nothing"
+    assert_eq!(
+        members("process"),
+        ["native-runtime"],
+        "`process` must imply the native runtime and nothing else"
     );
     for group in ["default", "desktop-runtime-profile", "ci-cross-platform"] {
         assert!(
@@ -87,7 +89,7 @@ fn the_slim_profile_is_an_explicit_opt_in_that_omits_process_and_no_group_acquir
 }
 
 #[test]
-fn no_wasm_profile_enables_process_and_the_two_markers_stay_empty() {
+fn no_wasm_profile_enables_process_and_the_native_runtime_only_adds_crates() {
     for profile in [
         "wasm-browser-dev",
         "wasm-browser-prod",
@@ -98,9 +100,20 @@ fn no_wasm_profile_enables_process_and_the_two_markers_stay_empty() {
             !enables(profile, "process"),
             "`{profile}` must not enable `process`: the module does not exist on wasm32"
         );
+        assert!(
+            !enables(profile, "native-runtime"),
+            "`{profile}` must not enable `native-runtime`: its crates do not exist on wasm32"
+        );
     }
-    for marker in ["runtime-core", "native-runtime"] {
-        assert!(members(marker).is_empty(), "`{marker}` is still a marker");
+    assert!(
+        members("runtime-core").is_empty(),
+        "`runtime-core` is still a marker"
+    );
+    for member in members("native-runtime") {
+        assert!(
+            member.starts_with("dep:"),
+            "`native-runtime` must only add crates, and `{member}` is none"
+        );
     }
 }
 

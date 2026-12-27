@@ -308,35 +308,47 @@ async fn selected_success_survives_late_cancel(owner: Cx) {
     let factory_seen = Arc::clone(&seen);
     let (release, cleanup) = oneshot::channel();
     let mut cleanup = Some(cleanup);
+    let polling = Arc::new(AtomicBool::new(false));
+    let retry_polling = Arc::clone(&polling);
     let mut retrying = owner
         .spawn(move |retry_owner| async move {
-            let report = retry_owner
-                .retry_scoped(
-                    RetryPolicy::immediate(3),
-                    AlwaysRetry,
-                    move |attempt_cx, attempt| {
-                        assert_eq!(attempt, 1, "selected success must not be retried");
-                        let cleanup = cleanup.take().expect("one successful attempt");
-                        let seen = Arc::clone(&factory_seen);
-                        async move {
-                            let child_seen = Arc::clone(&seen);
-                            attempt_cx
-                                .spawn(move |child| child_cleanup(child, child_seen, cleanup))
-                                .unwrap();
-                            seen.wait(|state| state.parked.load(Ordering::Acquire))
-                                .await;
-                            Ok::<_, &'static str>(91_u64)
-                        }
-                    },
-                )
-                .await
-                .expect("successful retry report");
+            let mut retry = std::pin::pin!(retry_owner.retry_scoped(
+                RetryPolicy::immediate(3),
+                AlwaysRetry,
+                move |attempt_cx, attempt| {
+                    assert_eq!(attempt, 1, "selected success must not be retried");
+                    let cleanup = cleanup.take().expect("one successful attempt");
+                    let seen = Arc::clone(&factory_seen);
+                    async move {
+                        let child_seen = Arc::clone(&seen);
+                        attempt_cx
+                            .spawn(move |child| child_cleanup(child, child_seen, cleanup))
+                            .unwrap();
+                        seen.wait(|state| state.parked.load(Ordering::Acquire))
+                            .await;
+                        Ok::<_, &'static str>(91_u64)
+                    }
+                },
+            ));
+            let report = poll_fn(|task| {
+                retry_polling.store(true, Ordering::SeqCst);
+                let progress = retry.as_mut().poll(task);
+                retry_polling.store(false, Ordering::SeqCst);
+                progress
+            })
+            .await
+            .expect("successful retry report");
             assert!(retry_owner.checkpoint().is_err());
             report
         })
         .unwrap();
     seen.wait(|state| state.cleaning.load(Ordering::Acquire))
         .await;
+    // The poll that asks the subtree to close selects the success only afterwards, so a child on
+    // another worker can get here first. When that poll has ended, the selection stands.
+    while polling.load(Ordering::SeqCst) {
+        crate::runtime::yield_now().await;
+    }
     let reason =
         CancelReason::shutdown().with_cause(CancelReason::user("cancel during success drain"));
     retrying.abort_with_reason(reason.clone());
