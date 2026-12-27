@@ -581,7 +581,12 @@ fn splitting_after_abandoned_ping_write_preserves_and_flushes_the_ping() {
                 .recv_timeout(WATCHDOG)
                 .expect("owner split only after actual Pending Ping write");
             // The Ping can only follow the bytes queued before it, so the time
-            // that the kernel needs for them counts against the allowance.
+            // that the kernel needs for them counts against the allowance. The
+            // small buffer has done its work, and with it they need almost all
+            // of the allowance (470 to 479 ms of 500 on Linux).
+            socket2::SockRef::from(&peer)
+                .set_recv_buffer_size(256 * 1024)
+                .unwrap();
             let started = Instant::now();
             let mut prefilled = vec![0_u8; filled];
             peer.read_exact(&mut prefilled).unwrap();

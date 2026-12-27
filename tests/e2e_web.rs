@@ -2316,6 +2316,15 @@ fn e2e_router_https_h1_listener_routes_and_refuses_cross_protocol_peers() {
         );
         assert_eq!(handler_calls.load(Ordering::Acquire), 2);
 
+        // A connection keeps its place for a moment after its socket has closed. The one below must
+        // be the silent peer's, or the drain begins before the listener has accepted that.
+        for _ in 0..400 {
+            if manager.is_empty() {
+                break;
+            }
+            asupersync::time::sleep(asupersync::time::wall_now(), Duration::from_millis(5)).await;
+        }
+        assert!(manager.is_empty(), "the refused peers are gone");
         let mut silent = TcpStream::connect(addr)
             .await
             .expect("connect silent TLS peer");
