@@ -60,11 +60,11 @@ each part, what it does not protect against, and what the example prints.
 
 - [`macros_basic.rs`](macros_basic.rs) — `scope!`, `spawn!`, and `join!`
   fundamentals.
-- [`macros_nested.rs`](macros_nested.rs) — nested macro scopes and tree-shaped
-  ownership.
+- [`macros_nested.rs`](macros_nested.rs) — nested `scope!`, and a child region
+  that ends before its parent.
 - [`macros_race.rs`](macros_race.rs) — winner selection with loser cleanup.
-- [`macros_error_handling.rs`](macros_error_handling.rs) — structured macro
-  error handling.
+- [`macros_error_handling.rs`](macros_error_handling.rs) — errors with `join!`,
+  and an error and a panic of a spawned task.
 
 ## Deterministic testing and forensics
 
@@ -83,8 +83,10 @@ each part, what it does not protect against, and what the example prints.
 
 ## Services, protocols, and observability
 
-- [`atp_daemon_basic.rs`](atp_daemon_basic.rs) — configure an ATP daemon with
-  in-process peer and transfer state.
+- [`atp_daemon_basic.rs`](atp_daemon_basic.rs) — receive files over QUIC from the
+  senders on a list, and send some.
+- [`web_middleware.rs`](web_middleware.rs) — timeout, panic boundary,
+  compression and request log around the routes of a router.
 - [`atp_reconcile.rs`](atp_reconcile.rs) — plan a three-way directory
   reconciliation from saved manifests, without applying it.
 - [`native_host_loop.rs`](native_host_loop.rs) — drive a runtime from an

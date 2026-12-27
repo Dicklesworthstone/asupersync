@@ -183,7 +183,7 @@
       "file": "examples/README.md",
       "loc": {
         "start": 1,
-        "end": 164
+        "end": 166
       },
       "kind": "markdown",
       "demonstrates": [
@@ -217,17 +217,19 @@
       "file": "examples/atp_daemon_basic.rs",
       "loc": {
         "start": 1,
-        "end": 497
+        "end": 153
       },
       "kind": "rust",
       "demonstrates": [
-        "atp-daemon-configuration",
-        "peer-directory",
-        "transfer-accounting"
+        "atp-native-transfer",
+        "mutual-tls",
+        "sender-allow-list"
       ],
-      "feature_flags": [],
-      "run_command": "cargo run --example atp_daemon_basic",
-      "description": "Basic ATP daemon setup with in-process peer and transfer state."
+      "feature_flags": [
+        "tls"
+      ],
+      "run_command": "cargo run --example atp_daemon_basic --features tls",
+      "description": "Receive files over QUIC from listed senders until the daemon is stopped, and send a file and a folder to it."
     },
     {
       "name": "atp_dogfood_demo",
@@ -566,34 +568,34 @@
       "file": "examples/macros_error_handling.rs",
       "loc": {
         "start": 1,
-        "end": 24
+        "end": 43
       },
       "kind": "rust",
       "demonstrates": [
         "proc-macros",
-        "error-propagation",
-        "scope-failure"
+        "join-results",
+        "task-panic"
       ],
       "feature_flags": [],
       "run_command": "cargo run --example macros_error_handling",
-      "description": "Structured-concurrency macro error-handling example."
+      "description": "The errors that join! returns, and how an error and a panic of a spawned task reach the task that joins it."
     },
     {
       "name": "macros_nested",
       "file": "examples/macros_nested.rs",
       "loc": {
         "start": 1,
-        "end": 74
+        "end": 69
       },
       "kind": "rust",
       "demonstrates": [
         "proc-macros",
         "nested-scopes",
-        "structured-concurrency-tree"
+        "child-region"
       ],
       "feature_flags": [],
       "run_command": "cargo run --example macros_nested",
-      "description": "Nested macro scopes demonstrating tree-shaped task ownership."
+      "description": "Nested scope! on one region, and a child region that is cancelled and drained while a task outside it goes on."
     },
     {
       "name": "macros_race",
@@ -1079,6 +1081,27 @@
       ],
       "run_command": "cargo run --example typed_remote_add --features tls",
       "description": "Call a typed computation in another process over mutual TLS."
+    },
+    {
+      "name": "web_middleware",
+      "file": "examples/web_middleware.rs",
+      "loc": {
+        "start": 1,
+        "end": 89
+      },
+      "kind": "rust",
+      "demonstrates": [
+        "router-layers",
+        "request-budget",
+        "panic-boundary",
+        "response-compression",
+        "request-log"
+      ],
+      "feature_flags": [
+        "compression"
+      ],
+      "run_command": "cargo run --example web_middleware --features compression",
+      "description": "Wrap routes in a timeout, a panic boundary, compression and a request log, and see what each does to a request."
     }
   ]
 }

@@ -2214,6 +2214,14 @@ required-features = ["http3", "tls"]
 name = "typed_remote_add"
 required-features = ["tls"]
 
+[[example]]
+name = "atp_daemon_basic"
+required-features = ["tls"]
+
+[[example]]
+name = "web_middleware"
+required-features = ["compression"]
+
 [profile.release]
 opt-level = 3
 lto = "fat"
