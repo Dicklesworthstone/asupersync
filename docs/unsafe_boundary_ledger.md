@@ -126,6 +126,9 @@ a signal to the dispatcher thread. The action only stores to an atomic and calls
 for it are `a_dispatcher_that_lost_its_pipe_gives_the_signals_back` and
 E2E-RT-09; they say nothing about the Windows half.
 
+`asupersync-bi2462.281` gave `tests/native_runtime_e2e.rs` a waker made by hand,
+because no other one reports when it is cloned. Its row is new, with 2 operations.
+
 ## Row Schema
 
 Each `sites[]` row must include:
