@@ -2214,7 +2214,7 @@ fn commit_bound_atp_artifact_producer_and_matrix_gate_are_fail_closed() {
         "targets: x86_64-unknown-linux-gnu",
         "--target \"$ATP_BUILD_TARGET\"",
         "id: package",
-        "actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373",
+        "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8",
         "subject-path: ${{ steps.package.outputs.archive }}",
         "attestation-bundle-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jsonl",
         "atp-linux-x86_64-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}",

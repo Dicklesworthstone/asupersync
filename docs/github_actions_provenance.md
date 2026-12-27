@@ -5,12 +5,12 @@ The canonical inventory for `asupersync-mnotoo.3.1` is
 in `.github/workflows/` is selected by a lowercase 40-hex commit SHA and keeps
 a readable tag or dated branch-snapshot comment on the same line.
 
-The September 9 source review reconciles 191 references against the original
-182-reference inventory. The added Lean, TLC, and real-server jobs reuse the
-same reviewed SHAs and comments: three checkout, three cache, two Rust-toolchain,
-and one artifact-upload reference. The original review receipt and prior counts
-remain recorded. This is a static census; no workflow was executed for this
-release, which uses RCH and DSR.
+The December 26 review moves all 13 actions to their newest release and adds
+`reactor-handoff.yml`, which was missing here: 196 references in 13 workflow
+files. It compared `action.yml` of the old and the new pin and read the release
+notes of the major versions in between. It did not read the bundled JavaScript
+of the actions. The two earlier reviews remain recorded. No workflow was
+executed: GitHub Actions is disabled for this repository.
 
 ## Selection policy
 

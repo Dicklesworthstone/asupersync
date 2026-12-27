@@ -74,7 +74,7 @@ still fails at
 with `E0635 unknown feature stdsimd`. The aggregate preserves both outcomes
 and the September receipts in
 `prior_downstream_minimum_version_receipt`. The action-reference count is
-now 191 after nine additional call sites reused existing reviewed SHAs; this
+now 196 in 13 workflow files, all at the newest release of their action; this
 remains a static review without executing GitHub Actions.
 
 The generated-document child joins 14 displayed rows and 15 dependency names

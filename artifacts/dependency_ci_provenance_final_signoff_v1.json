@@ -25,8 +25,8 @@
   "source_contracts": [
     {
       "path": "artifacts/github_actions_provenance_v1.json",
-      "sha256": "f8564e12398ceacd5819507b537aa6ccce49629031f99476cc3c6d07898316a7",
-      "reviewed_prior_sha256": "672dfd9850e494f6142f588a430c682fa61c20fb911136c5770d29cfce80485e",
+      "sha256": "c1ade5d4973251c8f529cdeafc6b34faf42e1c093eb9a85e901f61629c0aca98",
+      "reviewed_prior_sha256": "f8564e12398ceacd5819507b537aa6ccce49629031f99476cc3c6d07898316a7",
       "owner_bead_id": "asupersync-mnotoo.3.1"
     },
     {
@@ -126,9 +126,9 @@
     }
   ],
   "github_actions_provenance": {
-    "workflow_file_count": 12,
-    "action_reference_count": 191,
-    "reviewed_prior_action_reference_count": 182,
+    "workflow_file_count": 13,
+    "action_reference_count": 196,
+    "reviewed_prior_action_reference_count": 191,
     "distinct_action_repository_count": 13,
     "exception_count": 0,
     "revision_format": "lowercase-full-40-hex-commit-sha",

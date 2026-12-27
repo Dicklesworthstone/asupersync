@@ -2,7 +2,7 @@
   "schema_version": 1,
   "artifact_id": "github-actions-provenance-v1",
   "bead_id": "asupersync-mnotoo.3.1",
-  "policy_as_of_date_utc": "2026-08-05",
+  "policy_as_of_date_utc": "2026-12-26",
   "artifact_kind": "policy_and_inventory_not_execution_receipt",
   "decision": "ENFORCE_REVIEWED_FULL_SHA_REFERENCES",
   "inventory": {
@@ -18,13 +18,14 @@
       ".github/workflows/perf-pr-check.yml",
       ".github/workflows/property-tests.yml",
       ".github/workflows/publish.yml",
+      ".github/workflows/reactor-handoff.yml",
       ".github/workflows/tokio_parity_dashboard_drift.yml"
     ],
-    "workflow_file_count": 12,
-    "action_reference_count": 191,
+    "workflow_file_count": 13,
+    "action_reference_count": 196,
     "distinct_action_repository_count": 13,
     "reference_classes": {
-      "remote_actions": 191,
+      "remote_actions": 196,
       "local_actions": 0,
       "reusable_workflows": 0,
       "container_actions": 0,
@@ -35,138 +36,120 @@
   "pins": [
     {
       "action": "actions/attest-build-provenance",
-      "source_ref": "v2.4.0",
-      "sha": "e8998f949152b193b063cb0ec769d69d929409be",
-      "version_comment": "v2.4.0",
-      "occurrences": 1,
-      "source_ref_url": "https://github.com/actions/attest-build-provenance/releases/tag/v2.4.0",
-      "provenance_url": "https://github.com/actions/attest-build-provenance/commit/e8998f949152b193b063cb0ec769d69d929409be"
-    },
-    {
-      "action": "actions/attest-build-provenance",
-      "source_ref": "v4.1.1 peeled commit",
-      "sha": "0f67c3f4856b2e3261c31976d6725780e5e4c373",
-      "version_comment": "v4.1.1",
-      "occurrences": 1,
-      "source_ref_url": "https://github.com/actions/attest-build-provenance/releases/tag/v4.1.1",
-      "provenance_url": "https://github.com/actions/attest-build-provenance/commit/0f67c3f4856b2e3261c31976d6725780e5e4c373"
+      "source_ref": "v4.2.2",
+      "sha": "4d101475d8b20a2381f78447822ac1eab6504dd8",
+      "version_comment": "v4.2.2",
+      "occurrences": 2,
+      "source_ref_url": "https://github.com/actions/attest-build-provenance/releases/tag/v4.2.2",
+      "provenance_url": "https://github.com/actions/attest-build-provenance/commit/4d101475d8b20a2381f78447822ac1eab6504dd8"
     },
     {
       "action": "actions/cache",
-      "source_ref": "v4.3.0",
-      "sha": "0057852bfaa89a56745cba8c7296529d2fc39830",
-      "version_comment": "v4.3.0",
+      "source_ref": "v6.1.0",
+      "sha": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+      "version_comment": "v6.1.0",
       "occurrences": 30,
-      "source_ref_url": "https://github.com/actions/cache/releases/tag/v4.3.0",
-      "provenance_url": "https://github.com/actions/cache/commit/0057852bfaa89a56745cba8c7296529d2fc39830"
+      "source_ref_url": "https://github.com/actions/cache/releases/tag/v6.1.0",
+      "provenance_url": "https://github.com/actions/cache/commit/55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
     },
     {
       "action": "actions/checkout",
-      "source_ref": "v4.2.2",
-      "sha": "11bd71901bbe5b1630ceea73d27597364c9af683",
-      "version_comment": "v4.2.2",
-      "occurrences": 1,
-      "source_ref_url": "https://github.com/actions/checkout/releases/tag/v4.2.2",
-      "provenance_url": "https://github.com/actions/checkout/commit/11bd71901bbe5b1630ceea73d27597364c9af683"
-    },
-    {
-      "action": "actions/checkout",
-      "source_ref": "v4.4.0",
-      "sha": "11d5960a326750d5838078e36cf38b85af677262",
-      "version_comment": "v4.4.0",
-      "occurrences": 50,
-      "source_ref_url": "https://github.com/actions/checkout/releases/tag/v4.4.0",
-      "provenance_url": "https://github.com/actions/checkout/commit/11d5960a326750d5838078e36cf38b85af677262"
+      "source_ref": "v7.0.1",
+      "sha": "3d3c42e5aac5ba805825da76410c181273ba90b1",
+      "version_comment": "v7.0.1",
+      "occurrences": 53,
+      "source_ref_url": "https://github.com/actions/checkout/releases/tag/v7.0.1",
+      "provenance_url": "https://github.com/actions/checkout/commit/3d3c42e5aac5ba805825da76410c181273ba90b1"
     },
     {
       "action": "actions/configure-pages",
-      "source_ref": "v5.0.0",
-      "sha": "983d7736d9b0ae728b81ab479565c72886d7745b",
-      "version_comment": "v5.0.0",
+      "source_ref": "v6.0.0",
+      "sha": "45bfe0192ca1faeb007ade9deae92b16b8254a0d",
+      "version_comment": "v6.0.0",
       "occurrences": 1,
-      "source_ref_url": "https://github.com/actions/configure-pages/releases/tag/v5.0.0",
-      "provenance_url": "https://github.com/actions/configure-pages/commit/983d7736d9b0ae728b81ab479565c72886d7745b"
+      "source_ref_url": "https://github.com/actions/configure-pages/releases/tag/v6.0.0",
+      "provenance_url": "https://github.com/actions/configure-pages/commit/45bfe0192ca1faeb007ade9deae92b16b8254a0d"
     },
     {
       "action": "actions/deploy-pages",
-      "source_ref": "v4.0.5",
-      "sha": "d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e",
-      "version_comment": "v4.0.5",
+      "source_ref": "v5.0.1",
+      "sha": "368f82528645a54fb793d4d04e342629a3f51346",
+      "version_comment": "v5.0.1",
       "occurrences": 1,
-      "source_ref_url": "https://github.com/actions/deploy-pages/releases/tag/v4.0.5",
-      "provenance_url": "https://github.com/actions/deploy-pages/commit/d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e"
+      "source_ref_url": "https://github.com/actions/deploy-pages/releases/tag/v5.0.1",
+      "provenance_url": "https://github.com/actions/deploy-pages/commit/368f82528645a54fb793d4d04e342629a3f51346"
     },
     {
       "action": "actions/download-artifact",
-      "source_ref": "v4.3.0",
-      "sha": "d3f86a106a0bac45b974a628896c90dbdf5c8093",
-      "version_comment": "v4.3.0",
+      "source_ref": "v8.0.2",
+      "sha": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+      "version_comment": "v8.0.2",
       "occurrences": 5,
-      "source_ref_url": "https://github.com/actions/download-artifact/releases/tag/v4.3.0",
-      "provenance_url": "https://github.com/actions/download-artifact/commit/d3f86a106a0bac45b974a628896c90dbdf5c8093"
+      "source_ref_url": "https://github.com/actions/download-artifact/releases/tag/v8.0.2",
+      "provenance_url": "https://github.com/actions/download-artifact/commit/9000827ccba6bdab643e8b6fd33ac0654aef8333"
     },
     {
       "action": "actions/github-script",
-      "source_ref": "v7.1.0",
-      "sha": "f28e40c7f34bde8b3046d885e986cb6290c5673b",
-      "version_comment": "v7.1.0",
+      "source_ref": "v9.0.0",
+      "sha": "3a2844b7e9c422d3c10d287c895573f7108da1b3",
+      "version_comment": "v9.0.0",
       "occurrences": 3,
-      "source_ref_url": "https://github.com/actions/github-script/releases/tag/v7.1.0",
-      "provenance_url": "https://github.com/actions/github-script/commit/f28e40c7f34bde8b3046d885e986cb6290c5673b"
+      "source_ref_url": "https://github.com/actions/github-script/releases/tag/v9.0.0",
+      "provenance_url": "https://github.com/actions/github-script/commit/3a2844b7e9c422d3c10d287c895573f7108da1b3"
     },
     {
       "action": "actions/setup-node",
-      "source_ref": "v4.4.0",
-      "sha": "49933ea5288caeca8642d1e84afbd3f7d6820020",
-      "version_comment": "v4.4.0",
+      "source_ref": "v7.2.0",
+      "sha": "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
+      "version_comment": "v7.2.0",
       "occurrences": 1,
-      "source_ref_url": "https://github.com/actions/setup-node/releases/tag/v4.4.0",
-      "provenance_url": "https://github.com/actions/setup-node/commit/49933ea5288caeca8642d1e84afbd3f7d6820020"
+      "source_ref_url": "https://github.com/actions/setup-node/releases/tag/v7.2.0",
+      "provenance_url": "https://github.com/actions/setup-node/commit/8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
     },
     {
       "action": "actions/upload-artifact",
-      "source_ref": "v4.6.2",
-      "sha": "ea165f8d65b6e75b540449e92b4886f43607fa02",
-      "version_comment": "v4.6.2",
-      "occurrences": 52,
-      "source_ref_url": "https://github.com/actions/upload-artifact/releases/tag/v4.6.2",
-      "provenance_url": "https://github.com/actions/upload-artifact/commit/ea165f8d65b6e75b540449e92b4886f43607fa02"
+      "source_ref": "v7.0.2",
+      "sha": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+      "version_comment": "v7.0.2",
+      "occurrences": 54,
+      "source_ref_url": "https://github.com/actions/upload-artifact/releases/tag/v7.0.2",
+      "provenance_url": "https://github.com/actions/upload-artifact/commit/cf430e030ddbb5b0abf93d22962f4752f3646cd9"
     },
     {
       "action": "actions/upload-pages-artifact",
-      "source_ref": "v3.0.1",
-      "sha": "56afc609e74202658d3ffba0e8f6dda462b719fa",
-      "version_comment": "v3.0.1",
+      "source_ref": "v5.0.1",
+      "sha": "184611a949513b20f61dfa428290541c8711cfdf",
+      "version_comment": "v5.0.1",
       "occurrences": 1,
-      "source_ref_url": "https://github.com/actions/upload-pages-artifact/releases/tag/v3.0.1",
-      "provenance_url": "https://github.com/actions/upload-pages-artifact/commit/56afc609e74202658d3ffba0e8f6dda462b719fa"
+      "source_ref_url": "https://github.com/actions/upload-pages-artifact/releases/tag/v5.0.1",
+      "provenance_url": "https://github.com/actions/upload-pages-artifact/commit/184611a949513b20f61dfa428290541c8711cfdf"
     },
     {
       "action": "codecov/codecov-action",
-      "source_ref": "v4.6.0 peeled commit",
-      "sha": "b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238",
-      "version_comment": "v4.6.0",
+      "source_ref": "v7.2.0",
+      "sha": "84b928902c8a96b3233d9019a0c1384c2a593d32",
+      "version_comment": "v7.2.0",
       "occurrences": 1,
-      "source_ref_url": "https://github.com/codecov/codecov-action/releases/tag/v4.6.0",
-      "provenance_url": "https://github.com/codecov/codecov-action/commit/b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238"
+      "source_ref_url": "https://github.com/codecov/codecov-action/releases/tag/v7.2.0",
+      "provenance_url": "https://github.com/codecov/codecov-action/commit/84b928902c8a96b3233d9019a0c1384c2a593d32"
     },
     {
       "action": "dtolnay/rust-toolchain",
-      "source_ref": "upstream branch snapshot 2026-07-16",
-      "sha": "2c7215f132e9ebf062739d9130488b56d53c060c",
-      "version_comment": "upstream branch snapshot 2026-07-16",
-      "occurrences": 41,
-      "source_ref_url": "https://github.com/dtolnay/rust-toolchain/tree/2c7215f132e9ebf062739d9130488b56d53c060c",
-      "provenance_url": "https://github.com/dtolnay/rust-toolchain/commit/2c7215f132e9ebf062739d9130488b56d53c060c"
+      "source_ref": "upstream branch snapshot 2026-12-10",
+      "sha": "d915a31d3cb64096b97269d1c7dd6373c82e7d31",
+      "version_comment": "upstream branch snapshot 2026-12-10",
+      "occurrences": 42,
+      "source_ref_url": "https://github.com/dtolnay/rust-toolchain/tree/d915a31d3cb64096b97269d1c7dd6373c82e7d31",
+      "provenance_url": "https://github.com/dtolnay/rust-toolchain/commit/d915a31d3cb64096b97269d1c7dd6373c82e7d31"
     },
     {
       "action": "taiki-e/install-action",
-      "source_ref": "v2.85.8",
-      "sha": "cb33e69fad06166ca28a42b2575e4dadabf62ee8",
-      "version_comment": "v2.85.8",
+      "source_ref": "v2.91.10",
+      "sha": "fa9a24974447b01f323a039fb99616ba813a2037",
+      "version_comment": "v2.91.10",
       "occurrences": 2,
-      "source_ref_url": "https://github.com/taiki-e/install-action/releases/tag/v2.85.8",
-      "provenance_url": "https://github.com/taiki-e/install-action/commit/cb33e69fad06166ca28a42b2575e4dadabf62ee8"
+      "source_ref_url": "https://github.com/taiki-e/install-action/releases/tag/v2.91.10",
+      "provenance_url": "https://github.com/taiki-e/install-action/commit/fa9a24974447b01f323a039fb99616ba813a2037"
     }
   ],
   "exceptions": [],
@@ -178,12 +161,36 @@
     "scope": "Reference resolution, readable provenance, occurrence reconciliation, and branch-input preservation. This receipt does not assert upstream trustworthiness."
   },
   "current_source_review": {
+    "reviewer": "ChartreuseElk",
+    "reviewed_date_utc": "2026-12-26",
+    "direction": "The owner asked on 2026-12-26 for the latest versions of everything (asupersync-bi2462.321).",
+    "prior_action_reference_count": 191,
+    "current_action_reference_count": 196,
+    "added_call_sites": "reactor-handoff.yml came in after the September review: one checkout, one rust-toolchain and one upload-artifact reference, none with a version comment. One more checkout and one more upload-artifact reference in the other files were not counted either.",
+    "changes": "All 13 actions move to their newest release, eleven of them to a new major version (attest-build-provenance in one of its two places).",
+    "examined": [
+      "The commit behind each release tag, read from the upstream repository.",
+      "action.yml of the old and the new pin: every input that a workflow sets still exists with the same meaning.",
+      "Release notes of the major versions in between, against the way the workflows use the action.",
+      "Permissions: attest-build-provenance 4 wants no further permission here, because nothing is pushed to a registry."
+    ],
+    "not_examined": "The bundled JavaScript of the actions, old against new, and changes of their maintainers.",
+    "behavior": "The actions run on Node 24 and need runner 2.327.1 or newer. download-artifact now fails on a digest mismatch. upload-pages-artifact leaves out dotfiles; the page has none. publish.yml moves from Node 22 to 24, the newest line that ships corepack.",
+    "claim_scope": "STATIC_REVIEW_ONLY",
+    "workflows_executed": false
+  },
+  "previous_source_review": {
     "reviewed_date_utc": "2026-09-09",
     "reviewed_prior_commit": "5ba64923cffa193d093d0785b5174774e612a7cb",
     "prior_action_reference_count": 182,
     "current_action_reference_count": 191,
     "added_call_sites": "The lean-build, tla-tlc, and real-servers jobs in ci.yml add three checkout, three cache, two rust-toolchain, and one upload-artifact references. All use previously reviewed SHAs and comments; the 12 workflow files and 13 action repositories are unchanged.",
-    "prior_occurrences": {"actions/cache": 27, "actions/checkout@11d5960a326750d5838078e36cf38b85af677262": 47, "actions/upload-artifact": 51, "dtolnay/rust-toolchain": 39},
+    "prior_occurrences": {
+      "actions/cache": 27,
+      "actions/checkout@11d5960a326750d5838078e36cf38b85af677262": 47,
+      "actions/upload-artifact": 51,
+      "dtolnay/rust-toolchain": 39
+    },
     "claim_scope": "STATIC_REFERENCE_CENSUS_ONLY",
     "workflows_executed": false
   },
@@ -205,9 +212,9 @@
     "focused_command": "cargo test -p asupersync --test github_actions_provenance_contract -- --nocapture",
     "execution_status": "NOT_EXECUTED_IN_THIS_STATIC_ONLY_SLICE",
     "static_observations": [
-      "All 191 uses references contain a lowercase 40-hex revision.",
-      "All 191 uses references contain a nonempty human-readable trailing comment.",
-      "The 15 inventory rows sum to 191 occurrences across 13 action repositories and 12 workflow files."
+      "All 196 uses references contain a lowercase 40-hex revision.",
+      "All 196 uses references contain a nonempty human-readable trailing comment.",
+      "The 13 inventory rows sum to 196 occurrences across 13 action repositories and 13 workflow files."
     ]
   },
   "no_claim_boundaries": [

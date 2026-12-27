@@ -69,7 +69,7 @@ jobs:
       rollback_reason: ${{ steps.flags.outputs.rollback_reason }}
       allow_missing_changelog: ${{ steps.flags.outputs.allow_missing_changelog }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Test release source selection
@@ -118,7 +118,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.source_sha }}
           fetch-depth: 0
@@ -138,7 +138,7 @@ jobs:
         run: bash scripts/validate_tls_send.sh 1.99.0 1.99.1
       - name: Upload TLS qualification evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tls-send-${{ matrix.os }}-${{ needs.plan.outputs.source_sha }}
           path: ${{ runner.temp }}/tls-send-results/
@@ -155,7 +155,7 @@ jobs:
       RUST_CRATE_PROVENANCE_DIR: artifacts/release_provenance/rust-crates
       ASUPERSYNC_GIT_COMMIT: ${{ needs.plan.outputs.source_sha }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.source_sha }}
           fetch-depth: 0
@@ -166,7 +166,7 @@ jobs:
           RELEASE_SHA: ${{ needs.plan.outputs.source_sha }}
         run: python3 scripts/ci/release_source.py --verify-head "$RELEASE_SHA" --allow-missing-changelog
 
-      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # upstream branch snapshot 2026-07-16
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # upstream branch snapshot 2026-12-10
         with:
           toolchain: ${{ needs.plan.outputs.rust_toolchain }}
 
@@ -512,7 +512,7 @@ jobs:
 
       - name: Upload Rust crate release provenance
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-crate-release-provenance
           path: artifacts/release_provenance/rust-crates/
@@ -541,7 +541,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.source_sha }}
           fetch-depth: 0
@@ -589,7 +589,7 @@ jobs:
           )
           PY
 
-      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # upstream branch snapshot 2026-07-16
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # upstream branch snapshot 2026-12-10
         with:
           toolchain: ${{ needs.plan.outputs.rust_toolchain }}
           targets: wasm32-unknown-unknown
@@ -714,7 +714,7 @@ jobs:
           PY
 
       - name: Upload WASM release bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wasm-release-bundle
           path: |
@@ -727,7 +727,7 @@ jobs:
             artifacts/security_release_gate_events.ndjson
 
       - name: Attest WASM release bundle provenance
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: artifacts/wasm/release/*
 
@@ -846,7 +846,7 @@ jobs:
     timeout-minutes: 20
     if: ${{ needs.plan.outputs.publish_npm == 'true' && !contains(needs.plan.outputs.version, '-') && (needs.plan.outputs.publish_wasm != 'true' || needs.wasm_release.result == 'success') }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.source_sha }}
           fetch-depth: 0
@@ -861,9 +861,9 @@ jobs:
           test "$(git --no-replace-objects rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" = "$RELEASE_SHA"
           git diff --exit-code HEAD --
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 24
           registry-url: 'https://registry.npmjs.org'
 
       - name: Resolve required Browser Edition packages
@@ -1145,7 +1145,7 @@ jobs:
 
       - name: Upload npm publish/rollback artifacts
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-release-controls
           path: artifacts/npm/
