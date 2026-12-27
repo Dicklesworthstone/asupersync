@@ -1699,6 +1699,7 @@ mod tests {
                 statement_timeout_uncertain: false,
                 statement_timeout_set_in_block: false,
                 pending_session_reset: false,
+                last_exchange_at: crate::time::wall_now(),
             },
         }
     }
@@ -1742,6 +1743,7 @@ mod tests {
                     statement_timeout_uncertain: false,
                     statement_timeout_set_in_block: false,
                     pending_session_reset: false,
+                    last_exchange_at: crate::time::wall_now(),
                 },
             },
             peer_stream,

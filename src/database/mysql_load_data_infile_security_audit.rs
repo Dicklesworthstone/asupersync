@@ -89,6 +89,7 @@ fn make_test_connection(stream: crate::net::TcpStream, sequence: u8) -> MySqlCon
             max_execution_time_unsupported: false,
             max_execution_time_uncertain: false,
             connect_autocommit: false,
+            last_exchange_at: crate::time::wall_now(),
         },
         options: None,
         pool_reset: None,

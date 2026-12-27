@@ -1407,10 +1407,11 @@ fn native_slot_creation_retains_owner_cancellation_and_delivers_wire_cancel() {
             let wakes = cancel_waker_tokens(&poller);
             let mut connection = ok(PgReplicationConnection::connect(&owner, &url).await);
             let mut witnessed = false;
-            let outcome = {
+            // The outcome borrows the connection, so it ends with this block.
+            {
                 let mut future = Box::pin(connection.create_slot(
                     &poller, PgReplicationSlotOptions::new("slot_1").unwrap()));
-                poll_fn(|task| {
+                let outcome = poll_fn(|task| {
                     let result = future.as_mut().poll(task);
                     if result.is_pending() && !witnessed {
                         if requested.load(Ordering::Acquire) {
@@ -1421,12 +1422,12 @@ fn native_slot_creation_retains_owner_cancellation_and_delivers_wire_cancel() {
                         }
                     }
                     result
-                }).await
-            };
-            assert!(witnessed);
-            match outcome {
-                Outcome::Cancelled(actual) => assert_eq!(actual, reason),
-                other => panic!("owner cancellation was lost: {other:?}"),
+                }).await;
+                assert!(witnessed);
+                match outcome {
+                    Outcome::Cancelled(actual) => assert_eq!(actual, reason),
+                    other => panic!("owner cancellation was lost: {other:?}"),
+                }
             }
             assert!(poller.checkpoint().is_ok());
             assert!(connection.connection.as_ref().unwrap().inner.closed);

@@ -487,6 +487,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -870,6 +871,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -906,6 +908,7 @@ mod tests {
                     max_execution_time_unsupported: false,
                     max_execution_time_uncertain: false,
                     connect_autocommit: false,
+                    last_exchange_at: crate::time::wall_now(),
                 },
                 options: None,
                 pool_reset: None,
@@ -974,6 +977,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -1028,6 +1032,7 @@ mod tests {
                     max_execution_time_unsupported: false,
                     max_execution_time_uncertain: false,
                     connect_autocommit: false,
+                    last_exchange_at: crate::time::wall_now(),
                 },
                 options: None,
                 pool_reset: None,
@@ -1375,7 +1380,8 @@ mod tests {
             (false, 0, true),
             (false, SERVER_STATUS_AUTOCOMMIT, false),
         ] {
-            let mut conn = make_test_connection();
+            // The peer stays open: `is_valid` also looks at the socket.
+            let (mut conn, _peer) = make_test_connection_with_peer();
             conn.inner.connect_autocommit = connect_autocommit;
             conn.inner.status_flags = status_flags;
             assert_eq!(
@@ -2521,6 +2527,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -2613,6 +2620,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -3345,6 +3353,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -3431,6 +3440,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -3645,6 +3655,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -3764,6 +3775,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -3845,6 +3857,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -3981,6 +3994,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -4097,6 +4111,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -4204,6 +4219,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -4306,6 +4322,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -4685,6 +4702,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -6654,35 +6672,46 @@ mod tests {
                                 MySqlConnection::connect_with_options(&cx, options)
                                     .await
                                     .unwrap();
-                            let result = if binary {
-                                connection.query_stream_params(&cx, SQL, &[&42_u32]).await
-                            } else {
-                                connection.query_stream(&cx, "SELECT value FROM stream_values").await
-                            };
-                            match result {
-                                Outcome::Ok(mut stream) => {
-                                    assert!(matches!(response, FirstResponse::Ok), "{response:?}");
-                                    assert!(stream.next(&cx).await.unwrap().is_none());
-                                    assert_eq!(stream.row_count(), 0);
+                            // The result borrows the connection, even without a stream.
+                            {
+                                let result = if binary {
+                                    connection.query_stream_params(&cx, SQL, &[&42_u32]).await
+                                } else {
+                                    connection
+                                        .query_stream(&cx, "SELECT value FROM stream_values")
+                                        .await
+                                };
+                                match result {
+                                    Outcome::Ok(mut stream) => {
+                                        assert!(
+                                            matches!(response, FirstResponse::Ok),
+                                            "{response:?}"
+                                        );
+                                        assert!(stream.next(&cx).await.unwrap().is_none());
+                                        assert_eq!(stream.row_count(), 0);
+                                    }
+                                    Outcome::Err(MySqlError::Server { code, .. }) => {
+                                        assert!(matches!(response, FirstResponse::ServerError));
+                                        assert_eq!(code, 1146);
+                                    }
+                                    Outcome::Err(error) => {
+                                        assert!(!clean, "{response:?}: {error:?}");
+                                        assert!(
+                                            matches!(
+                                                error,
+                                                MySqlError::Protocol(_)
+                                                    | MySqlError::InvalidPacket(_)
+                                            ),
+                                            "{response:?}: {error:?}"
+                                        );
+                                    }
+                                    Outcome::Cancelled(reason) => {
+                                        panic!("unexpected cancellation: {reason:?}")
+                                    }
+                                    Outcome::Panicked(payload) => {
+                                        panic!("unexpected panic: {payload}")
+                                    }
                                 }
-                                Outcome::Err(MySqlError::Server { code, .. }) => {
-                                    assert!(matches!(response, FirstResponse::ServerError));
-                                    assert_eq!(code, 1146);
-                                }
-                                Outcome::Err(error) => {
-                                    assert!(!clean, "{response:?}: {error:?}");
-                                    assert!(
-                                        matches!(
-                                            error,
-                                            MySqlError::Protocol(_) | MySqlError::InvalidPacket(_)
-                                        ),
-                                        "{response:?}: {error:?}"
-                                    );
-                                }
-                                Outcome::Cancelled(reason) => {
-                                    panic!("unexpected cancellation: {reason:?}")
-                                }
-                                Outcome::Panicked(payload) => panic!("unexpected panic: {payload}"),
                             }
                             if !clean {
                                 assert_eq!(connection.inner.sequence, 2, "{response:?}");
@@ -7616,6 +7645,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -7708,6 +7738,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -8150,7 +8181,7 @@ mod tests {
         fn options(peer: &PoolResetPeer, password: String) -> MySqlConnectOptions {
             let mut options = peer.options(Some("sha256_db"));
             options.host = "localhost".to_string();
-            options.password = Some(SecretString::new(password));
+            options.password = Some(SecretString::from_string(password));
             options.ssl_mode = SslMode::Required;
             options.connect_timeout = Some(Duration::from_secs(3));
             options
@@ -8613,6 +8644,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -8875,6 +8907,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,
@@ -8974,6 +9007,7 @@ mod tests {
                 max_execution_time_unsupported: false,
                 max_execution_time_uncertain: false,
                 connect_autocommit: false,
+                last_exchange_at: crate::time::wall_now(),
             },
             options: None,
             pool_reset: None,

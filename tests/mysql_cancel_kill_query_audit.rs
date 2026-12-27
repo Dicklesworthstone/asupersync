@@ -376,20 +376,23 @@ fn row_stream_completion_case(workers: usize, prepared: bool, completion: RowStr
                 Outcome::Ok(connection) => connection,
                 other => panic!("main connect: {other:?}"),
             };
-            let started = if prepared {
-                connection
-                    .query_stream_params(&cx, "SELECT 7 UNION ALL SELECT 8", &[])
-                    .await
-            } else {
-                connection
-                    .query_stream(&cx, "SELECT 7 UNION ALL SELECT 8")
-                    .await
-            };
-            let mut stream = match started {
-                Outcome::Ok(stream) => stream,
-                Outcome::Err(error) => panic!("stream: {error:?}"),
-                Outcome::Cancelled(reason) => panic!("stream cancelled: {reason:?}"),
-                Outcome::Panicked(_) => panic!("stream panicked"),
+            // `started` borrows the connection until it is dropped, so it lives in its own block.
+            let mut stream = {
+                let started = if prepared {
+                    connection
+                        .query_stream_params(&cx, "SELECT 7 UNION ALL SELECT 8", &[])
+                        .await
+                } else {
+                    connection
+                        .query_stream(&cx, "SELECT 7 UNION ALL SELECT 8")
+                        .await
+                };
+                match started {
+                    Outcome::Ok(stream) => stream,
+                    Outcome::Err(error) => panic!("stream: {error:?}"),
+                    Outcome::Cancelled(reason) => panic!("stream cancelled: {reason:?}"),
+                    Outcome::Panicked(_) => panic!("stream panicked"),
+                }
             };
             let row = match stream.next(&cx).await {
                 Outcome::Ok(Some(row)) => row,
