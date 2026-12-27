@@ -3,6 +3,7 @@
 //! Tests the core agent admission, resource allocation, validation coordination,
 //! and proof aggregation workflows under realistic multi-agent scenarios.
 
+use asupersync::agent_swarm::control_plane::AgentCredentials;
 use asupersync::agent_swarm::{
     AdmissionPriority, AgentAdmissionRequest, AgentAdmissionResult, AgentAuthPolicy,
     AgentSwarmControlPlane, ControlPlaneConfig, ResourceRequirements, SystemPressure,
@@ -428,6 +429,261 @@ fn create_test_config() -> ControlPlaneConfig {
             },
         },
     }
+}
+
+// ---------------------------------------------------------------------------
+// Who may sign in, and with which priority
+// ---------------------------------------------------------------------------
+
+/// A small request without any proof of who sends it.
+fn anonymous(agent_id: &str, priority: AdmissionPriority) -> AgentAdmissionRequest {
+    AgentAdmissionRequest {
+        agent_id: agent_id.to_string(),
+        resource_requirements: ResourceRequirements {
+            cpu_cores: 1.0,
+            memory_bytes: 1024 * 1024,
+            disk_bytes: 0,
+            network_bandwidth: 0,
+            estimated_duration: None,
+        },
+        required_capabilities: vec![],
+        priority,
+        requested_at: SystemTime::now(),
+        admission_timeout: None,
+        auth_token: None,
+        agent_credentials: None,
+    }
+}
+
+/// The same with a token of the control plane.
+fn with_token(agent_id: &str, priority: AdmissionPriority) -> AgentAdmissionRequest {
+    AgentAdmissionRequest {
+        auth_token: Some(agent_auth_token(agent_id)),
+        ..anonymous(agent_id, priority)
+    }
+}
+
+/// The same with credentials that `key` signs. The issuer is one that the policy trusts.
+fn with_credentials(
+    agent_id: &str,
+    priority: AdmissionPriority,
+    key: &nkeys::KeyPair,
+) -> AgentAdmissionRequest {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let hex = |bytes: &[u8]| {
+        bytes.iter().fold(String::new(), |mut text, byte| {
+            write!(text, "{byte:02x}").unwrap();
+            text
+        })
+    };
+    let request = anonymous(agent_id, priority);
+    let seconds = request
+        .requested_at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let payload = format!(
+        "asupersync-agent-swarm-credential-v1\nagent_id:{agent_id}\nrequested_at:{seconds}\n\
+         certificate_sha256:{}\nissuer:{ISSUER}\n",
+        hex(&Sha256::digest(b"a certificate"))
+    );
+    let signature = key.sign(payload.as_bytes()).unwrap();
+    AgentAdmissionRequest {
+        agent_credentials: Some(AgentCredentials {
+            certificate: "a certificate".to_string(),
+            public_key: key.public_key(),
+            signature: format!("nkey_ed25519.{}", hex(&signature)),
+            issuer: Some(ISSUER.to_string()),
+        }),
+        ..request
+    }
+}
+
+const ISSUER: &str = "the-build-farm";
+
+fn control_plane() -> AgentSwarmControlPlane {
+    let mut config = create_test_config();
+    config.admission_config.auth_policy.trusted_issuers = vec![ISSUER.to_string()];
+    AgentSwarmControlPlane::new(config).unwrap()
+}
+
+/// What the control plane answers, in one word.
+fn answer(control_plane: &AgentSwarmControlPlane, request: AgentAdmissionRequest) -> String {
+    let cx = Cx::for_testing();
+    let admission = control_plane.admit_agent(&cx, request);
+    match futures_lite::future::block_on(admission).unwrap() {
+        AgentAdmissionResult::Admitted { .. } => "Admitted".to_string(),
+        AgentAdmissionResult::Rejected { reason, .. } => format!("{reason:?}"),
+    }
+}
+
+/// Compares the answers of a scenario with the expected ones, and prints a row for each.
+struct Answers {
+    bead_id: &'static str,
+    scenario_id: &'static str,
+    test: &'static str,
+    wrong: Vec<String>,
+}
+
+impl Answers {
+    fn expect(
+        &mut self,
+        step: &str,
+        control_plane: &AgentSwarmControlPlane,
+        request: AgentAdmissionRequest,
+        expected: &str,
+    ) {
+        let began = std::time::Instant::now();
+        let asked = format!("{} asks for {:?}", request.agent_id, request.priority);
+        let observed = answer(control_plane, request);
+        let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_string());
+        let mut row = serde_json::json!({
+            "schema_version": 1,
+            "bead_id": self.bead_id,
+            "scenario_id": self.scenario_id,
+            "test": self.test,
+            "step": step,
+            "asked": asked,
+            "expected_outcome": "passed",
+            "observed_outcome": if observed == expected { "passed" } else { "failed" },
+            "answer": observed,
+            "duration_ms": u64::try_from(began.elapsed().as_millis()).unwrap(),
+            "replay_pointer":
+                format!("E2E_BASE={commit} scripts/run_telemetry_compat_e2e.sh {}", self.test),
+            "commit": commit,
+        });
+        if observed != expected {
+            let error = format!("{step}: {asked}, {observed} instead of {expected}");
+            row["error"] = error.clone().into();
+            self.wrong.push(error);
+        }
+        println!("E2E_ROW {row}");
+    }
+
+    fn end(self) {
+        assert!(self.wrong.is_empty(), "{}", self.wrong.join("\n"));
+    }
+}
+
+/// br-asupersync-bi2462.287: `Critical` went to every agent whose name begins with
+/// `critical_agent_`, so whoever gave out names gave out priorities.
+#[test]
+fn e2e_obs_05_a_name_alone_gives_no_priority() {
+    use AdmissionPriority::{Critical, High, Low, Normal};
+
+    let mut answers = Answers {
+        bead_id: "asupersync-bi2462.287",
+        scenario_id: "E2E-OBS-05",
+        test: "e2e_obs_05_a_name_alone_gives_no_priority",
+        wrong: Vec::new(),
+    };
+    let list = || {
+        [
+            ("builder-7", Critical),
+            ("builder-8", High),
+            ("builder-9", Low),
+            ("banned_builder", Critical),
+        ]
+        .map(|(agent_id, highest)| (agent_id.to_string(), highest))
+    };
+    for (agent_id, priority, expected) in [
+        ("critical_agent_x", Critical, "Unauthorized"),
+        ("critical_agent_x", High, "Unauthorized"),
+        ("high_agent_x", High, "Unauthorized"),
+        ("critical_agent_x", Normal, "Admitted"),
+        ("high_agent_x", Low, "Admitted"),
+        ("builder-7", Critical, "Admitted"),
+        ("builder-7", High, "Admitted"),
+        ("builder-8", High, "Admitted"),
+        ("builder-8", Critical, "Unauthorized"),
+        ("builder-9", High, "Unauthorized"),
+        ("builder-9", Normal, "Admitted"),
+        ("banned_builder", Critical, "Unauthorized"),
+        ("banned_builder", Normal, "Unauthorized"),
+    ] {
+        answers.expect(
+            "with a list",
+            &control_plane().with_agent_priorities(list()),
+            with_token(agent_id, priority),
+            expected,
+        );
+    }
+    // Released behaviour, which stays until the owner decides otherwise.
+    for (agent_id, priority, expected) in [
+        ("critical_agent_x", Critical, "Admitted"),
+        ("high_agent_x", High, "Admitted"),
+        ("high_agent_x", Critical, "Unauthorized"),
+        ("builder-7", Critical, "Unauthorized"),
+    ] {
+        answers.expect(
+            "control: without a list the name decides",
+            &control_plane(),
+            with_token(agent_id, priority),
+            expected,
+        );
+    }
+    answers.end();
+}
+
+/// br-asupersync-bi2462.318: the signature of credentials was checked with the key inside the same
+/// credentials, so a key pair made on the spot was enough to sign in under any name.
+#[test]
+fn e2e_obs_05_credentials_count_only_under_the_key_that_is_known_for_the_agent() {
+    use AdmissionPriority::{Critical, Normal};
+
+    let mut answers = Answers {
+        bead_id: "asupersync-bi2462.318",
+        scenario_id: "E2E-OBS-05",
+        test: "e2e_obs_05_credentials_count_only_under_the_key_that_is_known_for_the_agent",
+        wrong: Vec::new(),
+    };
+    let own = nkeys::KeyPair::new_user();
+    let made_on_the_spot = nkeys::KeyPair::new_user();
+    let known = || [("builder-7".to_string(), own.public_key())];
+    let list = || [("builder-7".to_string(), Critical)];
+
+    let with_keys = || control_plane().with_agent_keys(known());
+    let request = with_credentials("builder-7", Normal, &own);
+    answers.expect("its own key", &with_keys(), request, "Admitted");
+    let request = with_credentials("builder-7", Normal, &made_on_the_spot);
+    answers.expect("a new key", &with_keys(), request, "Unauthorized");
+    let request = with_credentials("nobody", Normal, &own);
+    answers.expect("another agent's key", &with_keys(), request, "Unauthorized");
+    let request = with_token("builder-8", Normal);
+    answers.expect("a token", &with_keys(), request, "Admitted");
+    let mut request = with_credentials("builder-7", Normal, &made_on_the_spot);
+    request.auth_token = Some(agent_auth_token("builder-7"));
+    answers.expect(
+        "a token and a new key",
+        &with_keys(),
+        request,
+        "Unauthorized",
+    );
+
+    // A list of priorities needs a proven name.
+    let both = with_keys().with_agent_priorities(list());
+    let only_a_list = || control_plane().with_agent_priorities(list());
+    let request = with_credentials("builder-7", Critical, &own);
+    answers.expect("listed, its own key", &both, request, "Admitted");
+    let request = with_credentials("builder-7", Critical, &own);
+    answers.expect(
+        "listed, key not known",
+        &only_a_list(),
+        request,
+        "Unauthorized",
+    );
+    let request = with_token("builder-7", Critical);
+    answers.expect("listed, a token", &only_a_list(), request, "Admitted");
+
+    // Released behaviour, which stays until the owner decides otherwise.
+    let step = "control: no known keys, a new key";
+    let request = with_credentials("builder-7", Normal, &made_on_the_spot);
+    answers.expect(step, &control_plane(), request, "Admitted");
+    let request = with_credentials("critical_agent_x", Critical, &made_on_the_spot);
+    answers.expect(step, &control_plane(), request, "Admitted");
+    answers.end();
 }
 
 #[cfg(test)]

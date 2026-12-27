@@ -18,6 +18,19 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Agent swarm control plane: credentials did not prove who sent them
+    (`asupersync-bi2462.318`)**: from v0.4.3 to v0.7.0, `admit_agent` checks the
+    signature of `AgentCredentials` with the public key inside the same
+    credentials. Anyone who makes a key pair can sign in under any agent id, and
+    with an id that starts with `critical_agent_` at the highest priority.
+    `AgentAuthPolicy::trusted_issuers` only compares a name that the sender writes.
+    Bearer tokens are not affected. An application that admits agents it does not
+    trust should call the new `AgentSwarmControlPlane::with_agent_keys`: after it,
+    credentials count only under the key that is named for the agent. Without it
+    the behaviour stays as released, and each such admission emits a warning event.
+  - `AgentSwarmControlPlane::with_agent_priorities` lets a list decide which agents
+    may ask for `Critical` and `High`. Without a list the name of the agent still
+    decides (`asupersync-bi2462.287`).
   - **The memory-residency policy, `SchedulerAutotuner` and the agent swarm control
     plane are labelled experimental and not used by the runtime
     (`asupersync-bi2462.287`)**: they answer a caller, and nothing in the runtime

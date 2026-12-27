@@ -2760,7 +2760,8 @@ ATP_PROOF_SUITES = (
 PROCESS_TREE_SUITES = ("bi2462_251_owned_process_tree_cleanup", "tokio_process_lifecycle_parity")
 
 TELEMETRY_SUITES = (
-    "bi2462_226_otlp_resource_and_gauge_race", "otlp_metrics_request_golden", "pressure_policy_process_e2e",
+    "agent_swarm_control_plane_integration", "bi2462_226_otlp_resource_and_gauge_race", "otlp_metrics_request_golden",
+    "pressure_policy_process_e2e",
 )
 
 NATIVE_SUITES = (
@@ -2832,7 +2833,7 @@ PERIODIC_LANES = (
         dt.timedelta(days=7),
         "test",
         expected_targets=TELEMETRY_SUITES,
-        min_passed=27,
+        min_passed=35,
     ),
     # The native runtime and its HTTP/1, HTTP/2, WebSocket and HTTP/3 servers against slow, silent and refused peers
     # on real sockets. No other lane runs these suites. Some rows measure time, so the tests run one by one, and one

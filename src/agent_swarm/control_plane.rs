@@ -3,6 +3,11 @@
 //! This module provides the main coordination layer for multi-agent workflows,
 //! managing resource admission, validation lanes, crash recovery, and operator
 //! visibility across concurrent AI agent operations on high-core machines.
+//!
+//! It keeps the books of an application that calls it, and no runtime or program
+//! of this crate does. The region id of an admitted agent names no region of a
+//! runtime, so nothing is cancelled or waited for through it, and a session ends
+//! only with [`AgentSwarmControlPlane::shutdown`].
 
 #![allow(dead_code)]
 
@@ -23,6 +28,8 @@ use super::handoff_verifier::{HandoffVerifier, SessionMetadata};
 use super::release_proof_aggregator::ReleaseProofAggregator;
 
 /// Core Agent Swarm Control Plane for coordinating multi-agent workflows.
+///
+/// Experimental: not used by the runtime.
 #[derive(Debug)]
 pub struct AgentSwarmControlPlane {
     /// Agent admission and resource control
@@ -39,6 +46,10 @@ pub struct AgentSwarmControlPlane {
     pressure_monitor: Arc<PressureMonitor>,
     /// Control plane metrics
     metrics: Arc<Mutex<ControlPlaneMetrics>>,
+    /// Highest priority of each listed agent; without a list the names decide
+    agent_priorities: Option<HashMap<AgentId, AdmissionPriority>>,
+    /// Public key of each agent that may sign in with credentials, if they are known
+    agent_keys: Option<HashMap<AgentId, String>>,
 }
 
 /// Agent admission controller for resource-aware scheduling.
@@ -145,15 +156,19 @@ pub struct ResourceUsage {
 }
 
 /// Authentication credentials for agent admission.
+///
+/// The signature is checked with the public key in the same credentials, so it
+/// proves only that the sender has that key. It proves who the sender is after
+/// [`AgentSwarmControlPlane::with_agent_keys`] has named the key of each agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentCredentials {
-    /// Certificate or signature proving agent identity
+    /// Certificate of the agent. The signature covers it; nothing else is checked.
     pub certificate: String,
     /// Public key for verification
     pub public_key: String,
     /// Signature over agent_id + requested_at timestamp
     pub signature: String,
-    /// Optional trust anchor or issuer information
+    /// Name of the issuer. It signs nothing.
     pub issuer: Option<String>,
 }
 
@@ -169,6 +184,7 @@ pub struct AgentAuthPolicy {
     /// Accepted wall-clock skew for issued-at timestamps.
     pub max_clock_skew: Duration,
     /// Optional allow-list of credential issuers. Empty means issuer allow-listing is disabled.
+    /// It compares names that the sender chooses, so it is no protection by itself.
     pub trusted_issuers: Vec<String>,
 }
 
@@ -555,10 +571,48 @@ impl AgentSwarmControlPlane {
             agent_registry,
             pressure_monitor,
             metrics,
+            agent_priorities: None,
+            agent_keys: None,
         })
     }
 
+    /// Lets a list decide which agents may ask for [`AdmissionPriority::Critical`]
+    /// and [`AdmissionPriority::High`].
+    ///
+    /// `highest` names the highest priority of each agent; for an agent that is
+    /// named twice, the last entry counts. Every other agent may still ask for
+    /// `Normal` and `Low`. A listed agent has to prove its name, with a bearer
+    /// token or with the key that [`Self::with_agent_keys`] knows.
+    ///
+    /// Without a list the name decides: `critical_agent_…` may ask for both, and
+    /// `high_agent_…` for `High`. Whoever gives out names then gives out priorities
+    /// too. Names that start with `banned_` are refused either way.
+    #[must_use]
+    pub fn with_agent_priorities(
+        mut self,
+        highest: impl IntoIterator<Item = (AgentId, AdmissionPriority)>,
+    ) -> Self {
+        self.agent_priorities = Some(highest.into_iter().collect());
+        self
+    }
+
+    /// Accepts [`AgentCredentials`] only under the public key that is named here
+    /// for the agent, written as in [`AgentCredentials::public_key`].
+    ///
+    /// Without this, anyone who makes a key pair can sign in under any name, and
+    /// with the name `critical_agent_…` at the highest priority. Until the keys are
+    /// known, give untrusted callers no way to send credentials, or use bearer
+    /// tokens ([`AgentAuthPolicy::issue_auth_token`]).
+    #[must_use]
+    pub fn with_agent_keys(mut self, keys: impl IntoIterator<Item = (AgentId, String)>) -> Self {
+        self.agent_keys = Some(keys.into_iter().collect());
+        self
+    }
+
     /// Admit a new agent to the swarm with resource allocation.
+    ///
+    /// The request needs a valid bearer token or valid credentials. Credentials
+    /// prove who asks only after [`Self::with_agent_keys`].
     pub async fn admit_agent(
         &self,
         cx: &Cx,
@@ -698,6 +752,9 @@ impl AgentSwarmControlPlane {
             }
         }
 
+        // The control plane signed the token for this name.
+        let mut name_is_proven = request.auth_token.is_some();
+
         // Validate agent credentials if provided
         if let Some(ref credentials) = request.agent_credentials {
             if !self
@@ -706,11 +763,20 @@ impl AgentSwarmControlPlane {
             {
                 return Ok(false);
             }
+            name_is_proven |= self.agent_keys.is_some();
         }
 
         // Additional authorization checks (role-based access, resource limits, etc.)
-        self.check_agent_permissions(&request.agent_id, &request.priority)
-            .await
+        let permitted = self
+            .check_agent_permissions(&request.agent_id, &request.priority, name_is_proven)
+            .await?;
+        if permitted && !name_is_proven {
+            crate::tracing_compat::warn!(
+                "an agent was admitted by credentials that do not prove its name: \
+                 AgentSwarmControlPlane::with_agent_keys was not called"
+            );
+        }
+        Ok(permitted)
     }
 
     /// Validate authentication token.
@@ -792,6 +858,12 @@ impl AgentSwarmControlPlane {
             return Ok(false);
         }
 
+        if let Some(keys) = &self.agent_keys
+            && keys.get(agent_id) != Some(&credentials.public_key)
+        {
+            return Ok(false);
+        }
+
         let policy = &self.admission_controller.auth_policy;
         if !policy.trusted_issuers.is_empty() {
             let Some(issuer) = credentials.issuer.as_deref() else {
@@ -847,21 +919,28 @@ impl AgentSwarmControlPlane {
         &self,
         agent_id: &AgentId,
         priority: &AdmissionPriority,
+        name_is_proven: bool,
     ) -> Result<bool> {
-        // Check if agent is in allowed list
-        // Check role-based access for the requested priority level
-        // Verify agent has not been revoked or banned
-
         // For critical/high priority, require additional authorization
+        let may_ask = |highest: &[AdmissionPriority], names: &[&str]| match &self.agent_priorities {
+            Some(list) => {
+                name_is_proven
+                    && !agent_id.starts_with("banned_")
+                    && list
+                        .get(agent_id)
+                        .is_some_and(|listed| highest.contains(listed))
+            }
+            None => names.iter().any(|name| agent_id.starts_with(name)),
+        };
         match priority {
-            AdmissionPriority::Critical => {
-                // Only pre-approved critical agents allowed
-                Ok(agent_id.starts_with("critical_agent_"))
-            }
-            AdmissionPriority::High => {
-                // High priority agents need elevated permissions
-                Ok(agent_id.starts_with("high_agent_") || agent_id.starts_with("critical_agent_"))
-            }
+            AdmissionPriority::Critical => Ok(may_ask(
+                &[AdmissionPriority::Critical],
+                &["critical_agent_"],
+            )),
+            AdmissionPriority::High => Ok(may_ask(
+                &[AdmissionPriority::Critical, AdmissionPriority::High],
+                &["critical_agent_", "high_agent_"],
+            )),
             AdmissionPriority::Normal | AdmissionPriority::Low => {
                 // Normal agents just need valid authentication
                 Ok(!agent_id.starts_with("banned_") && !agent_id.is_empty())

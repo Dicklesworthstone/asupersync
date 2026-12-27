@@ -3,8 +3,8 @@
 #
 # Exports the metrics of a busy runtime to the official OpenTelemetry collector, which
 # the worker downloads once and checks, counts a million tasks while they are exported,
-# and puts a program with resource pressure policies under pressure and under a memory
-# limit.
+# puts a program with resource pressure policies under pressure and under a memory
+# limit, and asks who may sign in to the agent control plane, and with which priority.
 #
 # Usage:
 #   ./scripts/run_telemetry_compat_e2e.sh [--dry-run] [test_filter]
@@ -29,13 +29,15 @@ set -euo pipefail
 
 SUITE_NAME="telemetry_compat"
 TEST_TARGETS=(otlp_metrics_request_golden bi2462_226_otlp_resource_and_gauge_race
-    pressure_policy_process_e2e)
+    pressure_policy_process_e2e agent_swarm_control_plane_integration)
 FEATURES="metrics,test-internals"
 # suite_judge in scripts/e2e_suite_lib.sh says how the rows and these lists decide.
-SCENARIOS=(E2E-OBS-01 E2E-OBS-02 E2E-OBS-03 E2E-OBS-03-CGROUP E2E-OBS-04)
+SCENARIOS=(E2E-OBS-01 E2E-OBS-02 E2E-OBS-03 E2E-OBS-03-CGROUP E2E-OBS-04 E2E-OBS-05
+    E2E-OBS-05-PARTS)
 EXPECTED_RED=()                   # ("SCENARIO|BEAD|TEXT of the failure")
 NOT_RUN=(                         # ("SCENARIO|REASON|WHAT IT WAITS FOR")
     "E2E-OBS-03-CGROUP|no worker is known to let a job create a cgroup with a memory limit|the owner's decision in asupersync-bi2462.294.8"
+    "E2E-OBS-05-PARTS|nothing applies the memory-residency policy, and no call ends the session of one agent|item 3 of asupersync-bi2462.287"
 )
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
