@@ -572,19 +572,38 @@ fn minimized_schedule_round_trips_real_failure_across_fresh_cli_processes() {
         "id: shrink-cli\nlab: {worker_count: 1}\nchaos: {preset: off}\noracles: [quiescence]\nparticipants:\n  - name: sender\n    role: sender\n    properties: {messages: 1}\n  - name: receiver\n    role: receiver\n    properties: {capacity: 1}\n  - name: owner\n    role: supervisor\n    properties: {max_restarts: 0}\n  - name: child\n    role: worker\n    properties: {fail_times: 1}\n",
     );
     let mut found = None;
-    // Find a source with a redundant pending receiver poll without fixing the
-    // test to one RNG mapping. Every command runs in a separate process.
-    for seed in 1..=64 {
-        let seed_text = seed.to_string();
-        let schedule = dir.join(format!("source-{seed}.schedule"));
-        let reproducer = dir.join(format!("reduced-{seed}.reproducer"));
-        let explored = run("explore", &path, false, &[
-            "--exact", "--seed", &seed_text, "--max-runs", "1",
-            "--schedule-out", schedule.to_str().unwrap(),
-        ]);
+    // Find a source with a redundant pending receiver poll. The first exact run
+    // selects the first enabled task whatever the seed is, so walk through the
+    // branches of one exploration, without naming the branch. Every command
+    // runs in a separate process and resumes where the one before it stopped.
+    let mut resume: Option<PathBuf> = None;
+    for branch in 1..=16 {
+        let schedule = dir.join(format!("source-{branch}.schedule"));
+        let reproducer = dir.join(format!("reduced-{branch}.reproducer"));
+        let checkpoint = dir.join(format!("frontier-{branch}.checkpoint"));
+        let mut arguments = vec![
+            "--exact",
+            "--max-runs",
+            "1",
+            "--schedule-out",
+            schedule.to_str().unwrap(),
+            "--checkpoint-out",
+            checkpoint.to_str().unwrap(),
+        ];
+        if let Some(previous) = &resume {
+            arguments.extend(["--resume", previous.to_str().unwrap()]);
+        }
+        let explored = run("explore", &path, false, &arguments);
         assert!(!explored.status.success(), "the real restart budget must fail");
         let source: Value = serde_json::from_slice(&explored.stdout).unwrap();
+        assert_eq!(source["progress"]["runs"], branch);
+        assert_eq!(
+            source["scenario_failed"], branch,
+            "every branch exhausts the budget"
+        );
+        assert_eq!(source["runs"].as_array().unwrap().len(), 1);
         assert_eq!(source["runs"][0]["complete_receipt"], true);
+        resume = Some(checkpoint);
         let minimized = successful_json(&run("minimize", &path, false, &[
             "--schedule", schedule.to_str().unwrap(),
             "--reproducer-out", reproducer.to_str().unwrap(),
@@ -598,7 +617,7 @@ fn minimized_schedule_round_trips_real_failure_across_fresh_cli_processes() {
         }
     }
     let (schedule, reproducer, source, minimized) =
-        found.expect("bounded seed sweep must find a removable real channel poll");
+        found.expect("one of the first branches must have a removable real channel poll");
     let source_bytes = fs::read(&schedule).unwrap();
     let recipe_bytes = fs::read(&reproducer).unwrap();
     assert_eq!(minimized["schema"], "scenario-schedule-minimization-v1");
