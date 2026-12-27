@@ -1244,7 +1244,9 @@ impl Compressor for BrotliCompressor {
         }
         self.refresh_remaining_limit();
         self.encoder.flush()?;
-        self.refresh_remaining_limit();
+        // `into_inner` keeps a failed write of the last block to itself. Only that block is left,
+        // so let it through here and hold the whole output against the limit below.
+        self.encoder.get_mut().max_size = None;
         let finished = std::mem::replace(
             &mut self.encoder,
             brotli::CompressorWriter::new(

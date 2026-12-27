@@ -1434,6 +1434,55 @@ fn brotli_decompressor_overflow_is_rejected() {
     assert!(decompressed.is_empty());
 }
 
+/// A stream that lacks its end must not pass for a whole one, however little is missing.
+#[cfg(feature = "compression")]
+#[test]
+fn an_output_that_does_not_fit_is_an_error_in_every_codec() {
+    fn compressed(
+        encoding: ContentEncoding,
+        input: &[u8],
+        limit: Option<usize>,
+    ) -> io::Result<Vec<u8>> {
+        let mut compressor =
+            make_compressor_with_output_limit(encoding, limit).expect("a codec of this build");
+        let mut output = Vec::new();
+        compressor.compress(input, &mut output)?;
+        compressor.finish(&mut output)?;
+        Ok(output)
+    }
+
+    let mut passed = Vec::new();
+    for encoding in [
+        ContentEncoding::Gzip,
+        ContentEncoding::Deflate,
+        ContentEncoding::Brotli,
+    ] {
+        for input in [&b""[..], b"hello", &vec![b'x'; 64 * 1024]] {
+            let whole = compressed(encoding, input, None).unwrap();
+            assert_eq!(
+                compressed(encoding, input, Some(whole.len())).unwrap(),
+                whole
+            );
+            for limit in 0..whole.len() {
+                match compressed(encoding, input, Some(limit)) {
+                    Err(error) => assert!(
+                        error
+                            .get_ref()
+                            .is_some_and(|source| source.is::<CompressionLimitExceeded>()),
+                        "{encoding}: {error}"
+                    ),
+                    Ok(cut) => passed.push(format!(
+                        "{encoding}: {} of {} bytes passed for the whole output",
+                        cut.len(),
+                        whole.len()
+                    )),
+                }
+            }
+        }
+    }
+    assert!(passed.is_empty(), "{passed:#?}");
+}
+
 #[cfg(feature = "compression")]
 #[test]
 fn brotli_compresses_repetitive_data() {

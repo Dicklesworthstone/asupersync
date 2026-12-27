@@ -18,6 +18,13 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A Brotli response that is a little too large is no longer cut off
+    (`asupersync-bi2462.315`)**: when only the last bytes of a compressed body
+    went above the limit (`max_compressed_size` of the compression middleware,
+    `max_encoded_bytes` of `ContentEncodedBody`), they were dropped, and the
+    rest was sent as a complete response. The middleware now sends such a body
+    uncompressed, and the stream ends with an error, as with gzip and deflate.
+    Affected: the middleware v0.4.3 to v0.7.0, the stream v0.7.0.
   - **`asupersync atp trace compare` refuses an unknown metric
     (`asupersync-bi2462.233`)**: it compared 0.0 with 0.0 and ended with exit
     code 0. It now ends with exit code 1 and names the metrics that exist. A
