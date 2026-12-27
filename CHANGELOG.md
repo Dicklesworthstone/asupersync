@@ -18,6 +18,15 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A task may end while a durable remote call it dropped is still queued
+    (`asupersync-bi2462.309`)**: with a concurrency limit, a
+    `DurableRemoteComputation` gives each call a slot and lets one disk job at a
+    time write its journal. The runtime counted both as obligations of the
+    calling task. A task that dropped such a call while the disk job was still
+    queued, and then ended, was reported as an obligation leak, and that panics
+    by default. The slots now belong to the disk job alone. A call that waits
+    for its turn at the journal now also ends when the context passed to it is
+    cancelled, even if a task with another context polls it.
   - **An ATP transfer over QUIC outlasts a disk that stands still under its
     receiver (`asupersync-bi2462.308`)**: while the receiver wrote the file data
     to its staging files, it neither read its socket nor answered. When that took

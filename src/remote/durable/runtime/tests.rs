@@ -4,15 +4,18 @@ use super::*;
 use crate::channel::oneshot;
 use crate::cx::ChildRegionSpec;
 use crate::distributed::SchemaDescriptor;
+use crate::obligation::eprocess::MonitorConfig;
+use crate::observability::TaskInspectorConfig;
 use crate::remote::{
     ComputationName, IdempotencyKey, NodeId, RemoteInput, RemotePeerAdmissionPolicy,
     RemoteProtocolVersion, RemoteTaskId, SpawnRequest,
 };
+use crate::runtime::config::ObligationLeakResponse;
 use crate::runtime::{RootDrainOutcome, Runtime, RuntimeBuilder};
 use crate::security::AuthKey;
 use crate::sync::Notify;
 use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use crate::types::{Budget, CancelReason};
+use crate::types::{Budget, CancelKind, CancelReason};
 use std::future::poll_fn;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex as StdMutex};
@@ -1743,6 +1746,156 @@ fn concurrent_queued_admission_keeps_maintenance_out_until_actual_worker_retirem
     }
 }
 
+/// The slots of a queued disk job belong to that job. Booked on the calling
+/// task, they were its obligation leak as soon as it ended before the job,
+/// which panics the runtime under the default policy. This test only logs
+/// leaks, so that the runtime survives one, and reads the monitor, whose alarm
+/// lasts.
+#[test]
+fn a_caller_may_end_while_its_abandoned_disk_job_is_still_queued() {
+    for workers in [1, 2] {
+        for reconciles in [false, true] {
+            let (_file, journal) = JournalFile::create();
+            let owner = Arc::new(
+                DurableRemoteComputation::new(journal, || 1000)
+                    .with_concurrency_limit(NonZeroUsize::new(2).unwrap()),
+            );
+            let builder = if workers == 1 {
+                RuntimeBuilder::current_thread()
+            } else {
+                RuntimeBuilder::multi_thread().worker_threads(workers)
+            };
+            let runtime = builder
+                .blocking_threads(1, 1)
+                .obligation_leak_response(ObligationLeakResponse::Log)
+                .build()
+                .unwrap();
+            // No obligation here lives long enough for an alarm by its age.
+            runtime.enable_obligation_leak_monitor(
+                MonitorConfig {
+                    expected_lifetime_ns: 10_000_000_000,
+                    ..MonitorConfig::default()
+                },
+                1_000_000,
+            );
+            let pool = runtime.blocking_handle().unwrap();
+            let gate = Arc::new(WorkerGate::default());
+            let _release_on_unwind = ReleaseOnDrop(Arc::clone(&gate));
+            let worker_gate = Arc::clone(&gate);
+            let blocker = pool.spawn(move || worker_gate.block());
+            run(&runtime, async {
+                let cx = Cx::current().unwrap();
+                gate.entered().await;
+                let called = Arc::clone(&owner);
+                let queue = pool.clone();
+                let mut caller = cx
+                    .spawn(move |cx| async move {
+                        let mut queued: std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> =
+                            if reconciles {
+                                Box::pin(async {
+                                    let _ = called
+                                        .reconcile(&cx, invocation(&cx, 304), |_, _| async {
+                                            panic!("an abandoned claim check cannot resolve")
+                                        })
+                                        .await;
+                                })
+                            } else {
+                                Box::pin(async {
+                                    let _ = called
+                                        .call(&cx, invocation(&cx, 304), |_, _| async {
+                                            panic!("an abandoned reservation cannot execute")
+                                        })
+                                        .await;
+                                })
+                            };
+                        poll_fn(|task| {
+                            assert!(queued.as_mut().poll(task).is_pending());
+                            if queue.pending_count() == 1 {
+                                Poll::Ready(())
+                            } else {
+                                task.waker().wake_by_ref();
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                        drop(queued);
+                    })
+                    .unwrap();
+                caller.join(&cx).await.unwrap();
+                // The result arrives before the audit of the ended task. Its
+                // record goes after the audit.
+                let tasks = runtime.task_inspector(TaskInspectorConfig::default());
+                while tasks.inspect_task(caller.task_id()).is_some() {
+                    crate::time::sleep(cx.now(), Duration::from_millis(1)).await;
+                }
+                assert!(
+                    owner.in_flight(),
+                    "the abandoned disk job still owns its slots"
+                );
+                gate.release();
+                while owner.in_flight() {
+                    crate::time::sleep(cx.now(), Duration::from_millis(1)).await;
+                }
+                assert_eq!(records(&owner), 0);
+            });
+            assert!(blocker.wait_timeout(Duration::from_secs(5)));
+            drop(owner);
+            drained(&runtime);
+            let monitor = runtime.obligation_leak_monitor_snapshot().unwrap();
+            assert_eq!(
+                monitor.alert_count, 0,
+                "the ended task owed the slots of the queued job \
+                 (workers={workers}, reconciles={reconciles}): {monitor}"
+            );
+        }
+    }
+}
+
+/// The context of a call need not belong to the task that polls it. Its
+/// cancellation used to reach a call waiting for the journal only with the
+/// next unrelated wake of that task.
+#[test]
+fn a_cancelled_context_ends_the_wait_for_the_journal_of_another_task() {
+    let (_file, journal) = JournalFile::create();
+    let owner = Arc::new(
+        DurableRemoteComputation::new(journal, || 1000)
+            .with_concurrency_limit(NonZeroUsize::new(2).unwrap()),
+    );
+    let runtime = native_runtime(2, true);
+    run(&runtime, async {
+        let cx = Cx::current().unwrap();
+        let region = cx
+            .open_child_region(ChildRegionSpec::inherit())
+            .await
+            .unwrap();
+        let journal_turn = &owner.concurrency.as_ref().unwrap().mutation;
+        let held = OwnedSemaphorePermit::try_acquire_gate(journal_turn, 1).unwrap();
+        let called = Arc::clone(&owner);
+        let context = region.cx().clone();
+        let mut waiting = cx
+            .spawn(move |_| async move {
+                called
+                    .call(&context, invocation(&context, 305), |_, _| async {
+                        panic!("a cancelled wait cannot reserve")
+                    })
+                    .await
+            })
+            .unwrap();
+        while journal_turn.telemetry_snapshot(0).waiter_count == 0 {
+            crate::time::sleep(cx.now(), Duration::from_millis(1)).await;
+        }
+        region.cx().cancel_with(CancelKind::User, None);
+        assert!(matches!(
+            waiting.join(&cx).await.unwrap(),
+            Err(DurableRemoteError::Unavailable)
+        ));
+        drop(held);
+        assert!(!owner.in_flight());
+        region.close().await.unwrap();
+    });
+    drop(owner);
+    drained(&runtime);
+}
 
 #[test]
 fn concurrent_abandoned_or_panicking_handlers_leave_only_their_own_keys_in_doubt() {

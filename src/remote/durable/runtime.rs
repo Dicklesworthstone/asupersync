@@ -14,14 +14,17 @@ use crate::remote::{
 };
 use crate::runtime::JoinError;
 use crate::runtime::spawn_blocking::DrainedBlockingHandle;
+use crate::sync::semaphore::OwnedAcquireFuture;
 use crate::sync::{OwnedSemaphorePermit, Semaphore};
 use parking_lot::Mutex;
 use std::fmt;
 use std::fs::File;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::num::NonZeroUsize;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 /// Opt-in restart-durable execution for one named computation and application version.
 ///
@@ -434,7 +437,10 @@ impl DurableRemoteComputation {
             .concurrency
             .as_ref()
             .expect("concurrent execution mode");
-        let permit = OwnedSemaphorePermit::try_acquire_arc(&calls.capacity, 1)
+        // Both gates of this owner move into its disk jobs. The region of `cx`
+        // owns and awaits those jobs; the calling task may drop this call and
+        // end while one is still queued, so neither gate is its obligation.
+        let permit = OwnedSemaphorePermit::try_acquire_gate(&calls.capacity, 1)
             .map_err(|_| DurableRemoteError::Busy)?;
         let mut job = self.take_concurrent_journal(cx, permit).await?;
         let mut admission = cx
@@ -511,9 +517,24 @@ impl DurableRemoteComputation {
             .concurrency
             .as_ref()
             .expect("concurrent execution mode");
-        let mutation_permit = OwnedSemaphorePermit::acquire(Arc::clone(&calls.mutation), cx, 1)
-            .await
-            .map_err(|_| DurableRemoteError::Unavailable)?;
+        // `cx` need not be the polling task's context, so its cancellation has
+        // to wake this wait by itself. The checkpoint respects masking.
+        let mut cancelled = pin!(cx.cancelled());
+        let mut acquiring = pin!(OwnedAcquireFuture::new_uncancelable(
+            Arc::clone(&calls.mutation),
+            1,
+        ));
+        let mutation_permit = poll_fn(|task| {
+            let _ = cancelled.as_mut().poll(task);
+            if cx.checkpoint().is_err() {
+                return Poll::Ready(Err(DurableRemoteError::Unavailable));
+            }
+            acquiring
+                .as_mut()
+                .poll(task)
+                .map_err(|_| DurableRemoteError::Unavailable)
+        })
+        .await?;
         // The mutation permit excludes all other journal operations. The slot
         // mutex protects only this short transfer, never disk or clock callbacks.
         // Unlike an admission refusal, a simultaneous status read must not make
@@ -792,7 +813,7 @@ impl DurableRemoteComputation {
             .concurrency
             .as_ref()
             .map(|calls| {
-                OwnedSemaphorePermit::try_acquire_arc(&calls.capacity, calls.limit)
+                OwnedSemaphorePermit::try_acquire_gate(&calls.capacity, calls.limit)
                     .map_err(|_| DurableRemoteError::Busy)
             })
             .transpose()?;

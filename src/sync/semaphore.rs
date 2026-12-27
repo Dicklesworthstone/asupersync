@@ -838,6 +838,17 @@ impl Semaphore {
     /// Tries to acquire the given number of permits without waiting.
     #[inline]
     pub fn try_acquire(&self, count: usize) -> Result<SemaphorePermit<'_>, TryAcquireError> {
+        self.try_acquire_booked(count, true)
+    }
+
+    /// [`Self::try_acquire`], which books the permit as an obligation of the
+    /// calling task only when `booked`.
+    #[inline]
+    fn try_acquire_booked(
+        &self,
+        count: usize,
+        booked: bool,
+    ) -> Result<SemaphorePermit<'_>, TryAcquireError> {
         // Acquiring 0 permits succeeds immediately (no resources needed)
         if count == 0 {
             return Ok(SemaphorePermit {
@@ -886,14 +897,16 @@ impl Semaphore {
         // One task-local lookup for both obligations: this is the
         // synchronization-critical path.
         let current_cx = crate::cx::Cx::current();
-        rollback.runtime_obligation = current_cx
-            .as_ref()
-            .and_then(reserve_runtime_permit_obligation);
-        // br-asupersync-13jmt3: the obligation's static description avoids a
-        // per-acquire String allocation; the count is on the permit.
-        rollback.obligation = current_cx
-            .as_ref()
-            .and_then(|cx| reserve_permit_obligation(cx.region_id()));
+        if booked {
+            rollback.runtime_obligation = current_cx
+                .as_ref()
+                .and_then(reserve_runtime_permit_obligation);
+            // br-asupersync-13jmt3: the obligation's static description avoids a
+            // per-acquire String allocation; the count is on the permit.
+            rollback.obligation = current_cx
+                .as_ref()
+                .and_then(|cx| reserve_permit_obligation(cx.region_id()));
+        }
         rollback.observe_causality(current_cx.as_ref().and_then(SemaphoreCausalOwner::from_cx));
         Ok(rollback.into_borrowed_permit())
     }
@@ -1603,6 +1616,31 @@ impl OwnedSemaphorePermit {
             obligation,
             runtime_obligation,
             semaphore: semaphore.clone(),
+            count,
+            lock_order,
+            causal_owner,
+        })
+    }
+
+    /// [`Self::try_acquire_arc`] for an internal execution gate that moves into
+    /// work owned by a region.
+    ///
+    /// It books no obligation. The work owns the permit and its region waits
+    /// for the work, but the calling task may end before either: booked on
+    /// that task, the permit would count as its leak. The waiting counterpart
+    /// is [`OwnedAcquireFuture::new_uncancelable`].
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn try_acquire_gate(
+        semaphore: &std::sync::Arc<Semaphore>,
+        count: usize,
+    ) -> Result<Self, TryAcquireError> {
+        let mut permit = semaphore.try_acquire_booked(count, false)?;
+        let causal_owner = permit.causal_owner.take();
+        let (count, obligation, runtime_obligation, lock_order) = permit.into_parts();
+        Ok(Self {
+            obligation,
+            runtime_obligation,
+            semaphore: std::sync::Arc::clone(semaphore),
             count,
             lock_order,
             causal_owner,
