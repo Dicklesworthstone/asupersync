@@ -116,6 +116,16 @@ the row lists it with the impl, its two methods and the two forwarding
 `System`'s own correctness or about any production allocation path. The
 inventory JSON now records 103 rows and 909 operations.
 
+On December 24, 2026 (`asupersync-bi2462.180`) the row of `src/signal/signal.rs`
+gained its first Unix operations: a `sigaction(2)` query that reads a signal's
+disposition, and `signal_hook::low_level::register` for the action that reports
+a signal to the dispatcher thread. The action only stores to an atomic and calls
+`send(2)`. The row also has its present Windows lines again. In the row of
+`tests/signal_subscription_isolation.rs` the one `unsafe` block now sets
+`SIG_DFL` or `SIG_IGN`. This change adds 5 operations to the inventory. The tests
+for it are `a_dispatcher_that_lost_its_pipe_gives_the_signals_back` and
+E2E-RT-09; they say nothing about the Windows half.
+
 ## Row Schema
 
 Each `sites[]` row must include:

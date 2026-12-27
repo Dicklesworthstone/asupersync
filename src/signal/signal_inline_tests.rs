@@ -1156,8 +1156,6 @@ mod unix_dispatcher_ebadf_tests {
     use super::*;
     use std::collections::VecDeque;
     use std::io::Write;
-    use std::os::unix::io::RawFd;
-    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     static REAL_SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -1195,12 +1193,6 @@ mod unix_dispatcher_ebadf_tests {
     struct EbadfAfterFirstRead {
         inner: UnixStream,
         reads: usize,
-    }
-
-    impl AsRawFd for EbadfAfterFirstRead {
-        fn as_raw_fd(&self) -> RawFd {
-            self.inner.as_raw_fd()
-        }
     }
 
     impl Read for EbadfAfterFirstRead {
@@ -1274,28 +1266,24 @@ mod unix_dispatcher_ebadf_tests {
     fn unix_signal_delivery_loop_handles_ebadf_without_panicking_or_spinning() {
         init_test("unix_signal_delivery_loop_handles_ebadf_without_panicking_or_spinning");
 
-        let (read, write) = UnixStream::pair().expect("UnixStream::pair");
-        let raw_signals: [i32; 0] = [];
-        let mut delivery = SignalDelivery::with_pipe(read, write, SignalOnly, raw_signals)
-            .expect("SignalDelivery::with_pipe");
-        let handle = delivery.handle();
+        let (_peer, write) = UnixStream::pair().expect("UnixStream::pair");
+        let mut reader = ScriptedReader::new([Err(io::Error::from_raw_os_error(libc::EBADF))]);
         let slots = standalone_slots();
-        let diagnostics = UnixDispatchDiagnostics::default();
+        let dispatch = UnixDispatch::new(write);
 
-        let mut polls = 0usize;
-        let exit = run_signal_delivery_loop(
-            &mut delivery,
-            |_stream| {
-                polls += 1;
-                Err(io::Error::from_raw_os_error(libc::EBADF))
-            },
-            &slots,
-            &diagnostics,
-        );
+        let exit = run_signal_delivery_loop(&mut reader, &slots, &dispatch);
 
         assert_eq!(exit, SignalDeliveryExit::FatalError(Some(libc::EBADF)));
-        assert_eq!(polls, 1, "loop must exit on first EBADF without spinning");
-        assert!(handle.is_closed(), "handle must be marked closed on EBADF");
+        assert_eq!(
+            reader.calls, 1,
+            "loop must exit on first EBADF without spinning"
+        );
+        assert!(
+            dispatch.has_ended(),
+            "dispatch must be marked ended on EBADF"
+        );
+        assert!(slots.values().all(|slot| slot.is_closed()));
+        let diagnostics = &dispatch.diagnostics;
         assert_eq!(diagnostics.pipe_failures.load(Ordering::Acquire), 1);
         assert_eq!(
             diagnostics.last_os_error.load(Ordering::Acquire),
@@ -1316,36 +1304,36 @@ mod unix_dispatcher_ebadf_tests {
     fn unix_signal_delivery_loop_handles_unexpected_eof_without_spinning() {
         init_test("unix_signal_delivery_loop_handles_unexpected_eof_without_spinning");
 
-        let (read, write) = UnixStream::pair().expect("UnixStream::pair");
-        let raw_signals: [i32; 0] = [];
-        let mut delivery = SignalDelivery::with_pipe(read, write, SignalOnly, raw_signals)
-            .expect("SignalDelivery::with_pipe");
-        let handle = delivery.handle();
+        let (_peer, write) = UnixStream::pair().expect("UnixStream::pair");
+        let mut reader = ScriptedReader::new([Ok(0)]);
         let slots = standalone_slots();
-        let diagnostics = UnixDispatchDiagnostics::default();
+        let dispatch = UnixDispatch::new(write);
 
-        let mut polls = 0usize;
-        let exit = run_signal_delivery_loop(
-            &mut delivery,
-            |_stream| {
-                polls += 1;
-                Ok(false)
-            },
-            &slots,
-            &diagnostics,
-        );
+        let exit = run_signal_delivery_loop(&mut reader, &slots, &dispatch);
 
         assert_eq!(exit, SignalDeliveryExit::PeerEof);
-        assert_eq!(polls, 1, "unexpected EOF must exit without spinning");
+        assert_eq!(reader.calls, 1, "unexpected EOF must exit without spinning");
         assert!(
-            handle.is_closed(),
-            "handle must be closed on unexpected EOF"
+            dispatch.has_ended(),
+            "dispatch must be marked ended on unexpected EOF"
         );
+        assert!(slots.values().all(|slot| slot.is_closed()));
+        let diagnostics = &dispatch.diagnostics;
         assert_eq!(diagnostics.pipe_failures.load(Ordering::Acquire), 1);
         assert_eq!(diagnostics.last_os_error.load(Ordering::Acquire), 0);
         assert!(diagnostics.closed_reason().contains("EOF"));
 
         crate::test_complete!("unix_signal_delivery_loop_handles_unexpected_eof_without_spinning");
+    }
+
+    /// Handles SIGUSR2 before a dispatcher of a test takes it over. The signal
+    /// then keeps this handler when that dispatcher ends, instead of getting
+    /// its default effect back, which would end the whole test process.
+    fn handle_sigusr2_first() -> Arc<std::sync::atomic::AtomicBool> {
+        let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        signal_hook::flag::register(libc::SIGUSR2, Arc::clone(&seen))
+            .expect("register a handler for SIGUSR2");
+        seen
     }
 
     #[test]
@@ -1358,47 +1346,45 @@ mod unix_dispatcher_ebadf_tests {
         let _unblock = SignalMask::from_kinds([SignalKind::User2])
             .unblock_current_thread()
             .expect("unblock SIGUSR2");
+        let foreign = handle_sigusr2_first();
 
         let (read, write) = UnixStream::pair().expect("UnixStream::pair");
-        let reader = EbadfAfterFirstRead {
+        let mut reader = EbadfAfterFirstRead {
             inner: read,
             reads: 0,
         };
-        let mut delivery = SignalDelivery::with_pipe(reader, write, SignalOnly, [libc::SIGUSR2])
-            .expect("SignalDelivery::with_pipe");
-        let handle = delivery.handle();
-        let slots = standalone_slots();
-        let diagnostics = Arc::new(UnixDispatchDiagnostics::default());
         let dispatcher = SignalDispatcher {
-            slots: slots.clone(),
-            handle: handle.clone(),
-            diagnostics: Arc::clone(&diagnostics),
+            slots: standalone_slots(),
+            dispatch: Arc::new(UnixDispatch::new(write)),
         };
+        dispatcher
+            .register(SignalKind::User2)
+            .expect("register SIGUSR2");
         assert!(dispatcher.is_running());
 
         // Deliver a real SIGUSR2 before the reader hits EBADF on its second poll.
         signal_hook::low_level::raise(libc::SIGUSR2).expect("raise SIGUSR2");
+        assert!(foreign.swap(false, Ordering::SeqCst));
 
-        let exit = run_signal_delivery_loop(
-            &mut delivery,
-            wait_for_signal_pipe_bytes,
-            &slots,
-            &diagnostics,
-        );
+        let exit = run_signal_delivery_loop(&mut reader, &dispatcher.slots, &dispatcher.dispatch);
 
         assert_eq!(exit, SignalDeliveryExit::FatalError(Some(libc::EBADF)));
         assert_eq!(
-            delivery.get_read().reads,
-            2,
+            reader.reads, 2,
             "one read for the real signal wakeup, one read observing EBADF"
         );
+        let slot = &dispatcher.slots[&SignalKind::User2];
         assert_eq!(
-            slots[&SignalKind::User2].deliveries.load(Ordering::Acquire),
+            slot.deliveries.load(Ordering::Acquire),
             1,
             "signal delivered before EBADF must be recorded"
         );
-        assert!(handle.is_closed());
         assert!(!dispatcher.is_running());
+
+        // The dispatcher has given SIGUSR2 back: only the earlier handler runs.
+        signal_hook::low_level::raise(libc::SIGUSR2).expect("raise SIGUSR2 again");
+        assert!(foreign.load(Ordering::SeqCst));
+        assert!(!slot.arrived.load(Ordering::SeqCst));
 
         // Once closed by EBADF, subsequent registration refuses cleanly instead
         // of installing an OS handler onto a stopped dispatcher.
@@ -1427,27 +1413,23 @@ mod unix_dispatcher_ebadf_tests {
         let _unblock = SignalMask::from_kinds([SignalKind::User2])
             .unblock_current_thread()
             .expect("unblock SIGUSR2");
+        let _foreign = handle_sigusr2_first();
 
         let (read, write) = UnixStream::pair().expect("UnixStream::pair");
-        let mut delivery = SignalDelivery::with_pipe(read, write, SignalOnly, [libc::SIGUSR2])
-            .expect("SignalDelivery::with_pipe");
-        let handle = delivery.handle();
-        let slots = standalone_slots();
-        let diagnostics = Arc::new(UnixDispatchDiagnostics::default());
-        let usr2_slot = Arc::clone(&slots[&SignalKind::User2]);
+        let dispatcher = SignalDispatcher {
+            slots: standalone_slots(),
+            dispatch: Arc::new(UnixDispatch::new(write)),
+        };
+        dispatcher
+            .register(SignalKind::User2)
+            .expect("register SIGUSR2");
+        let usr2_slot = Arc::clone(&dispatcher.slots[&SignalKind::User2]);
 
-        let thread_slots = slots.clone();
-        let thread_diagnostics = Arc::clone(&diagnostics);
+        let thread_slots = dispatcher.slots.clone();
+        let thread_dispatch = Arc::clone(&dispatcher.dispatch);
         let worker = thread::Builder::new()
             .name("test-signal-dispatch-close".to_string())
-            .spawn(move || {
-                run_signal_delivery_loop(
-                    &mut delivery,
-                    wait_for_signal_pipe_bytes,
-                    &thread_slots,
-                    &thread_diagnostics,
-                )
-            })
+            .spawn(move || run_signal_delivery_loop(read, &thread_slots, &thread_dispatch))
             .expect("spawn signal delivery test thread");
 
         signal_hook::low_level::raise(libc::SIGUSR2).expect("raise SIGUSR2");
@@ -1460,18 +1442,70 @@ mod unix_dispatcher_ebadf_tests {
             );
             thread::sleep(Duration::from_millis(2));
         }
+        let diagnostics = &dispatcher.dispatch.diagnostics;
+        assert!(dispatcher.is_running());
+        assert_eq!(diagnostics.pipe_failures.load(Ordering::Acquire), 0);
 
-        handle.close();
+        dispatcher
+            .dispatch
+            .wake
+            .shutdown(std::net::Shutdown::Both)
+            .expect("close the self-pipe");
         let exit = worker
             .join()
             .expect("signal delivery thread must not panic");
-        assert_eq!(exit, SignalDeliveryExit::Closed);
-        assert_eq!(diagnostics.pipe_failures.load(Ordering::Acquire), 0);
+        assert_eq!(exit, SignalDeliveryExit::PeerEof);
+        assert!(!dispatcher.is_running());
+        assert_eq!(diagnostics.pipe_failures.load(Ordering::Acquire), 1);
         assert_eq!(diagnostics.last_os_error.load(Ordering::Acquire), 0);
-        assert!(usr2_slot.deliveries.load(Ordering::Acquire) >= 1);
+        assert_eq!(usr2_slot.deliveries.load(Ordering::Acquire), 1);
 
         crate::test_complete!(
             "unix_signal_delivery_loop_delivers_real_signal_on_thread_and_exits_on_close"
+        );
+    }
+
+    #[test]
+    fn an_ended_dispatcher_ends_its_streams_after_the_outstanding_deliveries() {
+        init_test("an_ended_dispatcher_ends_its_streams_after_the_outstanding_deliveries");
+
+        let (_peer, write) = UnixStream::pair().expect("UnixStream::pair");
+        let slots = standalone_slots();
+        let dispatch = UnixDispatch::new(write);
+        let stream = |kind| Signal {
+            kind,
+            slot: Arc::clone(&slots[&kind]),
+            seen_deliveries: 0,
+        };
+        let mut delivered = stream(SignalKind::User1);
+        let mut quiet = stream(SignalKind::User2);
+        // One delivery is recorded, a second signal has only just arrived.
+        slots[&SignalKind::User1].record_delivery();
+        slots[&SignalKind::User1]
+            .arrived
+            .store(true, Ordering::SeqCst);
+
+        {
+            let mut parked = std::pin::pin!(quiet.recv());
+            let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(parked.as_mut().poll(&mut task).is_pending());
+            dispatch.end(SignalDeliveryExit::PeerEof, &slots);
+            assert_eq!(
+                parked.as_mut().poll(&mut task),
+                std::task::Poll::Ready(None)
+            );
+        }
+        assert_eq!(
+            futures_lite::future::block_on(quiet.recv()),
+            None,
+            "a closed stream stays closed"
+        );
+        for expected in [Some(()), Some(()), None, None] {
+            assert_eq!(futures_lite::future::block_on(delivered.recv()), expected);
+        }
+
+        crate::test_complete!(
+            "an_ended_dispatcher_ends_its_streams_after_the_outstanding_deliveries"
         );
     }
 }

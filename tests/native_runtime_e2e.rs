@@ -879,6 +879,226 @@ mod rt05_http2_close_e2e {
     }
 }
 
+/// E2E-RT-09. A program closes its descriptors in bulk, as a daemon does when it
+/// starts, while its tasks wait for signals. The pipe of the signal dispatcher
+/// goes with them. Before the repair no waiter was woken, and the process stayed
+/// deaf to Ctrl+C and SIGTERM.
+#[cfg(unix)]
+mod rt09_dead_signal_dispatcher_e2e {
+    use super::{CHILD_LIMIT, CHILD_PORT, Owned, Scenario, WORKERS, accept};
+    use asupersync::runtime::RuntimeBuilder;
+    use asupersync::signal::{SignalKind, ctrl_c, signal};
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+    use std::future::Future;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
+
+    const RT_09: Scenario = Scenario {
+        id: "E2E-RT-09",
+        bead: "asupersync-bi2462.180",
+    };
+    /// The time a waiter may take to learn that no signal will come.
+    const LIMIT: Duration = Duration::from_secs(5);
+    /// Two tasks in `ctrl_c()` and one on a stream for SIGTERM.
+    const WAITERS: [&str; 3] = ["ctrl_c 1", "ctrl_c 2", "SIGTERM stream"];
+
+    fn open_descriptors() -> Vec<i32> {
+        let listed: Vec<i32> = std::fs::read_dir("/dev/fd")
+            .unwrap()
+            .map(|entry| {
+                let name = entry.unwrap().file_name();
+                name.to_str().unwrap().parse().unwrap()
+            })
+            .collect();
+        // The listing itself had a descriptor, which is closed by now.
+        listed
+            .into_iter()
+            .filter(|number| std::fs::symlink_metadata(format!("/dev/fd/{number}")).is_ok())
+            .collect()
+    }
+
+    /// Counts the future once it waits.
+    async fn counted<F: Future>(wait: F, parked: Arc<AtomicUsize>) -> F::Output {
+        let mut wait = std::pin::pin!(wait);
+        let mut waits = false;
+        std::future::poll_fn(|task| {
+            let polled = wait.as_mut().poll(task);
+            if polled.is_pending() && !std::mem::replace(&mut waits, true) {
+                parked.fetch_add(1, Ordering::SeqCst);
+            }
+            polled
+        })
+        .await
+    }
+
+    /// The child. It tells the parent when its tasks are parked, and then what
+    /// each of them got. After that it lives on until a signal ends it.
+    fn wait_for_signals(port: u16, workers: usize, fault: bool) {
+        let mut parent = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let before = open_descriptors();
+        let mut stream = signal(SignalKind::Terminate).unwrap();
+        let own: Vec<i32> = open_descriptors()
+            .into_iter()
+            .filter(|number| !before.contains(number))
+            .collect();
+        assert_eq!(own.len(), 2, "the pipe of the dispatcher: {own:?}");
+
+        let runtime = RuntimeBuilder::multi_thread()
+            .worker_threads(workers)
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        let parked = Arc::new(AtomicUsize::new(0));
+        let (tell, told) = mpsc::channel();
+        for index in 0..2 {
+            let (tell, parked) = (tell.clone(), Arc::clone(&parked));
+            let _task = runtime.handle().spawn(async move {
+                let got = match counted(ctrl_c(), parked).await {
+                    Ok(()) => "a Ctrl+C".to_owned(),
+                    Err(error) => format!("the error {error:?}"),
+                };
+                tell.send((index, got)).unwrap();
+            });
+        }
+        let waiting = Arc::clone(&parked);
+        let _task = runtime.handle().spawn(async move {
+            let got = match counted(stream.recv(), waiting).await {
+                Some(()) => "the signal",
+                None => "the end of the stream",
+            };
+            tell.send((2, got.to_owned())).unwrap();
+        });
+        let until = Instant::now() + LIMIT;
+        while parked.load(Ordering::SeqCst) < WAITERS.len() {
+            assert!(Instant::now() < until, "the tasks do not wait");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if fault {
+            for number in own {
+                nix::unistd::close(number).unwrap();
+            }
+        } else {
+            writeln!(parent, "parked").unwrap();
+        }
+
+        let until = Instant::now() + LIMIT;
+        let mut got = [const { None }; WAITERS.len()];
+        // Without the fault only the stream gets something.
+        let expected = if fault { WAITERS.len() } else { 1 };
+        for _ in 0..expected {
+            let left = until.saturating_duration_since(Instant::now());
+            if let Ok((index, text)) = told.recv_timeout(left) {
+                got[index] = Some(text);
+            }
+        }
+        for text in got {
+            writeln!(parent, "{}", text.as_deref().unwrap_or("nothing")).unwrap();
+        }
+        if fault {
+            std::thread::sleep(CHILD_LIMIT);
+            panic!("still alive");
+        }
+    }
+
+    fn journey(workers: usize, fault: bool, wrong: &mut Vec<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let started = Instant::now();
+        let mut child = Owned::start(
+            "rt09_dead_signal_dispatcher_e2e::\
+             e2e_rt09_a_dead_signal_dispatcher_gives_the_signals_back",
+            CHILD_PORT,
+            &format!("{port} {workers} {fault}"),
+        );
+        let peer = accept(&listener, &mut child.0, started + CHILD_LIMIT);
+        let mut lines = BufReader::new(peer).lines();
+        let mut line = || lines.next().expect("a line of the child").unwrap();
+        let mut check = |step: &str, expected: &str, observed: &str| {
+            let step = format!("{step}, {}", if fault { "pipe closed" } else { "control" });
+            RT_09.row(&step, workers, expected, observed, started);
+            if observed != expected {
+                wrong.push(format!("{workers} workers, {step}: {observed}"));
+            }
+        };
+        let target = Pid::from_raw(i32::try_from(child.0.id()).unwrap());
+        if !fault {
+            assert_eq!(line(), "parked");
+            kill(target, Signal::SIGTERM).unwrap();
+        }
+        for (index, waiter) in WAITERS.into_iter().enumerate() {
+            let observed = line();
+            if index < 2 && fault {
+                // Linux reports the end of the pipe here, macOS a bad descriptor.
+                let named = observed.contains("signal dispatcher is closed after self-pipe");
+                let observed = if named {
+                    "an error that names the lost pipe".to_owned()
+                } else {
+                    observed.replace('"', "'")
+                };
+                check(waiter, "an error that names the lost pipe", &observed);
+            } else {
+                let expected = match (index, fault) {
+                    (2, true) => "the end of the stream",
+                    (2, false) => "the signal",
+                    _ => "nothing",
+                };
+                check(waiter, expected, &observed);
+            }
+        }
+        if fault {
+            kill(target, Signal::SIGTERM).unwrap();
+        }
+        let sent = Instant::now();
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break Some(status);
+            }
+            if sent.elapsed() >= LIMIT {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let ended = match status {
+            None => "alive 5 s after SIGTERM".to_owned(),
+            Some(status) => match status.signal() {
+                Some(number) => format!("ended by signal {number}"),
+                None => status.to_string(),
+            },
+        };
+        let expected = if fault {
+            "ended by signal 15"
+        } else {
+            "exit status: 0"
+        };
+        check("the process", expected, &ended);
+    }
+
+    #[test]
+    fn e2e_rt09_a_dead_signal_dispatcher_gives_the_signals_back() {
+        if let Ok(value) = std::env::var(CHILD_PORT) {
+            let mut parts = value.split(' ');
+            let mut part = || parts.next().unwrap();
+            let port = part().parse().unwrap();
+            let workers = part().parse().unwrap();
+            wait_for_signals(port, workers, part() == "true");
+            return;
+        }
+        let mut wrong = Vec::new();
+        for workers in WORKERS {
+            for fault in [false, true] {
+                journey(workers, fault, &mut wrong);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}
+
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
     feature = "io-uring",

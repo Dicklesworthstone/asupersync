@@ -7,20 +7,24 @@
 //! # Design
 //!
 //! On Unix and Windows, a global dispatcher thread is installed once and receives
-//! process signals via `signal-hook`. On Unix, the dispatcher drives
-//! `SignalDelivery::with_pipe` directly via `poll_pending` so self-pipe read
-//! errors (such as `EBADF`) close the dispatcher cleanly instead of panicking.
-//! Delivered signals are fanned out to per-kind async waiters using `Notify` +
-//! monotone delivery counters.
+//! process signals via `signal-hook`. Delivered signals are fanned out to
+//! per-kind async waiters using `Notify` + monotone delivery counters.
+//!
+//! On Unix, the action of a signal marks its slot and wakes the dispatcher
+//! thread through a self-pipe. If that pipe fails, for example because the
+//! program has closed all its descriptors, the dispatcher gives the signals
+//! back: they have their default effect again, and every stream ends.
 
 use std::io;
 
 #[cfg(unix)]
-use crate::sync::atomic::AtomicI32;
+use crate::sync::atomic::{AtomicBool, AtomicI32};
 #[cfg(any(unix, windows))]
 use crate::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(unix, windows))]
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::sync::Mutex;
 #[cfg(any(unix, windows))]
 use std::sync::{Arc, RwLock};
 #[cfg(any(unix, windows))]
@@ -35,10 +39,6 @@ use super::SignalKind;
 
 #[cfg(unix)]
 use nix::sys::signal::{SigSet, SigmaskHow, Signal as NixSignal};
-#[cfg(unix)]
-use signal_hook::iterator::backend::SignalDelivery;
-#[cfg(unix)]
-use signal_hook::iterator::exfiltrator::SignalOnly;
 #[cfg(unix)]
 use std::io::Read;
 #[cfg(unix)]
@@ -81,6 +81,13 @@ impl From<SignalError> for io::Error {
 struct SignalSlot {
     deliveries: AtomicU64,
     notify: Notify,
+    /// Set in the signal handler, taken by the dispatcher thread. Signals that
+    /// arrive before the thread looks are one delivery.
+    #[cfg(unix)]
+    arrived: AtomicBool,
+    /// The dispatcher has ended, so no delivery will follow.
+    #[cfg(unix)]
+    closed: AtomicBool,
 }
 
 #[cfg(any(unix, windows))]
@@ -89,6 +96,10 @@ impl SignalSlot {
         Self {
             deliveries: AtomicU64::new(0),
             notify: Notify::new(),
+            #[cfg(unix)]
+            arrived: AtomicBool::new(false),
+            #[cfg(unix)]
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -96,6 +107,33 @@ impl SignalSlot {
     fn record_delivery(&self) {
         self.deliveries.fetch_add(1, Ordering::Release);
         notify_waiters_contained(&self.notify);
+    }
+
+    /// Turns a mark of the signal handler into a delivery.
+    #[cfg(unix)]
+    fn deliver_arrived(&self) {
+        if self.arrived.swap(false, Ordering::SeqCst) {
+            self.record_delivery();
+        }
+    }
+
+    #[cfg(unix)]
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        notify_waiters_contained(&self.notify);
+    }
+
+    /// Whether no delivery will follow. Read this before `deliveries`: the last
+    /// delivery is recorded before the slot closes.
+    fn is_closed(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.closed.load(Ordering::Acquire)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     /// Signal-safe delivery: only bumps the atomic counter.
@@ -123,10 +161,7 @@ impl SignalSlot {
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SignalDeliveryExit {
-    /// The dispatcher handle was closed explicitly.
-    Closed,
-    /// The self-pipe read end reached EOF (or returned no wakeup bytes) while
-    /// the handle was still open.
+    /// The self-pipe read end reached EOF (or returned no wakeup bytes).
     PeerEof,
     /// Reading the self-pipe failed with an OS error (such as `EBADF`).
     FatalError(Option<i32>),
@@ -145,7 +180,6 @@ struct UnixDispatchDiagnostics {
 impl UnixDispatchDiagnostics {
     fn record_exit(&self, exit: SignalDeliveryExit) {
         match exit {
-            SignalDeliveryExit::Closed => {}
             SignalDeliveryExit::PeerEof => {
                 self.pipe_failures.fetch_add(1, Ordering::Release);
             }
@@ -178,9 +212,7 @@ impl UnixDispatchDiagnostics {
 struct SignalDispatcher {
     slots: HashMap<SignalKind, Arc<SignalSlot>>,
     #[cfg(unix)]
-    handle: signal_hook::iterator::Handle,
-    #[cfg(unix)]
-    diagnostics: Arc<UnixDispatchDiagnostics>,
+    dispatch: Arc<UnixDispatch>,
     /// Windows-only: kernel event handles + JoinHandle for the
     /// background poller thread. The poller waits on these events with
     /// `WaitForMultipleObjects(INFINITE)`; the CTRL signal handler
@@ -275,6 +307,80 @@ impl Drop for SignalDispatcher {
     }
 }
 
+/// What the registrations and the dispatcher thread share on Unix.
+#[cfg(unix)]
+#[derive(Debug)]
+struct UnixDispatch {
+    /// The write end of the self-pipe. Every registered action holds it as well.
+    wake: Arc<UnixStream>,
+    /// Set once the dispatcher has ended. It also arms the default effects
+    /// that [`SignalDispatcher::register`] has prepared.
+    ended: Arc<AtomicBool>,
+    /// The action of each signal kind that has been requested.
+    actions: Mutex<HashMap<SignalKind, signal_hook::SigId>>,
+    diagnostics: UnixDispatchDiagnostics,
+}
+
+#[cfg(unix)]
+impl UnixDispatch {
+    fn new(wake: UnixStream) -> Self {
+        Self {
+            wake: Arc::new(wake),
+            ended: Arc::new(AtomicBool::new(false)),
+            actions: Mutex::new(HashMap::new()),
+            diagnostics: UnixDispatchDiagnostics::default(),
+        }
+    }
+
+    fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    fn actions(&self) -> std::sync::MutexGuard<'_, HashMap<SignalKind, signal_hook::SigId>> {
+        self.actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Gives the signals back after the self-pipe has failed. The order matters.
+    fn end(&self, exit: SignalDeliveryExit, slots: &HashMap<SignalKind, Arc<SignalSlot>>) {
+        self.diagnostics.record_exit(exit);
+        // From here on a signal has its default effect again, also while the
+        // waiters are still being woken.
+        self.ended.store(true, Ordering::SeqCst);
+        // `register` checks `ended` under the same lock, so nothing is added
+        // behind this. `unregister` returns once no handler runs the action.
+        let mut actions = self.actions();
+        for (_, action) in actions.drain() {
+            signal_hook::low_level::unregister(action);
+        }
+        drop(actions);
+        // Somebody has closed our descriptors, and the numbers may belong to
+        // other files by now. Keep one reference for ever, so that dropping
+        // the dispatcher cannot close them again.
+        std::mem::forget(Arc::clone(&self.wake));
+        for slot in slots.values() {
+            slot.deliver_arrived();
+            slot.close();
+        }
+    }
+}
+
+/// Whether `raw` still has its default disposition in this process.
+#[cfg(unix)]
+#[allow(unsafe_code)] // sigaction(2) as a query; nix only offers the replacing form.
+fn has_default_disposition(raw: i32) -> io::Result<bool> {
+    let mut current = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: without a new action the call only writes the present one to
+    // `current`, which has room for it.
+    if unsafe { libc::sigaction(raw, std::ptr::null(), current.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call has succeeded, so it has filled `current`.
+    let current = unsafe { current.assume_init() };
+    Ok(current.sa_sigaction == libc::SIG_DFL)
+}
+
 /// Blocks until the Unix self-pipe read end has bytes available.
 ///
 /// Retries `EINTR` (expected when process signals arrive), treats EOF (`Ok(0)`)
@@ -282,9 +388,9 @@ impl Drop for SignalDispatcher {
 /// other I/O error (including `EBADF`) to the caller instead of panicking.
 #[cfg(unix)]
 fn wait_for_signal_pipe_bytes<R: Read>(read: &mut R) -> io::Result<bool> {
-    let mut byte = [0u8; 1];
+    let mut bytes = [0u8; 64];
     loop {
-        match read.read(&mut byte) {
+        match read.read(&mut bytes) {
             Ok(0) => return Ok(false),
             Ok(_) => return Ok(true),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
@@ -294,47 +400,31 @@ fn wait_for_signal_pipe_bytes<R: Read>(read: &mut R) -> io::Result<bool> {
     }
 }
 
-/// Drives a Unix `SignalDelivery` instance until closed or a fatal pipe error occurs.
+/// Hands arrived signals to their slots until the self-pipe fails.
 ///
-/// Unlike `signal_hook::iterator::Signals::forever`, which panics on any read
-/// error from the internal self-pipe (such as `EBADF`), this loop records the
-/// failure, closes the handle, and exits cleanly without panicking or spinning.
-/// On read error or unexpected EOF, it does not re-read or flush the descriptor
-/// again so a closed or reassigned fd is never touched further.
+/// `signal_hook::iterator::Signals::forever` panics on a read error of its pipe
+/// (such as `EBADF`). This loop records the failure and gives the signals back,
+/// see [`UnixDispatch::end`]. After a read error or an unexpected EOF it neither
+/// reads nor closes the descriptor again, because the number may belong to
+/// another file by then.
 #[cfg(unix)]
-fn run_signal_delivery_loop<R, F>(
-    delivery: &mut SignalDelivery<R, SignalOnly>,
-    mut wait_for_bytes: F,
+fn run_signal_delivery_loop<R: Read>(
+    mut read: R,
     slots: &HashMap<SignalKind, Arc<SignalSlot>>,
-    diagnostics: &UnixDispatchDiagnostics,
-) -> SignalDeliveryExit
-where
-    R: 'static + AsRawFd + Send + Sync,
-    F: FnMut(&mut R) -> io::Result<bool>,
-{
-    loop {
-        match delivery.poll_pending(&mut wait_for_bytes) {
-            Ok(Some(pending)) => {
-                for raw in pending {
-                    if let Some(kind) = signal_kind_from_raw(raw) {
-                        if let Some(slot) = slots.get(&kind) {
-                            slot.record_delivery();
-                        }
-                    }
+    dispatch: &UnixDispatch,
+) -> SignalDeliveryExit {
+    let exit = loop {
+        match wait_for_signal_pipe_bytes(&mut read) {
+            Ok(true) => {
+                for slot in slots.values() {
+                    slot.deliver_arrived();
                 }
             }
-            Ok(None) => {
-                let exit = if delivery.handle().is_closed() {
-                    SignalDeliveryExit::Closed
-                } else {
-                    warn!(
-                        "Unix signal dispatcher self-pipe reached EOF while handle was open; closing dispatcher cleanly"
-                    );
-                    delivery.handle().close();
-                    SignalDeliveryExit::PeerEof
-                };
-                diagnostics.record_exit(exit);
-                return exit;
+            Ok(false) => {
+                warn!(
+                    "Unix signal dispatcher self-pipe reached EOF; signals have their default effect again"
+                );
+                break SignalDeliveryExit::PeerEof;
             }
             Err(err) => {
                 let raw_os_error = err.raw_os_error();
@@ -342,15 +432,15 @@ where
                     error = %err,
                     raw_os_error = ?raw_os_error,
                     is_ebadf = (raw_os_error == Some(libc::EBADF)),
-                    "Unix signal dispatcher self-pipe read failed; closing dispatcher without panicking"
+                    "Unix signal dispatcher self-pipe read failed; signals have their default effect again"
                 );
-                delivery.handle().close();
-                let exit = SignalDeliveryExit::FatalError(raw_os_error);
-                diagnostics.record_exit(exit);
-                return exit;
+                break SignalDeliveryExit::FatalError(raw_os_error);
             }
         }
-    }
+    };
+    std::mem::forget(read);
+    dispatch.end(exit, slots);
+    exit
 }
 
 #[cfg(unix)]
@@ -363,57 +453,83 @@ impl SignalDispatcher {
 
         // Slots are bookkeeping, not permission to intercept every signal.
         // Start with no OS registrations; Signal::new adds only the requested
-        // kind through the handle API. Build the delivery backend explicitly
-        // with UnixStream::pair + SignalDelivery::with_pipe so the background
-        // thread can handle EBADF/EOF via poll_pending instead of panicking in
-        // signal_hook::iterator::Signals::forever.
+        // kind.
         let (read, write) = UnixStream::pair()?;
-        let raw_signals: [i32; 0] = [];
-        let mut delivery = SignalDelivery::with_pipe(read, write, SignalOnly, raw_signals)?;
-        let handle = delivery.handle();
-        let diagnostics = Arc::new(UnixDispatchDiagnostics::default());
+        let dispatch = Arc::new(UnixDispatch::new(write));
 
         let thread_slots = slots.clone();
-        let thread_diagnostics = Arc::clone(&diagnostics);
-        let spawn_handle = handle.clone();
+        let thread_dispatch = Arc::clone(&dispatch);
         thread::Builder::new()
             .name("asupersync-signal-dispatch".to_string())
             .spawn(move || {
-                let _ = run_signal_delivery_loop(
-                    &mut delivery,
-                    wait_for_signal_pipe_bytes,
-                    &thread_slots,
-                    &thread_diagnostics,
-                );
+                let _ = run_signal_delivery_loop(read, &thread_slots, &thread_dispatch);
             })
-            .map_err(|e| {
-                spawn_handle.close();
-                io::Error::other(format!("failed to spawn signal dispatcher: {e}"))
-            })?;
+            .map_err(|e| io::Error::other(format!("failed to spawn signal dispatcher: {e}")))?;
 
-        Ok(Self {
-            slots,
-            handle,
-            diagnostics,
-        })
+        Ok(Self { slots, dispatch })
     }
 
     fn is_running(&self) -> bool {
-        !self.handle.is_closed()
+        !self.dispatch.has_ended()
     }
 
     fn register(&self, kind: SignalKind) -> Result<(), SignalError> {
-        if self.handle.is_closed() {
+        let mut actions = self.dispatch.actions();
+        if self.dispatch.has_ended() {
             return Err(SignalError::unsupported(
                 kind,
-                self.diagnostics.closed_reason(),
+                self.dispatch.diagnostics.closed_reason(),
             ));
         }
-        self.handle
-            .add_signal(raw_signal_for_kind(kind))
-            .map_err(|err| {
-                SignalError::unsupported(kind, format!("failed to register signal: {err}"))
-            })
+        if actions.contains_key(&kind) {
+            return Ok(());
+        }
+        let slot = self.slot(kind).ok_or_else(|| {
+            SignalError::unsupported(kind, "signal kind is not supported by dispatcher")
+        })?;
+        let raw = raw_signal_for_kind(kind);
+        debug_assert_eq!(signal_kind_from_raw(raw), Some(kind));
+        let action = self.take_over(raw, slot).map_err(|err| {
+            SignalError::unsupported(kind, format!("failed to register signal: {err}"))
+        })?;
+        actions.insert(kind, action);
+        Ok(())
+    }
+
+    /// Installs the action that reports the signal to the dispatcher thread.
+    ///
+    /// signal-hook leaves its handler in place when an action is removed, so
+    /// the default effect would never come back by itself. If the signal has
+    /// its default disposition now, a second action brings that effect back
+    /// once the dispatcher has ended. A signal that is ignored, or that
+    /// somebody else already handles, keeps what it had.
+    #[allow(unsafe_code)] // signal_hook::low_level::register
+    fn take_over(&self, raw: i32, slot: Arc<SignalSlot>) -> io::Result<signal_hook::SigId> {
+        let default_effect = if has_default_disposition(raw)? {
+            let ended = Arc::clone(&self.dispatch.ended);
+            Some(signal_hook::flag::register_conditional_default(raw, ended)?)
+        } else {
+            None
+        };
+        let wake = Arc::clone(&self.dispatch.wake);
+        let report = move || {
+            slot.arrived.store(true, Ordering::SeqCst);
+            // A full pipe is fine: the thread still has bytes to read.
+            let _ = nix::sys::socket::send(
+                wake.as_raw_fd(),
+                b"X",
+                nix::sys::socket::MsgFlags::MSG_DONTWAIT,
+            );
+        };
+        // SAFETY: the action runs inside a signal handler. It stores to an
+        // atomic and calls send(2), which are both async-signal-safe. It does
+        // not allocate, lock or panic, and signal-hook restores errno. The
+        // descriptor stays open as long as the action holds `wake`.
+        unsafe { signal_hook::low_level::register(raw, report) }.inspect_err(|_| {
+            if let Some(default_effect) = default_effect {
+                signal_hook::low_level::unregister(default_effect);
+            }
+        })
     }
 
     fn slot(&self, kind: SignalKind) -> Option<Arc<SignalSlot>> {
@@ -732,6 +848,17 @@ pub(super) fn dispatcher_has_slot(kind: SignalKind) -> bool {
     })
 }
 
+/// Why the dispatcher has ended, for the error of a caller whose stream closed.
+pub(super) fn dispatcher_closed_reason() -> String {
+    #[cfg(unix)]
+    if let Ok(guard) = SIGNAL_DISPATCHER.read()
+        && let Some(dispatcher) = *guard
+    {
+        return dispatcher.dispatch.diagnostics.closed_reason();
+    }
+    "signal dispatcher is closed".to_string()
+}
+
 /// An async stream that receives signals of a particular kind.
 ///
 /// # Example
@@ -774,13 +901,13 @@ impl Signal {
             if !dispatcher.is_running() {
                 return Err(SignalError::unsupported(
                     kind,
-                    dispatcher.diagnostics.closed_reason(),
+                    dispatcher.dispatch.diagnostics.closed_reason(),
                 ));
             }
             let slot = dispatcher.slot(kind).ok_or_else(|| {
                 SignalError::unsupported(kind, "signal kind is not supported by dispatcher")
             })?;
-            // Take the cursor before registering. Once add_signal returns, the
+            // Take the cursor before registering. Once register returns, the
             // default disposition is gone, so a delivery recorded in between
             // must belong to this stream rather than count as already seen.
             let seen_deliveries = slot.deliveries.load(Ordering::Acquire);
@@ -804,7 +931,13 @@ impl Signal {
 
     /// Receives the next signal notification.
     ///
-    /// Returns `None` if the signal stream has been closed.
+    /// Returns `None` once no signal can arrive any more. On Unix that happens
+    /// when the dispatcher has lost its internal pipe, for example because the
+    /// program has closed all its file descriptors. The signals then have their
+    /// default effect again, so Ctrl+C and SIGTERM end the process. A signal
+    /// that was ignored or handled by somebody else before the first stream for
+    /// it was created keeps that disposition. The streams stay closed, and
+    /// [`signal`] refuses new ones with the cause.
     ///
     /// # Cancel Safety
     ///
@@ -820,6 +953,7 @@ impl Signal {
                 let mut notified = std::pin::pin!(slot.notify.notified());
                 std::future::poll_fn(|cx| {
                     if Future::poll(notified.as_mut(), cx).is_ready()
+                        || slot.is_closed()
                         || slot.deliveries.load(Ordering::Acquire) > seen
                     {
                         return std::task::Poll::Ready(());
@@ -828,9 +962,13 @@ impl Signal {
                 })
                 .await;
 
+                let closed = self.slot.is_closed();
                 if self.slot.deliveries.load(Ordering::Acquire) > self.seen_deliveries {
                     self.seen_deliveries = self.seen_deliveries.saturating_add(1);
                     return Some(());
+                }
+                if closed {
+                    return None;
                 }
             }
         }

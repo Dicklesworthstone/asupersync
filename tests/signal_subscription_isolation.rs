@@ -5,6 +5,7 @@
 use asupersync::signal::{Signal, SignalKind, ctrl_c, signal};
 use std::future::Future;
 use std::os::unix::process::ExitStatusExt;
+use std::pin::Pin;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
@@ -170,13 +171,22 @@ fn raw_signal(name: &str) -> i32 {
 /// asupersync call, so a case measures asupersync's registrations rather than
 /// the launcher. Resetting after a subscription would erase an eagerly
 /// installed handler and hide the very defect this test guards.
-#[allow(unsafe_code)]
 fn restore_default_delivery(raw: i32) {
+    start_delivery(raw, false);
+}
+
+#[allow(unsafe_code)]
+fn start_delivery(raw: i32, ignored: bool) {
     use nix::sys::signal::{SigHandler, SigSet, SigmaskHow, Signal, signal, sigprocmask};
     let kind = Signal::try_from(raw).expect("known signal number");
-    // SAFETY: SIG_DFL installs no handler code, and this fresh child has not
-    // registered any handler yet.
-    unsafe { signal(kind, SigHandler::SigDfl) }.expect("restore the default disposition");
+    let disposition = if ignored {
+        SigHandler::SigIgn
+    } else {
+        SigHandler::SigDfl
+    };
+    // SAFETY: SIG_DFL and SIG_IGN install no handler code, and this fresh child
+    // has not registered any handler yet.
+    unsafe { signal(kind, disposition) }.expect("set the disposition to start with");
     let mut unblocked = SigSet::empty();
     unblocked.add(kind);
     sigprocmask(SigmaskHow::SIG_UNBLOCK, Some(&unblocked), None).expect("unmask the signal");
@@ -359,4 +369,177 @@ fn a_panicking_waker_does_not_end_signal_delivery_for_the_process() {
         Some(CHILD_COMPLETE),
         "a waker's panic must not stop later signal deliveries",
     );
+}
+
+/// The descriptors that are open in this process.
+fn open_descriptors() -> Vec<i32> {
+    let listed: Vec<i32> = std::fs::read_dir("/dev/fd")
+        .expect("list the open descriptors")
+        .map(|entry| {
+            let name = entry.expect("descriptor entry").file_name();
+            name.to_str().unwrap().parse().expect("descriptor number")
+        })
+        .collect();
+    // The listing itself had a descriptor, which is closed by now.
+    listed
+        .into_iter()
+        .filter(|number| std::fs::symlink_metadata(format!("/dev/fd/{number}")).is_ok())
+        .collect()
+}
+
+/// Parks a future; the probe sees the wake that ends its wait.
+fn park<F: Future>(wait: Pin<&mut F>) -> Arc<WakeProbe> {
+    let probe = WakeProbe::new();
+    let waker = Waker::from(Arc::clone(&probe));
+    assert!(
+        wait.poll(&mut Context::from_waker(&waker)).is_pending(),
+        "receiver must park before the fault"
+    );
+    probe
+}
+
+/// The result of a parked future, which is polled again only after a real wake.
+fn after_wake<F: Future>(mut wait: Pin<&mut F>, probe: &Arc<WakeProbe>) -> F::Output {
+    let waker = Waker::from(Arc::clone(probe));
+    let until = Instant::now() + DELIVERY_BOUND;
+    loop {
+        probe.wait(until);
+        if let Poll::Ready(output) = wait.as_mut().poll(&mut Context::from_waker(&waker)) {
+            return output;
+        }
+    }
+}
+
+/// The child: loses the self-pipe of its dispatcher while three receivers are
+/// parked, then raises `raw`. Returns whether it is still alive after that.
+fn lose_the_self_pipe(fault: &str, before_us: &str, name: &str) {
+    let raw = raw_signal(name);
+    let started = Instant::now();
+    restore_default_delivery(signal_hook::consts::SIGINT);
+    start_delivery(raw, before_us == "ignored");
+    let foreign = Arc::new(AtomicBool::new(false));
+    match before_us {
+        "default" | "ignored" => {}
+        "handled" => {
+            signal_hook::flag::register(raw, Arc::clone(&foreign)).expect("foreign handler");
+        }
+        _ => panic!("unknown disposition {before_us}"),
+    }
+
+    let before = open_descriptors();
+    let mut interrupted = std::pin::pin!(ctrl_c());
+    let interrupted_probe = park(interrupted.as_mut());
+    let kind = match name {
+        "term" => SignalKind::Terminate,
+        "hup" => SignalKind::Hangup,
+        _ => panic!("no kind for {name}"),
+    };
+    let mut stream = signal(kind).expect("subscribe");
+    // Its default effect is to be ignored, so raising it is harmless whether
+    // the dispatcher still lives or not.
+    let mut resized = signal(SignalKind::WindowChange).expect("subscribe to SIGWINCH");
+    let own: Vec<i32> = open_descriptors()
+        .into_iter()
+        .filter(|number| !before.contains(number))
+        .collect();
+    let [read_end, write_end] = own[..] else {
+        panic!("the dispatcher opened {own:?} instead of one pair");
+    };
+    {
+        let mut received = std::pin::pin!(stream.recv());
+        let received_probe = park(received.as_mut());
+        let mut resize = std::pin::pin!(resized.recv());
+        let resize_probe = park(resize.as_mut());
+        match fault {
+            // What a program does that closes all its descriptors in bulk.
+            "both_ends" => {
+                nix::unistd::close(read_end).expect("close the read end");
+                nix::unistd::close(write_end).expect("close the write end");
+            }
+            // The read that is waiting returns once more, the next one fails.
+            "read_end" => {
+                nix::unistd::close(read_end).expect("close the read end");
+                signal_hook::low_level::raise(signal_hook::consts::SIGWINCH)
+                    .expect("raise SIGWINCH");
+            }
+            _ => panic!("unknown fault {fault}"),
+        }
+        let received = after_wake(received, &received_probe);
+        let resize = after_wake(resize, &resize_probe);
+        let interrupted = after_wake(interrupted, &interrupted_probe);
+        eprintln!(
+            "signal_subscription pid={} fault={fault} received={received:?} resize={resize:?} \
+             ctrl_c={interrupted:?} elapsed={:?}",
+            std::process::id(),
+            started.elapsed()
+        );
+        assert_eq!(received, None, "the stream must end");
+        // Linux finishes the read that was waiting, so this signal still counts.
+        #[cfg(target_os = "linux")]
+        assert_eq!(resize, (fault == "read_end").then_some(()));
+        let error = interrupted.expect_err("ctrl_c must not report a Ctrl+C");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_names_the_cause(fault, &error.to_string());
+    }
+
+    // New registrations are refused at once, also by ctrl_c.
+    let refused = signal(SignalKind::User1).expect_err("a new stream must be refused");
+    assert_names_the_cause(fault, &refused.to_string());
+    let mut again = std::pin::pin!(ctrl_c());
+    match again.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(Err(error)) => assert_names_the_cause(fault, &error.to_string()),
+        other => panic!("ctrl_c on a dead dispatcher: {other:?}"),
+    }
+
+    eprintln!("signal_subscription fault={fault} raising={raw}");
+    signal_hook::low_level::raise(raw).expect("raise the signal");
+    assert_eq!(
+        foreign.load(Ordering::SeqCst),
+        before_us == "handled",
+        "the handler that was there first runs, and only then"
+    );
+}
+
+fn assert_names_the_cause(fault: &str, text: &str) {
+    // Linux lets the waiting read go on, so it sees that the other end is gone.
+    // macOS wakes it with EBADF as soon as its own end is closed.
+    let cause = if fault == "both_ends" && cfg!(target_os = "linux") {
+        "self-pipe EOF".to_owned()
+    } else {
+        format!("self-pipe OS error {}", libc::EBADF)
+    };
+    assert!(text.contains(&cause), "{text:?} does not name {cause:?}");
+}
+
+#[test]
+fn a_dispatcher_that_lost_its_pipe_gives_the_signals_back() {
+    if let Ok(case) = std::env::var(CASE) {
+        let mut parts = case.split(':');
+        let mut part = || parts.next().expect("fault, disposition and signal");
+        lose_the_self_pipe(part(), part(), part());
+        std::process::exit(CHILD_COMPLETE);
+    }
+    let mut wrong = Vec::new();
+    for fault in ["both_ends", "read_end"] {
+        for (before_us, name) in [
+            ("default", "term"),
+            ("default", "hup"),
+            ("ignored", "hup"),
+            ("handled", "term"),
+        ] {
+            let case = format!("{fault}:{before_us}:{name}");
+            let test = "a_dispatcher_that_lost_its_pipe_gives_the_signals_back";
+            let status = child_status(test, &case);
+            // Only a signal that had its default effect before ends the child.
+            let as_expected = if before_us == "default" {
+                status.signal() == Some(raw_signal(name))
+            } else {
+                status.code() == Some(CHILD_COMPLETE)
+            };
+            if !as_expected {
+                wrong.push(format!("{case}: {status:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

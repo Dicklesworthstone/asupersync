@@ -369,10 +369,10 @@
   },
   "summary": {
     "boundary_rows": 108,
-    "operation_count": 943,
+    "operation_count": 948,
     "operation_kind_counts": {
-      "allow_unsafe_code": 116,
-      "unsafe_block": 700,
+      "allow_unsafe_code": 118,
+      "unsafe_block": 703,
       "unsafe_fn": 104,
       "unsafe_impl": 23,
       "unsafe_trait": 0
@@ -4938,8 +4938,8 @@
       "category": "process-signal-ffi",
       "scope": "file-or-item-boundary",
       "feature_or_platform_gate": "see source cfg attributes and Cargo feature gates",
-      "why_safe_rust_is_insufficient": "Initial inventory row: this path contains one or more unsafe operations or unsafe-code allow scopes. UNSAFE-2 must enforce exact live-site matching and may split this row into narrower item rows where useful.",
-      "safety_invariant": "PIDs, process groups, signal handles, and wait status pointers must refer to live OS resources at the call boundary; signal/kill/wait operations must tolerate races with process exit.",
+      "why_safe_rust_is_insufficient": "Windows: the console events need Win32 event handles. Unix: signal_hook::low_level::register is an unsafe fn, because the action runs inside a signal handler, and sigaction(2) as a query has no safe wrapper (nix offers only the replacing form, itself unsafe).",
+      "safety_invariant": "Windows event handles stay open as long as an action or the poller uses them. The Unix action only stores to an atomic and calls send(2) with MSG_DONTWAIT on a descriptor that its Arc keeps from being closed by this crate; it does not allocate, lock or panic, and signal-hook restores errno. The sigaction(2) query passes no new action and reads its result only after the call has succeeded.",
       "expected_evidence": "Category-specific evidence is defined in docs/unsafe_boundary_ledger.md; this inventory row records the current boundary and must be refined before closing UNSAFE-2 if exact per-block enforcement needs a narrower row.",
       "explicit_no_claims": [
         "This row is an inventory and schema baseline, not fresh execution proof for every platform path.",
@@ -4948,72 +4948,97 @@
       "operation_locators": [
         {
           "kind": "allow_unsafe_code",
-          "line": 151,
+          "line": 255,
           "pattern": "#[allow(unsafe_code)] // Win32 Event HANDLE FFI."
         },
         {
           "kind": "unsafe_block",
-          "line": 153,
+          "line": 257,
           "pattern": "unsafe { windows_sys::Win32::System::Threading::SetEvent(self.0) != 0 }"
         },
         {
           "kind": "allow_unsafe_code",
-          "line": 156,
+          "line": 260,
           "pattern": "#[allow(unsafe_code)] // Win32 Event HANDLE FFI."
         },
         {
           "kind": "unsafe_block",
-          "line": 158,
+          "line": 262,
           "pattern": "unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) != 0 }"
         },
         {
           "kind": "allow_unsafe_code",
-          "line": 168,
+          "line": 272,
           "pattern": "#[allow(unsafe_code)]"
         },
         {
           "kind": "unsafe_impl",
-          "line": 169,
+          "line": 273,
           "pattern": "unsafe impl Send for WindowsEventHandle {}"
         },
         {
           "kind": "allow_unsafe_code",
-          "line": 171,
+          "line": 275,
           "pattern": "#[allow(unsafe_code)]"
         },
         {
           "kind": "unsafe_impl",
-          "line": 172,
+          "line": 276,
           "pattern": "unsafe impl Sync for WindowsEventHandle {}"
         },
         {
           "kind": "allow_unsafe_code",
-          "line": 252,
+          "line": 371,
+          "pattern": "#[allow(unsafe_code)] // sigaction(2) as a query; nix only offers the replacing form."
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 376,
+          "pattern": "if unsafe { libc::sigaction(raw, std::ptr::null(), current.as_mut_ptr()) } != 0 {"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 380,
+          "pattern": "let current = unsafe { current.assume_init() };"
+        },
+        {
+          "kind": "allow_unsafe_code",
+          "line": 506,
+          "pattern": "#[allow(unsafe_code)] // signal_hook::low_level::register"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 528,
+          "pattern": "unsafe { signal_hook::low_level::register(raw, report) }.inspect_err(|_| {"
+        },
+        {
+          "kind": "allow_unsafe_code",
+          "line": 549,
           "pattern": "#[allow(unsafe_code)] // signal_hook::low_level::register + Win32 FFI"
         },
         {
           "kind": "unsafe_block",
-          "line": 293,
+          "line": 590,
           "pattern": "let shutdown_event_raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 297,
+          "line": 594,
           "pattern": "let signal_pending_event_raw = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 300,
+          "line": 597,
           "pattern": "unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 335,
+          "line": 632,
           "pattern": "unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 370,
+          "line": 667,
           "pattern": "let rc = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };"
         }
       ]
@@ -6537,8 +6562,8 @@
       "category": "test-or-lab-harness",
       "scope": "file-or-item-boundary",
       "feature_or_platform_gate": "#![cfg(unix)] integration test; the reset runs only in the re-executed child process",
-      "why_safe_rust_is_insufficient": "Restoring SIG_DFL for the one signal a child raises needs nix::sys::signal::signal, an unsafe fn. std::process::Command cannot reset inherited signal dispositions, and a launcher such as nohup (RCH workers) starts the test with SIGHUP ignored.",
-      "safety_invariant": "The child restores only the default disposition (no handler code) for the signal it will raise, before any asupersync signal registration, so the reset can neither run user code in signal context nor erase a handler the test is checking.",
+      "why_safe_rust_is_insufficient": "Setting SIG_DFL or SIG_IGN for the one signal a child raises needs nix::sys::signal::signal, an unsafe fn. std::process::Command cannot reset inherited signal dispositions, and a launcher such as nohup (RCH workers) starts the test with SIGHUP ignored.",
+      "safety_invariant": "The child sets only the default or the ignoring disposition (no handler code) for the signal it will raise, before any asupersync signal registration, so the reset can neither run user code in signal context nor erase a handler the test is checking.",
       "expected_evidence": "Category-specific evidence is defined in docs/unsafe_boundary_ledger.md; this inventory row records the current boundary and must be refined before closing UNSAFE-2 if exact per-block enforcement needs a narrower row.",
       "explicit_no_claims": [
         "This row is an inventory and schema baseline, not fresh execution proof for every platform path.",
@@ -6547,13 +6572,13 @@
       "operation_locators": [
         {
           "kind": "allow_unsafe_code",
-          "line": 144,
+          "line": 178,
           "pattern": "#[allow(unsafe_code)]"
         },
         {
           "kind": "unsafe_block",
-          "line": 150,
-          "pattern": "unsafe { signal(kind, SigHandler::SigDfl) }.expect(\"restore the default disposition\");"
+          "line": 189,
+          "pattern": "unsafe { signal(kind, disposition) }.expect(\"set the disposition to start with\");"
         }
       ]
     },

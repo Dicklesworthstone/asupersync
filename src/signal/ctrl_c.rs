@@ -10,20 +10,20 @@ use super::{SignalKind, signal};
 /// Error returned when Ctrl+C handling is not available.
 #[derive(Debug, Clone)]
 pub struct CtrlCError {
-    message: &'static str,
+    cause: String,
 }
 
 impl CtrlCError {
-    const fn unavailable() -> Self {
+    fn unavailable(cause: impl Into<String>) -> Self {
         Self {
-            message: "Ctrl+C handling is unavailable on this platform/build",
+            cause: cause.into(),
         }
     }
 }
 
 impl std::fmt::Display for CtrlCError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.message)
+        write!(f, "Ctrl+C handling is unavailable: {}", self.cause)
     }
 }
 
@@ -43,7 +43,9 @@ impl From<CtrlCError> for io::Error {
 /// # Errors
 ///
 /// Returns an error if Ctrl+C handling is not available on this platform
-/// or if the handler could not be registered. Refuses with
+/// or if the handler could not be registered. On Unix it also returns one,
+/// without a Ctrl+C, when signal delivery ends while it waits; see
+/// [`Signal::recv`](super::Signal::recv). The error names the cause. Refuses with
 /// [`IoCapabilityDenied`](crate::cx::IoCapabilityDenied), as
 /// [`signal`](super::signal()) does, when the calling task's `Cx` lacks the
 /// IO capability.
@@ -83,14 +85,17 @@ pub async fn ctrl_c() -> io::Result<()> {
         {
             err
         } else {
-            io::Error::new(io::ErrorKind::Unsupported, CtrlCError::unavailable())
+            CtrlCError::unavailable(err.to_string()).into()
         }
     })?;
     match stream.recv().await {
         Some(()) => Ok(()),
         None => Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            "ctrl_c signal stream closed unexpectedly",
+            format!(
+                "ctrl_c signal stream closed unexpectedly: {}",
+                super::signal::dispatcher_closed_reason()
+            ),
         )),
     }
 }

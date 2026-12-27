@@ -18,6 +18,18 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A program that closes its descriptors in bulk no longer becomes deaf to
+    Ctrl+C and SIGTERM (`asupersync-bi2462.180`)**: on Unix, signals reach
+    `ctrl_c()` and `signal()` through an internal pipe. When a program closed
+    that pipe, as daemons do that close all descriptors when they start, the
+    waiting tasks slept for ever, and only SIGKILL could end the process; a
+    build with debug assertions was aborted by the standard library. Now
+    the signals get their default effect back, `Signal::recv` returns the
+    signals that had already arrived and then `None`, and `ctrl_c()` returns an
+    error that names the cause. A signal that was ignored or already handled
+    when the program first asked for it keeps that disposition. Signals do not
+    come back to the program afterwards: open the first stream after closing
+    descriptors. Affected: v0.4.3 to v0.7.0.
   - **A cancelled NATS request no longer closes the connection of a client
     without a supervisor (`asupersync-bi2462.204.1`)**: a `NatsClient` that was
     connected with a `Cx` without a spawn gateway shut its healthy connection

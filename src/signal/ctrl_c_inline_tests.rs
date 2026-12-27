@@ -27,10 +27,10 @@ fn ctrl_c_not_available() {
 #[test]
 fn ctrl_c_error_display() {
     init_test("ctrl_c_error_display");
-    let err = CtrlCError::unavailable();
+    let err = CtrlCError::unavailable("no dispatcher");
     let msg = format!("{err}");
-    let contains = msg.contains("unavailable");
-    crate::assert_with_log!(contains, "contains unavailable", true, contains);
+    let contains = msg.contains("unavailable") && msg.contains("no dispatcher");
+    crate::assert_with_log!(contains, "names the state and the cause", true, contains);
     crate::test_complete!("ctrl_c_error_display");
 }
 
