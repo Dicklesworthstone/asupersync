@@ -18,6 +18,14 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **`StructuredCancellationAnalyzer` drops old traces
+    (`asupersync-bi2462.233`)**: its alert said "cleaned up old traces", and
+    nothing was cleaned up. A completion now drops, at most every five minutes,
+    the completed traces that are older than `trace_retention_duration` and,
+    above 80 percent of `max_memory_usage_mb`, the oldest ones; the alert says
+    how many. `active_traces` and `memory_usage_percentage` count the traces
+    that are held, not all that ever were, with the 2 KiB for each that the
+    trace storage profiles assume. Affected: v0.4.3 to v0.7.0.
   - **`CancellationTracerIntegration::cleanup_orphaned_traces` completes
     orphaned traces (`asupersync-bi2462.233`)**: it did nothing. It now
     completes each trace that no tracked task or region belongs to and that saw

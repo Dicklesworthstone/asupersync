@@ -27,6 +27,14 @@ fn saturating_system_time_sub(
         .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
 }
 
+/// The memory that one trace needs, by the estimate of the trace storage profiles.
+const TRACE_BYTES: usize = TraceStorageProfile::Default
+    .budget()
+    .assumed_cancellation_trace_bytes;
+
+/// The percentage of `max_memory_usage_mb` above which the oldest completed traces are dropped.
+const HIGH_MEMORY_PERCENT: usize = 80;
+
 /// Configuration for the complete structured cancellation analyzer.
 #[derive(Debug, Clone)]
 pub struct StructuredCancellationConfig {
@@ -256,6 +264,7 @@ impl StructuredCancellationAnalyzer {
 
         // Update real-time stats
         self.update_completed_traces_count();
+        self.update_active_traces_count();
 
         // Log structured event if enabled
         if self.config.enable_structured_logging {
@@ -336,14 +345,14 @@ impl StructuredCancellationAnalyzer {
 
     /// Update active traces count for real-time stats.
     fn update_active_traces_count(&self) {
-        let stats = self.tracer.stats();
+        let (active, completed) = self.tracer.held_traces();
         let mut real_time_stats = self.stats.lock();
-        real_time_stats.active_traces = stats.traces_collected as usize;
+        real_time_stats.active_traces = active;
 
         // Calculate memory usage estimate
-        let memory_mb = (stats.traces_collected * 10 + stats.traces_collected * 2) / 1024; // Rough estimate
+        let memory_mb = ((active + completed) * TRACE_BYTES) as f64 / (1024.0 * 1024.0);
         real_time_stats.memory_usage_percentage = if self.config.max_memory_usage_mb > 0 {
-            (memory_mb as f64 / self.config.max_memory_usage_mb as f64 * 100.0).min(100.0)
+            (memory_mb / self.config.max_memory_usage_mb as f64 * 100.0).min(100.0)
         } else {
             100.0
         };
@@ -523,18 +532,26 @@ impl StructuredCancellationAnalyzer {
         *last_cleanup = now;
         drop(last_cleanup);
 
-        // Get current memory usage estimate
+        // Drop what is older than the retention time, and the oldest of what needs too much memory
         let stats = self.get_real_time_stats();
-        if stats.memory_usage_percentage > 80.0 {
-            // Trigger aggressive cleanup
-            // In a real implementation, this would clean up old traces from the tracer
+        let budget = self.config.max_memory_usage_mb.saturating_mul(1024 * 1024);
+        let most = budget / 100 * HIGH_MEMORY_PERCENT / TRACE_BYTES;
+        let dropped = self.tracer.drop_completed_traces(
+            saturating_system_time_sub(now, self.config.trace_retention_duration),
+            most.saturating_sub(stats.active_traces),
+        );
+        self.update_active_traces_count();
+
+        if stats.memory_usage_percentage > HIGH_MEMORY_PERCENT as f64 {
             self.trigger_alert(&CancellationAlert {
                 alert_type: AlertType::ResourceLeakRisk,
                 severity: AlertSeverity::Warning,
-                message: "High memory usage detected - cleaned up old traces".to_string(),
+                message: format!(
+                    "High memory usage detected - dropped the {dropped} oldest completed traces"
+                ),
                 entity_id: None,
                 metric_value: stats.memory_usage_percentage,
-                threshold: 80.0,
+                threshold: HIGH_MEMORY_PERCENT as f64,
                 triggered_at: now,
                 remediation_suggestions: vec![
                     "Consider reducing trace retention duration".to_string(),

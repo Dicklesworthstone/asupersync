@@ -599,6 +599,37 @@ impl CancellationTracer {
             .collect()
     }
 
+    /// How many traces are in progress and how many completed ones are kept.
+    pub(crate) fn held_traces(&self) -> (usize, usize) {
+        let in_progress = self
+            .in_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        let completed = self
+            .completed_traces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        (in_progress, completed)
+    }
+
+    /// Drops the completed traces that ended before `cutoff` and the oldest beyond `keep`.
+    /// Returns how many it dropped.
+    pub(crate) fn drop_completed_traces(&self, cutoff: SystemTime, keep: usize) -> usize {
+        let mut completed = self
+            .completed_traces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = completed.len();
+        completed.retain(|trace| {
+            trace.start_time + trace.total_propagation_time.unwrap_or_default() >= cutoff
+        });
+        let excess = completed.len().saturating_sub(keep);
+        completed.drain(..excess);
+        before - completed.len()
+    }
+
     /// Gets traces related to a specific entity.
     pub fn traces_for_entity(&self, entity_id: &str) -> Vec<CancellationTraceId> {
         self.entity_traces
