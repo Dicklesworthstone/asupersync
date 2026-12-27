@@ -1487,7 +1487,7 @@ enum AtpTraceCommand {
         #[arg(value_name = "TRACE_B")]
         trace_b: PathBuf,
 
-        /// Focus comparison on specific metrics
+        /// Metrics to compare: event_count, duration_nanos, size_bytes (default: all)
         #[arg(long = "metrics", value_delimiter = ',')]
         metrics: Vec<String>,
     },
@@ -8624,6 +8624,40 @@ fn timeline_rows(
     Ok((rows, inside))
 }
 
+/// What `atp trace compare` says about one metric. A value that a trace does not have, and what follows
+/// from it, is `null`; so is the percentage of a change from zero.
+fn compare_trace_metric(
+    metric: &str,
+    info_a: &TraceInfo,
+    info_b: &TraceInfo,
+) -> Result<serde_json::Value, CliError> {
+    let (a, b) = match metric {
+        "event_count" | "events" => (Some(info_a.event_count), Some(info_b.event_count)),
+        "duration_nanos" | "duration" => (info_a.duration_nanos, info_b.duration_nanos),
+        "size_bytes" | "size" => (Some(info_a.size_bytes), Some(info_b.size_bytes)),
+        _ => {
+            return Err(CliError::new("invalid_argument", "Unknown trace metric")
+                .detail(format!(
+                    "Metric '{metric}' not supported. Use: event_count, duration_nanos, size_bytes"
+                ))
+                .exit_code(ExitCode::USER_ERROR));
+        }
+    };
+    let difference = a.zip(b).map(|(a, b)| b as f64 - a as f64);
+    let percentage_change = match (a, difference) {
+        (_, Some(0.0)) => Some(0.0),
+        (Some(a), Some(difference)) if a > 0 => Some(difference / a as f64 * 100.0),
+        _ => None,
+    };
+    Ok(serde_json::json!({
+        "metric": metric,
+        "trace_a_value": a.map(|value| value as f64),
+        "trace_b_value": b.map(|value| value as f64),
+        "difference": difference,
+        "percentage_change": percentage_change,
+    }))
+}
+
 fn csv_escape_field(field: &str) -> String {
     if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
         format!("\"{}\"", field.replace('"', "\"\""))
@@ -8780,6 +8814,10 @@ fn atp_trace(args: &AtpTraceArgs, output: &mut Output) -> Result<(), CliError> {
             } else {
                 metrics.clone()
             };
+            let results = requested_metrics
+                .iter()
+                .map(|metric| compare_trace_metric(metric, &info_a, &info_b))
+                .collect::<Result<Vec<_>, _>>()?;
             let comparison = serde_json::json!({
                 "comparison_type": "metric_comparison",
                 "trace_a": trace_a.display().to_string(),
@@ -8788,25 +8826,7 @@ fn atp_trace(args: &AtpTraceArgs, output: &mut Output) -> Result<(), CliError> {
                 "divergence_index": diff.divergence_index,
                 "common_events": diff.common_events,
                 "requested_metrics": requested_metrics,
-                "results": requested_metrics.iter().map(|metric| {
-                    let (a, b) = match metric.as_str() {
-                        "event_count" | "events" => (info_a.event_count as f64, info_b.event_count as f64),
-                        "duration_nanos" | "duration" => (
-                            info_a.duration_nanos.unwrap_or(0) as f64,
-                            info_b.duration_nanos.unwrap_or(0) as f64,
-                        ),
-                        "size_bytes" | "size" => (info_a.size_bytes as f64, info_b.size_bytes as f64),
-                        _ => (0.0, 0.0),
-                    };
-                    let difference = b - a;
-                    serde_json::json!({
-                        "metric": metric,
-                        "trace_a_value": a,
-                        "trace_b_value": b,
-                        "difference": difference,
-                        "percentage_change": if a.abs() > f64::EPSILON { (difference / a) * 100.0 } else { 0.0 }
-                    })
-                }).collect::<Vec<_>>()
+                "results": results,
             });
 
             let formatted = serde_json::to_string_pretty(&comparison).map_err(|err| {

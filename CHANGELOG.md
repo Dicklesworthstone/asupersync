@@ -18,6 +18,11 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **`asupersync atp trace compare` refuses an unknown metric
+    (`asupersync-bi2462.233`)**: it compared 0.0 with 0.0 and ended with exit
+    code 0. It now ends with exit code 1 and names the metrics that exist. A
+    duration that a trace does not state, and the percentage of a change from
+    zero, are `null` instead of 0.0. Affected: v0.4.3 to v0.7.0.
   - **`asupersync atp trace timeline --window` finds late events
     (`asupersync-bi2462.233`)**: only the first 100 events of a trace were
     searched, so a later window came out empty, with exit code 0. The command

@@ -231,13 +231,16 @@ fn e2e_gate_09_trace_commands_do_not_pass_over_what_they_lack() {
         advance(5_000, 9_000),
     ]);
     let long = trace("long", &events);
+    let untimed = trace("untimed", &[ReplayEvent::RngSeed { seed: 7 }]);
+    let empty = trace("empty", &[]);
 
     let timeline = |window: &'static [&'static str]| {
         let mut arguments = vec!["timeline", &long, "--format", "json"];
         arguments.extend(window);
         arguments
     };
-    // Each step with the places in its answer that decide it.
+    let compare = |a, b, metric| vec!["compare", a, b, "--metrics", metric];
+    // Each step with the places in its answer that decide it; no places: it must be refused.
     let steps = [
         (
             "a late window",
@@ -266,6 +269,37 @@ fn e2e_gate_09_trace_commands_do_not_pass_over_what_they_lack() {
                 ("/timeline/events_in_window", json!(153)),
             ],
         ),
+        (
+            "a duration that one trace does not have",
+            compare(&long, &untimed, "duration_nanos"),
+            vec![
+                ("/results/0/trace_a_value", json!(9e9)),
+                ("/results/0/trace_b_value", json!(null)),
+                ("/results/0/difference", json!(null)),
+                ("/results/0/percentage_change", json!(null)),
+            ],
+        ),
+        (
+            "a change from zero",
+            compare(&empty, &long, "event_count"),
+            vec![
+                ("/results/0/difference", json!(153.0)),
+                ("/results/0/percentage_change", json!(null)),
+            ],
+        ),
+        (
+            "control: a metric that both traces have",
+            compare(&untimed, &long, "event_count"),
+            vec![
+                ("/results/0/difference", json!(152.0)),
+                ("/results/0/percentage_change", json!(15_200.0)),
+            ],
+        ),
+        (
+            "an unknown metric",
+            compare(&long, &untimed, "event_count,no_such_metric"),
+            vec![],
+        ),
     ];
 
     let mut failures = Vec::new();
@@ -278,11 +312,17 @@ fn e2e_gate_09_trace_commands_do_not_pass_over_what_they_lack() {
             .expect("asupersync starts");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let answer: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_default();
-        let found = |place| answer.pointer(place).cloned().unwrap_or_default();
-        let passed = output.status.success()
-            && answer.is_object()
-            && expected.iter().all(|(place, value)| found(place) == *value);
+        let passed = if expected.is_empty() {
+            output.status.code() == Some(1)
+                && stdout.is_empty()
+                && stderr.contains("'no_such_metric' not supported")
+        } else {
+            let answer: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_default();
+            let found = |place| answer.pointer(place).cloned().unwrap_or_default();
+            output.status.success()
+                && answer.is_object()
+                && expected.iter().all(|(place, value)| found(place) == *value)
+        };
         println!(
             "E2E_ROW {}",
             json!({
