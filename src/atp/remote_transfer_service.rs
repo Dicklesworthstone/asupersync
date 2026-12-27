@@ -1,6 +1,3 @@
-//! Experimental: do not expose to a network. Requests can be recorded and repeated, and
-//! answers are not authenticated. Open defects: `asupersync-bi2462.266`, `asupersync-bi2462.267`.
-//!
 //! Live ATP relay, deferred mailbox, and multi-donor swarm transfer service.
 //!
 //! Connects the relay, mailbox, and swarm modes to real socket-backed
@@ -11,47 +8,76 @@
 //! crash+resume recovery, the #99 budget, and final SHA-256 verification. The
 //! manifest and every chunk are sealed one by one, with random bytes of their
 //! own in the key, because the recipient is not there to agree on a session.
+//!
+//! # Callers
+//!
+//! A service knows its callers by a name and a token. Both sides prove that they have the token,
+//! and every request and answer belongs to one connection and to its place there: none can be
+//! altered, repeated or moved. That is the protocol of
+//! [`service_session`](crate::atp::service_session), which says what it does not do.
+//!
+//! The content is sealed end to end. The requests are not: names, sizes and times are readable on
+//! the way. So both services listen on loopback addresses, for example at the end of an SSH
+//! tunnel, unless `start_with_carrier` gets a
+//! [`ServiceCarrier`](crate::atp::service_session::ServiceCarrier) with TLS.
+//!
+//! A client keeps its connection for as long as a call takes, however many requests that needs.
 
 #![forbid(unsafe_code)]
 
+use crate::atp::service_session::{
+    self, BlockingSession, Frame, FrameLimits, IDLE_TIME, OwnRuntime, Service, ServiceCarrier,
+    ServiceClientCarrier, ServiceName, ServiceSocket, ServiceTarget, Session, SessionError,
+};
+use crate::cx::Cx;
 use crate::net::atp::crypto::transport_session::{
     ATP_JOINT_CRYPTO_VERSION_V1, SessionRootKey, TransportCipherSuite, TransportCryptoError,
     TransportProtectionPolicy, open_object, seal_object,
 };
 use crate::net::atp::relay::{ProofTag, RelayReservationId};
-use hmac::{Hmac, KeyInit, Mac};
+use crate::runtime::{TaskHandle, spawn_blocking};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle, ScopedJoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-type HmacSha256 = Hmac<Sha256>;
+use zeroize::Zeroizing;
 
 /// Wire protocol version for the live ATP remote transfer service.
-pub const REMOTE_TRANSFER_PROTOCOL_VERSION: u32 = 1;
+///
+/// Version 2 puts every request and answer into an authenticated session.
+pub const REMOTE_TRANSFER_PROTOCOL_VERSION: u32 = 2;
 /// Schema version for durable state, receipts, and CLI JSON outputs.
 pub const REMOTE_TRANSFER_SCHEMA_VERSION: &str = "atp-remote-transfer-v1";
 
-const AUTH_MAC_DOMAIN: &[u8] = b"asupersync:atp:remote-transfer-auth:v1\0";
+/// A relay, which can be a mailbox as well.
+const RELAY_SERVICE: ServiceName = ServiceName {
+    name: "relay",
+    version: REMOTE_TRANSFER_PROTOCOL_VERSION,
+};
+/// A swarm donor.
+const DONOR_SERVICE: ServiceName = ServiceName {
+    name: "swarm-donor",
+    version: REMOTE_TRANSFER_PROTOCOL_VERSION,
+};
+/// Largest request to a relay, and largest answer.
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-/// Limit for a request to a swarm donor, which only gets short ones. The sender is unknown until
-/// the whole request is there.
+/// Limit for a request to a swarm donor, which only gets short ones.
 const MAX_DONOR_REQUEST_BYTES: usize = 64 * 1024;
 const DEFAULT_CHUNK_BYTES: usize = 8 * 1024;
 /// Sealed and written as hex digits, a chunk of this size still fits into a frame.
 const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_RECORDS_PER_EPOCH: u64 = 1_048_576;
 const TRANSFER_ID_PREFIX: &str = "atp-xfer-";
-/// Path code of these connections: plain TCP, only on loopback addresses.
-const TRANSPORT_CODE: &str = "atp_relay_tcp_plain";
+/// Path code of connections without TLS, which are possible on loopback addresses only.
+const PLAIN_TRANSPORT: &str = "atp_relay_tcp_plain";
+/// Path code of connections with TLS 1.3 and certificates on both sides.
+const TLS_TRANSPORT: &str = "atp_relay_tls13";
 /// Least length of an end-to-end secret. The key is one fast hash of it and the relay stores the
 /// sealed manifest, so whoever has the relay can try short secrets one after the other.
 const MIN_SECRET_BYTES: usize = 32;
@@ -59,12 +85,6 @@ const MIN_SECRET_BYTES: usize = 32;
 const DEFAULT_LIFETIME_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 /// How long an unfinished upload is kept, if the relay keeps a transfer that long at all.
 const UPLOAD_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
-/// Connections that one service handles at the same time. A further one waits in the backlog.
-const MAX_CONNECTIONS: usize = 16;
-/// Time for one whole request, the wait for its first byte included, and again for its answer.
-const FRAME_TIME_LIMIT: Duration = Duration::from_secs(10);
-/// How often a waiting connection checks whether its service has been stopped.
-const STOP_POLL: Duration = Duration::from_millis(100);
 /// Disk space charged for the record of a transfer, and at least for each chunk.
 const BLOCK_BYTES: u64 = 4096;
 /// Disk space charged for the line that a stored chunk has in the log: number, size and tag.
@@ -486,7 +506,8 @@ pub struct IntermediaryAcceptanceReceipt {
     pub reservation_id: String,
     /// Negotiated remote mode (`Relay` or `DeferredMailbox`).
     pub mode: RemoteTransferMode,
-    /// Transport between the sender and the intermediary (`atp_relay_tcp_plain`).
+    /// Transport between the sender and the intermediary: `atp_relay_tcp_plain`, or
+    /// `atp_relay_tls13`.
     pub relay_transport_code: String,
     /// Authenticated sender identity.
     pub sender_peer: String,
@@ -794,6 +815,49 @@ impl fmt::Display for RemoteTransferError {
 }
 
 impl std::error::Error for RemoteTransferError {}
+
+impl RemoteTransferError {
+    /// Stable name of the failure for programs, as the CLI reports it.
+    #[must_use]
+    pub const fn cli_error_type(&self) -> &'static str {
+        match self {
+            Self::InvalidArgument { .. } => "atp_invalid_argument",
+            Self::UnsupportedCombination { .. } => "atp_unsupported_combination",
+            Self::UnprotectedDowngradeDenied { .. } => "atp_downgrade_denied",
+            Self::Unauthorized { .. } => "atp_unauthorized",
+            Self::TransferExpired { .. } => "atp_transfer_expired",
+            Self::TransferCancelled { .. } => "atp_transfer_cancelled",
+            Self::QuotaExceeded { .. } => "atp_quota_exceeded",
+            Self::BudgetExhausted { .. } => "atp_budget_exhausted",
+            Self::IntegrityVerificationFailed { .. } => "atp_integrity_failed",
+            Self::NotFound { .. } => "atp_not_found",
+            Self::NoDonorLeft { .. } => "atp_no_donor_left",
+            Self::InvalidModeEvidence { .. } => "atp_invalid_mode_evidence",
+            Self::DataDirInUse { .. } => "atp_data_dir_in_use",
+            Self::TransferInProgress { .. } => "atp_transfer_in_progress",
+            Self::WrongStage { .. } => "atp_wrong_stage",
+            Self::WeakSecret { .. } => "atp_weak_secret",
+            Self::UnsafeFilename { .. } => "atp_unsafe_filename",
+            Self::DestinationExists { .. } => "atp_destination_exists",
+            Self::PublishFailed { .. } => "atp_publish_failed",
+            Self::DeliveredFileMissing { .. } => "atp_delivered_file_missing",
+            Self::Io { .. } => "atp_remote_io_error",
+        }
+    }
+}
+
+impl From<SessionError> for RemoteTransferError {
+    fn from(error: SessionError) -> Self {
+        let detail = error.to_string();
+        match error {
+            SessionError::Unprotected(_) => Self::UnprotectedDowngradeDenied { detail },
+            SessionError::Refused => Self::Unauthorized { detail },
+            SessionError::WrongService(_) => Self::InvalidArgument { detail },
+            SessionError::NotAuthentic => Self::IntegrityVerificationFailed { detail },
+            _ => Self::Io { detail },
+        }
+    }
+}
 
 /// Verify that `receipt` is admissible evidence for `expected_mode`.
 ///
@@ -1339,7 +1403,7 @@ fn open_part(
 }
 
 /// Options for writing a file that only this user may read.
-fn private_file() -> OpenOptions {
+pub(super) fn private_file() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.write(true);
     #[cfg(unix)]
@@ -1351,7 +1415,7 @@ fn private_file() -> OpenOptions {
 }
 
 /// Create `path` and its parents for this user only. A directory that exists keeps its mode.
-fn create_private_dir(path: &Path) -> io::Result<()> {
+pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -1364,17 +1428,17 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 
 /// Make new, renamed and deleted entries of a directory survive a power failure.
 #[cfg(unix)]
-fn sync_dir(path: &Path) -> io::Result<()> {
+pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
 #[cfg(not(unix))]
-fn sync_dir(_path: &Path) -> io::Result<()> {
+pub(super) fn sync_dir(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
 /// Put `data` at `path` in one step: after a crash the old or the new content is there.
-fn replace_file(path: &Path, data: &[u8], mut options: OpenOptions) -> io::Result<()> {
+pub(super) fn replace_file(path: &Path, data: &[u8], mut options: OpenOptions) -> io::Result<()> {
     let mut random = [0_u8; 8];
     getrandom::fill(&mut random).map_err(|err| io::Error::other(err.to_string()))?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -1398,7 +1462,7 @@ fn replace_file(path: &Path, data: &[u8], mut options: OpenOptions) -> io::Resul
 }
 
 /// Delete what [`replace_file`] left of `name` in `dir` when the process was killed.
-fn remove_leftovers(dir: &Path, name: &str) -> io::Result<()> {
+pub(super) fn remove_leftovers(dir: &Path, name: &str) -> io::Result<()> {
     let prefix = format!(".{name}.");
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -1413,7 +1477,7 @@ fn remove_leftovers(dir: &Path, name: &str) -> io::Result<()> {
 
 /// Create the absolute path `dir` with `create`, and make every new directory on the way survive
 /// a power failure.
-fn create_dir_durably(dir: &Path, create: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+pub(super) fn create_dir_durably(dir: &Path, create: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     let existing = dir.ancestors().find(|path| path.exists());
     create(dir)?;
     dir.ancestors()
@@ -1581,112 +1645,9 @@ fn publish_file(
     Ok(path)
 }
 
-fn compute_auth_mac(
-    auth_token: &str,
-    caller_peer: &str,
-    nonce: &str,
-    payload_bytes: &[u8],
-) -> String {
-    let mut mac = HmacSha256::new_from_slice(auth_token.as_bytes())
-        .expect("HMAC accepts keys of any length");
-    mac.update(AUTH_MAC_DOMAIN);
-    mac.update(caller_peer.as_bytes());
-    mac.update(b"\0");
-    mac.update(nonce.as_bytes());
-    mac.update(b"\0");
-    mac.update(payload_bytes);
-    hex::encode(mac.finalize().into_bytes())
-}
-
-fn verify_auth_mac(
-    auth_token: &str,
-    caller_peer: &str,
-    nonce: &str,
-    payload_bytes: &[u8],
-    provided_hex: &str,
-) -> bool {
-    let Ok(provided) = hex::decode(provided_hex) else {
-        return false;
-    };
-    let mut mac = HmacSha256::new_from_slice(auth_token.as_bytes())
-        .expect("HMAC accepts keys of any length");
-    mac.update(AUTH_MAC_DOMAIN);
-    mac.update(caller_peer.as_bytes());
-    mac.update(b"\0");
-    mac.update(nonce.as_bytes());
-    mac.update(b"\0");
-    mac.update(payload_bytes);
-    mac.verify_slice(&provided).is_ok()
-}
-
-fn write_framed_json<T: Serialize>(
-    stream: &mut impl Write,
-    value: &T,
-) -> Result<(), RemoteTransferError> {
-    let payload = serde_json::to_vec(value).map_err(|err| RemoteTransferError::Io {
-        detail: format!("encode RPC frame: {err}"),
-    })?;
-    if payload.len() > MAX_FRAME_BYTES {
-        return Err(RemoteTransferError::BudgetExhausted {
-            detail: format!("RPC frame size {} exceeds max {MAX_FRAME_BYTES}", payload.len()),
-        });
-    }
-    let len_be = u32::try_from(payload.len())
-        .map_err(|_| RemoteTransferError::BudgetExhausted {
-            detail: "RPC frame exceeds u32".to_owned(),
-        })?
-        .to_be_bytes();
-    stream
-        .write_all(&len_be)
-        .and_then(|()| stream.write_all(&payload))
-        .and_then(|()| stream.flush())
-        .map_err(|err| frame_error("write RPC frame", &err))
-}
-
-fn frame_error(what: &str, err: &io::Error) -> RemoteTransferError {
-    let detail = match err.kind() {
-        // Unix calls this "Resource temporarily unavailable".
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => format!("{what}: timed out"),
-        _ => format!("{what}: {err}"),
-    };
-    RemoteTransferError::Io { detail }
-}
-
-fn read_framed_json<T: for<'de> Deserialize<'de>>(
-    stream: &mut impl Read,
-    max_bytes: usize,
-) -> Result<T, RemoteTransferError> {
-    let mut len_be = [0u8; 4];
-    stream
-        .read_exact(&mut len_be)
-        .map_err(|err| frame_error("read RPC frame length", &err))?;
-    let len = usize::try_from(u32::from_be_bytes(len_be)).unwrap_or(usize::MAX);
-    if len == 0 || len > max_bytes {
-        return Err(RemoteTransferError::Io {
-            detail: format!("invalid RPC frame length {len}"),
-        });
-    }
-    let mut buf = vec![0u8; len];
-    stream
-        .read_exact(&mut buf)
-        .map_err(|err| frame_error("read RPC frame body", &err))?;
-    serde_json::from_slice(&buf).map_err(|err| RemoteTransferError::Io {
-        detail: format!("decode RPC frame JSON: {err}"),
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Wire RPC protocol
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct SignedRpcEnvelope {
-    protocol_version: u32,
-    caller_peer: String,
-    nonce: String,
-    payload_json: String,
-    auth_mac_hex: String,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -1756,6 +1717,36 @@ enum RemoteRpcRequest {
         transfer_id: String,
         chunk_index: u32,
     },
+}
+
+impl RemoteRpcRequest {
+    /// What is asked for, and about which transfer. For the trace.
+    fn subject(&self) -> (&'static str, Option<&str>) {
+        match self {
+            Self::Negotiate { .. } => ("negotiate", None),
+            Self::Status => ("status", None),
+            Self::BeginIntermediaryTransfer { transfer_id, .. } => {
+                ("begin_intermediary_transfer", Some(transfer_id))
+            }
+            Self::TransferProgress { transfer_id } => ("transfer_progress", Some(transfer_id)),
+            Self::PutOpaqueChunk { transfer_id, .. } => ("put_opaque_chunk", Some(transfer_id)),
+            Self::FinalizeIntermediaryAcceptance { transfer_id, .. } => {
+                ("finalize_intermediary_acceptance", Some(transfer_id))
+            }
+            Self::ListRecipientTransfers { .. } => ("list_recipient_transfers", None),
+            Self::GetTransferMetadata { transfer_id } => {
+                ("get_transfer_metadata", Some(transfer_id))
+            }
+            Self::FetchOpaqueChunk { transfer_id, .. } => ("fetch_opaque_chunk", Some(transfer_id)),
+            Self::AckVerifiedCommit { transfer_id, .. } => {
+                ("ack_verified_commit", Some(transfer_id))
+            }
+            Self::CancelTransfer { transfer_id, .. } => ("cancel_transfer", Some(transfer_id)),
+            Self::CleanupExpired => ("cleanup_expired", None),
+            Self::SwarmDescribe { transfer_id } => ("swarm_describe", Some(transfer_id)),
+            Self::SwarmFetchChunk { transfer_id, .. } => ("swarm_fetch_chunk", Some(transfer_id)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2255,6 +2246,7 @@ struct IntermediaryState {
     profile: RemoteServiceProfile,
     data_dir: PathBuf,
     listen_addr: SocketAddr,
+    transport_code: &'static str,
     quota: IntermediaryQuotaPolicy,
     accounts: BTreeMap<String, RemotePeerAccount>,
     transfers: BTreeMap<String, StoredTransfer>,
@@ -2271,6 +2263,7 @@ impl IntermediaryState {
         profile: RemoteServiceProfile,
         data_dir: PathBuf,
         listen_addr: SocketAddr,
+        transport_code: &'static str,
         quota: IntermediaryQuotaPolicy,
         accounts: BTreeMap<String, RemotePeerAccount>,
     ) -> Result<Self, RemoteTransferError> {
@@ -2281,6 +2274,7 @@ impl IntermediaryState {
             profile,
             data_dir,
             listen_addr,
+            transport_code,
             quota,
             accounts,
             transfers: BTreeMap::new(),
@@ -2739,6 +2733,7 @@ impl IntermediaryState {
                 ttl_ms,
             } => {
                 let intermediary_addr = self.listen_addr.to_string();
+                let relay_transport_code = self.transport_code.to_owned();
                 let max_ttl_ms = self.quota.max_ttl_ms;
                 let transfer =
                     self.transfer_for(&transfer_id, caller_peer, TransferParty::Sender)?;
@@ -2789,7 +2784,7 @@ impl IntermediaryState {
                     transfer_id: rec.transfer_id.clone(),
                     reservation_id: rec.reservation_id.clone(),
                     mode: rec.mode,
-                    relay_transport_code: TRANSPORT_CODE.to_owned(),
+                    relay_transport_code,
                     sender_peer: rec.sender_peer.clone(),
                     recipient_peer: rec.recipient_peer.clone(),
                     stage: if delivered {
@@ -2944,92 +2939,8 @@ impl IntermediaryState {
 // RPC server shared by both live services
 // ---------------------------------------------------------------------------
 
-/// A connection whose reads and writes end at a deadline.
-struct TimedStream<'a> {
-    stream: TcpStream,
-    stop: &'a AtomicBool,
-    deadline: Instant,
-}
-
-impl TimedStream<'_> {
-    fn restart_clock(&mut self) {
-        self.deadline = Instant::now() + FRAME_TIME_LIMIT;
-    }
-
-    /// Repeat `step`, which waits at most for the duration it gets, until it did something.
-    fn until_deadline(
-        &mut self,
-        mut step: impl FnMut(&mut TcpStream, Duration) -> io::Result<usize>,
-    ) -> io::Result<usize> {
-        loop {
-            let left = self.deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            match step(&mut self.stream, left.min(STOP_POLL)) {
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::Interrupted
-                    ) => {}
-                done => return done,
-            }
-        }
-    }
-}
-
-impl Read for TimedStream<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let stop = self.stop;
-        self.until_deadline(|stream, wait| {
-            if stop.load(Ordering::Acquire) {
-                return Err(io::ErrorKind::ConnectionAborted.into());
-            }
-            stream.set_read_timeout(Some(wait))?;
-            stream.read(buf)
-        })
-    }
-}
-
-impl Write for TimedStream<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.until_deadline(|stream, wait| {
-            stream.set_write_timeout(Some(wait))?;
-            stream.write(buf)
-        })
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
-    }
-}
-
-/// Bind `listen_addr`, which must be a loopback address: a recorded request can be repeated and
-/// answers are not authenticated, so these services must not face a network.
-fn bind_loopback(
-    listen_addr: SocketAddr,
-) -> Result<(TcpListener, SocketAddr), RemoteTransferError> {
-    if !listen_addr.ip().is_loopback() {
-        return Err(RemoteTransferError::UnprotectedDowngradeDenied {
-            detail: format!(
-                "refusing to listen on {listen_addr}: requests could be replayed and answers \
-                 forged on the network. Listen on a loopback address and let the other machine \
-                 connect through an SSH tunnel (ssh -L)"
-            ),
-        });
-    }
-    let bind = || {
-        let listener = TcpListener::bind(listen_addr)?;
-        listener.set_nonblocking(true)?;
-        let bound = listener.local_addr()?;
-        Ok((listener, bound))
-    };
-    bind().map_err(|err: io::Error| RemoteTransferError::Io {
-        detail: format!("listen on {listen_addr}: {err}"),
-    })
-}
+/// Longest name with which a caller can introduce itself.
+const MAX_PEER_BYTES: usize = 255;
 
 fn accounts_by_peer(
     accounts: Vec<RemotePeerAccount>,
@@ -3042,6 +2953,11 @@ fn accounts_by_peer(
                 detail: format!("account '{peer}' has an empty auth_token"),
             });
         }
+        if peer.len() > MAX_PEER_BYTES {
+            return Err(RemoteTransferError::InvalidArgument {
+                detail: format!("account '{peer}' has a name of more than {MAX_PEER_BYTES} bytes"),
+            });
+        }
         if by_peer.insert(peer.clone(), account).is_some() {
             return Err(RemoteTransferError::InvalidArgument {
                 detail: format!("account '{peer}' appears more than once"),
@@ -3051,190 +2967,138 @@ fn accounts_by_peer(
     Ok(by_peer)
 }
 
-/// Check that `envelope` comes from a registered peer that speaks this protocol version.
-fn authenticate(
-    accounts: &BTreeMap<String, RemotePeerAccount>,
-    envelope: &SignedRpcEnvelope,
-) -> Result<(), RemoteTransferError> {
-    if envelope.protocol_version != REMOTE_TRANSFER_PROTOCOL_VERSION {
-        return Err(RemoteTransferError::InvalidArgument {
-            detail: format!(
-                "protocol version mismatch: got {}, expected {REMOTE_TRANSFER_PROTOCOL_VERSION}",
-                envelope.protocol_version
-            ),
-        });
-    }
-    let known = accounts.get(&envelope.caller_peer).is_some_and(|account| {
-        verify_auth_mac(
-            &account.auth_token,
-            &envelope.caller_peer,
-            &envelope.nonce,
-            envelope.payload_json.as_bytes(),
-            &envelope.auth_mac_hex,
-        )
-    });
-    if known {
-        Ok(())
-    } else {
-        Err(RemoteTransferError::Unauthorized {
-            detail: format!(
-                "authentication failed for caller '{}'",
-                envelope.caller_peer
-            ),
-        })
-    }
-}
+/// What a live service answers with. It may read and write files.
+type Answer = dyn Fn(&str, RemoteRpcRequest) -> Result<RemoteRpcResponse, RemoteTransferError>
+    + Send
+    + Sync;
 
-/// Answer the requests of one connection until it ends, stays silent, sends too much or fails to
-/// authenticate.
-fn serve_connection(
-    stream: TcpStream,
-    stop: &AtomicBool,
+/// A live service as its listener sees it.
+struct RpcService {
+    name: ServiceName,
     max_request_bytes: usize,
-    accounts: &BTreeMap<String, RemotePeerAccount>,
-    answer: &dyn Fn(&str, RemoteRpcRequest) -> Result<RemoteRpcResponse, RemoteTransferError>,
-) {
-    if stream.set_nonblocking(false).is_err() {
-        return;
+    accounts: BTreeMap<String, RemotePeerAccount>,
+    answer: Box<Answer>,
+}
+
+impl Service for RpcService {
+    fn name(&self) -> ServiceName {
+        self.name
     }
-    let mut connection = TimedStream {
-        stream,
-        stop,
-        deadline: Instant::now(),
-    };
-    loop {
-        connection.restart_clock();
-        let envelope = read_framed_json::<SignedRpcEnvelope>(&mut connection, max_request_bytes);
-        let Ok(envelope) = envelope else {
-            return;
+
+    fn token_of(&self, caller: &str) -> Option<Zeroizing<String>> {
+        let account = self.accounts.get(caller)?;
+        Some(Zeroizing::new(account.auth_token.clone()))
+    }
+
+    /// Answer the requests of one caller, one after the other.
+    async fn serve(self: Arc<Self>, cx: Cx, mut session: Session) {
+        let limits = FrameLimits {
+            message: self.max_request_bytes,
+            data: 0,
         };
-        let admitted = authenticate(accounts, &envelope);
-        let keep_open = admitted.is_ok();
-        let response = admitted
-            .and_then(|()| {
-                serde_json::from_str(&envelope.payload_json).map_err(|err| {
-                    RemoteTransferError::InvalidArgument {
-                        detail: format!("invalid RPC request payload: {err}"),
-                    }
-                })
-            })
-            .and_then(|request| answer(&envelope.caller_peer, request))
-            .unwrap_or_else(|error| RemoteRpcResponse::Error { error });
-        connection.restart_clock();
-        if write_framed_json(&mut connection, &response).is_err() || !keep_open {
-            return;
+        while let Ok(Frame::Message(message)) = session.receive(&cx, IDLE_TIME, limits).await {
+            let bytes = message.len().to_string();
+            let (mut op, mut transfer) = ("unreadable", String::new());
+            let request = serde_json::from_slice::<RemoteRpcRequest>(&message);
+            drop(message);
+            let answer = match request {
+                Ok(request) => {
+                    let (name, transfer_id) = request.subject();
+                    op = name;
+                    // A caller can send anything in place of an ID.
+                    transfer_id
+                        .map_or("", |id| {
+                            validate_transfer_id(id).map_or("not an id", |()| id)
+                        })
+                        .clone_into(&mut transfer);
+                    let service = Arc::clone(&self);
+                    let caller = session.caller().to_owned();
+                    let answer = spawn_blocking(move || (service.answer)(&caller, request));
+                    session.working(&cx, answer).await
+                }
+                Err(err) => Ok(Err(RemoteTransferError::InvalidArgument {
+                    detail: format!("invalid RPC request payload: {err}"),
+                })),
+            };
+            let decision = match &answer {
+                Ok(Ok(_)) => "done".to_owned(),
+                Ok(Err(refused)) => refused.cli_error_type().to_owned(),
+                Err(error) => format!("connection lost: {error}"),
+            };
+            let fields = [
+                ("service", self.name.name),
+                ("session", session.id()),
+                ("caller", session.caller()),
+                ("request", op),
+                ("transfer", &transfer),
+                ("bytes", &bytes),
+                ("decision", &decision),
+            ];
+            cx.trace_with_fields("atp_remote.request", &fields);
+            let Ok(answer) = answer else {
+                return;
+            };
+            let answer = answer.unwrap_or_else(|error| RemoteRpcResponse::Error { error });
+            if session.send(&cx, &answer).await.is_err() {
+                return;
+            }
         }
     }
 }
 
-/// Serve each connection in a thread of its own until `stop` is set, then join them all.
-/// Fails only when the listener itself is lost.
-fn accept_connections(
-    listener: &TcpListener,
-    stop: &AtomicBool,
-    serve: &(dyn Fn(TcpStream) + Sync),
-) -> io::Result<()> {
-    thread::scope(|scope| {
-        let mut connections = Vec::new();
-        let ended = loop {
-            if stop.load(Ordering::Acquire) {
-                break Ok(());
-            }
-            let (finished, open): (Vec<_>, Vec<_>) = connections
-                .into_iter()
-                .partition(|connection: &ScopedJoinHandle<'_, ()>| connection.is_finished());
-            connections = open;
-            for connection in finished {
-                let _ = connection.join();
-            }
-            if connections.len() >= MAX_CONNECTIONS {
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-            let started = listener.accept().and_then(|(stream, _)| {
-                thread::Builder::new().spawn_scoped(scope, move || serve(stream))
-            });
-            match started {
-                Ok(connection) => connections.push(connection),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(err) => {
-                    // Too few file descriptors, or a client that is gone already: both pass.
-                    crate::tracing_compat::warn!("ATP remote service: accept failed: {err}");
-                    if listener.local_addr().is_err() {
-                        break Err(err);
-                    }
-                    thread::sleep(STOP_POLL);
-                }
-            }
-        };
-        for connection in connections {
-            let _ = connection.join();
-        }
-        ended
-    })
-}
-
-/// Listener thread of a live service. Dropping it stops the service and joins every thread.
+/// A live service on a runtime of its own. Dropping it ends its connections and waits for them.
 struct RpcServer {
     listen_addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<io::Result<()>>>,
+    accepting: TaskHandle<io::Error>,
+    runtime: OwnRuntime,
 }
 
 impl RpcServer {
-    fn start<A>(
-        listener: TcpListener,
+    /// Bind `listen_addr` and serve what `service` makes of the bound address.
+    fn start(
         listen_addr: SocketAddr,
-        max_request_bytes: usize,
-        accounts: BTreeMap<String, RemotePeerAccount>,
-        answer: A,
-    ) -> Self
-    where
-        A: Fn(&str, RemoteRpcRequest) -> Result<RemoteRpcResponse, RemoteTransferError>
-            + Send
-            + Sync
-            + 'static,
-    {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::clone(&stop);
-        let worker = thread::spawn(move || {
-            accept_connections(&listener, &stopped, &|stream| {
-                serve_connection(stream, &stopped, max_request_bytes, &accounts, &answer);
-            })
-        });
-        Self {
+        carrier: ServiceCarrier,
+        service: impl FnOnce(SocketAddr) -> Result<RpcService, RemoteTransferError>,
+    ) -> Result<Self, RemoteTransferError> {
+        let cannot_listen = |error| match error {
+            SessionError::Unprotected(_) => RemoteTransferError::UnprotectedDowngradeDenied {
+                detail: format!(
+                    "refusing to listen on {listen_addr}: everybody on the way could read the \
+                     connections. Listen on a loopback address and let the other machine connect \
+                     through an SSH tunnel (ssh -L)"
+                ),
+            },
+            error => RemoteTransferError::Io {
+                detail: format!("listen on {listen_addr}: {error}"),
+            },
+        };
+        let (runtime, (listen_addr, accepting)) = OwnRuntime::start(async move |cx: Cx| {
+            let socket = ServiceSocket::bind(listen_addr, carrier);
+            let socket = socket.await.map_err(cannot_listen)?;
+            let bound = socket.addr();
+            let accepting = socket.serve(&cx, Arc::new(service(bound)?))?;
+            Ok::<_, RemoteTransferError>((bound, accepting))
+        })?;
+        Ok(Self {
             listen_addr,
-            stop,
-            worker: Some(worker),
-        }
+            accepting,
+            runtime,
+        })
     }
 
     /// Block until the service ends by itself, and say why.
     fn wait(&mut self) -> RemoteTransferError {
-        let detail = match self.worker.take().map(JoinHandle::join) {
-            Some(Ok(Err(err))) => format!("the listener was lost: {err}"),
-            Some(Err(_)) => "the listener thread panicked".to_owned(),
-            Some(Ok(Ok(()))) | None => "the service was stopped".to_owned(),
-        };
+        let detail = self.runtime.wait(&mut self.accepting).map_or_else(
+            || "the service has ended".to_owned(),
+            |err| format!("the listener was lost: {err}"),
+        );
         RemoteTransferError::Io { detail }
-    }
-}
-
-impl Drop for RpcServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
 /// Live TCP-backed ATP relay / deferred-mailbox intermediary service.
 ///
-/// **Experimental:** do not expose it to a network. See the
-/// [module](crate::atp::remote_transfer_service).
+/// It runs on a runtime of its own until it is stopped or dropped.
 pub struct LiveRelayMailboxService {
     server: RpcServer,
 }
@@ -3251,27 +3115,53 @@ impl LiveRelayMailboxService {
         quota: IntermediaryQuotaPolicy,
         accounts: Vec<RemotePeerAccount>,
     ) -> Result<Self, RemoteTransferError> {
+        let carrier = ServiceCarrier::loopback();
+        Self::start_with_carrier(listen_addr, profile, data_dir, quota, accounts, carrier)
+    }
+
+    /// Like [`Self::start`], for callers that come through `carrier`. With TLS, `listen_addr` may
+    /// be any address of this machine.
+    pub fn start_with_carrier(
+        listen_addr: SocketAddr,
+        profile: RemoteServiceProfile,
+        data_dir: PathBuf,
+        quota: IntermediaryQuotaPolicy,
+        accounts: Vec<RemotePeerAccount>,
+        carrier: ServiceCarrier,
+    ) -> Result<Self, RemoteTransferError> {
         if profile == RemoteServiceProfile::SwarmDonor {
             return Err(RemoteTransferError::InvalidArgument {
                 detail: "use LiveSwarmDonorService for SwarmDonor profile".to_owned(),
             });
         }
         let accounts = accounts_by_peer(accounts)?;
-        let (listener, bound_addr) = bind_loopback(listen_addr)?;
-        let state = Mutex::new(IntermediaryState::load_or_create(
-            profile,
-            data_dir,
-            bound_addr,
-            quota,
-            accounts.clone(),
-        )?);
-        let answer = move |caller: &str, request| {
-            state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .handle_request(caller, request)
+        let transport_code = if carrier.is_protected() {
+            TLS_TRANSPORT
+        } else {
+            PLAIN_TRANSPORT
         };
-        let server = RpcServer::start(listener, bound_addr, MAX_FRAME_BYTES, accounts, answer);
+        let server = RpcServer::start(listen_addr, carrier, |bound_addr| {
+            let state = Mutex::new(IntermediaryState::load_or_create(
+                profile,
+                data_dir,
+                bound_addr,
+                transport_code,
+                quota,
+                accounts.clone(),
+            )?);
+            let answer = move |caller: &str, request| {
+                state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .handle_request(caller, request)
+            };
+            Ok(RpcService {
+                name: RELAY_SERVICE,
+                max_request_bytes: MAX_FRAME_BYTES,
+                accounts,
+                answer: Box::new(answer),
+            })
+        })?;
         Ok(Self { server })
     }
 
@@ -3281,7 +3171,7 @@ impl LiveRelayMailboxService {
         self.server.listen_addr
     }
 
-    /// Stop the service and join its threads.
+    /// Stop the service and wait for the end of its connections.
     pub fn stop(self) {
         drop(self);
     }
@@ -3671,8 +3561,7 @@ impl SwarmDonorState {
 
 /// Live TCP-backed swarm donor server.
 ///
-/// **Experimental:** do not expose it to a network. See the
-/// [module](crate::atp::remote_transfer_service).
+/// It runs on a runtime of its own until it is stopped or dropped.
 pub struct LiveSwarmDonorService {
     server: RpcServer,
 }
@@ -3687,8 +3576,18 @@ impl LiveSwarmDonorService {
         datasets: Vec<SwarmDataset>,
         accounts: Vec<RemotePeerAccount>,
     ) -> Result<Self, RemoteTransferError> {
+        Self::start_with_carrier(listen_addr, datasets, accounts, ServiceCarrier::loopback())
+    }
+
+    /// Like [`Self::start`], for callers that come through `carrier`. With TLS, `listen_addr` may
+    /// be any address of this machine.
+    pub fn start_with_carrier(
+        listen_addr: SocketAddr,
+        datasets: Vec<SwarmDataset>,
+        accounts: Vec<RemotePeerAccount>,
+        carrier: ServiceCarrier,
+    ) -> Result<Self, RemoteTransferError> {
         let accounts = accounts_by_peer(accounts)?;
-        let (listener, bound_addr) = bind_loopback(listen_addr)?;
         let state = SwarmDonorState {
             datasets: datasets
                 .into_iter()
@@ -3696,8 +3595,13 @@ impl LiveSwarmDonorService {
                 .collect(),
         };
         let answer = move |caller: &str, request| state.handle_request(caller, request);
-        let limit = MAX_DONOR_REQUEST_BYTES;
-        let server = RpcServer::start(listener, bound_addr, limit, accounts, answer);
+        let service = RpcService {
+            name: DONOR_SERVICE,
+            max_request_bytes: MAX_DONOR_REQUEST_BYTES,
+            accounts,
+            answer: Box::new(answer),
+        };
+        let server = RpcServer::start(listen_addr, carrier, |_| Ok(service))?;
         Ok(Self { server })
     }
 
@@ -3707,7 +3611,7 @@ impl LiveSwarmDonorService {
         self.server.listen_addr
     }
 
-    /// Stop the donor and join its threads.
+    /// Stop the donor and wait for the end of its connections.
     pub fn stop(self) {
         drop(self);
     }
@@ -4155,29 +4059,316 @@ fn unexpected_answer(to: &str) -> RemoteTransferError {
     }
 }
 
-/// Connect to the first address of `addr` that accepts: `localhost` can be two of them, with the
-/// service on one.
-fn connect(addr: &str, deadline: Instant) -> io::Result<TcpStream> {
-    let mut last = io::Error::other("the name has no address");
-    for addr in addr.to_socket_addrs()? {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
+/// The way to one service for as long as a call needs it. It connects for the first request, and
+/// the next ones take the same connection.
+struct Line<'a> {
+    client: &'a RemoteTransferClient,
+    service: ServiceName,
+    addr: &'a str,
+    /// The connection, and when its last answer came.
+    open: Option<(BlockingSession, Instant)>,
+}
+
+impl Line<'_> {
+    /// Ask for something and wait for the answer. The client's budget has the time for both and
+    /// for the connection, whatever the service says in the meantime.
+    ///
+    /// Every request goes out once. If the connection breaks, nobody knows whether the service has
+    /// acted on it.
+    fn call(
+        &mut self,
+        request: &RemoteRpcRequest,
+    ) -> Result<RemoteRpcResponse, RemoteTransferError> {
+        let one_day_ms = 24 * 60 * 60 * 1000;
+        let limit = self.client.budget.request_timeout_ms;
+        let limit = Duration::from_millis(limit.clamp(50, one_day_ms));
+        let request = service_session::encode(request)?;
+        if request.len() > MAX_FRAME_BYTES {
+            return Err(RemoteTransferError::BudgetExhausted {
+                detail: format!(
+                    "a request of {} bytes, where {MAX_FRAME_BYTES} are allowed; larger chunks \
+                     make a shorter manifest",
+                    request.len()
+                ),
+            });
         }
-        match TcpStream::connect_timeout(&addr, left) {
-            Ok(stream) => return Ok(stream),
-            Err(err) => last = err,
+        let began = Instant::now();
+        // The service hangs up after some time without a request.
+        let open = self.open.take();
+        let open = open.filter(|(_, used)| used.elapsed() < IDLE_TIME / 2);
+        let mut session = match open {
+            Some((session, _)) => session,
+            None => self.connect(limit).map_err(|error| self.failed(error))?,
+        };
+        let left = limit.saturating_sub(began.elapsed());
+        let answer = session.run(async |cx, session| {
+            let exchange = async {
+                session.send_encoded(cx, &request).await?;
+                session.receive_message(cx, left, MAX_FRAME_BYTES).await
+            };
+            service_session::within(cx, left, "the answer", exchange).await
+        });
+        let answer: RemoteRpcResponse = answer.map_err(|error| self.failed(error))?;
+        self.open = Some((session, Instant::now()));
+        match answer {
+            RemoteRpcResponse::Error { error } => Err(error),
+            answer => Ok(answer),
         }
     }
-    Err(last)
+
+    fn connect(&self, limit: Duration) -> Result<BlockingSession, SessionError> {
+        let target = ServiceTarget {
+            service: self.service,
+            endpoint: self.addr.to_owned(),
+            caller: self.client.caller_peer.clone(),
+            token: self.client.auth_token.clone(),
+            carrier: self.client.carrier.clone(),
+        };
+        BlockingSession::open(&target, limit)
+    }
+
+    /// What a broken connection means to the caller.
+    fn failed(&self, error: SessionError) -> RemoteTransferError {
+        match error {
+            SessionError::Refused => RemoteTransferError::Unauthorized {
+                detail: format!(
+                    "authentication failed for caller '{}'",
+                    self.client.caller_peer
+                ),
+            },
+            SessionError::Connect(err) => RemoteTransferError::Io {
+                detail: format!("connect '{}': {err}", self.addr),
+            },
+            error => error.into(),
+        }
+    }
+
+    fn negotiate(
+        &mut self,
+        offer: ModeNegotiationOffer,
+    ) -> Result<ModeNegotiationDecision, RemoteTransferError> {
+        match self.call(&RemoteRpcRequest::Negotiate { offer })? {
+            RemoteRpcResponse::Negotiated { decision } => Ok(decision),
+            _ => Err(unexpected_answer("the offer")),
+        }
+    }
+
+    fn is_stored(
+        &mut self,
+        transfer_id: &str,
+        chunk_index: u32,
+    ) -> Result<bool, RemoteTransferError> {
+        let request = RemoteRpcRequest::TransferProgress {
+            transfer_id: transfer_id.to_owned(),
+        };
+        match self.call(&request)? {
+            RemoteRpcResponse::TransferProgress {
+                stored_chunk_indexes,
+                ..
+            } => Ok(stored_chunk_indexes.contains(&chunk_index)),
+            _ => Err(unexpected_answer("the question for the progress")),
+        }
+    }
+
+    fn finalize(
+        &mut self,
+        transfer_id: &str,
+        ttl_ms: Option<u64>,
+    ) -> Result<IntermediaryAcceptanceReceipt, RemoteTransferError> {
+        let request = RemoteRpcRequest::FinalizeIntermediaryAcceptance {
+            transfer_id: transfer_id.to_owned(),
+            ttl_ms,
+        };
+        match self.call(&request)? {
+            RemoteRpcResponse::Accepted { receipt } => Ok(receipt),
+            _ => Err(unexpected_answer("the end of the upload")),
+        }
+    }
+
+    fn list(
+        &mut self,
+        mode: Option<RemoteTransferMode>,
+        sent: bool,
+    ) -> Result<Vec<IntermediaryTransferSummary>, RemoteTransferError> {
+        let request = RemoteRpcRequest::ListRecipientTransfers { mode, sent };
+        match self.call(&request)? {
+            RemoteRpcResponse::TransferList { transfers } => Ok(transfers),
+            _ => Err(unexpected_answer("the question for the transfers")),
+        }
+    }
+
+    fn cancel(
+        &mut self,
+        transfer_id: &str,
+        only_while_uploading: bool,
+    ) -> Result<u64, RemoteTransferError> {
+        let request = RemoteRpcRequest::CancelTransfer {
+            transfer_id: transfer_id.to_owned(),
+            only_while_uploading,
+        };
+        match self.call(&request)? {
+            RemoteRpcResponse::Cancelled {
+                reclaimed_bytes, ..
+            } => Ok(reclaimed_bytes),
+            _ => Err(unexpected_answer("the cancellation")),
+        }
+    }
+
+    /// Upload these chunks of the transfer in `state` and have it accepted.
+    fn upload(
+        &mut self,
+        state: &mut SenderState,
+        chunks: Vec<(u32, Vec<u8>)>,
+        ttl_ms: Option<u64>,
+    ) -> Result<IntermediaryAcceptanceReceipt, RemoteTransferError> {
+        let Some(mut checkpoint) = state.checkpoint.clone() else {
+            return Err(unexpected_answer("an upload that was never begun"));
+        };
+        for (chunk_index, sealed) in chunks {
+            let put = RemoteRpcRequest::PutOpaqueChunk {
+                transfer_id: checkpoint.transfer_id.clone(),
+                chunk_index,
+                proof_tag_hex: hex::encode(sha256_bytes(&sealed)),
+                sealed_chunk_hex: hex::encode(sealed),
+            };
+            match self.call(&put) {
+                // A late request of an earlier run that was killed has brought the same chunk,
+                // sealed with other random bytes. One is as good as the other.
+                Err(RemoteTransferError::InvalidArgument { .. })
+                    if self.is_stored(&checkpoint.transfer_id, chunk_index)? => {}
+                answer => {
+                    answer?;
+                }
+            }
+        }
+        let transfer_id = checkpoint.transfer_id.clone();
+        checkpoint.finalize_sent = true;
+        state.save(checkpoint)?;
+        self.finalize(&transfer_id, ttl_ms)
+    }
+
+    /// Tell the intermediary that the file is in its place. A transfer that has ended there in
+    /// the meantime, for whatever reason, has arrived all the same.
+    fn acknowledge(
+        &mut self,
+        state: &mut ReceiverState,
+        receipt: &RemoteTransferReceipt,
+    ) -> Result<(), RemoteTransferError> {
+        let request = RemoteRpcRequest::AckVerifiedCommit {
+            transfer_id: receipt.transfer_id.clone(),
+            receiver_pid: std::process::id(),
+            committed_at_unix_ms: receipt.committed_at_unix_ms,
+        };
+        match self.call(&request) {
+            Ok(RemoteRpcResponse::CommitAcknowledged { .. })
+            | Err(
+                RemoteTransferError::TransferExpired { .. }
+                | RemoteTransferError::TransferCancelled { .. }
+                | RemoteTransferError::NotFound { .. },
+            ) => state.close(),
+            Ok(_) => Err(unexpected_answer("the acknowledgement")),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Continue the transfer that an interrupted run began. The inner error says what became of
+/// it if it cannot be continued, so that a new one is needed.
+fn resume_send(
+    relay: &mut Line<'_>,
+    state: &mut SenderState,
+    old: SenderCheckpoint,
+    secret: &[u8],
+    plaintext: &[u8],
+    ttl_ms: Option<u64>,
+) -> Result<Result<IntermediarySendReport, EarlierTransfer>, RemoteTransferError> {
+    let transfer_id = old.transfer_id;
+    let suite = parse_cipher_suite(&old.negotiated_cipher_suite)?;
+    // Another file or another secret must never be sealed under an ID that is in use.
+    let unchanged = open_manifest(secret, &transfer_id, suite, &old.sealed_manifest_hex)
+        .ok()
+        .filter(|manifest| manifest.plaintext_sha256 == sha256_hex(plaintext));
+    let request = RemoteRpcRequest::TransferProgress {
+        transfer_id: transfer_id.clone(),
+    };
+    let (mut stage, stored) = match relay.call(&request) {
+        Ok(RemoteRpcResponse::TransferProgress {
+            summary,
+            stored_chunk_indexes,
+        }) => {
+            let stage = if summary.recipient_commit_acknowledged {
+                RemoteTransferStage::RecipientVerifiedCommit
+            } else {
+                summary.stage
+            };
+            (Some(stage), BTreeSet::from_iter(stored_chunk_indexes))
+        }
+        Ok(_) => return Err(unexpected_answer("the question for the progress")),
+        Err(RemoteTransferError::NotFound { .. }) => (None, BTreeSet::new()),
+        Err(err) => return Err(err),
+    };
+    match (stage, unchanged) {
+        (Some(RemoteTransferStage::UploadingToIntermediary), Some(manifest)) => {
+            let total_chunks = manifest.total_chunks();
+            let file = OutgoingFile {
+                secret,
+                suite,
+                manifest,
+            };
+            let missing = file.seal_chunks(plaintext, |index| !stored.contains(&index))?;
+            let chunks_sent = u32::try_from(missing.len()).unwrap_or(u32::MAX);
+            return Ok(Ok(IntermediarySendReport {
+                receipt: relay.upload(state, missing, ttl_ms)?,
+                chunks_sent,
+                chunks_already_stored: total_chunks.saturating_sub(chunks_sent),
+                earlier_transfer: None,
+            }));
+        }
+        (
+            Some(
+                RemoteTransferStage::IntermediaryAccepted
+                | RemoteTransferStage::RecipientVerifiedCommit,
+            ),
+            Some(manifest),
+        ) => {
+            return Ok(Ok(IntermediarySendReport {
+                receipt: relay.finalize(&transfer_id, ttl_ms)?,
+                chunks_sent: 0,
+                chunks_already_stored: manifest.total_chunks(),
+                earlier_transfer: None,
+            }));
+        }
+        (Some(RemoteTransferStage::UploadingToIntermediary), None) => {
+            // The killed run's request to accept the transfer may still be on its way. Then
+            // the recipient has mail, and it stays.
+            stage = match relay.cancel(&transfer_id, true) {
+                Ok(_) | Err(RemoteTransferError::TransferCancelled { .. }) => {
+                    Some(RemoteTransferStage::Cancelled)
+                }
+                Err(RemoteTransferError::WrongStage { stage, .. }) => Some(stage),
+                Err(RemoteTransferError::TransferExpired { .. }) => {
+                    Some(RemoteTransferStage::Expired)
+                }
+                Err(RemoteTransferError::NotFound { .. }) => None,
+                Err(err) => return Err(err),
+            };
+        }
+        _ => {}
+    }
+    Ok(Err(EarlierTransfer {
+        transfer_id,
+        stage,
+        possibly_delivered: stage.is_none() && old.finalize_sent,
+    }))
 }
 
 /// Authenticated client for live ATP relay, deferred mailbox, and swarm modes.
 #[derive(Clone)]
 pub struct RemoteTransferClient {
     caller_peer: String,
-    auth_token: String,
+    auth_token: Zeroizing<String>,
     budget: RemoteTransferBudget,
+    carrier: ServiceClientCarrier,
 }
 
 impl fmt::Debug for RemoteTransferClient {
@@ -4186,6 +4377,7 @@ impl fmt::Debug for RemoteTransferClient {
             .field("caller_peer", &self.caller_peer)
             .field("auth_token", &"<redacted>")
             .field("budget", &self.budget)
+            .field("carrier", &self.carrier)
             .finish()
     }
 }
@@ -4200,68 +4392,40 @@ impl RemoteTransferClient {
     ) -> Self {
         Self {
             caller_peer: caller_peer.into(),
-            auth_token: auth_token.into(),
+            auth_token: Zeroizing::new(auth_token.into()),
             budget,
+            carrier: ServiceClientCarrier::loopback(),
         }
     }
 
-    fn call_rpc(
-        &self,
-        addr: &str,
-        req: &RemoteRpcRequest,
-    ) -> Result<RemoteRpcResponse, RemoteTransferError> {
-        static NEVER_STOPPED: AtomicBool = AtomicBool::new(false);
-        let one_day_ms = 24 * 60 * 60 * 1000;
-        let timeout = Duration::from_millis(self.budget.request_timeout_ms.clamp(50, one_day_ms));
-        let deadline = Instant::now() + timeout;
-        let mut stream = TimedStream {
-            stream: connect(addr, deadline).map_err(|err| RemoteTransferError::Io {
-                detail: format!("connect '{addr}': {err}"),
-            })?,
-            stop: &NEVER_STOPPED,
-            deadline,
-        };
-        let payload_json = serde_json::to_string(req).map_err(|err| RemoteTransferError::Io {
-            detail: format!("encode request JSON: {err}"),
-        })?;
-        let mut nonce_raw = [0u8; 12];
-        getrandom::fill(&mut nonce_raw).map_err(|err| RemoteTransferError::Io {
-            detail: format!("entropy unavailable for a request: {err}"),
-        })?;
-        let nonce = hex::encode(nonce_raw);
-        let auth_mac_hex = compute_auth_mac(
-            &self.auth_token,
-            &self.caller_peer,
-            &nonce,
-            payload_json.as_bytes(),
-        );
-        let envelope = SignedRpcEnvelope {
-            protocol_version: REMOTE_TRANSFER_PROTOCOL_VERSION,
-            caller_peer: self.caller_peer.clone(),
-            nonce,
-            payload_json,
-            auth_mac_hex,
-        };
-        write_framed_json(&mut stream, &envelope)?;
-        let resp: RemoteRpcResponse = read_framed_json(&mut stream, MAX_FRAME_BYTES)?;
-        if let RemoteRpcResponse::Error { error } = resp {
-            return Err(error);
-        }
-        Ok(resp)
+    /// Reach the services in another way than by plain connections to this machine.
+    #[must_use]
+    pub fn with_carrier(mut self, carrier: ServiceClientCarrier) -> Self {
+        self.carrier = carrier;
+        self
     }
 
-    /// Explicitly negotiate a transfer mode and AEAD suite against a remote endpoint.
+    fn line<'a>(&'a self, service: ServiceName, addr: &'a str) -> Line<'a> {
+        Line {
+            client: self,
+            service,
+            addr,
+            open: None,
+        }
+    }
+
+    /// Explicitly negotiate a transfer mode and AEAD suite against a remote endpoint: a swarm
+    /// donor for the swarm mode, a relay for the others.
     pub fn negotiate(
         &self,
         endpoint_addr: &str,
         offer: ModeNegotiationOffer,
     ) -> Result<ModeNegotiationDecision, RemoteTransferError> {
-        match self.call_rpc(endpoint_addr, &RemoteRpcRequest::Negotiate { offer })? {
-            RemoteRpcResponse::Negotiated { decision } => Ok(decision),
-            other => Err(RemoteTransferError::Io {
-                detail: format!("unexpected negotiate response: {other:?}"),
-            }),
-        }
+        let service = match offer.requested_mode {
+            RemoteTransferMode::Swarm => DONOR_SERVICE,
+            _ => RELAY_SERVICE,
+        };
+        self.line(service, endpoint_addr).negotiate(offer)
     }
 
     /// Query live intermediary quota/cleanup/recovery status.
@@ -4269,11 +4433,10 @@ impl RemoteTransferClient {
         &self,
         intermediary_addr: &str,
     ) -> Result<IntermediaryStatusSnapshot, RemoteTransferError> {
-        match self.call_rpc(intermediary_addr, &RemoteRpcRequest::Status)? {
+        let mut relay = self.line(RELAY_SERVICE, intermediary_addr);
+        match relay.call(&RemoteRpcRequest::Status)? {
             RemoteRpcResponse::Status { snapshot } => Ok(snapshot),
-            other => Err(RemoteTransferError::Io {
-                detail: format!("unexpected status response: {other:?}"),
-            }),
+            _ => Err(unexpected_answer("the question for the status")),
         }
     }
 
@@ -4315,8 +4478,8 @@ impl RemoteTransferClient {
                 name,
             ]);
             let mut state = SenderState::open(state_dir, &key.to_string())?;
-            let offer = ModeNegotiationOffer::protected(mode);
-            let decision = self.negotiate(intermediary_addr, offer)?;
+            let mut relay = self.line(RELAY_SERVICE, intermediary_addr);
+            let decision = relay.negotiate(ModeNegotiationOffer::protected(mode))?;
             if let (Some(ttl_ms), Some(max_ttl_ms)) = (options.ttl_ms, decision.max_ttl_ms) {
                 check_ttl(ttl_ms, max_ttl_ms)?;
             }
@@ -4333,8 +4496,8 @@ impl RemoteTransferClient {
 
             if let Some(old) = state.checkpoint.clone() {
                 transfer_id = Some(old.transfer_id.clone());
-                let resumed = self.resume_send(
-                    intermediary_addr,
+                let resumed = resume_send(
+                    &mut relay,
                     &mut state,
                     old,
                     e2e_shared_secret,
@@ -4380,11 +4543,11 @@ impl RemoteTransferClient {
                 sealed_manifest_hex: checkpoint.sealed_manifest_hex.clone(),
             };
             state.save(checkpoint)?;
-            self.call_rpc(intermediary_addr, &begin)?;
+            relay.call(&begin)?;
             let report = IntermediarySendReport {
                 chunks_sent: file.manifest.total_chunks(),
                 chunks_already_stored: 0,
-                receipt: self.upload(intermediary_addr, &mut state, chunks, options.ttl_ms)?,
+                receipt: relay.upload(&mut state, chunks, options.ttl_ms)?,
                 earlier_transfer: earlier_transfer.clone(),
             };
             Ok(AcceptedSend { report, state })
@@ -4397,176 +4560,14 @@ impl RemoteTransferClient {
         })
     }
 
-    /// Continue the transfer that an interrupted run began. The inner error says what became of
-    /// it if it cannot be continued, so that a new one is needed.
-    fn resume_send(
-        &self,
-        intermediary_addr: &str,
-        state: &mut SenderState,
-        old: SenderCheckpoint,
-        secret: &[u8],
-        plaintext: &[u8],
-        ttl_ms: Option<u64>,
-    ) -> Result<Result<IntermediarySendReport, EarlierTransfer>, RemoteTransferError> {
-        let transfer_id = old.transfer_id;
-        let suite = parse_cipher_suite(&old.negotiated_cipher_suite)?;
-        // Another file or another secret must never be sealed under an ID that is in use.
-        let unchanged = open_manifest(secret, &transfer_id, suite, &old.sealed_manifest_hex)
-            .ok()
-            .filter(|manifest| manifest.plaintext_sha256 == sha256_hex(plaintext));
-        let request = RemoteRpcRequest::TransferProgress {
-            transfer_id: transfer_id.clone(),
-        };
-        let (mut stage, stored) = match self.call_rpc(intermediary_addr, &request) {
-            Ok(RemoteRpcResponse::TransferProgress {
-                summary,
-                stored_chunk_indexes,
-            }) => {
-                let stage = if summary.recipient_commit_acknowledged {
-                    RemoteTransferStage::RecipientVerifiedCommit
-                } else {
-                    summary.stage
-                };
-                (Some(stage), BTreeSet::from_iter(stored_chunk_indexes))
-            }
-            Ok(_) => return Err(unexpected_answer("the question for the progress")),
-            Err(RemoteTransferError::NotFound { .. }) => (None, BTreeSet::new()),
-            Err(err) => return Err(err),
-        };
-        match (stage, unchanged) {
-            (Some(RemoteTransferStage::UploadingToIntermediary), Some(manifest)) => {
-                let total_chunks = manifest.total_chunks();
-                let file = OutgoingFile {
-                    secret,
-                    suite,
-                    manifest,
-                };
-                let missing = file.seal_chunks(plaintext, |index| !stored.contains(&index))?;
-                let chunks_sent = u32::try_from(missing.len()).unwrap_or(u32::MAX);
-                return Ok(Ok(IntermediarySendReport {
-                    receipt: self.upload(intermediary_addr, state, missing, ttl_ms)?,
-                    chunks_sent,
-                    chunks_already_stored: total_chunks.saturating_sub(chunks_sent),
-                    earlier_transfer: None,
-                }));
-            }
-            (
-                Some(
-                    RemoteTransferStage::IntermediaryAccepted
-                    | RemoteTransferStage::RecipientVerifiedCommit,
-                ),
-                Some(manifest),
-            ) => {
-                return Ok(Ok(IntermediarySendReport {
-                    receipt: self.finalize(intermediary_addr, &transfer_id, ttl_ms)?,
-                    chunks_sent: 0,
-                    chunks_already_stored: manifest.total_chunks(),
-                    earlier_transfer: None,
-                }));
-            }
-            (Some(RemoteTransferStage::UploadingToIntermediary), None) => {
-                // The killed run's request to accept the transfer may still be on its way. Then
-                // the recipient has mail, and it stays.
-                stage = match self.cancel(intermediary_addr, &transfer_id, true) {
-                    Ok(_) | Err(RemoteTransferError::TransferCancelled { .. }) => {
-                        Some(RemoteTransferStage::Cancelled)
-                    }
-                    Err(RemoteTransferError::WrongStage { stage, .. }) => Some(stage),
-                    Err(RemoteTransferError::TransferExpired { .. }) => {
-                        Some(RemoteTransferStage::Expired)
-                    }
-                    Err(RemoteTransferError::NotFound { .. }) => None,
-                    Err(err) => return Err(err),
-                };
-            }
-            _ => {}
-        }
-        Ok(Err(EarlierTransfer {
-            transfer_id,
-            stage,
-            possibly_delivered: stage.is_none() && old.finalize_sent,
-        }))
-    }
-
-    /// Upload these chunks of the transfer in `state` and have it accepted.
-    fn upload(
-        &self,
-        intermediary_addr: &str,
-        state: &mut SenderState,
-        chunks: Vec<(u32, Vec<u8>)>,
-        ttl_ms: Option<u64>,
-    ) -> Result<IntermediaryAcceptanceReceipt, RemoteTransferError> {
-        let Some(mut checkpoint) = state.checkpoint.clone() else {
-            return Err(unexpected_answer("an upload that was never begun"));
-        };
-        for (chunk_index, sealed) in chunks {
-            let put = RemoteRpcRequest::PutOpaqueChunk {
-                transfer_id: checkpoint.transfer_id.clone(),
-                chunk_index,
-                proof_tag_hex: hex::encode(sha256_bytes(&sealed)),
-                sealed_chunk_hex: hex::encode(sealed),
-            };
-            match self.call_rpc(intermediary_addr, &put) {
-                // A late request of an earlier run that was killed has brought the same chunk,
-                // sealed with other random bytes. One is as good as the other.
-                Err(RemoteTransferError::InvalidArgument { .. })
-                    if self.is_stored(
-                        intermediary_addr,
-                        &checkpoint.transfer_id,
-                        chunk_index,
-                    )? => {}
-                answer => {
-                    answer?;
-                }
-            }
-        }
-        let transfer_id = checkpoint.transfer_id.clone();
-        checkpoint.finalize_sent = true;
-        state.save(checkpoint)?;
-        self.finalize(intermediary_addr, &transfer_id, ttl_ms)
-    }
-
-    fn is_stored(
-        &self,
-        intermediary_addr: &str,
-        transfer_id: &str,
-        chunk_index: u32,
-    ) -> Result<bool, RemoteTransferError> {
-        let request = RemoteRpcRequest::TransferProgress {
-            transfer_id: transfer_id.to_owned(),
-        };
-        match self.call_rpc(intermediary_addr, &request)? {
-            RemoteRpcResponse::TransferProgress {
-                stored_chunk_indexes,
-                ..
-            } => Ok(stored_chunk_indexes.contains(&chunk_index)),
-            _ => Err(unexpected_answer("the question for the progress")),
-        }
-    }
-
-    fn finalize(
-        &self,
-        intermediary_addr: &str,
-        transfer_id: &str,
-        ttl_ms: Option<u64>,
-    ) -> Result<IntermediaryAcceptanceReceipt, RemoteTransferError> {
-        let request = RemoteRpcRequest::FinalizeIntermediaryAcceptance {
-            transfer_id: transfer_id.to_owned(),
-            ttl_ms,
-        };
-        match self.call_rpc(intermediary_addr, &request)? {
-            RemoteRpcResponse::Accepted { receipt } => Ok(receipt),
-            _ => Err(unexpected_answer("the end of the upload")),
-        }
-    }
-
     /// List the transfers to the authenticated caller on the intermediary.
     pub fn list_recipient_transfers(
         &self,
         intermediary_addr: &str,
         mode: Option<RemoteTransferMode>,
     ) -> Result<Vec<IntermediaryTransferSummary>, RemoteTransferError> {
-        self.list(intermediary_addr, mode, false)
+        self.line(RELAY_SERVICE, intermediary_addr)
+            .list(mode, false)
     }
 
     /// List the transfers from the authenticated caller, with what has become of them. The
@@ -4576,20 +4577,7 @@ impl RemoteTransferClient {
         intermediary_addr: &str,
         mode: Option<RemoteTransferMode>,
     ) -> Result<Vec<IntermediaryTransferSummary>, RemoteTransferError> {
-        self.list(intermediary_addr, mode, true)
-    }
-
-    fn list(
-        &self,
-        intermediary_addr: &str,
-        mode: Option<RemoteTransferMode>,
-        sent: bool,
-    ) -> Result<Vec<IntermediaryTransferSummary>, RemoteTransferError> {
-        let request = RemoteRpcRequest::ListRecipientTransfers { mode, sent };
-        match self.call_rpc(intermediary_addr, &request)? {
-            RemoteRpcResponse::TransferList { transfers } => Ok(transfers),
-            _ => Err(unexpected_answer("the question for the transfers")),
-        }
+        self.line(RELAY_SERVICE, intermediary_addr).list(mode, true)
     }
 
     /// Cancel an uncommitted transfer on the intermediary and reclaim its quota.
@@ -4598,25 +4586,8 @@ impl RemoteTransferClient {
         intermediary_addr: &str,
         transfer_id: &str,
     ) -> Result<u64, RemoteTransferError> {
-        self.cancel(intermediary_addr, transfer_id, false)
-    }
-
-    fn cancel(
-        &self,
-        intermediary_addr: &str,
-        transfer_id: &str,
-        only_while_uploading: bool,
-    ) -> Result<u64, RemoteTransferError> {
-        let request = RemoteRpcRequest::CancelTransfer {
-            transfer_id: transfer_id.to_owned(),
-            only_while_uploading,
-        };
-        match self.call_rpc(intermediary_addr, &request)? {
-            RemoteRpcResponse::Cancelled {
-                reclaimed_bytes, ..
-            } => Ok(reclaimed_bytes),
-            _ => Err(unexpected_answer("the cancellation")),
-        }
+        self.line(RELAY_SERVICE, intermediary_addr)
+            .cancel(transfer_id, false)
     }
 
     /// Trigger expiry cleanup on the intermediary and return `(expired_count, reclaimed_bytes)`.
@@ -4624,14 +4595,13 @@ impl RemoteTransferClient {
         &self,
         intermediary_addr: &str,
     ) -> Result<(u64, u64), RemoteTransferError> {
-        match self.call_rpc(intermediary_addr, &RemoteRpcRequest::CleanupExpired)? {
+        let mut relay = self.line(RELAY_SERVICE, intermediary_addr);
+        match relay.call(&RemoteRpcRequest::CleanupExpired)? {
             RemoteRpcResponse::CleanupDone {
                 expired_cleaned,
                 reclaimed_bytes,
             } => Ok((expired_cleaned, reclaimed_bytes)),
-            other => Err(RemoteTransferError::Io {
-                detail: format!("unexpected cleanup response: {other:?}"),
-            }),
+            _ => Err(unexpected_answer("the order to clean up")),
         }
     }
 
@@ -4686,13 +4656,13 @@ impl RemoteTransferClient {
     }
 
     /// Finish what an earlier run left after it had put the file in its place. `None`: the
-    /// content has to be fetched (again). `intermediary_addr` is `None` for a swarm transfer,
-    /// where nobody waits for an acknowledgement and the donors still have the content.
+    /// content has to be fetched (again). `relay` is `None` for a swarm transfer, where nobody
+    /// waits for an acknowledgement and the donors still have the content.
     fn answer_from_state(
         &self,
         state: &mut ReceiverState,
         mode: RemoteTransferMode,
-        intermediary_addr: Option<&str>,
+        relay: Option<&mut Line<'_>>,
         dest_dir: &Path,
         options: ReceiveOptions,
     ) -> Result<Option<RemoteTransferReceipt>, RemoteTransferError> {
@@ -4714,7 +4684,8 @@ impl RemoteTransferClient {
             publish_file(dest_dir, name, content, &receipt.transfer_id, options)
         };
         let mut content = read_received(Path::new(&receipt.destination_path), &receipt);
-        if let Some(intermediary_addr) = intermediary_addr
+        let from_swarm = relay.is_none();
+        if let Some(relay) = relay
             && !state.checkpoint.acknowledged
         {
             if content.is_none() {
@@ -4733,14 +4704,14 @@ impl RemoteTransferClient {
                 state.save()?;
                 content = Some(staged);
             }
-            self.acknowledge(intermediary_addr, state, &receipt)?;
+            relay.acknowledge(state, &receipt)?;
         }
         let wanted = absolute(dest_dir)?.join(&receipt.logical_filename);
         if read_received(&wanted, &receipt).is_some() {
             receipt.destination_path = wanted.display().to_string();
         } else if let Some(content) = content {
             receipt.destination_path = publish(&content)?.display().to_string();
-        } else if intermediary_addr.is_none() {
+        } else if from_swarm {
             state.fetch_again(&receipt);
             return Ok(None);
         } else {
@@ -4751,31 +4722,6 @@ impl RemoteTransferClient {
             });
         }
         Ok(Some(receipt))
-    }
-
-    /// Tell the intermediary that the file is in its place. A transfer that has ended there in
-    /// the meantime, for whatever reason, has arrived all the same.
-    fn acknowledge(
-        &self,
-        intermediary_addr: &str,
-        state: &mut ReceiverState,
-        receipt: &RemoteTransferReceipt,
-    ) -> Result<(), RemoteTransferError> {
-        let request = RemoteRpcRequest::AckVerifiedCommit {
-            transfer_id: receipt.transfer_id.clone(),
-            receiver_pid: std::process::id(),
-            committed_at_unix_ms: receipt.committed_at_unix_ms,
-        };
-        match self.call_rpc(intermediary_addr, &request) {
-            Ok(RemoteRpcResponse::CommitAcknowledged { .. })
-            | Err(
-                RemoteTransferError::TransferExpired { .. }
-                | RemoteTransferError::TransferCancelled { .. }
-                | RemoteTransferError::NotFound { .. },
-            ) => state.close(),
-            Ok(_) => Err(unexpected_answer("the acknowledgement")),
-            Err(err) => Err(err),
-        }
     }
 
     /// Receive a transfer from a `Relay` or `DeferredMailbox` intermediary: decrypt and verify
@@ -4802,15 +4748,16 @@ impl RemoteTransferClient {
         require_intermediary_mode(mode)?;
         validate_transfer_id(transfer_id)?;
         check_secret(e2e_shared_secret)?;
+        let mut relay = self.line(RELAY_SERVICE, intermediary_addr);
         let mut state = ReceiverState::find(state_dir, transfer_id)?;
         if let Some(state) = &mut state {
-            let relay = Some(intermediary_addr);
+            let relay = Some(&mut relay);
             if let Some(receipt) = self.answer_from_state(state, mode, relay, dest_dir, options)? {
                 return Ok(receipt);
             }
         }
         let received = self.fetch_from_intermediary(
-            intermediary_addr,
+            &mut relay,
             mode,
             transfer_id,
             dest_dir,
@@ -4827,7 +4774,7 @@ impl RemoteTransferClient {
     #[allow(clippy::too_many_arguments)]
     fn fetch_from_intermediary(
         &self,
-        intermediary_addr: &str,
+        relay: &mut Line<'_>,
         mode: RemoteTransferMode,
         transfer_id: &str,
         dest_dir: &Path,
@@ -4836,7 +4783,7 @@ impl RemoteTransferClient {
         options: ReceiveOptions,
         state: &mut Option<ReceiverState>,
     ) -> Result<RemoteTransferReceipt, RemoteTransferError> {
-        let decision = self.negotiate(intermediary_addr, ModeNegotiationOffer::protected(mode))?;
+        let decision = relay.negotiate(ModeNegotiationOffer::protected(mode))?;
         let request = RemoteRpcRequest::GetTransferMetadata {
             transfer_id: transfer_id.to_owned(),
         };
@@ -4847,7 +4794,7 @@ impl RemoteTransferClient {
             intermediary_accept_pid,
             intermediary_deliver_pid,
             sealed_manifest_hex,
-        } = self.call_rpc(intermediary_addr, &request)?
+        } = relay.call(&request)?
         else {
             return Err(unexpected_answer("the question for the metadata"));
         };
@@ -4892,7 +4839,7 @@ impl RemoteTransferClient {
             };
             let RemoteRpcResponse::OpaqueChunk {
                 sealed_chunk_hex, ..
-            } = self.call_rpc(intermediary_addr, &request)?
+            } = relay.call(&request)?
             else {
                 return Err(unexpected_answer("the question for a chunk"));
             };
@@ -4909,14 +4856,14 @@ impl RemoteTransferClient {
 
         let evidence_provenance = if mode == RemoteTransferMode::Relay {
             TransferEvidenceProvenance::LiveRelayIntermediary {
-                relay_addr: intermediary_addr.to_owned(),
+                relay_addr: relay.addr.to_owned(),
                 intermediary_pid: intermediary_deliver_pid,
                 sender_pid,
                 receiver_pid: std::process::id(),
             }
         } else {
             TransferEvidenceProvenance::LiveDeferredMailbox {
-                mailbox_addr: intermediary_addr.to_owned(),
+                mailbox_addr: relay.addr.to_owned(),
                 intermediary_accept_pid,
                 intermediary_deliver_pid,
                 sender_pid,
@@ -4932,7 +4879,7 @@ impl RemoteTransferClient {
             evidence_provenance,
         };
         let receipt = state.publish(manifest, how, dest_dir, options)?;
-        self.acknowledge(intermediary_addr, state, &receipt)?;
+        relay.acknowledge(state, &receipt)?;
         Ok(receipt)
     }
 
@@ -4963,7 +4910,7 @@ impl RemoteTransferClient {
         };
         for addr in donor_addrs {
             if swarm.donors.iter().all(|donor| donor.report.addr != *addr) {
-                swarm.donors.push(Donor::new(addr));
+                swarm.donors.push(Donor::new(self.line(DONOR_SERVICE, addr)));
             }
         }
         let mut receive = || {
@@ -5012,7 +4959,8 @@ impl fmt::Display for SwarmReceiveError {
 impl std::error::Error for SwarmReceiveError {}
 
 /// One of the donors of a transfer.
-struct Donor {
+struct Donor<'a> {
+    line: Line<'a>,
     report: SwarmDonorReport,
     /// The chunks that it says it has. `None` until it has shown the manifest.
     chunks: Option<BTreeSet<u32>>,
@@ -5021,13 +4969,14 @@ struct Donor {
     failure: Option<RemoteTransferError>,
 }
 
-impl Donor {
-    fn new(addr: &str) -> Self {
+impl<'a> Donor<'a> {
+    fn new(line: Line<'a>) -> Self {
         Self {
             report: SwarmDonorReport {
-                addr: addr.to_owned(),
+                addr: line.addr.to_owned(),
                 ..SwarmDonorReport::default()
             },
+            line,
             chunks: None,
             time: Duration::ZERO,
             failure: None,
@@ -5066,7 +5015,7 @@ struct Swarm<'a> {
     client: &'a RemoteTransferClient,
     transfer_id: &'a str,
     secret: &'a [u8],
-    donors: Vec<Donor>,
+    donors: Vec<Donor<'a>>,
     requests: ChunkRequests,
 }
 
@@ -5145,7 +5094,7 @@ impl Swarm<'_> {
     /// Let a donor show the manifest and say which chunks it has.
     fn describe(&mut self, index: usize) -> Option<(TransportCipherSuite, SealedEndToEndManifest)> {
         let began = Instant::now();
-        let answer = self.ask_for_manifest(&self.donors[index].report.addr);
+        let answer = self.ask_for_manifest(index);
         let donor = &mut self.donors[index];
         let (suite, manifest, chunks) = donor.note("the manifest", began, answer)?;
         donor.chunks = Some(chunks);
@@ -5153,12 +5102,13 @@ impl Swarm<'_> {
     }
 
     fn ask_for_manifest(
-        &self,
-        addr: &str,
+        &mut self,
+        index: usize,
     ) -> Result<(TransportCipherSuite, SealedEndToEndManifest, BTreeSet<u32>), RemoteTransferError>
     {
         let offer = ModeNegotiationOffer::protected(RemoteTransferMode::Swarm);
-        self.client.negotiate(addr, offer)?;
+        let line = &mut self.donors[index].line;
+        line.negotiate(offer)?;
         let request = RemoteRpcRequest::SwarmDescribe {
             transfer_id: self.transfer_id.to_owned(),
         };
@@ -5170,7 +5120,7 @@ impl Swarm<'_> {
             sealed_manifest_hex,
             available_chunks,
             ..
-        } = self.client.call_rpc(addr, &request)?
+        } = line.call(&request)?
         else {
             return Err(unexpected_answer("the question for the manifest"));
         };
@@ -5190,7 +5140,7 @@ impl Swarm<'_> {
     /// has not answered yet may have the chunk.
     fn next_donor(&self, chunk_index: u32, tries: &[u32]) -> Option<usize> {
         let retries = self.client.budget.max_retries_per_chunk;
-        let has_it = |donor: &Donor| {
+        let has_it = |donor: &Donor<'_>| {
             let chunks = donor.chunks.as_ref();
             chunks.is_none_or(|chunks| chunks.contains(&chunk_index))
         };
@@ -5226,10 +5176,7 @@ impl Swarm<'_> {
             tries[index] += 1;
             self.requests.sent += 1;
             let began = Instant::now();
-            let answer = self
-                .client
-                .call_rpc(&self.donors[index].report.addr, &request);
-            let answer = match answer {
+            let answer = match self.donors[index].line.call(&request) {
                 Ok(RemoteRpcResponse::SwarmChunk {
                     returned_chunk_index,
                     sealed_chunk_hex,
@@ -5280,7 +5227,7 @@ impl Swarm<'_> {
 
     /// The failure, if all donors have failed in the same way.
     fn common_failure(&self) -> Option<RemoteTransferError> {
-        let kind = |donor: &Donor| donor.failure.as_ref().map(std::mem::discriminant);
+        let kind = |donor: &Donor<'_>| donor.failure.as_ref().map(std::mem::discriminant);
         let first = self.donors.first()?;
         let same = self.donors.iter().all(|donor| kind(donor) == kind(first));
         first.failure.clone().filter(|_| same)
@@ -5607,7 +5554,9 @@ mod tests {
             client: &client,
             transfer_id: "",
             secret: &[],
-            donors: ["failing", "slow", "fast"].map(Donor::new).into(),
+            donors: ["failing", "slow", "fast"]
+                .map(|addr| Donor::new(client.line(DONOR_SERVICE, addr)))
+                .into(),
             requests: ChunkRequests::default(),
         };
         swarm.donors[0].report.failures = 5;

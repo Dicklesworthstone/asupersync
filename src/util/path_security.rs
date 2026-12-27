@@ -28,6 +28,15 @@
 //! assert!(result.is_err());
 //! ```
 
+#[cfg(unix)]
+use nix::{
+    errno::Errno,
+    fcntl::{AtFlags, OFlag, openat, renameat},
+    sys::stat::{Mode, mkdirat},
+    unistd::{UnlinkatFlags, linkat, unlinkat},
+};
+#[cfg(not(target_arch = "wasm32"))]
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 #[cfg(unix)]
@@ -399,6 +408,326 @@ impl SecurePath {
         let bytes = fs::read(validated_src.as_path())?;
         write_all_no_follow(validated_dst.as_path(), &bytes)?;
         Ok(bytes.len() as u64)
+    }
+}
+
+/// A directory that is open. What is done through it happens in this directory, whatever is found
+/// at its path by then.
+///
+/// [`SecurePath`] looks at a path and leaves its use to the caller. Between the two, somebody who
+/// may write there can put a link in the place of a directory. Here every step starts at a
+/// directory that is open already, and no step follows a link.
+///
+/// `std` has such steps for no system, and this crate has them for Unix. On other systems each step
+/// looks at the path first, so that the gap remains there, for the time of one step.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) struct Directory {
+    #[cfg(unix)]
+    handle: File,
+    path: PathBuf,
+}
+
+/// A link where none may be, or something else than a directory on the way.
+#[cfg(not(target_arch = "wasm32"))]
+fn leads_away(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("'{}' is a link, or not a directory", path.display()),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Directory {
+    /// Where the directory was when it was opened.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The directory that `way` leads to from this one. `way` leads downwards only, and no part of
+    /// it may be a link. With `create`, the parts that are missing are made.
+    pub(crate) fn beneath(&self, way: &Path, create: bool) -> io::Result<Self> {
+        let mut found = self.again()?;
+        for part in way.components() {
+            match part {
+                Component::Normal(name) => found = found.child(name, create)?,
+                Component::CurDir => {}
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("'{}' does not lead downwards", way.display()),
+                    ));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Gives the file `staged` the name `name` as well, in one step. `false` if something has this
+    /// name already.
+    fn publish(&self, staged: &OsStr, name: &OsStr) -> io::Result<bool> {
+        let taken = |error: &io::Error| error.kind() == io::ErrorKind::AlreadyExists;
+        match self.link(staged, name) {
+            Ok(()) => return Ok(true),
+            Err(error) if taken(&error) => return Ok(false),
+            Err(_) => {}
+        }
+        // Not every file system has links. An empty file can hold the name until the content is
+        // there.
+        match self.create_file(name) {
+            Ok(_) => {}
+            Err(error) if taken(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        self.rename(staged, name).inspect_err(|_| {
+            let _ = self.remove(name);
+        })?;
+        Ok(true)
+    }
+}
+
+#[cfg(unix)]
+impl Directory {
+    /// Opens `path`. Links on the way are followed.
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let handle = OpenOptions::new()
+            .read(true)
+            .custom_flags(OFlag::O_DIRECTORY.bits())
+            .open(path)?;
+        Ok(Self {
+            handle,
+            path: path.to_path_buf(),
+        })
+    }
+
+    fn again(&self) -> io::Result<Self> {
+        Ok(Self {
+            handle: self.handle.try_clone()?,
+            path: self.path.clone(),
+        })
+    }
+
+    fn open_entry(&self, name: &OsStr, flags: OFlag) -> io::Result<File> {
+        let flags = flags | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        // The usual rights of a new file. The process takes its umask off.
+        let mode = Mode::from_bits_truncate(0o666);
+        match openat(&self.handle, name, flags, mode) {
+            Ok(entry) => Ok(File::from(entry)),
+            // Which one says "a link" depends on the system and on the flags.
+            Err(Errno::ELOOP | Errno::EMLINK | Errno::ENOTDIR) => {
+                Err(leads_away(&self.path.join(name)))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn child(&self, name: &OsStr, create: bool) -> io::Result<Self> {
+        let open = || self.open_entry(name, OFlag::O_RDONLY | OFlag::O_DIRECTORY);
+        let handle = match open() {
+            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                match mkdirat(&self.handle, name, Mode::from_bits_truncate(0o777)) {
+                    Ok(()) => self.sync()?,
+                    // Somebody else was faster.
+                    Err(Errno::EEXIST) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                open()?
+            }
+            opened => opened?,
+        };
+        Ok(Self {
+            handle,
+            path: self.path.join(name),
+        })
+    }
+
+    /// Opens the file `name` for reading, if it is a regular one, and gives its length.
+    pub(crate) fn open_file(&self, name: &OsStr) -> io::Result<(File, u64)> {
+        // Without waiting: a named pipe would wait for its writer.
+        regular(self.open_entry(name, OFlag::O_RDONLY | OFlag::O_NONBLOCK)?)
+    }
+
+    fn create_file(&self, name: &OsStr) -> io::Result<File> {
+        self.open_entry(name, OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL)
+    }
+
+    fn link(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        let flags = AtFlags::empty();
+        Ok(linkat(&self.handle, from, &self.handle, to, flags)?)
+    }
+
+    fn rename(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        Ok(renameat(&self.handle, from, &self.handle, to)?)
+    }
+
+    fn remove(&self, name: &OsStr) -> io::Result<()> {
+        Ok(unlinkat(&self.handle, name, UnlinkatFlags::NoRemoveDir)?)
+    }
+
+    /// Makes new, renamed and deleted entries survive a power failure.
+    fn sync(&self) -> io::Result<()> {
+        self.handle.sync_all()
+    }
+}
+
+#[cfg(not(any(unix, target_arch = "wasm32")))]
+impl Directory {
+    /// Opens `path`. Links on the way are followed.
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        if fs::metadata(path)?.is_dir() {
+            let path = path.to_path_buf();
+            Ok(Self { path })
+        } else {
+            Err(io::ErrorKind::NotADirectory.into())
+        }
+    }
+
+    fn again(&self) -> io::Result<Self> {
+        Self::open(&self.path)
+    }
+
+    fn child(&self, name: &OsStr, create: bool) -> io::Result<Self> {
+        let path = self.path.join(name);
+        if create
+            && let Err(error) = fs::create_dir(&path)
+            && error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(error);
+        }
+        if fs::symlink_metadata(&path)?.is_dir() {
+            Ok(Self { path })
+        } else {
+            Err(leads_away(&path))
+        }
+    }
+
+    /// Opens the file `name` for reading, if it is a regular one, and gives its length.
+    pub(crate) fn open_file(&self, name: &OsStr) -> io::Result<(File, u64)> {
+        let path = self.path.join(name);
+        if fs::symlink_metadata(&path)?.is_file() {
+            regular(File::open(path)?)
+        } else {
+            Err(leads_away(&path))
+        }
+    }
+
+    fn create_file(&self, name: &OsStr) -> io::Result<File> {
+        File::create_new(self.path.join(name))
+    }
+
+    fn link(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        fs::hard_link(self.path.join(from), self.path.join(to))
+    }
+
+    fn rename(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        fs::rename(self.path.join(from), self.path.join(to))
+    }
+
+    fn remove(&self, name: &OsStr) -> io::Result<()> {
+        fs::remove_file(self.path.join(name))
+    }
+
+    /// A directory cannot be synchronized here.
+    #[allow(clippy::unnecessary_wraps)]
+    const fn sync(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `file` with its length, if it is a regular one.
+#[cfg(not(target_arch = "wasm32"))]
+fn regular(file: File) -> io::Result<(File, u64)> {
+    let metadata = file.metadata()?;
+    if metadata.is_file() {
+        Ok((file, metadata.len()))
+    } else {
+        Err(io::Error::other("not a regular file"))
+    }
+}
+
+/// Opens the file at `path` for reading, if it is a regular one, and gives its length. Links are
+/// followed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<(File, u64)> {
+    // Asked before as well, because some devices do something when they are opened.
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // Without waiting: a named pipe would wait for its writer.
+    #[cfg(unix)]
+    options.custom_flags(OFlag::O_NONBLOCK.bits());
+    regular(options.open(path)?)
+}
+
+/// A file that is being written, under a name that nobody looks for. It is deleted unless it is
+/// published.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) struct StagedFile {
+    directory: Directory,
+    file: File,
+    staged: OsString,
+    name: OsString,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StagedFile {
+    /// Starts the file that is to be `name` in `directory`.
+    pub(crate) fn create(directory: Directory, name: &OsStr) -> io::Result<Self> {
+        let mut random = [0_u8; 8];
+        getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
+        let staged = OsString::from(format!(".atp-staged.{}.part", hex::encode(random)));
+        let file = directory.create_file(&staged)?;
+        Ok(Self {
+            directory,
+            file,
+            staged,
+            name: name.to_os_string(),
+        })
+    }
+
+    /// Where the file is once it is published.
+    pub(crate) fn path(&self) -> PathBuf {
+        self.directory.path().join(&self.name)
+    }
+
+    pub(crate) fn write(&mut self, piece: &[u8]) -> io::Result<()> {
+        self.file.write_all(piece)
+    }
+
+    /// Waits until what was written is on the disk. Then [`publish`](Self::publish) is quick.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+
+    /// Gives the file its name in one step, and with its whole content. If something has this name
+    /// already, it is replaced, or left alone and the answer is `false`.
+    pub(crate) fn publish(&self, replace: bool) -> io::Result<bool> {
+        self.file.sync_all()?;
+        let published = if replace {
+            self.directory.rename(&self.staged, &self.name)?;
+            true
+        } else {
+            self.directory.publish(&self.staged, &self.name)?
+        };
+        if published {
+            self.directory.sync()?;
+        }
+        Ok(published)
+    }
+
+    /// Opens what has the name of this file, if that is a regular file, and gives its length.
+    pub(crate) fn open_published(&self) -> io::Result<(File, u64)> {
+        self.directory.open_file(&self.name)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = self.directory.remove(&self.staged);
     }
 }
 

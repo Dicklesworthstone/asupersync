@@ -60,6 +60,8 @@ pub mod safety;
 #[path = "sdk.rs"]
 pub mod sdk;
 pub mod seeding;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod service_session;
 pub mod slepian_wolf;
 pub mod stream_object;
 pub mod supervision;

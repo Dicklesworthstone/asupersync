@@ -176,3 +176,172 @@ fn no_follow_write_rejects_final_symlink_swap() {
     assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
     assert!(!escaped_path.exists());
 }
+
+fn read(directory: &Directory, name: &str) -> io::Result<Vec<u8>> {
+    let mut content = Vec::new();
+    let (mut file, len) = directory.open_file(OsStr::new(name))?;
+    io::Read::read_to_end(&mut file, &mut content)?;
+    assert_eq!(len, content.len() as u64);
+    Ok(content)
+}
+
+fn staged(directory: &Directory, name: &str, content: &[u8]) -> StagedFile {
+    let mut staged = StagedFile::create(directory.again().unwrap(), OsStr::new(name)).unwrap();
+    staged.write(content).unwrap();
+    staged
+}
+
+fn names_in(path: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_way_below_a_directory_is_made_only_on_demand_and_leads_downwards() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = Directory::open(temp_dir.path()).unwrap();
+    let way = Path::new("a/./b");
+    let missing = root.beneath(way, false).unwrap_err();
+    assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+    assert!(names_in(temp_dir.path()).is_empty());
+
+    let made = root.beneath(way, true).unwrap();
+    assert_eq!(made.path(), temp_dir.path().join("a/b"));
+    assert!(temp_dir.path().join("a/b").is_dir());
+    assert!(root.beneath(way, false).is_ok());
+    assert_eq!(
+        root.beneath(Path::new(""), false).unwrap().path(),
+        root.path()
+    );
+
+    for upwards in ["..", "a/../..", "/", "/a"] {
+        let refused = root.beneath(Path::new(upwards), true).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{upwards}");
+    }
+}
+
+#[test]
+fn a_file_on_the_way_is_no_directory() {
+    let temp_dir = TempDir::new().unwrap();
+    fs::write(temp_dir.path().join("file"), "content").unwrap();
+    let root = Directory::open(temp_dir.path()).unwrap();
+    for way in ["file", "file/below"] {
+        let refused = root.beneath(Path::new(way), true).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{way}");
+    }
+    assert!(Directory::open(&temp_dir.path().join("file")).is_err());
+    assert_eq!(read(&root, "file").unwrap(), b"content");
+}
+
+#[cfg(unix)]
+#[test]
+fn no_step_below_a_directory_follows_a_link() {
+    use std::os::unix::fs::symlink;
+    let temp_dir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    fs::write(outside.path().join("secret"), "secret").unwrap();
+    symlink(outside.path(), temp_dir.path().join("way")).unwrap();
+    symlink(outside.path().join("secret"), temp_dir.path().join("name")).unwrap();
+    symlink(outside.path().join("new"), temp_dir.path().join("nowhere")).unwrap();
+    let root = Directory::open(temp_dir.path()).unwrap();
+
+    for way in ["way", "way/below", "nowhere"] {
+        let refused = root.beneath(Path::new(way), true).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{way}");
+    }
+    let refused = read(&root, "name").unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+
+    // A link counts as something that has the name, wherever it leads.
+    for name in ["name", "nowhere"] {
+        assert!(!staged(&root, name, b"new").publish(false).unwrap());
+    }
+    assert_eq!(names_in(outside.path()), ["secret"]);
+    assert_eq!(
+        fs::read(outside.path().join("secret")).unwrap(),
+        b"secret".as_slice()
+    );
+    // The root itself may be reached over a link.
+    let root = Directory::open(&temp_dir.path().join("way")).unwrap();
+    assert_eq!(read(&root, "secret").unwrap(), b"secret");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_stays_the_one_that_was_opened() {
+    let temp_dir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let root = Directory::open(temp_dir.path()).unwrap();
+    let inbox = root.beneath(Path::new("inbox"), true).unwrap();
+    let file = staged(&inbox, "file", b"content");
+
+    // Somebody moves the directory away and puts a link in its place.
+    fs::rename(
+        temp_dir.path().join("inbox"),
+        temp_dir.path().join("elsewhere"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(outside.path(), temp_dir.path().join("inbox")).unwrap();
+
+    assert!(file.publish(false).unwrap());
+    drop(file);
+    assert!(names_in(outside.path()).is_empty());
+    assert_eq!(names_in(&temp_dir.path().join("elsewhere")), ["file"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_is_refused_at_once() {
+    let temp_dir = TempDir::new().unwrap();
+    let pipe = temp_dir.path().join("pipe");
+    nix::unistd::mkfifo(&pipe, Mode::from_bits_truncate(0o600)).unwrap();
+    let root = Directory::open(temp_dir.path()).unwrap();
+    // Opened in the usual way, each of them would wait for a writer.
+    assert!(root.open_file(OsStr::new("pipe")).is_err());
+    assert!(open_regular_file(&pipe).is_err());
+}
+
+#[test]
+fn a_staged_file_appears_whole_or_not_at_all() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = Directory::open(temp_dir.path()).unwrap();
+
+    let first = staged(&root, "file", b"first");
+    assert_eq!(first.path(), temp_dir.path().join("file"));
+    assert!(!first.path().exists());
+    assert!(first.publish(false).unwrap());
+    drop(first);
+    assert_eq!(names_in(temp_dir.path()), ["file"]);
+    assert_eq!(read(&root, "file").unwrap(), b"first");
+
+    // What has the name keeps it, unless it may be replaced.
+    let second = staged(&root, "file", b"second");
+    assert!(!second.publish(false).unwrap());
+    assert_eq!(second.open_published().unwrap().1, 5);
+    assert_eq!(read(&root, "file").unwrap(), b"first");
+    assert!(second.publish(true).unwrap());
+    drop(second);
+    assert_eq!(names_in(temp_dir.path()), ["file"]);
+    assert_eq!(read(&root, "file").unwrap(), b"second");
+
+    // One that is given up leaves nothing.
+    drop(staged(&root, "other", b"half"));
+    assert_eq!(names_in(temp_dir.path()), ["file"]);
+}
+
+#[test]
+fn a_regular_file_is_opened_and_nothing_else() {
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path().join("file");
+    assert_eq!(
+        open_regular_file(&path).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    fs::write(&path, "content").unwrap();
+    assert_eq!(open_regular_file(&path).unwrap().1, 7);
+    assert!(open_regular_file(temp_dir.path()).is_err());
+}

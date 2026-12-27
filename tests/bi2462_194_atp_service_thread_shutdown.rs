@@ -2,8 +2,9 @@
 //! and `LiveSwarmDonorService::stop` (asupersync-bi2462.194).
 //!
 //! Runs each scenario inside an isolated single-threaded child process on Linux
-//! so `/proc/self/status` `Threads:` reflects only the service's accept loops
-//! and silent TCP connection workers.
+//! so `/proc/self/status` `Threads:` reflects only the threads of the service.
+//! Its connections are tasks and have no thread each, so a silent client knows
+//! from the greeting that the service holds its connection.
 
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
@@ -14,6 +15,7 @@ use asupersync::atp::remote_transfer_service::{LiveSwarmDonorService, RemotePeer
 use asupersync::atp::transfer_service::{
     AtpTransferService, CallerCredential, TransferServiceConfig,
 };
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -51,27 +53,36 @@ fn proc_self_thread_count() -> usize {
     panic!("missing Threads: line in /proc/self/status");
 }
 
+/// Connects clients that say nothing. The service has greeted each of them.
 #[cfg(target_os = "linux")]
-fn wait_for_thread_count(target: usize, timeout: Duration) -> usize {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let count = proc_self_thread_count();
-        if count >= target {
-            return count;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for thread count >= {target}, observed {count}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
+fn silent_clients(addr: SocketAddr) -> Vec<TcpStream> {
+    let connect = |_| {
+        let mut client = TcpStream::connect(addr).expect("connect a silent client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("a time limit");
+        let mut greeting = [0; 8];
+        client.read_exact(&mut greeting).expect("a greeting");
+        assert_eq!(&greeting, b"ATPSVC/1");
+        client
+    };
+    (0..SILENT_CONNECTIONS).map(connect).collect()
+}
+
+/// The service has closed every one of these connections.
+#[cfg(target_os = "linux")]
+fn assert_all_closed(clients: Vec<TcpStream>) {
+    for mut client in clients {
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).expect("the end");
     }
 }
 
 /// The thread count as soon as it is down to `baseline`, or whatever is left after 500 ms.
 ///
 /// Linux wakes the joiner of a thread a moment before it takes that thread off the `Threads:`
-/// count, so a single read right after `join` can still include it. A thread that nobody joined
-/// waits at least 5 s for its silent client and is still counted when the 500 ms are over.
+/// count, so a single read right after `join` can still include it. A thread that nobody stopped
+/// is still counted when the 500 ms are over.
 #[cfg(target_os = "linux")]
 fn thread_count_after_join(baseline: usize) -> usize {
     let deadline = Instant::now() + Duration::from_millis(500);
@@ -108,18 +119,16 @@ fn run_transfer_service_child() {
     let data_addr = svc.data_addr();
     let port = data_addr.port();
 
-    let expected_peak = baseline + 2 + SILENT_CONNECTIONS;
     let t_open = Instant::now();
-    let _silent: Vec<TcpStream> = (0..SILENT_CONNECTIONS)
-        .map(|_| TcpStream::connect(data_addr).expect("connect silent client to data port"))
-        .collect();
-    let observed_peak = wait_for_thread_count(expected_peak, Duration::from_secs(3));
+    let silent = silent_clients(data_addr);
+    let greeted = silent.len();
+    let threads = proc_self_thread_count();
     log_step(
         scenario,
         "connections_open",
         port,
-        &format!("threads>={expected_peak}"),
-        &format!("threads={observed_peak}"),
+        &format!("greeted={SILENT_CONNECTIONS}"),
+        &format!("greeted={greeted},threads={threads}"),
         t_open.elapsed().as_millis(),
     );
 
@@ -146,6 +155,7 @@ fn run_transfer_service_child() {
         after, baseline,
         "AtpTransferService::shutdown returned with leaked connection threads (baseline={baseline}, after={after})"
     );
+    assert_all_closed(silent);
 }
 
 #[cfg(target_os = "linux")]
@@ -174,18 +184,16 @@ fn run_swarm_donor_child() {
     let listen_addr = svc.local_addr();
     let port = listen_addr.port();
 
-    let expected_peak = baseline + 1 + SILENT_CONNECTIONS;
     let t_open = Instant::now();
-    let _silent: Vec<TcpStream> = (0..SILENT_CONNECTIONS)
-        .map(|_| TcpStream::connect(listen_addr).expect("connect silent client to donor port"))
-        .collect();
-    let observed_peak = wait_for_thread_count(expected_peak, Duration::from_secs(3));
+    let silent = silent_clients(listen_addr);
+    let greeted = silent.len();
+    let threads = proc_self_thread_count();
     log_step(
         scenario,
         "connections_open",
         port,
-        &format!("threads>={expected_peak}"),
-        &format!("threads={observed_peak}"),
+        &format!("greeted={SILENT_CONNECTIONS}"),
+        &format!("greeted={greeted},threads={threads}"),
         t_open.elapsed().as_millis(),
     );
 
@@ -212,6 +220,7 @@ fn run_swarm_donor_child() {
         after, baseline,
         "LiveSwarmDonorService::stop returned with leaked connection threads (baseline={baseline}, after={after})"
     );
+    assert_all_closed(silent);
 }
 
 #[cfg(target_os = "linux")]

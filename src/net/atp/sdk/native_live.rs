@@ -297,19 +297,12 @@ impl AtpSdk {
         identity: NativeTlsIdentity,
     ) -> Result<LiveStreamSender, LiveStreamError> {
         let (config, admission) = configure(self, config)?;
-        let domain = match &server_name {
-            ServerName::DnsName(name) => name.as_ref().to_owned(),
-            ServerName::IpAddress(address) => {
-                let address: std::net::IpAddr = (*address).into();
-                address.to_string()
-            }
-            _ => return Err(LiveStreamError::Configuration("unsupported server name")),
-        };
-        let tls = super::client_tls(server_name, server_roots, identity)?;
-        let mut tls = (*tls.config).clone();
-        tls.alpn_protocols = vec![LIVE_STREAM_ALPN.to_vec()];
+        let domain = super::server_domain(&server_name)
+            .ok_or(LiveStreamError::Configuration("unsupported server name"))?;
+        let connector =
+            super::tcp_connector(server_name, server_roots, identity, LIVE_STREAM_ALPN)?;
         Ok(LiveStreamSender {
-            connector: TlsConnector::new(tls),
+            connector,
             domain,
             config,
             admission,
@@ -327,11 +320,8 @@ impl AtpSdk {
         authorization: NativeClientAuthorization,
     ) -> Result<LiveStreamReceiver, LiveStreamError> {
         let (config, admission) = configure(self, config)?;
-        let tls = super::server_tls(identity, authorization)?;
-        let mut tls = (*tls.config).clone();
-        tls.alpn_protocols = vec![LIVE_STREAM_ALPN.to_vec()];
         Ok(LiveStreamReceiver {
-            acceptor: TlsAcceptor::new(tls),
+            acceptor: super::tcp_acceptor(identity, authorization, LIVE_STREAM_ALPN)?,
             config,
             admission,
         })

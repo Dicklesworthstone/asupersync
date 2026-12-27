@@ -871,9 +871,10 @@ enum AtpRelayCommand {
     /// Start a live durable relay/mailbox intermediary process
     ///
     /// The relay stores sealed files and sees neither content nor file name nor digest. It does
-    /// see who sends to whom, when, and how much. Requests carry a proof of the peer's token, but
-    /// they can be recorded and repeated, and answers are not authenticated. So it listens on
-    /// loopback addresses only; other machines connect through an SSH tunnel (`ssh -L`).
+    /// see who sends to whom, when, and how much. The relay and its peers prove to each other that
+    /// they hold the peer's token, and nobody on the way can repeat or change what they say. But
+    /// anybody there could read who sends to whom. So the relay listens on loopback addresses
+    /// only; other machines connect through an SSH tunnel (`ssh -L`).
     Serve(AtpRemoteServeArgs),
     /// Negotiate transfer mode and AEAD protection against a remote endpoint
     Negotiate(AtpRemoteNegotiateArgs),
@@ -6683,7 +6684,7 @@ fn build_atp_discovery_client(
                 format!("ATP peer-discovery service is not configured for `{command}`"),
             )
             .detail(
-                "Pass --service host:port or set ASUPERSYNC_ATP_DISCOVERY_SERVICE to connect to a live peer-discovery service; refusing to fabricate local grants or identities.",
+                "Pass --service host:port or set ASUPERSYNC_ATP_DISCOVERY_SERVICE to connect to a live peer-discovery service; refusing to fabricate local grants or identities. No asupersync command starts such a service yet: a program hosts it with asupersync::atp::discovery_service::AtpDiscoveryService::start.",
             )
             .context("service_reachable", serde_json::json!(false))
             .exit_code(ExitCode::RUNTIME_ERROR)
@@ -7079,46 +7080,14 @@ fn map_remote_transfer_error(
     err: asupersync::atp::remote_transfer_service::RemoteTransferError,
 ) -> CliError {
     use asupersync::atp::remote_transfer_service::RemoteTransferError;
-    let (code, exit) = match &err {
-        RemoteTransferError::InvalidArgument { .. } => ("atp_invalid_argument", ExitCode::USER_ERROR),
-        RemoteTransferError::UnsupportedCombination { .. } => {
-            ("atp_unsupported_combination", ExitCode::USER_ERROR)
-        }
-        RemoteTransferError::UnprotectedDowngradeDenied { .. } => {
-            ("atp_downgrade_denied", ExitCode::USER_ERROR)
-        }
-        RemoteTransferError::Unauthorized { .. } => ("atp_unauthorized", ExitCode::USER_ERROR),
-        RemoteTransferError::TransferExpired { .. } => ("atp_transfer_expired", ExitCode::USER_ERROR),
-        RemoteTransferError::TransferCancelled { .. } => {
-            ("atp_transfer_cancelled", ExitCode::USER_ERROR)
-        }
-        RemoteTransferError::QuotaExceeded { .. } => ("atp_quota_exceeded", ExitCode::USER_ERROR),
-        RemoteTransferError::BudgetExhausted { .. } => ("atp_budget_exhausted", ExitCode::RUNTIME_ERROR),
-        RemoteTransferError::IntegrityVerificationFailed { .. } => {
-            ("atp_integrity_failed", ExitCode::RUNTIME_ERROR)
-        }
-        RemoteTransferError::NotFound { .. } => ("atp_not_found", ExitCode::USER_ERROR),
-        RemoteTransferError::InvalidModeEvidence { .. } => {
-            ("atp_invalid_mode_evidence", ExitCode::USER_ERROR)
-        }
-        RemoteTransferError::DataDirInUse { .. } => ("atp_data_dir_in_use", ExitCode::USER_ERROR),
-        RemoteTransferError::TransferInProgress { .. } => {
-            ("atp_transfer_in_progress", ExitCode::USER_ERROR)
-        }
-        RemoteTransferError::WrongStage { .. } => ("atp_wrong_stage", ExitCode::USER_ERROR),
-        RemoteTransferError::WeakSecret { .. } => ("atp_weak_secret", ExitCode::USER_ERROR),
-        RemoteTransferError::UnsafeFilename { .. } => ("atp_unsafe_filename", ExitCode::USER_ERROR),
-        RemoteTransferError::DestinationExists { .. } => {
-            ("atp_destination_exists", ExitCode::USER_ERROR)
-        }
-        RemoteTransferError::NoDonorLeft { .. } => ("atp_no_donor_left", ExitCode::RUNTIME_ERROR),
-        RemoteTransferError::PublishFailed { .. } => ("atp_publish_failed", ExitCode::USER_ERROR),
-        RemoteTransferError::DeliveredFileMissing { .. } => {
-            ("atp_delivered_file_missing", ExitCode::USER_ERROR)
-        }
-        RemoteTransferError::Io { .. } => ("atp_remote_io_error", ExitCode::RUNTIME_ERROR),
+    let exit = match &err {
+        RemoteTransferError::BudgetExhausted { .. }
+        | RemoteTransferError::IntegrityVerificationFailed { .. }
+        | RemoteTransferError::NoDonorLeft { .. }
+        | RemoteTransferError::Io { .. } => ExitCode::RUNTIME_ERROR,
+        _ => ExitCode::USER_ERROR,
     };
-    CliError::new(code, err.to_string()).exit_code(exit)
+    CliError::new(err.cli_error_type(), err.to_string()).exit_code(exit)
 }
 
 const NO_ATP_AUTH_TOKEN: &str = "Pass --auth-token-file <file> or set ASUPERSYNC_ATP_AUTH_TOKEN";
@@ -7861,7 +7830,8 @@ fn build_atp_transfer_client(
         .detail(format!(
             "`atp {operation}` requires a live authenticated ATP transfer service. \
              Pass --service <host:port> (or set ASUPERSYNC_ATP_SERVICE) together with \
-             --caller and --auth-token-file."
+             --caller and --auth-token-file. No asupersync command starts such a service yet: \
+             a program hosts it with asupersync::atp::transfer_service::AtpTransferService::start."
         ))
         .context("visibility_state", "unavailable")
         .context("service_reachable", false)

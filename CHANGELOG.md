@@ -531,6 +531,36 @@ artifacts.
   are in files, which `atp keygen` creates, and the token can also be in
   `ASUPERSYNC_ATP_AUTH_TOKEN`. The connections are plain TCP, so these services
   listen only on loopback addresses.
+- **ATP peer discovery and durable transfers as services (GitHub #107, #109;
+  experimental).** `asupersync atp get`, `share`, `pair` and `seed` are clients
+  of `atp::discovery_service`; `atp inbox`, `resume`, `cancel` and
+  `transfer-status` are clients of `atp::transfer_service`. No command starts
+  either of them yet (`asupersync-bi2462.231.1`): a program has to host it, and
+  the error of the commands says how.
+- **One session protocol for the ATP services (`asupersync-bi2462.231`).** The
+  two services above, the relay and the swarm donor now share it. Each
+  connection proves on both sides that the other end has the caller's token,
+  and every request, answer and piece of a file carries a code that is valid
+  only there. Before this, a recorded request could be sent again, and whoever
+  could alter an answer could replace a file together with its digest. None of
+  this was in a release. The protocol versions are now 2, so a client and a
+  service that were both built from `main` need to be from the same side of
+  this change.
+  - Without TLS, services and clients refuse every address that is not
+    loopback. A program that hosts a service can give it a `ServiceCarrier`
+    with TLS 1.3, a certificate on both sides and a list of admitted clients.
+    The commands have no option for that yet.
+  - A silent or slow connection holds up nobody else.
+  - A caller of the transfer service sends and receives only below the
+    directories that `CallerCredential::with_source_root` and
+    `with_destination_root` give it, and symbolic links do not lead out of
+    them. Without these directories it can do neither. Only an administrator
+    on the machine of the service may name any path. `cancel` and
+    `transfer-status` answer while a transfer runs.
+  - The phrase that confirms a pairing is drawn from secure randomness. It was
+    computed from the time, a counter and the names of the peers. After three
+    wrong phrases the pairing fails. A share counts a download against
+    `--max-downloads` while it runs, so parallel ones cannot exceed the limit.
 - **Redis Cluster routing with reusable bounded node pools.** The opt-in
   cluster client discovers and atomically refreshes complete slot maps,
   checks explicit command keys and hash tags, routes directly to primary

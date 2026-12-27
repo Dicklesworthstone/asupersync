@@ -15,6 +15,7 @@ use super::{AtpSdk, NativeTransferClient, NativeTransferError};
 use crate::net::atp::transport_quic::QuicConfig;
 use crate::net::atp::transport_quic::native_link::{QuicClientTls, QuicServerTls};
 use crate::net::quic_native::handshake_driver::ATP_QUIC_ALPN;
+use crate::tls::{TlsAcceptor, TlsConnector};
 use parking_lot::RwLock;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
@@ -321,6 +322,40 @@ fn server_tls(
     Ok(QuicServerTls {
         config: Arc::new(config),
     })
+}
+
+/// What [`TlsConnector::connect`] takes for `name`. `None` for a kind of name it does not know.
+pub(crate) fn server_domain(name: &ServerName<'_>) -> Option<String> {
+    match name {
+        ServerName::DnsName(name) => Some(name.as_ref().to_owned()),
+        ServerName::IpAddress(address) => Some(std::net::IpAddr::from(*address).to_string()),
+        _ => None,
+    }
+}
+
+/// The identity policy of [`AtpSdk::native_sender_with_identity`] for the protocol `alpn` over TCP.
+pub(crate) fn tcp_connector(
+    server_name: ServerName<'static>,
+    server_roots: RootCertStore,
+    identity: NativeTlsIdentity,
+    alpn: &[u8],
+) -> Result<TlsConnector, NativeAuthenticationError> {
+    let tls = client_tls(server_name, server_roots, identity)?;
+    let mut tls = (*tls.config).clone();
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    Ok(TlsConnector::new(tls))
+}
+
+/// The authorization of [`AtpSdk::authorized_native_receiver`] for the protocol `alpn` over TCP.
+pub(crate) fn tcp_acceptor(
+    identity: NativeTlsIdentity,
+    authorization: NativeClientAuthorization,
+    alpn: &[u8],
+) -> Result<TlsAcceptor, NativeAuthenticationError> {
+    let tls = server_tls(identity, authorization)?;
+    let mut tls = (*tls.config).clone();
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    Ok(TlsAcceptor::new(tls))
 }
 
 impl AtpSdk {

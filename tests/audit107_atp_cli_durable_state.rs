@@ -102,16 +102,23 @@ fn build_service_config(
     staged_inbox: bool,
     clock_secs: Option<u64>,
 ) -> TransferServiceConfig {
+    // The directory of the test. A caller can send and write only what lies below its roots.
+    let root = data_dir.parent().expect("a directory beside others");
+    let with_roots =
+        |caller: CallerCredential| caller.with_source_root(root).with_destination_root(root);
     let mut cfg = TransferServiceConfig::loopback_with_caller(
         data_dir,
-        CallerCredential::standard("alice", "alice-secret-key"),
+        with_roots(CallerCredential::standard("alice", "alice-secret-key")),
     );
     cfg.control_listen = control_listen;
     cfg.data_listen = data_listen;
     cfg.chunk_size = 16 * 1024;
     cfg.staged_inbox = staged_inbox;
     cfg.initial_clock_override_secs = clock_secs;
-    cfg.add_caller(CallerCredential::standard("bob", "bob-secret-key"));
+    cfg.add_caller(with_roots(CallerCredential::standard(
+        "bob",
+        "bob-secret-key",
+    )));
     cfg.add_caller(CallerCredential::with_scopes(
         "auditor-no-inbox",
         "auditor-secret-key",

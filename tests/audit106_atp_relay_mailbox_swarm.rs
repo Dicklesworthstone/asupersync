@@ -16,7 +16,6 @@ use asupersync::atp::remote_transfer_service::{
     SealedSwarmDataset, SwarmDataset, SwarmDonorReport, TransferEvidenceProvenance,
     load_accounts_file, verify_remote_mode_evidence,
 };
-use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -31,10 +30,24 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[path = "support/atp_service_wire.rs"]
+mod atp_service_wire;
+use atp_service_wire::{Caller, DATA, Frame, MESSAGE, Passage, REFUSED, read_greeting};
+
 const ALICE_TOKEN: &str = "tok-alice-audit106-secret-a";
 const BOB_TOKEN: &str = "tok-bob-audit106-secret-b";
 const MALLORY_TOKEN: &str = "tok-mallory-audit106-secret-m";
 const E2E_SECRET: &str = "e2e-shared-secret-alice-bob-audit106";
+
+/// The token of a peer that the accounts name.
+fn token_of(peer: &str) -> &'static str {
+    match peer {
+        "alice" => ALICE_TOKEN,
+        "bob" => BOB_TOKEN,
+        "mallory" => MALLORY_TOKEN,
+        other => panic!("nobody is called {other}"),
+    }
+}
 
 fn asup_bin() -> &'static str {
     env!("CARGO_BIN_EXE_asupersync")
@@ -173,37 +186,6 @@ struct RawPeer<'a> {
 }
 
 impl RawPeer<'_> {
-    /// A signed request as it goes over the wire.
-    fn frame(&self, request: &Value) -> Vec<u8> {
-        let payload = request.to_string();
-        let nonce = "raw-peer";
-        let mut mac = Hmac::<Sha256>::new_from_slice(self.token.as_bytes()).unwrap();
-        for part in [
-            b"asupersync:atp:remote-transfer-auth:v1\0".as_slice(),
-            self.peer.as_bytes(),
-            b"\0",
-            nonce.as_bytes(),
-            b"\0",
-            payload.as_bytes(),
-        ] {
-            mac.update(part);
-        }
-        let envelope = json!({
-            "protocol_version": 1,
-            "caller_peer": self.peer,
-            "nonce": nonce,
-            "payload_json": payload,
-            "auth_mac_hex": hex::encode(mac.finalize().into_bytes()),
-        })
-        .to_string();
-        let mut frame = u32::try_from(envelope.len())
-            .unwrap()
-            .to_be_bytes()
-            .to_vec();
-        frame.extend_from_slice(envelope.as_bytes());
-        frame
-    }
-
     fn connect(&self) -> TcpStream {
         let stream = TcpStream::connect(self.service).expect("connect to the service");
         stream
@@ -212,10 +194,12 @@ impl RawPeer<'_> {
         stream
     }
 
+    fn open(&self) -> std::io::Result<Caller> {
+        Caller::open(self.connect(), self.peer, self.token)
+    }
+
     fn call(&self, request: &Value) -> Value {
-        let mut stream = self.connect();
-        stream.write_all(&self.frame(request)).unwrap();
-        read_answer(&mut stream).expect("an answer")
+        self.try_call(request).expect("an answer")
     }
 
     fn begin(&self, transfer_id: &str, chunks: &[&[u8]], manifest: &[u8]) -> Value {
@@ -228,10 +212,11 @@ impl RawPeer<'_> {
 
     /// Like [`Self::call`], for a service that may be killed meanwhile.
     fn try_call(&self, request: &Value) -> std::io::Result<Value> {
-        let mut stream = TcpStream::connect(self.service)?;
+        let stream = TcpStream::connect(self.service)?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        stream.write_all(&self.frame(request))?;
-        read_answer(&mut stream)
+        let mut session = Caller::open(stream, self.peer, self.token)?;
+        session.send(MESSAGE, request.to_string())?;
+        Ok(json_of(&session.receive()?))
     }
 
     /// Send a request that names nothing but the transfer.
@@ -311,21 +296,8 @@ fn numbered_transfer(number: usize) -> String {
     format!("atp-xfer-{number:032x}")
 }
 
-fn read_answer(stream: &mut TcpStream) -> std::io::Result<Value> {
-    Ok(serde_json::from_slice(&read_frame(stream)?).expect("a JSON answer"))
-}
-
-fn read_frame(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
-    let mut length = [0_u8; 4];
-    stream.read_exact(&mut length)?;
-    let mut content = vec![0_u8; usize::try_from(u32::from_be_bytes(length)).unwrap()];
-    stream.read_exact(&mut content)?;
-    Ok(content)
-}
-
-fn write_frame(stream: &mut TcpStream, content: &[u8]) -> std::io::Result<()> {
-    stream.write_all(&u32::try_from(content.len()).unwrap().to_be_bytes())?;
-    stream.write_all(content)
+fn json_of(message: &Frame) -> Value {
+    serde_json::from_slice(&message.body).expect("a JSON message")
 }
 
 fn begin_request(transfer_id: &str, chunks: &[&[u8]], manifest: &[u8]) -> Value {
@@ -417,8 +389,8 @@ impl RecordingProxy {
     }
 }
 
-/// Passes requests on to a service and notes them. It can hold one back, which gives the moment
-/// for a SIGKILL without a switch in the shipped program.
+/// Passes sessions on to a service and notes their requests. It can hold one back, which gives the
+/// moment for a SIGKILL without a switch in the shipped program.
 struct Gate {
     addr: String,
     shared: Arc<GateState>,
@@ -459,7 +431,6 @@ impl Gate {
         let (tell, held) = mpsc::channel();
         let state = Arc::clone(&shared);
         thread::spawn(move || {
-            // Clients open a connection for each request.
             for client in listener.incoming().map_while(Result::ok) {
                 let (state, tell) = (Arc::clone(&state), tell.clone());
                 thread::spawn(move || state.pass_on(client, &tell));
@@ -497,43 +468,49 @@ impl Gate {
 impl GateState {
     fn pass_on(
         &self,
-        mut client: TcpStream,
+        client: TcpStream,
         tell: &mpsc::Sender<mpsc::Sender<()>>,
     ) -> std::io::Result<()> {
-        let frame = read_frame(&mut client)?;
-        let envelope: Value = serde_json::from_slice(&frame).unwrap();
-        let request = envelope["payload_json"].as_str().unwrap();
-        let request: Value = serde_json::from_str(request).unwrap();
-        let mut hold = self.hold.lock().unwrap();
-        let what = match hold.as_mut() {
-            Some(hold) if request["op"] == hold.op && hold.skip > 0 => {
-                hold.skip -= 1;
-                None
-            }
-            Some(due) if request["op"] == due.op => hold.take().map(|hold| hold.what),
-            _ => None,
-        };
-        drop(hold);
-        let may_pass = |now: Held| {
-            what != Some(now) || {
-                let (release, released) = mpsc::channel();
-                tell.send(release).unwrap();
-                released.recv().is_ok()
-            }
-        };
-        if !may_pass(Held::Request) {
+        let service = TcpStream::connect(&*self.service.lock().unwrap())?;
+        let Some(mut session) = Passage::open(client, service)? else {
             return Ok(());
+        };
+        loop {
+            let asked = session.request()?;
+            let request = json_of(&asked);
+            let mut hold = self.hold.lock().unwrap();
+            let what = match hold.as_mut() {
+                Some(hold) if request["op"] == hold.op && hold.skip > 0 => {
+                    hold.skip -= 1;
+                    None
+                }
+                Some(due) if request["op"] == due.op => hold.take().map(|hold| hold.what),
+                _ => None,
+            };
+            drop(hold);
+            let may_pass = |now: Held| {
+                what != Some(now) || {
+                    let (release, released) = mpsc::channel();
+                    tell.send(release).unwrap();
+                    released.recv().is_ok()
+                }
+            };
+            if !may_pass(Held::Request) {
+                return Ok(());
+            }
+            asked.write(&mut session.service)?;
+            let mut answer = session.answer()?;
+            self.passed.lock().unwrap().push(request);
+            if !may_pass(Held::Answer) {
+                return Ok(());
+            }
+            if let Some(lie) = self.rewrite {
+                // The service itself lies, so it has the token.
+                let told = lie(std::str::from_utf8(&answer.body).unwrap());
+                answer = session.instead(token_of(&session.opening.caller), told);
+            }
+            answer.write(&mut session.caller)?;
         }
-        let mut service = TcpStream::connect(&*self.service.lock().unwrap())?;
-        write_frame(&mut service, &frame)?;
-        let answer = read_frame(&mut service)?;
-        self.passed.lock().unwrap().push(request);
-        if !may_pass(Held::Answer) {
-            return Ok(());
-        }
-        let answer = String::from_utf8(answer).unwrap();
-        let answer = self.rewrite.map_or(answer.clone(), |lie| lie(&answer));
-        write_frame(&mut client, answer.as_bytes())
     }
 }
 
@@ -917,36 +894,37 @@ where
     let honest = honest.to_owned();
     let behave = Arc::new(behave);
     thread::spawn(move || {
-        for mut client in listener.incoming().map_while(Result::ok) {
+        for client in listener.incoming().map_while(Result::ok) {
             let (honest, behave) = (honest.clone(), Arc::clone(&behave));
             thread::spawn(move || -> std::io::Result<()> {
-                let frame = read_frame(&mut client)?;
-                let envelope: Value = serde_json::from_slice(&frame).unwrap();
-                let request = envelope["payload_json"].as_str().unwrap();
-                let request: Value = serde_json::from_str(request).unwrap();
-                let mut service = TcpStream::connect(honest)?;
-                write_frame(&mut service, &frame)?;
-                let answer = read_answer(&mut service)?;
-                match behave(&request, answer) {
-                    Reply::Now(answer) => write_frame(&mut client, answer.to_string().as_bytes()),
-                    Reply::After(delay, answer) => {
-                        thread::sleep(delay);
-                        write_frame(&mut client, answer.to_string().as_bytes())
-                    }
-                    Reply::OneBytePerSecond(answer) => {
-                        let mut frame = Vec::new();
-                        let answer = answer.to_string();
-                        frame.extend(u32::try_from(answer.len()).unwrap().to_be_bytes());
-                        frame.extend(answer.as_bytes());
-                        for byte in frame {
-                            client.write_all(&[byte])?;
-                            thread::sleep(Duration::from_secs(1));
+                let Some(mut session) = Passage::open(client, TcpStream::connect(honest)?)? else {
+                    return Ok(());
+                };
+                loop {
+                    let asked = session.request()?;
+                    asked.write(&mut session.service)?;
+                    let answer = json_of(&session.answer()?);
+                    // A donor has the token of its caller.
+                    let token = token_of(&session.opening.caller);
+                    let sealed = |answer: Value| session.instead(token, answer.to_string());
+                    let reply = match behave(&json_of(&asked), answer) {
+                        Reply::Now(answer) => sealed(answer),
+                        Reply::After(delay, answer) => {
+                            thread::sleep(delay);
+                            sealed(answer)
                         }
-                        Ok(())
-                    }
-                    // Until the client gives up.
-                    Reply::Never => client.read(&mut [0]).map(drop),
-                    Reply::Nothing => Ok(()),
+                        Reply::OneBytePerSecond(answer) => {
+                            for byte in sealed(answer).bytes() {
+                                session.caller.write_all(&[byte])?;
+                                thread::sleep(Duration::from_secs(1));
+                            }
+                            continue;
+                        }
+                        // Until the client gives up.
+                        Reply::Never => return session.caller.read(&mut [0]).map(drop),
+                        Reply::Nothing => return Ok(()),
+                    };
+                    reply.write(&mut session.caller)?;
                 }
             });
         }
@@ -1057,7 +1035,8 @@ fn hostile_transfer_ids_are_refused_and_delete_nothing() {
     }
 }
 
-/// Requests can be recorded and repeated, so no service may listen where a network reaches it.
+/// Everybody on the way can read what a session says, so without TLS no service may listen where a
+/// network reaches it.
 #[test]
 fn services_refuse_to_listen_outside_loopback() {
     let tmp = TempDir::new().unwrap();
@@ -1160,17 +1139,16 @@ fn a_bad_connection_does_not_hold_up_others() {
             scope.spawn(|| {
                 let mut stream = impostor.connect();
                 if behavior == "one byte per second" {
-                    stream.write_all(&1_000_u32.to_be_bytes()).unwrap();
+                    // The length of a label, whose bytes follow slowly.
+                    stream.write_all(&[255]).unwrap();
                 }
                 connected.send(()).unwrap();
                 while !stop.load(Ordering::Relaxed) {
                     if behavior == "one byte per second" {
-                        let _ = stream.write_all(b"{");
+                        let _ = stream.write_all(b"m");
                     } else if behavior == "wrong token" {
-                        let asked = stream.write_all(&impostor.frame(&json!({ "op": "status" })));
-                        if asked.is_err() || read_answer(&mut stream).is_err() {
-                            stream = impostor.connect();
-                        }
+                        let refused = impostor.open().expect_err("a wrong token");
+                        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
                     }
                     thread::sleep(Duration::from_millis(500));
                     if behavior == "one byte per second" {
@@ -1215,14 +1193,15 @@ fn a_slow_but_steady_request_is_answered() {
     };
     let id = format!("atp-xfer-{}", "0".repeat(32));
     let manifest = random_looking_bytes(250_000);
-    let frame = alice.frame(&begin_request(&id, &[b"x"], &manifest));
+    let mut session = alice.open().unwrap();
+    let request = begin_request(&id, &[b"x"], &manifest).to_string();
+    let frame = session.to_service.seal(MESSAGE, request).bytes();
     assert!(frame.len() > 500_000);
-    let mut stream = alice.connect();
     for part in frame.chunks(frame.len().div_ceil(20)) {
-        stream.write_all(part).unwrap();
+        session.stream.write_all(part).unwrap();
         thread::sleep(Duration::from_millis(100));
     }
-    let answer = read_answer(&mut stream).unwrap();
+    let answer = json_of(&session.receive().unwrap());
     assert_eq!(answer["status"], "transfer_begun", "{answer}");
 }
 
@@ -3544,7 +3523,8 @@ fn a_data_set_is_private_complete_and_never_overwritten() {
     }
 }
 
-/// Until a request is complete, the donor does not know who sends it.
+/// A stranger can say no more than a label and a wrong proof. A peer's request is refused from its
+/// length alone if it is too long, and no request is a piece of a file.
 #[test]
 fn a_donor_accepts_only_short_requests() {
     let tmp = TempDir::new().unwrap();
@@ -3554,9 +3534,19 @@ fn a_donor_accepts_only_short_requests() {
     let donor = spawn_donor(dir, &dataset.dataset);
     let bob = bob_at(&donor);
     let mut stranger = bob.connect();
-    stranger.write_all(&65_537_u32.to_be_bytes()).unwrap();
-    let ended = stranger.read(&mut [0]);
-    assert!(matches!(ended, Ok(0)), "{ended:?}");
+    read_greeting(&mut stranger).unwrap();
+    stranger.write_all(&[7; 1 + 7 + 64]).unwrap();
+    let mut heard = Vec::new();
+    stranger.read_to_end(&mut heard).unwrap();
+    assert_eq!(heard, [REFUSED]);
+
+    for (kind, length) in [(MESSAGE, 65_537_u32), (DATA, 1)] {
+        let mut session = bob.open().unwrap();
+        let head = [&length.to_be_bytes()[..], &[kind], &[0; 32]].concat();
+        session.stream.write_all(&head).unwrap();
+        let ended = session.stream.read(&mut [0]);
+        assert!(matches!(ended, Ok(0)), "{kind}: {ended:?}");
+    }
     let described = bob.ask("swarm_describe", &dataset.transfer_id);
     assert_eq!(described["status"], "swarm_described");
 }
