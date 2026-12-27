@@ -18,6 +18,13 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Stack use of `block_on` in debug builds (`asupersync-am6j93`)**:
+    `Runtime::block_on` and `block_on_with_budget` took their future by value
+    through several layers, and an unoptimized build kept a copy of it on the
+    stack in each of them. A future of 86 KB needed more than 800 KB for that,
+    of the 2 MiB that a test thread has. A future of more than 2 KiB is now moved
+    to the heap once, at the entry. `Box::pin` at the call is no longer needed
+    for this, and `#[asupersync::main]` and `#[asupersync::test]` profit too.
   - **Wakers that use the object they wait for (`asupersync-bi2462.281`)**: a
     waker is code of the caller, and cloning, waking or dropping one could hang
     its thread when it touched the object that did so, because that object still

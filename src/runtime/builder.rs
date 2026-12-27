@@ -6005,17 +6005,26 @@ impl Runtime {
     ///   tasks run on workers and may outlive this call. If root admission fails
     ///   (closed region or task limit), the compatibility fallback runs without
     ///   checked holder authority.
+    ///
+    /// A future of more than 2 KiB is moved to the heap once. An unoptimized
+    /// build would otherwise keep a copy of it on the caller's stack for every
+    /// layer between this call and the poll.
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
-        self.block_on_with_budget(Budget::INFINITE, future)
+        // Decided here as well: passing it on by value is one more copy.
+        if std::mem::size_of::<F>() > LARGE_ROOT_FUTURE {
+            return self.block_on_root(Budget::INFINITE, Box::pin(future));
+        }
+        self.block_on_root(Budget::INFINITE, future)
     }
 
     /// Run a future to completion with an explicit root budget.
     ///
     /// Uses the same task ownership, worker borrowing, and panic behavior as
-    /// [`Self::block_on`]. The future may borrow from the caller and need not
-    /// be `Send` or `'static`. [`Cx::current`](crate::cx::Cx::current) exposes
-    /// the root's live budget; tasks spawned through it inherit the remaining
-    /// budget and spend their own poll quotas.
+    /// [`Self::block_on`], and moves a large future to the heap as it does.
+    /// The future may borrow from the caller and need not be `Send` or
+    /// `'static`. [`Cx::current`](crate::cx::Cx::current) exposes the root's
+    /// live budget; tasks spawned through it inherit the remaining budget and
+    /// spend their own poll quotas.
     ///
     /// Each actual poll of the root consumes one finite quota unit. A poll
     /// attempted after exhaustion requests [`CancelKind::PollQuota`](crate::types::CancelKind::PollQuota);
@@ -6032,6 +6041,13 @@ impl Runtime {
     /// charging polls and does not replace an existing cancellation reason.
     /// Explicit checkpoints retain their usual budget-exhaustion checks.
     pub fn block_on_with_budget<F: Future>(&self, budget: Budget, future: F) -> F::Output {
+        if std::mem::size_of::<F>() > LARGE_ROOT_FUTURE {
+            return self.block_on_root(budget, Box::pin(future));
+        }
+        self.block_on_root(budget, future)
+    }
+
+    fn block_on_root<F: Future>(&self, budget: Budget, future: F) -> F::Output {
         let _guard = ScopedRuntimeHandle::new(self.handle());
         // #41: install an ambient Cx backed by this runtime's drivers (IO, timer, blocking pool,
         // observability). Without it `Cx::current()` is None inside the polled future, and public
@@ -9831,6 +9847,9 @@ fn next_block_on_timer_park_duration(timer: &TimerDriverHandle) -> Option<Durati
 }
 
 const BLOCK_ON_RUNTIME_RECHECK_INTERVAL: Duration = Duration::from_millis(1);
+
+/// `block_on` moves a larger root future to the heap (br-asupersync-am6j93).
+const LARGE_ROOT_FUTURE: usize = 2 * 1024;
 
 /// Closed regions and completed races a native runtime keeps in its
 /// oracle-hydration histories (see `RuntimeState::bound_oracle_histories`).

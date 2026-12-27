@@ -4340,6 +4340,56 @@ fn block_on_ambient_cx_spawns_through_the_gateway() {
     );
 }
 
+/// Every layer that takes the root by value keeps a copy of it on the stack
+/// in an unoptimized build. A root of 86 KB needed over 800 KB for that, and a
+/// test thread has 2 MiB (br-asupersync-am6j93).
+#[test]
+fn block_on_keeps_a_large_root_future_off_the_stack() {
+    const LARGE: usize = 32 * 1024;
+
+    #[inline(never)]
+    fn stack_position() -> usize {
+        let here = 0_u8;
+        std::hint::black_box(&raw const here).addr()
+    }
+
+    async fn root<const N: usize>() -> usize {
+        let held = [0_u8; N];
+        std::future::ready(()).await;
+        std::hint::black_box(&held);
+        stack_position()
+    }
+
+    /// The bytes of stack between the caller and the poll of its root.
+    #[inline(never)]
+    fn depth<const N: usize>(runtime: &Runtime, budget: Option<Budget>) -> usize {
+        let caller = stack_position();
+        let polled = match budget {
+            None => runtime.block_on(root::<N>()),
+            Some(budget) => runtime.block_on_with_budget(budget, root::<N>()),
+        };
+        caller - polled
+    }
+
+    init_test_logging();
+    assert!(std::mem::size_of_val(&root::<LARGE>()) > LARGE);
+    for builder in [
+        RuntimeBuilder::current_thread(),
+        RuntimeBuilder::multi_thread().worker_threads(1),
+    ] {
+        let runtime = builder.build().expect("runtime build");
+        for budget in [None, Some(Budget::INFINITE)] {
+            let small = depth::<16>(&runtime, budget);
+            let large = depth::<LARGE>(&runtime, budget);
+            // The entry point itself keeps two, one for each of its branches.
+            assert!(
+                large.saturating_sub(small) < 4 * LARGE,
+                "a root of {LARGE} bytes needs {large} bytes of stack, a small one {small}"
+            );
+        }
+    }
+}
+
 #[test]
 fn thread_callbacks_do_not_fire_for_block_on_caller() {
     init_test_logging();
