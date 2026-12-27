@@ -172,10 +172,10 @@ expression: golden
       "sleep_pruned": 10,
       "efficiency": 0.25,
       "estimated_class_trend": [
-        2,
-        2,
-        2,
-        2
+        1,
+        1,
+        1,
+        1
       ]
     }
   },

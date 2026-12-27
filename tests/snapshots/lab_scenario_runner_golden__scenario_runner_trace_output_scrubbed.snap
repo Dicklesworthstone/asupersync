@@ -11,7 +11,7 @@ expression: |-
     "certificate": {
       "event_hash": 0,
       "schedule_hash": 0,
-      "trace_fingerprint": 16732658632908851881
+      "trace_fingerprint": 2901958046912543859
     },
     "oracle_report": {
       "all_passed": true,
@@ -63,7 +63,7 @@ expression: |-
       "repro_command": "ASUPERSYNC_SEED=0x2A rch exec -- cargo test scenario-runner-happy -- --nocapture",
       "schedule_hash": 0,
       "steps_total": 0,
-      "trace_fingerprint": 16732658632908851881
+      "trace_fingerprint": 2901958046912543859
     },
     "replay_trace": {
       "events": [
@@ -73,7 +73,7 @@ expression: |-
         }
       ],
       "metadata": {
-        "config_hash": 0,
+        "config_hash": 833171659259472855,
         "recorded_at": "[scrubbed]",
         "seed": 42,
         "version": 1
@@ -104,7 +104,7 @@ expression: |-
         "event_hash": 0,
         "schedule_hash": 0
       },
-      "trace_fingerprint": 16732658632908851881,
+      "trace_fingerprint": 2901958046912543859,
       "trace_len": 0
     }
   },
@@ -184,7 +184,7 @@ expression: |-
         }
       ],
       "metadata": {
-        "config_hash": 0,
+        "config_hash": 833171659259472855,
         "recorded_at": "[scrubbed]",
         "seed": 42,
         "version": 1

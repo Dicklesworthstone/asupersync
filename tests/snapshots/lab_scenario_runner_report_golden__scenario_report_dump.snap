@@ -223,7 +223,7 @@ expression: golden
     "certificate": {
       "event_hash": 0,
       "schedule_hash": 0,
-      "trace_fingerprint": 16732658632908851881
+      "trace_fingerprint": 2901958046912543859
     },
     "execution_instance_id": "scenario-runner-report-happy:lab:0x2A:0",
     "fault_effect_summary": {
@@ -398,7 +398,7 @@ expression: golden
         "seed_lineage_id": "seed.scenario-runner-report-happy.v1"
       },
       "steps_total": 0,
-      "trace_fingerprint": 16732658632908851881
+      "trace_fingerprint": 2901958046912543859
     },
     "scenario_id": "scenario-runner-report-happy",
     "seed": 42,
