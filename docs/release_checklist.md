@@ -22,7 +22,8 @@ the receipt that goes into the release bead before `cargo publish`.
    `tls`). Receipt: the consumer, commit, and `cargo check` result.
 5. **Package.** Before the dry run, on the release commit:
    `python3 scripts/check_crate_package.py` is green (every module file is in
-   its package, and no package is above the crates.io limit), and
+   its package, every package holds the project's `LICENSE`, and none is above
+   the crates.io limit), and
    `e2e_build_06_*` of `tests/build_matrix_e2e.rs` has built the unpacked
    packages through `rch`. In the checkout that publishes,
    `cargo package --list` shows no file that must not ship; a remote worker

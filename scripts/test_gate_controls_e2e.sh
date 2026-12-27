@@ -13,8 +13,9 @@
 #                uncompiled commits on top of each other comes with asupersync-bi2462.198,
 #                where the owner decides what the watchdog has to say about them.
 #   E2E-BUILD-06 scripts/check_crate_package.py: the crates that this commit would publish are
-#                complete, and crates.io takes their size (asupersync-b1dgjj,
-#                asupersync-bi2462.170). The part that builds them is in tests/build_matrix_e2e.rs.
+#                complete, hold our licence, and crates.io takes their size (asupersync-b1dgjj,
+#                asupersync-bi2462.314, asupersync-bi2462.170). The part that builds them is in
+#                tests/build_matrix_e2e.rs.
 #
 # The scripts under test come from one commit, not from the working tree. They run
 # in folders of their own, where stubs stand in for all suites.
@@ -737,15 +738,20 @@ build_06() {
     local folder="${ARTIFACT_DIR}/package" crate
     mkdir -p "${folder}/scripts"
     from_commit "$folder" "$GATE"
-    # One run for two rows, so that a missing file does not hide behind the size, which is red.
-    local got_exit=0 lacking large began=$SECONDS
+    # One run for three rows, so that a missing file does not hide behind the size, which is red.
+    local got_exit=0 lacking unlicensed large began=$SECONDS
     OUTPUT="$(run_in_time python3 "${folder}/${GATE}" --rev "$SUITE_COMMIT" 2>&1)" || got_exit=$?
     lacking="$(grep -E 'NOT PACKAGED|CANNOT BE FOLLOWED' <<< "$OUTPUT" || true)"
+    unlicensed="$(grep -E 'LICENSE (MISSING|DIFFERS)' <<< "$OUTPUT" || true)"
+    large="$(grep 'TOO LARGE' <<< "$OUTPUT" || true)"
     if [[ "$OUTPUT" != *"PACKAGE CHECK "* ]]; then
         lacking="exit code ${got_exit} and no result"
+        unlicensed="$lacking" large="$lacking"
     fi
-    large="$(grep 'TOO LARGE' <<< "$OUTPUT" || true)"
     record "every module file of this commit is in its package" good "$got_exit" "NOT PACKAGED" "$lacking" $((SECONDS - began))
+    BEAD=asupersync-bi2462.314
+    record "every package holds the licence of the project" good "$got_exit" "LICENSE" "$unlicensed" 0
+    BEAD=asupersync-bi2462.170
     record "crates.io takes the size of every package" good "$got_exit" "TOO LARGE" "$large" 0
     packaged "a commit that does not exist" planted 2 "could not run" "$folder" --rev no-such-commit
 
@@ -760,7 +766,8 @@ build_06() {
     mkdir -p "${crate}/scripts" "${crate}/src"
     cp "${folder}/${GATE}" "${crate}/${GATE}"
     printf '%s\n' '[workspace]' 'members = ["."]' '[package]' 'name = "planted"' 'version = "0.0.0"' \
-        'include = ["src/**", "!**/*_tests.rs", "Cargo.toml"]' > "${crate}/Cargo.toml"
+        'include = ["src/**", "!**/*_tests.rs", "Cargo.toml", "LICENSE"]' > "${crate}/Cargo.toml"
+    echo 'the terms' > "${crate}/LICENSE"
     printf '%s\n' 'pub mod shipped;' '#[cfg(test)]' 'mod unit_tests;' \
         '#[cfg(all(test, feature = "extra"))]' 'mod more_tests;' > "${crate}/src/lib.rs"
     touch "${crate}"/src/{shipped,unit_tests,more_tests,extra_tests}.rs
@@ -781,6 +788,21 @@ build_06() {
     sed -i.orig 's|, "Cargo.toml"|, "src/extra_tests.rs"&|' "${crate}/Cargo.toml"
     save "the module is named after the exclusion"
     packaged "the same module named after the exclusion" good 0 "PACKAGE CHECK GREEN" "$crate"
+
+    # Eight crates of 0.7.0 were published without the licence, and a copy goes stale when the original changes.
+    BEAD=asupersync-bi2462.314
+    sed -i.orig 's|^members = .*|members = [".", "member"]|' "${crate}/Cargo.toml"
+    mkdir -p "${crate}/member/src"
+    touch "${crate}/member/src/lib.rs"
+    printf '%s\n' '[package]' 'name = "member"' 'version = "0.0.0"' > "${crate}/member/Cargo.toml"
+    save "a member without the licence"
+    packaged "a crate without the licence" planted 1 "member: LICENSE MISSING" "$crate"
+    echo 'the terms of last year' > "${crate}/member/LICENSE"
+    save "a member with an older licence"
+    packaged "a crate with an older licence" planted 1 "member: LICENSE DIFFERS" "$crate"
+    cp "${crate}/LICENSE" "${crate}/member/LICENSE"
+    save "the copy equals the original"
+    packaged "a crate with a copy of the licence" good 0 "PACKAGE CHECK GREEN" "$crate"
 
     BEAD=asupersync-bi2462.170
     head -c 10500000 /dev/urandom > "${crate}/src/noise.bin"

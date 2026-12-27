@@ -3,15 +3,17 @@
 
 A package can lack a module file and still pass `cargo publish --dry-run`, which builds the default features only:
 0.5.0 and 0.6.0 of asupersync went out like that (asupersync-b1dgjj). And nothing in Cargo knows the size limit of
-crates.io, which the crate crossed unnoticed (asupersync-bi2462.170). This script finds both without a build.
+crates.io, which the crate crossed unnoticed (asupersync-bi2462.170). Eight more crates went out without their licence
+(asupersync-bi2462.314). This script finds all three without a build.
 
 usage: check_crate_package.py [--rev COMMIT] [--since COMMIT] [PACKAGE...]   the packages Cargo would make of a commit
        check_crate_package.py --crate FILE.crate...                          packages that Cargo has made
 options: --limit BYTES (the limit of crates.io), --unused (name the files that no build reads)
 
 A module file is needed when some feature set and some target reach it with cfg(test) off. The modules are followed
-from src/lib.rs, the programs, the packaged examples and build.rs. The size of a commit is an estimate, within one
-percent of the real file; --crate reads the real one. Exit codes: 0 fine, 1 a finding, 2 it could not run.
+from src/lib.rs, the programs, the packaged examples and build.rs. The LICENSE of a package has to be the one in the
+root of the project, with --crate the one of this checkout. The size of a commit is an estimate, within one percent of
+the real file; --crate reads the real one. Exit codes: 0 fine, 1 a finding, 2 it could not run.
 """
 import argparse
 import gzip
@@ -264,7 +266,7 @@ def roots(files):
     return sorted({name for name in [*named, *found] if name in files})
 
 
-def report(name, files, size, limit, before, show_unused):
+def report(name, files, licence, size, limit, before, show_unused):
     """Prints one package and returns the number of findings."""
     needed, missing, unknown = follow(files, roots(files))
     weight = {path: len(zlib.compress(body, 6)) for path, body in files.items()}
@@ -272,6 +274,9 @@ def report(name, files, size, limit, before, show_unused):
     print(f"{name}: {size:,} bytes, {len(files)} files, {size / limit:.1%} of the limit of {limit:,}")
     for line in missing:
         print(f"  {name}: {line} NOT PACKAGED")
+    unlicensed = "LICENSE" not in files or files["LICENSE"] != licence
+    if unlicensed:
+        print(f"  {name}: LICENSE {'DIFFERS from the one of the project' if 'LICENSE' in files else 'MISSING'}")
     if size > limit:
         print(f"  {name}: TOO LARGE by {size - limit:,} bytes")
     if before:
@@ -284,7 +289,7 @@ def report(name, files, size, limit, before, show_unused):
             print(f"    {weight[path]:8,} {path}")
     for line in unknown:
         print(f"  {name}: {line} CANNOT BE FOLLOWED")
-    return len(missing) + (size > limit) + len(unknown)
+    return len(missing) + unlicensed + (size > limit) + len(unknown)
 
 
 def main():
@@ -300,15 +305,17 @@ def main():
     if options.crate:
         if not options.packages:
             parser.error("--crate needs a file")
+        licence = (ROOT / "LICENSE").read_bytes()
         for path in map(Path, options.packages):
             data = path.read_bytes()
             with tarfile.open(fileobj=io.BytesIO(gzip.decompress(data))) as archive:
                 files = {m.name.split("/", 1)[1]: archive.extractfile(m).read() for m in archive.getmembers() if m.isfile()}
-            findings += report(path.name, files, len(data), options.limit, None, options.unused)
+            findings += report(path.name, files, licence, len(data), options.limit, None, options.unused)
     else:
         commit = Commit(options.rev)
         earlier = Commit(options.since) if options.since else None
         known = commit.packages()
+        licence = commit.read(["LICENSE"])["LICENSE"] if "LICENSE" in commit.names else None
         if wrong := sorted(set(options.packages) - set(known)):
             parser.error(f"no publishable package {', '.join(wrong)}; there are {', '.join(known)}")
         for name in options.packages or known:
@@ -316,7 +323,7 @@ def main():
             if earlier and name in (folders := earlier.packages()):
                 before = (options.since, packed(earlier.package(folders[name])))
             files = commit.package(known[name])
-            findings += report(name, files, packed(files), options.limit, before, options.unused)
+            findings += report(name, files, licence, packed(files), options.limit, before, options.unused)
     print(f"PACKAGE CHECK {'RED' if findings else 'GREEN'}: {findings} findings")
     return int(bool(findings))
 
