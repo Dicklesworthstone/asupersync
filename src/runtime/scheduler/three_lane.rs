@@ -11112,11 +11112,12 @@ impl ThreeLaneWorker {
             &completion,
             PolledCompletion::AbandonedLocal { panic: None, .. }
         );
-        // Sample an injected clock before any task/state lock is acquired.
+        // Sample an injected clock before any task/state lock is acquired: it is
+        // foreign code. Nobody asks for the time unless somebody observes.
+        let observed = self.lifecycle_observer.get().is_some();
         #[cfg(feature = "full-runtime")]
-        let capture_time = self.schedule_capture.get().map(|_| self.capture_now());
-        #[cfg(not(feature = "full-runtime"))]
-        let capture_time: Option<Time> = None;
+        let observed = observed || self.schedule_capture.get().is_some();
+        let observed_at = observed.then(|| self.capture_now());
         if self.task_table.is_some() {
             /// Owns the record detached from shard A until its completion
             /// commits. The configured Panic leak policy unwinds out of the
@@ -11246,18 +11247,11 @@ impl ThreeLaneWorker {
                 obligation_observers,
             };
 
-            if let Some(receipt) = cancel_ack.as_ref() {
-                if self.lifecycle_observer.get().is_some() {
-                    let ack_now = capture_time.unwrap_or_else(|| self.capture_now());
-                    self.record_lifecycle_cancel_ack(task_id, receipt, ack_now);
-                }
+            if let (Some(receipt), Some(now)) = (cancel_ack.as_ref(), observed_at) {
+                self.record_lifecycle_cancel_ack(task_id, receipt, now);
                 #[cfg(feature = "full-runtime")]
-                if let Some(now) = capture_time {
-                    self.capture_cancel_ack(task_id, receipt, now);
-                }
+                self.capture_cancel_ack(task_id, receipt, now);
             }
-            #[cfg(not(feature = "full-runtime"))]
-            let _ = capture_time;
 
             let mut state = detached.obligation_observers.completion_time_guard(
                 self.state
@@ -11336,18 +11330,11 @@ impl ThreeLaneWorker {
             let (cancel_ack, checkpoint_wakes) =
                 Self::consume_cancel_ack_locked(&mut state, task_id).into_parts();
             cancel_wakes.merge(checkpoint_wakes);
-            if let Some(receipt) = cancel_ack.as_ref() {
-                if self.lifecycle_observer.get().is_some() {
-                    let ack_now = capture_time.unwrap_or_else(|| self.capture_now());
-                    self.record_lifecycle_cancel_ack(task_id, receipt, ack_now);
-                }
+            if let (Some(receipt), Some(now)) = (cancel_ack.as_ref(), observed_at) {
+                self.record_lifecycle_cancel_ack(task_id, receipt, now);
                 #[cfg(feature = "full-runtime")]
-                if let Some(now) = capture_time {
-                    self.capture_cancel_ack(task_id, receipt, now);
-                }
+                self.capture_cancel_ack(task_id, receipt, now);
             }
-            #[cfg(not(feature = "full-runtime"))]
-            let _ = capture_time;
             let ack_materialized = cancel_ack.is_some();
             let _ = state.update_task(task_id, |record| {
                 Self::apply_polled_completion(

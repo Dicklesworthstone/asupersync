@@ -1163,6 +1163,82 @@ fn a_cancel_acknowledgement_is_on_record_once_another_worker_can_take_the_task()
     );
 }
 
+/// An injected clock is foreign code. One that looks at the runtime would wait
+/// for its own thread if it were asked for the time under the runtime lock.
+#[test]
+fn a_task_that_acknowledges_and_ends_in_one_poll_asks_the_clock_outside_the_lock() {
+    use crate::trace::LifecycleEventKind;
+
+    #[derive(Debug, Default)]
+    struct Visitor {
+        runtime: Mutex<Option<Weak<ContendedMutex<RuntimeState>>>>,
+        visits: AtomicUsize,
+        locked_out: AtomicUsize,
+    }
+
+    impl crate::time::TimeSource for Visitor {
+        fn now(&self) -> crate::types::Time {
+            let runtime = self.runtime.lock().as_ref().and_then(Weak::upgrade);
+            if let Some(runtime) = runtime {
+                // Nobody else runs here: whoever holds the lock is the caller.
+                let free = runtime.try_lock().is_ok();
+                let count = if free { &self.visits } else { &self.locked_out };
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            crate::types::Time::from_secs(1)
+        }
+    }
+
+    let clock = Arc::new(Visitor::default());
+    let mut runtime = RuntimeState::new();
+    runtime.set_timer_driver(TimerDriverHandle::new(Arc::new(
+        crate::time::TimerDriver::with_clock(Arc::clone(&clock)),
+    )));
+    let observer = runtime.enable_lifecycle_observation(
+        crate::trace::LifecycleRuntimeKind::Native,
+        None,
+        crate::trace::LifecycleObservationConfig::default(),
+    );
+    let root = runtime.create_root_region(Budget::INFINITE);
+    let (task, _handle) = runtime
+        .create_task(root, Budget::INFINITE, async {
+            let cx = crate::Cx::current().expect("scheduled task Cx");
+            assert!(cx.checkpoint().is_err(), "cancelled before its first poll");
+        })
+        .unwrap();
+    let subject = runtime.task(task).unwrap().cx.clone().unwrap();
+    let state = Arc::new(ContendedMutex::new("runtime_state", runtime));
+    let mut scheduler = ThreeLaneScheduler::new(1, &state);
+    scheduler.attach_lifecycle_observer(observer.clone());
+    let mut worker = scheduler.take_workers().pop().unwrap();
+
+    subject.set_cancel_reason(CancelReason::user("stop"));
+    *clock.runtime.lock() = Some(Arc::downgrade(&state));
+    worker.execute(task);
+
+    let kinds: Vec<_> = observer
+        .snapshot()
+        .events
+        .iter()
+        .filter_map(|event| match event.kind {
+            LifecycleEventKind::TaskCancelRequested { .. } => Some("requested"),
+            LifecycleEventKind::TaskCancelAcknowledged { .. } => Some("acknowledged"),
+            LifecycleEventKind::TaskCompleted { .. } => Some("completed"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, ["requested", "acknowledged", "completed"]);
+    assert!(
+        clock.visits.load(Ordering::SeqCst) > 0,
+        "the clock looked on"
+    );
+    assert_eq!(
+        clock.locked_out.load(Ordering::SeqCst),
+        0,
+        "the clock was asked for the time under the runtime lock"
+    );
+}
+
 #[test]
 fn test_worker_has_timer_driver_from_state() {
     use crate::time::{TimerDriverHandle, VirtualClock};

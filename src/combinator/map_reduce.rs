@@ -1394,14 +1394,14 @@ where
                 Some(Outcome::Err(error)) => {
                     failures.map_error(slot.index, error, &joined, slot.drain_reason.as_ref());
                 }
-                Some(Outcome::Cancelled(reason)) => {
+                Some(Outcome::Cancelled(reason))
                     if !executing_map_induced_cancel(
                         &reason,
                         slot.drain_reason.as_ref(),
                         boundary.is_some(),
-                    ) {
-                        failures.cancel(slot.index, reason);
-                    }
+                    ) =>
+                {
+                    failures.cancel(slot.index, reason);
                 }
                 Some(Outcome::Panicked(payload)) => {
                     failures.panic(slot.index, MapReduceStopCause::MapPanicked, payload)
@@ -1411,7 +1411,7 @@ where
                     MapReduceStopCause::MapPanicked,
                     PanicPayload::new("map child completed without its logical outcome"),
                 ),
-                None => {}
+                Some(Outcome::Cancelled(_)) | None => {}
             }
             match joined {
                 Ok(()) => {}
