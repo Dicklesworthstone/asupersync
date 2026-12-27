@@ -26,7 +26,7 @@ edition = "2024"
 license = "LicenseRef-MIT-OpenAI-Anthropic-Rider"
 description = "Spec-first, cancel-correct, capability-secure async runtime for Rust."
 repository = "https://github.com/Dicklesworthstone/asupersync"
-readme = "README.md"
+readme = "docs/crates_io_readme.md" # README.md is 1 % of the size limit of crates.io
 documentation = "https://docs.rs/asupersync"
 keywords = ["async", "structured", "cancellation", "runtime"]
 categories = ["asynchronous", "concurrency"]
@@ -34,12 +34,12 @@ autobenches = false
 include = [
     "Cargo.toml",
     "build.rs",
-    "README.md",
     "LICENSE",
     "!.beads/**",
     "!artifacts/**",
     "!benches/**",
     "!docs/**",
+    "docs/crates_io_readme.md",
     "!examples/**",
     "!formal/**",
     "!pkg/**",
@@ -68,8 +68,13 @@ include = [
     # Source-tree analysis notes and these cfg(test)-only directories are not
     # inputs to the published library. Keep the files in the repository.
     "!src/**/*.md",
-    "!src/codec/tests/**",
+    "!src/**/*.patch",
+    "!src/**/tests/**",
+    "!src/**/*_test_support.rs",
+    "!src/grpc/reflection_descriptor/fixture.bin",
     "!src/raptorq/gf256_tests/**",
+    # Git ignores it, but `src/**` above does not, and Cargo then refuses to package.
+    "!**/.DS_Store",
     "!src/lab/virtual_time_wheel_bench_inline.rs",
     # In-house replacements for `regex` and `x509-parser` without a caller in
     # the library. Their modules are cfg(test).
@@ -82,6 +87,14 @@ include = [
     "!src/net/atp/bonding.rs",
     "!src/observability/relay_dashboard.rs",
     "!src/typed.rs",
+    # `atp::sdk` is sdk.rs, `net::quic` an inline module and `reactor::uring`
+    # io_uring.rs. Nothing declares the others.
+    "!src/atp/sdk/**",
+    "!src/net/atp/compress/**",
+    "!src/net/quic/**",
+    "!src/runtime/reactor/linux.rs",
+    "!src/runtime/reactor/macos.rs",
+    "!src/runtime/reactor/uring.rs",
     # These standalone suites also require cfg(test), but their names do not
     # match the test-file patterns above. Keep them in Git and out of the
     # published library archive.
@@ -98,7 +111,6 @@ include = [
     "!src/messaging/jetstream_dedup_boundary_audit.rs",
     "!src/messaging/jetstream_flow_control_audit.rs",
     "!src/messaging/redis_resp3_push_interleaving_audit.rs",
-    "!src/net/quic/conformance/**",
     "!src/net/quic_native/tls_conformance_harness.rs",
     "!src/real_e2e_hardening_consolidation.rs",
     "!src/runtime/region_table_idempotence_demo.rs",
@@ -128,6 +140,8 @@ include = [
     "!src/bin/dependency_marginal_ledger.rs",
     "!src/bin/dependency_verification_matrix.rs",
     "!src/bin/offline_tuner.rs",
+    # The parts of atp.rs, which is left out above.
+    "!src/bin/atp/**",
     "!**/*.out",
     "!**/*.snap.new",
     "!**/.insta.pending-snap",

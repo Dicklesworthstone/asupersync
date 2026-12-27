@@ -12,8 +12,9 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use serde_json::{Map, Value, json};
+use std::fmt::Write as _;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::Instant;
 use tempfile::TempDir;
 
@@ -25,6 +26,11 @@ struct Scenario {
 const BUILD_05: Scenario = Scenario {
     id: "E2E-BUILD-05",
     bead: "asupersync-bi2462.279",
+};
+
+const BUILD_06: Scenario = Scenario {
+    id: "E2E-BUILD-06",
+    bead: "asupersync-bi2462.170",
 };
 
 struct Project {
@@ -55,20 +61,26 @@ impl Project {
         other_dependencies: &str,
         program: &str,
     ) -> Self {
+        let project = Self::empty(scenario, consumer);
+        project.write(
+            "Cargo.toml",
+            &format!(
+                "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+                 [workspace]\n\n\
+                 [dependencies]\n\
+                 asupersync = {{ path = '{}', features = {asupersync_features:?} }}\n\
+                 {other_dependencies}\n",
+                env!("CARGO_MANIFEST_DIR")
+            ),
+        );
+        project.write("src/main.rs", program);
+        project
+    }
+
+    /// Only the toolchain that the README names, no manifest.
+    fn empty(scenario: Scenario, consumer: &'static str) -> Self {
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR"));
         let folder = folder_outside(checkout);
-        let manifest = format!(
-            "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
-             [workspace]\n\n\
-             [dependencies]\n\
-             asupersync = {{ path = '{}', features = {asupersync_features:?} }}\n\
-             {other_dependencies}\n",
-            checkout.display()
-        );
-        let source = folder.path().join("src");
-        std::fs::create_dir(&source).expect("the source folder");
-        std::fs::write(folder.path().join("Cargo.toml"), manifest).expect("the manifest");
-        std::fs::write(source.join("main.rs"), program).expect("the program");
         std::fs::copy(
             checkout.join("rust-toolchain.toml"),
             folder.path().join("rust-toolchain.toml"),
@@ -83,10 +95,37 @@ impl Project {
         }
     }
 
-    /// Runs Cargo in the project, prints the row, and returns what it printed.
-    fn cargo(&self, step: &str, arguments: &[&str]) -> String {
-        let started = Instant::now();
-        let output = Command::new(env!("CARGO"))
+    fn write(&self, file: &str, text: &str) {
+        let file = self.folder.path().join(file);
+        std::fs::create_dir_all(file.parent().expect("a folder")).expect("the folder");
+        std::fs::write(file, text).expect("the file");
+    }
+
+    /// Prints the row of a step that began at `started`, with `fields` in it.
+    fn row(&self, step: &str, started: Instant, passed: bool, fields: Value) {
+        let variable = |name| std::env::var(name).unwrap_or_else(|_| "unknown".to_owned());
+        let mut row = json!({
+            "schema_version": 1,
+            "bead_id": self.scenario.bead,
+            "scenario_id": self.scenario.id,
+            "step": step,
+            "commit": variable("E2E_COMMIT"),
+            "consumer": self.consumer,
+            "target": format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+            "toolchain": variable("RUSTUP_TOOLCHAIN"),
+            "resolved_versions": self.resolved_versions(),
+            "expected_outcome": "passed",
+            "observed_outcome": if passed { "passed" } else { "failed" },
+            "duration_ms": u64::try_from(started.elapsed().as_millis()).ok(),
+        });
+        if let (Value::Object(row), Value::Object(fields)) = (&mut row, fields) {
+            row.extend(fields);
+        }
+        println!("E2E_ROW {row}");
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        Command::new(env!("CARGO"))
             .args(arguments)
             .current_dir(self.folder.path())
             .env("CARGO_TARGET_DIR", self.target.path())
@@ -95,26 +134,15 @@ impl Project {
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .output()
-            .expect("cargo starts");
-        let variable = |name| std::env::var(name).unwrap_or_else(|_| "unknown".to_owned());
-        println!(
-            "E2E_ROW {}",
-            json!({
-                "schema_version": 1,
-                "bead_id": self.scenario.bead,
-                "scenario_id": self.scenario.id,
-                "step": step,
-                "commit": variable("E2E_COMMIT"),
-                "consumer": self.consumer,
-                "target": format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
-                "toolchain": variable("RUSTUP_TOOLCHAIN"),
-                "resolved_versions": self.resolved_versions(),
-                "expected_outcome": "passed",
-                "observed_outcome": if output.status.success() { "passed" } else { "failed" },
-                "exit_code": output.status.code(),
-                "duration_ms": u64::try_from(started.elapsed().as_millis()).ok(),
-            })
-        );
+            .expect("cargo starts")
+    }
+
+    /// Runs Cargo in the project, prints the row, and returns what it printed.
+    fn cargo(&self, step: &str, arguments: &[&str]) -> String {
+        let started = Instant::now();
+        let output = self.run(arguments);
+        let exit_code = json!({ "exit_code": output.status.code() });
+        self.row(step, started, output.status.success(), exit_code);
         assert!(
             output.status.success(),
             "{} `cargo {}`: {}\n{}",
@@ -174,4 +202,117 @@ fn main() {
     project.cargo("resolve", &["generate-lockfile"]);
     let printed = project.cargo("build and run", &["run", "--locked", "--quiet"]);
     assert_eq!(printed, "[EMAIL_REDACTED]\nnothing personal\n");
+}
+
+/// What `cargo publish` would upload, all packages of the workspace at once:
+/// crates.io may have older ones under the same version. A package can lack a
+/// file that the checkout has, and `cargo publish --dry-run` does not notice it
+/// behind a feature (asupersync-b1dgjj). The rows have the real sizes;
+/// scripts/check_crate_package.py judges the size, without a build.
+#[test]
+fn e2e_build_06_the_unpacked_packages_build_outside_the_checkout() {
+    let project = Project::empty(BUILD_06, "unpacked packages");
+    let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    let mut package = vec!["package", "--manifest-path", manifest, "--workspace"];
+    package.extend([
+        "--exclude",
+        "drop_unwrap_finder",
+        "--no-verify",
+        "--allow-dirty",
+    ]);
+    project.cargo("package", &package);
+
+    let started = Instant::now();
+    let packages = project.folder.path().join("packages");
+    std::fs::create_dir(&packages).expect("a folder for the packages");
+    let mut sizes = Map::new();
+    let mut patches = String::new();
+    let mut version = String::new();
+    let mut with_features = Vec::new();
+    for file in std::fs::read_dir(project.target.path().join("package")).expect("the packages") {
+        let file = file.expect("a package").path();
+        if file
+            .extension()
+            .is_none_or(|extension| extension != "crate")
+        {
+            continue;
+        }
+        let unpacked = Command::new("tar")
+            .arg("-xzf")
+            .arg(&file)
+            .arg("-C")
+            .arg(&packages)
+            .status()
+            .expect("tar starts");
+        assert!(unpacked.success(), "{}: {unpacked}", file.display());
+        let folder = packages.join(file.file_stem().expect("NAME-VERSION"));
+        let text = std::fs::read_to_string(folder.join("Cargo.toml")).expect("its manifest");
+        let manifest: toml::Value = toml::from_str(&text).expect("Cargo writes a valid manifest");
+        let name = manifest["package"]["name"].as_str().expect("its name");
+        writeln!(patches, "{name} = {{ path = '{}' }}", folder.display()).expect("a String");
+        if name == "asupersync" {
+            manifest["package"]["version"]
+                .as_str()
+                .expect("its version")
+                .clone_into(&mut version);
+        }
+        if manifest.get("features").is_some() {
+            with_features.push(name.to_owned());
+        }
+        let bytes = std::fs::metadata(&file).expect("its size").len();
+        sizes.insert(name.to_owned(), bytes.into());
+    }
+    assert_eq!(sizes.len(), 10, "{sizes:?}");
+    project.row("unpack", started, true, json!({ "bytes": sizes }));
+
+    project.write(
+        "Cargo.toml",
+        &format!(
+            "[workspace]\nmembers = [\"packages/*\", \"consumer\"]\nresolver = \"3\"\n\n\
+             [patch.crates-io]\n{patches}"
+        ),
+    );
+    project.write(
+        "consumer/Cargo.toml",
+        &format!(
+            "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+             [dependencies]\nasupersync = \"={version}\"\n"
+        ),
+    );
+    let level_0 = include_str!("../examples/onramp_level0.rs");
+    project.write("consumer/src/main.rs", level_0);
+
+    let check = ["check", "-p", "asupersync"];
+    project.cargo("check, default features", &check);
+    let bare = [&check[..], &["--no-default-features"]].concat();
+    project.cargo("check, no default features", &bare);
+    let tls = [&check[..], &["--features", "tls"]].concat();
+    project.cargo("check, tls", &tls);
+    let printed = project.cargo(
+        "build and run level 0",
+        &["run", "-p", "consumer", "--quiet"],
+    );
+    assert_eq!(printed, "hello from asupersync\n");
+    for name in &with_features {
+        let everything = ["check", "-p", name.as_str(), "--all-features"];
+        project.cargo(&format!("check, all features of {name}"), &everything);
+    }
+
+    // What a user gets while crates.io has older support crates. The release
+    // publishes them first, so either result is right here.
+    let user = Project::empty(BUILD_06, "published support crates");
+    let unpacked = packages.join(format!("asupersync-{version}"));
+    user.write(
+        "Cargo.toml",
+        &format!(
+            "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+             [workspace]\n\n[dependencies]\nasupersync = {{ path = '{}' }}\n",
+            unpacked.display()
+        ),
+    );
+    user.write("src/main.rs", level_0);
+    let started = Instant::now();
+    let builds = user.run(&["check"]).status.success();
+    let fields = json!({ "logged_only": true, "builds": builds });
+    user.row("check without the patch", started, true, fields);
 }

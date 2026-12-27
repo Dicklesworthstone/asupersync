@@ -2773,6 +2773,19 @@ PERIODIC_LANES = (
         expected_targets=ATP_PROOF_SUITES,
         min_passed=150,
     ),
+    # What a project outside this checkout gets: it builds the unpacked packages with several feature sets.
+    # Their size and their files are checked every day, in suite[gate-controls] (bi2462.170, b1dgjj).
+    Periodic(
+        "build-matrix",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "-p", "asupersync", "--test", "build_matrix_e2e",
+            "--", "--test-threads=1", "--nocapture",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=("build_matrix_e2e",),
+        min_passed=2,
+    ),
 )
 
 BROWSER_PROFILES = ("wasm-browser-dev", "wasm-browser-prod", "wasm-browser-deterministic", "wasm-browser-minimal")

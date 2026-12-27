@@ -3,7 +3,7 @@
 # with 0, planted input with the right exit code and the name of the culprit
 # (asupersync-bi2462.294.4).
 #
-# This is part A, the scenarios without a Cargo job. So far it holds three:
+# This is part A, the scenarios without a Cargo job. So far it holds four:
 #   E2E-GATE-02  scripts/main_watchdog.py tests-ran, which tells gate scripts whether
 #                the tests that they name have run (asupersync-bi2462.184)
 #   E2E-GATE-03  scripts/run_all_e2e.sh and the suite's side of its contract,
@@ -12,6 +12,9 @@
 #                is new beside a known red (asupersync-bi2462.147.212.1). The step for
 #                uncompiled commits on top of each other comes with asupersync-bi2462.198,
 #                where the owner decides what the watchdog has to say about them.
+#   E2E-BUILD-06 scripts/check_crate_package.py: the crates that this commit would publish are
+#                complete, and crates.io takes their size (asupersync-b1dgjj,
+#                asupersync-bi2462.170). The part that builds them is in tests/build_matrix_e2e.rs.
 #
 # The scripts under test come from one commit, not from the working tree. They run
 # in folders of their own, where stubs stand in for all suites.
@@ -706,8 +709,84 @@ manifest() {
     printf '%s/artifact_manifest.json' "$newest"
 }
 
+# ---------------------------------------------------------------------------
+# E2E-BUILD-06, its part without Cargo
+# ---------------------------------------------------------------------------
+
+# packaged NAME INPUT EXIT TEXT FOLDER [ARGUMENT...]
+#
+# Runs the check that lies in FOLDER. It reads the repository around FOLDER, has to end
+# with EXIT and to print TEXT.
+packaged() {
+    local name="$1" input="$2" want_exit="$3" text="$4" folder="$5" got_exit=0 error="" began=$SECONDS
+    shift 5
+    OUTPUT="$(run_in_time python3 "${folder}/scripts/check_crate_package.py" "$@" 2>&1)" || got_exit=$?
+    if [[ "$got_exit" -ne "$want_exit" ]]; then
+        error="exit code ${got_exit} instead of ${want_exit}"
+    elif [[ "$OUTPUT" != *"$text"* ]]; then
+        error="does not print: ${text}"
+    fi
+    record "$name" "$input" "$got_exit" "$text" "$error" $((SECONDS - began))
+}
+
+build_06() {
+    BEAD=asupersync-bi2462.170 SCENARIO=E2E-BUILD-06 GATE=scripts/check_crate_package.py
+    local folder="${ARTIFACT_DIR}/package" crate
+    mkdir -p "${folder}/scripts"
+    from_commit "$folder" "$GATE"
+    # One run for two rows, so that a missing file does not hide behind the size, which is red.
+    local got_exit=0 lacking large began=$SECONDS
+    OUTPUT="$(run_in_time python3 "${folder}/${GATE}" --rev "$SUITE_COMMIT" 2>&1)" || got_exit=$?
+    lacking="$(grep -E 'NOT PACKAGED|CANNOT BE FOLLOWED' <<< "$OUTPUT" || true)"
+    if [[ "$OUTPUT" != *"PACKAGE CHECK "* ]]; then
+        lacking="exit code ${got_exit} and no result"
+    fi
+    large="$(grep 'TOO LARGE' <<< "$OUTPUT" || true)"
+    record "every module file of this commit is in its package" good "$got_exit" "NOT PACKAGED" "$lacking" $((SECONDS - began))
+    record "crates.io takes the size of every package" good "$got_exit" "TOO LARGE" "$large" 0
+    packaged "a commit that does not exist" planted 2 "could not run" "$folder" --rev no-such-commit
+
+    # A crate in a repository of its own. It goes away again: one plant is as large as the limit.
+    crate="$(mktemp -d)"
+    trap 'rm -rf "$crate"' EXIT
+    # A Git hook sets GIT_DIR. The commits below would then go into the project itself.
+    # shellcheck disable=SC2046
+    unset $(git rev-parse --local-env-vars)
+    git init --quiet "$crate"
+    [[ "$(git -C "$crate" rev-parse --absolute-git-dir)" == "$(cd "$crate" && pwd -P)/.git" ]]
+    mkdir -p "${crate}/scripts" "${crate}/src"
+    cp "${folder}/${GATE}" "${crate}/${GATE}"
+    printf '%s\n' '[workspace]' 'members = ["."]' '[package]' 'name = "planted"' 'version = "0.0.0"' \
+        'include = ["src/**", "!**/*_tests.rs", "Cargo.toml"]' > "${crate}/Cargo.toml"
+    printf '%s\n' 'pub mod shipped;' '#[cfg(test)]' 'mod unit_tests;' \
+        '#[cfg(all(test, feature = "extra"))]' 'mod more_tests;' > "${crate}/src/lib.rs"
+    touch "${crate}"/src/{shipped,unit_tests,more_tests,extra_tests}.rs
+    save() {
+        git -C "$crate" add --all
+        git -C "$crate" -c user.name=suite -c user.email=suite@example.com -c commit.gpgsign=false \
+            -c core.hooksPath=/dev/null commit --quiet --message "$1"
+    }
+    save "test modules stay out"
+    packaged "a crate whose test modules stay out" good 0 "PACKAGE CHECK GREEN" "$crate"
+
+    # 0.5.0 and 0.6.0 were published like this.
+    BEAD=asupersync-b1dgjj
+    printf '%s\n' '#[cfg(feature = "extra")]' 'pub mod extra_tests;' >> "${crate}/src/lib.rs"
+    save "a module of a feature stays out too"
+    packaged "a module of a feature that stays out" planted 1 \
+        'src/lib.rs:7 mod extra_tests (cfg: cfg(feature = "extra")) -> src/extra_tests.rs NOT PACKAGED' "$crate"
+    sed -i.orig 's|, "Cargo.toml"|, "src/extra_tests.rs"&|' "${crate}/Cargo.toml"
+    save "the module is named after the exclusion"
+    packaged "the same module named after the exclusion" good 0 "PACKAGE CHECK GREEN" "$crate"
+
+    BEAD=asupersync-bi2462.170
+    head -c 10500000 /dev/urandom > "${crate}/src/noise.bin"
+    save "random bytes do not compress"
+    packaged "a package above the limit of crates.io" planted 1 "planted: TOO LARGE by" "$crate"
+}
+
 # Each part has folders of its own, so all of them run at the same time.
-PARTS=(gate_02 gate_02_lanes gate_04 gate_03_names gate_03_refused gate_03_groups gate_03_limits gate_03_several gate_03_scripts)
+PARTS=(gate_02 gate_02_lanes gate_04 gate_03_names gate_03_refused gate_03_groups gate_03_limits gate_03_several gate_03_scripts build_06)
 gate_exit=0
 pids=()
 for part in "${PARTS[@]}"; do
@@ -727,7 +806,9 @@ cat "$LOG_FILE"
 # ---------------------------------------------------------------------------
 
 echo ""
-SCENARIOS=(E2E-GATE-02 E2E-GATE-03 E2E-GATE-04)
+SCENARIOS=(E2E-GATE-02 E2E-GATE-03 E2E-GATE-04 E2E-BUILD-06)
+# Red until crates.io allows the crate more bytes or a part of it moves out. Both are up to the owner.
+EXPECTED_RED=("E2E-BUILD-06|asupersync-bi2462.170| asupersync: TOO LARGE by")
 suite_judge "$LOG_FILE" "$gate_exit" "$ARTIFACT_DIR"
 rows="$(grep -c '^' "${ARTIFACT_DIR}/scenarios.ndjson" || true)"
 passed="$(jq -s 'map(select(.observed_outcome == "passed")) | length' "${ARTIFACT_DIR}/scenarios.ndjson")"
