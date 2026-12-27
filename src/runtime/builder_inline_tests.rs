@@ -284,12 +284,41 @@ fn shutdown_timeout_stays_bounded_when_reaper_spawn_is_refused() {
         .build()
         .expect("build runtime");
     let runtime_inner = Arc::downgrade(&runtime.inner);
-    let completed = runtime.shutdown_timeout_with_spawner(Duration::from_secs(60), |_job| false);
+    let completed =
+        runtime.shutdown_timeout_with_spawner(Duration::from_secs(60), false, |_job| false);
 
     assert!(!completed, "a refused reaper spawn is not a clean teardown");
     assert!(
         runtime_inner.upgrade().is_some(),
         "spawn refusal must retain the runtime instead of dropping it inline"
+    );
+}
+
+/// bi2462.313: without a thread for the reaper, the call waited for the other
+/// owners without end.
+#[test]
+fn a_shutdown_without_a_reaper_thread_keeps_to_its_bound() {
+    let runtime = RuntimeBuilder::current_thread()
+        .build()
+        .expect("build runtime");
+    let other = runtime.clone();
+    let on_caller = |job: Box<dyn FnOnce() + Send>| {
+        job();
+        true
+    };
+    let (told, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let bound = Duration::from_millis(50);
+        told.send(runtime.shutdown_timeout_with_spawner(bound, true, on_caller))
+    });
+    assert_eq!(
+        answer.recv_timeout(Duration::from_secs(20)),
+        Ok(false),
+        "a clone still holds the runtime, and the call keeps to its bound"
+    );
+    assert!(
+        other.shutdown_timeout_with_spawner(Duration::from_secs(30), true, on_caller),
+        "the last owner finishes the teardown"
     );
 }
 
@@ -6916,6 +6945,30 @@ fn an_idle_browser_pump_arms_one_host_timer_for_its_next_deadline() {
     fire_after(&pump, &clock, 1);
     assert!(long.is_finished());
     assert_eq!(host_timer_calls(), "", "no deadline is left");
+}
+
+/// bi2462.313: in a browser nobody else drives the pump while a drain waits for it.
+#[test]
+fn a_drain_on_a_browser_pump_runs_what_is_ready_and_then_gives_up() {
+    let (runtime, pump, _clock) = pump_with_recorded_timers();
+    let sleeper = sleep_in_task(&runtime, 60_000);
+    pump.run_pump_turn();
+    runtime.request_root_drain().expect("a drain starts");
+    assert!(runtime.drain_on_pump(Instant::now(), Duration::from_secs(30)));
+    assert!(sleeper.is_finished());
+
+    let (runtime, pump, _clock) = pump_with_recorded_timers();
+    let blind = runtime.spawn_local(std::future::pending::<()>());
+    pump.run_pump_turn();
+    runtime.request_root_drain().expect("a drain starts");
+    let started = Instant::now();
+    assert!(!runtime.drain_on_pump(started, Duration::from_secs(60)));
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "nothing was ready"
+    );
+    assert!(!blind.is_finished());
+    assert_eq!(runtime.root_drain_progress().live_tasks, 1);
 }
 
 #[test]

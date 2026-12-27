@@ -76,6 +76,8 @@ pub use driver::{
 };
 pub use elapsed::Elapsed;
 pub use interval::{Interval, IntervalTickError, MissedTickBehavior, interval, interval_at};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use sleep::HostInstant;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use sleep::process_epoch;
 pub(crate) use sleep::raw_wall_now;

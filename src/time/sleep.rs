@@ -293,6 +293,26 @@ pub fn wall_now() -> Time {
     raw_wall_now()
 }
 
+/// Takes the place of `std::time::Instant`, whose `now` panics on wasm32.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HostInstant(Time);
+
+#[cfg(target_arch = "wasm32")]
+impl HostInstant {
+    pub(crate) fn now() -> Self {
+        Self(raw_wall_now())
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        Self::now().saturating_duration_since(*self)
+    }
+
+    pub(crate) fn saturating_duration_since(&self, earlier: Self) -> Duration {
+        Duration::from_nanos(self.0.duration_since(earlier.0))
+    }
+}
+
 /// Reads the process wall clock without adopting a caller's timer driver.
 ///
 /// Internal owners that already selected the driverless fallback use this to

@@ -1838,7 +1838,9 @@ mod wasm32_runtime_builder_microtask_pump {
 #[cfg(target_arch = "wasm32")]
 mod wasm32_runtime_host_timer {
     use asupersync::Cx;
-    use asupersync::runtime::{Runtime, RuntimeBuilder};
+    use asupersync::runtime::{
+        LocalJoinHandle, RootDrainOutcome, Runtime, RuntimeBuilder, yield_now,
+    };
     use asupersync::time::{sleep, timeout};
     use asupersync::types::Time;
     use js_sys::Promise;
@@ -1913,6 +1915,14 @@ mod wasm32_runtime_host_timer {
         fn move_wall_clock(this: &HostTimerLog, hours: i32);
         #[wasm_bindgen(method)]
         fn restore(this: &HostTimerLog);
+    }
+
+    struct Dropped(Rc<Cell<bool>>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
     }
 
     fn runtime() -> Runtime {
@@ -2012,12 +2022,6 @@ mod wasm32_runtime_host_timer {
 
     #[wasm_bindgen_test]
     async fn a_timeout_ends_a_future_that_never_does() {
-        struct Dropped(Rc<Cell<bool>>);
-        impl Drop for Dropped {
-            fn drop(&mut self) {
-                self.0.set(true);
-            }
-        }
         let timers = HostTimerLog::new();
         let runtime = runtime();
         let dropped = Rc::new(Cell::new(false));
@@ -2173,6 +2177,133 @@ mod wasm32_runtime_host_timer {
         assert!(turned);
         assert_eq!(ended, Some(()), "a sleep of 300 ms had not ended after 2 s");
         assert_on_time("a sleep while the wall clock moves", &timers, start, 300.0);
+        timers.restore();
+    }
+
+    /// A task that sleeps for a minute, and the host timer that the runtime armed for it.
+    async fn sleeping_task(timers: &HostTimerLog, runtime: &Runtime) -> LocalJoinHandle<()> {
+        let task = runtime.spawn_local(async { sleep(now(), Duration::from_secs(60)).await });
+        host_sleep(timers, 20).await;
+        assert_armed_once(timers, 60_000);
+        task
+    }
+
+    /// bi2462.313: `shutdown_timeout`, `shutdown_background` and `shutdown_drained` read
+    /// `std::time::Instant`, which panics on wasm32.
+    #[wasm_bindgen_test]
+    async fn a_bounded_shutdown_ends_the_tasks() {
+        let timers = HostTimerLog::new();
+        let runtime = runtime();
+        let sleeper = sleeping_task(&timers, &runtime).await;
+        // This task keeps its own runtime alive, as an accept loop that spawns does.
+        let dropped = Rc::new(Cell::new(false));
+        let held = (Dropped(Rc::clone(&dropped)), runtime.handle());
+        let owner = runtime.spawn_local(async move {
+            let _held = held;
+            pending::<()>().await;
+        });
+        host_sleep(&timers, 20).await;
+
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+        assert!(dropped.get(), "the task let go of what it held");
+        assert!(sleeper.is_finished() && owner.is_finished());
+        assert_eq!(timers.live(), 0);
+        timers.restore();
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_bounded_shutdown_reports_another_owner_at_once() {
+        let timers = HostTimerLog::new();
+        let runtime = runtime();
+        let sleeper = sleeping_task(&timers, &runtime).await;
+        let other = runtime.clone();
+
+        let start = timers.now();
+        assert!(!runtime.shutdown_timeout(Duration::from_secs(20)));
+        let took = timers.now() - start;
+        assert!(
+            took < 1_000.0,
+            "nobody else could run, but it took {took:.0} ms"
+        );
+        assert!(other.shutdown_timeout(Duration::from_secs(20)));
+        assert!(sleeper.is_finished());
+        assert_eq!(timers.live(), 0);
+        timers.restore();
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_background_shutdown_ends_the_tasks() {
+        let timers = HostTimerLog::new();
+        let runtime = runtime();
+        let sleeper = sleeping_task(&timers, &runtime).await;
+        runtime.shutdown_background();
+        assert!(sleeper.is_finished());
+        assert_eq!(timers.live(), 0);
+        timers.restore();
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_drained_shutdown_runs_the_cleanup_of_the_tasks() {
+        let timers = HostTimerLog::new();
+        let runtime = runtime();
+        let cleaned = Rc::new(Cell::new(false));
+        let task = {
+            let cleaned = Rc::clone(&cleaned);
+            runtime.spawn_local(async move {
+                // A sleep ends at once when its task is cancelled.
+                sleep(now(), Duration::from_secs(60)).await;
+                yield_now().await;
+                cleaned.set(true);
+            })
+        };
+        host_sleep(&timers, 20).await;
+
+        let report = runtime.shutdown_drained(Duration::from_secs(5));
+        assert_eq!(
+            (report.outcome, report.live_tasks),
+            (RootDrainOutcome::Quiescent, 0),
+            "{report:?}"
+        );
+        assert!(cleaned.get() && task.is_finished());
+        host_sleep(&timers, 20).await;
+        assert_eq!(timers.live(), 0);
+        timers.restore();
+    }
+
+    /// Only the page can finish this cleanup, and it cannot during the call.
+    #[wasm_bindgen_test]
+    async fn a_drained_shutdown_reports_a_cleanup_that_waits_for_the_page() {
+        let timers = HostTimerLog::new();
+        let runtime = runtime();
+        let cleaned = Rc::new(Cell::new(false));
+        let answer = JsFuture::from(timers.sleep(200));
+        let task = {
+            let cleaned = Rc::clone(&cleaned);
+            runtime.spawn_local(async move {
+                sleep(now(), Duration::from_secs(60)).await;
+                answer.await.expect("the page answers");
+                cleaned.set(true);
+            })
+        };
+        host_sleep(&timers, 20).await;
+
+        let start = timers.now();
+        let report = runtime.shutdown_drained(Duration::from_secs(20));
+        let took = timers.now() - start;
+        assert_eq!(
+            (report.outcome, report.live_tasks),
+            (RootDrainOutcome::TimedOut, 1),
+            "{report:?}"
+        );
+        assert!(
+            took < 1_000.0,
+            "nothing was ready, but it took {took:.0} ms"
+        );
+        assert!(!cleaned.get() && !task.is_finished());
+
+        host_sleep(&timers, 400).await;
+        assert!(cleaned.get() && task.is_finished());
+        assert!(runtime.root_drain_progress().is_quiescent());
         timers.restore();
     }
 }

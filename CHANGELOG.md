@@ -23,6 +23,13 @@ artifacts.
     `Date.now()`. Set back by an hour, it stood still for an hour, and no
     sleep or timeout ended; set forward, they all ended at once. It is now
     `performance.now()`. Affected: v0.5.0 to v0.7.0.
+  - **The bounded shutdown calls work in a browser
+    (`asupersync-bi2462.313`)**: `Runtime::shutdown_timeout`,
+    `shutdown_background`, `shutdown_drained` and `drain_root_region` panicked
+    on `wasm32`. The first two now tear the runtime down during the call and
+    return `false` when another owner is left. A drain runs the tasks itself
+    and reports `TimedOut` as soon as the rest waits for the page. Affected:
+    v0.5.0 to v0.7.0.
   - **A Rust task in a browser wakes from a sleep (`asupersync-bi2462.217`)**:
     on `wasm32`, a runtime that had nothing left to run never asked the host for
     a timer. A task that only slept, or a timeout around a future that never

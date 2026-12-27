@@ -187,6 +187,8 @@ use crate::runtime::scheduler::three_lane::{
 };
 use crate::runtime::scheduler::{ThreeLaneScheduler, ThreeLaneWorker};
 use crate::sync::pl::{Condvar, Mutex, MutexGuard};
+#[cfg(target_arch = "wasm32")]
+use crate::time::HostInstant as Instant;
 use crate::time::TimerDriverHandle;
 use crate::trace::distributed::LogicalClockMode;
 use crate::types::{Budget, CancelAttributionConfig, Time};
@@ -202,7 +204,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsValue;
 
@@ -6454,12 +6458,18 @@ impl Runtime {
     /// retires its stopped children on the thread holding the worker loan. A
     /// root stuck inside a poll can still outlive the shutdown bound.
     ///
+    /// Without the `native-runtime` feature, as in a browser, there is no reaper.
+    /// The call tears the runtime down itself and returns `true` when it held the
+    /// last reference. Otherwise it waits for the other owners up to `timeout`, in
+    /// a browser not at all because nothing else runs during the call, and returns
+    /// `false`; the last owner to let go then finishes the teardown.
+    ///
     /// [#60]: https://github.com/Dicklesworthstone/asupersync/issues/60
     #[must_use = "the return value reports whether teardown completed within the bound"]
     pub fn shutdown_timeout(self, timeout: Duration) -> bool {
         #[cfg(feature = "native-runtime")]
         {
-            self.shutdown_timeout_with_spawner(timeout, |job| {
+            self.shutdown_timeout_with_spawner(timeout, false, |job| {
                 std::thread::Builder::new()
                     .name("asupersync-shutdown".into())
                     .spawn(job)
@@ -6469,16 +6479,19 @@ impl Runtime {
         }
         #[cfg(not(feature = "native-runtime"))]
         {
-            self.shutdown_timeout_with_spawner(timeout, |job| {
+            self.shutdown_timeout_with_spawner(timeout, true, |job| {
                 job();
                 true
             })
         }
     }
 
+    /// `on_caller` says that `spawn` runs the job in place because there is no
+    /// thread to give it to. The job then keeps to the caller's bound.
     fn shutdown_timeout_with_spawner(
         self,
         timeout: Duration,
+        on_caller: bool,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'static>) -> bool,
     ) -> bool {
         let started = Instant::now();
@@ -6521,7 +6534,12 @@ impl Runtime {
         // the shared final-teardown latch; starting another retaining reaper
         // would leave both reapers waiting forever for Arc uniqueness.
         if spawn_publishers.is_none() {
-            drop(self);
+            // Without a reaper the earlier call has let go of the runtime, and
+            // this may be its last owner.
+            match Arc::try_unwrap(self.inner) {
+                Ok(inner) => inner.finish_shutdown(&shutdown_complete),
+                Err(inner) => drop(inner),
+            }
             return shutdown_complete.wait_with_budget(started, timeout);
         }
 
@@ -6541,18 +6559,16 @@ impl Runtime {
             inner.retire_stopped_tasks_after_shutdown();
             loop {
                 match Arc::try_unwrap(inner) {
-                    Ok(mut inner) => {
-                        // The final drop waits at most 5 s for blocking-pool
-                        // threads and discards the result. Wait for all of them
-                        // here, after that drop has retired the tasks their jobs
-                        // may wait on, so that completion means teardown
-                        // completed (br-asupersync-1pi7ne M1).
-                        let blocking_pool = inner.blocking_pool.take();
-                        drop(inner);
-                        if let Some(pool) = blocking_pool {
-                            let _ = pool.shutdown_and_wait(Duration::MAX);
-                        }
-                        reaper_completion.signal();
+                    Ok(inner) => {
+                        inner.finish_shutdown(&reaper_completion);
+                        break;
+                    }
+                    // In a browser nothing else runs during this call, so no other
+                    // owner can let go. The last one to do so ends the teardown.
+                    Err(_)
+                        if on_caller
+                            && (cfg!(target_arch = "wasm32") || started.elapsed() >= timeout) =>
+                    {
                         break;
                     }
                     Err(retained_inner) => {
@@ -6596,7 +6612,8 @@ impl Runtime {
     ///
     /// Equivalent to [`shutdown_timeout`](Self::shutdown_timeout) with a zero
     /// bound: new spawn admission closes synchronously, teardown proceeds on a
-    /// background thread, and this call returns immediately. See
+    /// background thread, and this call returns immediately. Without the
+    /// `native-runtime` feature the teardown runs in this call instead. See
     /// [`shutdown_timeout`](Self::shutdown_timeout) for the ownership rules
     /// that keep a still-blocked worker's state alive.
     pub fn shutdown_background(self) {
@@ -6718,6 +6735,12 @@ impl Runtime {
     /// Runtime `Drop` behavior is unchanged. The bound limits waiting, not a
     /// user future that blocks a worker inside one poll or a synchronous
     /// cancellation callback that blocks its dispatching caller.
+    ///
+    /// In a browser this call runs the tasks itself. Timers, messages and I/O come
+    /// only after it has returned, so it reports [`RootDrainOutcome::TimedOut`]
+    /// before `bound` as soon as the rest waits for one of them. To let such work
+    /// finish, call [`Self::request_root_drain`] and follow
+    /// [`Self::root_drain_progress`] while the page goes on.
     #[must_use = "inspect the drain outcome before treating shutdown as complete"]
     pub fn shutdown_drained(&self, bound: Duration) -> RootDrainReport {
         let started = Instant::now();
@@ -6792,7 +6815,8 @@ impl Runtime {
                 driver.drain_until(&self.inner.scheduler, started, bound, &mut || {
                     self.work_is_drained()
                 })
-            });
+            })
+            .or_else(|| cfg!(target_arch = "wasm32").then(|| self.drain_on_pump(started, bound)));
         let drained_in_time = driven.unwrap_or_else(|| {
             loop {
                 if self.work_is_drained() {
@@ -6831,6 +6855,40 @@ impl Runtime {
             crate::trace::TraceEvent::user_trace(seq, guard.now, message)
         });
         report
+    }
+
+    /// Drains the root by driving the browser pump on this thread, and gives up at
+    /// `bound` or when the pump has nothing ready. What is left then waits for the
+    /// host, which cannot go on before this call has returned.
+    fn drain_on_pump(&self, started: Instant, bound: Duration) -> bool {
+        let mut idle_turns = 0;
+        loop {
+            if self.work_is_drained() {
+                return true;
+            }
+            let Some(pump) = self.inner.browser_pump.get() else {
+                return false;
+            };
+            if started.elapsed() >= bound {
+                return false;
+            }
+            match pump.drain_batch(pump.microtask_burst_limit()) {
+                PumpDrainOutcome::Completed(_) | PumpDrainOutcome::BurstLimitReached(_) => {
+                    idle_turns = 0;
+                }
+                // An idle turn can leave lifecycle work for the next one.
+                PumpDrainOutcome::Idle
+                    if idle_turns < 2
+                        && self.inner.scheduler.host_next_wake_after(false)
+                            == Some(Duration::ZERO) =>
+                {
+                    idle_turns += 1;
+                }
+                PumpDrainOutcome::Idle
+                | PumpDrainOutcome::ReentrantPrevented
+                | PumpDrainOutcome::WorkerUnavailable => return self.work_is_drained(),
+            }
+        }
     }
 
     /// True after root close, including all finalizers, with no live task
@@ -7905,7 +7963,8 @@ impl RuntimeShutdownCompletion {
                 return completed_at.saturating_duration_since(started) <= timeout;
             }
             let remaining = timeout.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
+            // A browser's only thread is in this call, so nobody could signal.
+            if remaining.is_zero() || cfg!(target_arch = "wasm32") {
                 return false;
             }
             if self
@@ -8513,6 +8572,20 @@ impl RuntimeInner {
         }
     }
 
+    /// Tears the runtime down as its last owner and reports it to every shutdown
+    /// call that waits. The final drop waits at most 5 s for blocking-pool threads
+    /// and discards the result, so this waits for all of them, after that drop has
+    /// retired the tasks their jobs may wait on. Completion then means that the
+    /// teardown has completed (br-asupersync-1pi7ne M1).
+    fn finish_shutdown(mut self, completion: &RuntimeShutdownCompletion) {
+        let blocking_pool = self.blocking_pool.take();
+        drop(self);
+        if let Some(pool) = blocking_pool {
+            let _ = pool.shutdown_and_wait(Duration::MAX);
+        }
+        completion.signal();
+    }
+
     fn signal_shutdown(&self) {
         self.begin_shutdown();
         if let Some(pool) = self.blocking_pool.as_ref() {
@@ -8553,7 +8626,14 @@ impl RuntimeInner {
     /// dropped future releases what it held. A caller still driving a loan
     /// must finish before this retirement can proceed.
     fn retire_stopped_tasks_after_shutdown(&self) {
-        if self.browser_pump.get().is_some() {
+        if let Some(pump) = self.browser_pump.get() {
+            // The pump's worker and local futures belong to the thread that
+            // drives it. In a browser that is this one.
+            if cfg!(target_arch = "wasm32") {
+                pump.retire_stopped_worker();
+                crate::runtime::local::retire_local_store(self.scheduler.local_store_key());
+                self.retire_shared_stopped_tasks();
+            }
             return;
         }
         let handles = {

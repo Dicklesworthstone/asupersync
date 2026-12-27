@@ -104,7 +104,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::ThreadId;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 use crate::cx::Cx;
 use crate::runtime::io_driver::IoDriverHandle;
@@ -115,6 +117,8 @@ use crate::runtime::scheduler::worker::Parker;
 use crate::runtime::spawn_mailbox::{self, ScopedLocalSpawnLaneOwner, SpawnGateway, SpawnMailbox};
 use crate::runtime::state::SpawnError;
 use crate::runtime::task_handle::TaskHandle;
+#[cfg(target_arch = "wasm32")]
+use crate::time::HostInstant as Instant;
 
 /// Sleep slice for the parked background thread between re-checks of the
 /// scheduler shutdown flag while its worker is on loan. The shutdown hooks
