@@ -18,6 +18,19 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A symbol dispatcher can insist on its sinks (`asupersync-bi2462.212`)**: a
+    symbol for an endpoint without a registered sink goes nowhere, and
+    `DispatchResult::sent_to` lists the endpoint all the same. That is still the
+    default, now with one warning event per dispatcher. After
+    `SymbolDispatcher::with_required_sinks`, such a send fails with
+    `DispatchError::SendFailed`, and a sink ends together with the endpoint that
+    it was registered for. The new `SymbolDispatcher::remove_sink` takes a sink
+    away.
+  - `RoutingTable::remove_endpoint` and `update_endpoint_state` always refused in
+    a build without the `messaging-fabric` feature. The new
+    `RoutingTable::new_with_admin` hands out a `RoutingAdmin` with the table, and
+    `remove_endpoint_with` and `update_endpoint_state_with` accept it in every
+    build (`asupersync-bi2462.212`).
   - **On macOS, dropping an `ExactImageChild` could kill a process group of
     somebody else (`asupersync-7tg3di`)**: `try_wait` collected the exited child
     and so gave its number back to the system. A later `wait`,

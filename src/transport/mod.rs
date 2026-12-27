@@ -42,7 +42,7 @@ pub use router::{
     BoundedLoadConfig, BoundedLoadDecision, BoundedLoadEndpointTelemetry,
     BoundedLoadRebalanceReason, DispatchConfig, DispatchError, DispatchResult, DispatchStrategy,
     Endpoint, EndpointId, EndpointState, LoadBalanceStrategy, LoadBalancer, RouteKey, RouteResult,
-    RoutingEntry, RoutingError, RoutingTable, SymbolDispatcher, SymbolRouter,
+    RoutingAdmin, RoutingEntry, RoutingError, RoutingTable, SymbolDispatcher, SymbolRouter,
 };
 pub use sink::{
     MultipathPathStats, MultipathPendingSymbol, MultipathSink, SymbolSink, SymbolSinkExt,

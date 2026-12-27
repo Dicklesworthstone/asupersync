@@ -14,27 +14,47 @@ use crate::messaging::capability::FabricCapability;
 use crate::security::authenticated::AuthenticatedSymbol;
 use crate::sync::Mutex;
 use crate::sync::OwnedMutexGuard;
-use crate::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use crate::transport::sink::{SymbolSink, SymbolSinkExt};
 use crate::types::symbol::{ObjectId, Symbol};
 use crate::types::{RegionId, TaskId, Time};
 use parking_lot::{Mutex as ParkingMutex, RwLock};
 use smallvec::{SmallVec, smallvec};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 type EndpointSinkMap = HashMap<EndpointId, Arc<EndpointSinkSlot>>;
 
 struct EndpointSinkSlot {
     sink: Arc<Mutex<Box<dyn SymbolSink>>>,
     active_sender: ParkingMutex<Option<TaskId>>,
+    /// The entry of the routing table that the sink was registered for, or
+    /// `None` as long as the table has had none for it.
+    registered_for: ParkingMutex<Option<Weak<Endpoint>>>,
 }
 
 impl EndpointSinkSlot {
-    fn new(sink: Box<dyn SymbolSink>) -> Self {
+    fn new(sink: Box<dyn SymbolSink>, entry: Option<&Arc<Endpoint>>) -> Self {
         Self {
             sink: Arc::new(Mutex::new(sink)),
             active_sender: ParkingMutex::new(None),
+            registered_for: ParkingMutex::new(entry.map(Arc::downgrade)),
+        }
+    }
+
+    /// Whether the sink still belongs to the table's present entry for its id.
+    /// A sink that was added before its endpoint takes the first entry it meets.
+    fn belongs_to(&self, present: Option<&Arc<Endpoint>>) -> bool {
+        let mut registered_for = self.registered_for.lock();
+        match (registered_for.as_ref(), present) {
+            // The `Weak` keeps the allocation, so no other entry has its address.
+            (Some(entry), Some(present)) => std::ptr::eq(entry.as_ptr(), Arc::as_ptr(present)),
+            (Some(_), None) => false,
+            (None, Some(present)) => {
+                *registered_for = Some(Arc::downgrade(present));
+                true
+            }
+            (None, None) => true,
         }
     }
 
@@ -1723,6 +1743,22 @@ impl RouteKey {
     }
 }
 
+/// The authority to administer the endpoints of one [`RoutingTable`].
+///
+/// [`RoutingTable::new_with_admin`] hands it out together with the table. A
+/// clone carries the same authority, and no other table accepts it. Keep it in
+/// the part that follows the membership, and give only the table to the parts
+/// that send.
+///
+/// It guards [`RoutingTable::remove_endpoint_with`] and
+/// [`RoutingTable::update_endpoint_state_with`]. Registering an endpoint, adding
+/// or removing a route, and [`Endpoint::set_state`] ask for no authority: whoever
+/// holds the table or an endpoint can use them.
+#[derive(Debug, Clone)]
+pub struct RoutingAdmin {
+    mark: Arc<()>,
+}
+
 /// The routing table for symbol dispatch.
 #[derive(Debug, Default)]
 pub struct RoutingTable {
@@ -1734,13 +1770,55 @@ pub struct RoutingTable {
 
     /// All known endpoints.
     endpoints: RwLock<HashMap<EndpointId, Arc<Endpoint>>>,
+
+    /// What the [`RoutingAdmin`] of this table carries, if one was handed out.
+    admin: Option<Arc<()>>,
 }
 
 impl RoutingTable {
     /// Creates a new routing table.
+    ///
+    /// Its endpoints can be removed only with a fabric `AdminControl` grant,
+    /// which needs the `messaging-fabric` feature. [`Self::new_with_admin`] works
+    /// with every set of features.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a new routing table and the authority to administer its endpoints.
+    ///
+    /// ```
+    /// use asupersync::transport::{Endpoint, EndpointId, RoutingTable};
+    ///
+    /// let (table, admin) = RoutingTable::new_with_admin();
+    /// let id = EndpointId::new(7);
+    /// table.register_endpoint(Endpoint::new(id, "10.0.0.7:9000"));
+    /// assert!(table.remove_endpoint_with(&admin, id)?.is_some());
+    /// assert!(table.get_endpoint(id).is_none());
+    /// # Ok::<(), asupersync::Error>(())
+    /// ```
+    #[must_use]
+    pub fn new_with_admin() -> (Self, RoutingAdmin) {
+        let mark = Arc::new(());
+        let table = Self {
+            admin: Some(Arc::clone(&mark)),
+            ..Self::default()
+        };
+        (table, RoutingAdmin { mark })
+    }
+
+    /// Checks that the authority was handed out with this table.
+    fn require_admin(&self, admin: &RoutingAdmin) -> Result<(), Error> {
+        if self
+            .admin
+            .as_ref()
+            .is_some_and(|mark| Arc::ptr_eq(mark, &admin.mark))
+        {
+            return Ok(());
+        }
+        Err(Error::new(ErrorKind::AdmissionDenied)
+            .with_message("the routing admin capability belongs to another routing table"))
     }
 
     /// Checks that the context has admin-level capabilities for endpoint management.
@@ -1796,11 +1874,31 @@ impl RoutingTable {
     /// getting stuck on an empty stale entry.
     ///
     /// **Security**: Requires admin-level capabilities to prevent unauthorized
-    /// endpoint removal DoS attacks (br-asupersync-49wynd).
+    /// endpoint removal DoS attacks (br-asupersync-49wynd). They come from the
+    /// `messaging-fabric` feature. Without it this method always refuses: use
+    /// [`Self::remove_endpoint_with`].
     pub fn remove_endpoint(&self, cx: &Cx, id: EndpointId) -> Result<Option<Arc<Endpoint>>, Error> {
         // br-asupersync-49wynd: Add admin capability check to prevent DoS attacks
         self.require_admin_capability(cx)?;
+        Ok(self.scrub_endpoint(id))
+    }
 
+    /// Removes an endpoint like [`Self::remove_endpoint`], with the authority
+    /// that [`Self::new_with_admin`] handed out. Returns `None` for an unknown id.
+    ///
+    /// # Errors
+    ///
+    /// `AdmissionDenied` if the authority belongs to another table.
+    pub fn remove_endpoint_with(
+        &self,
+        admin: &RoutingAdmin,
+        id: EndpointId,
+    ) -> Result<Option<Arc<Endpoint>>, Error> {
+        self.require_admin(admin)?;
+        Ok(self.scrub_endpoint(id))
+    }
+
+    fn scrub_endpoint(&self, id: EndpointId) -> Option<Arc<Endpoint>> {
         let removed = self.endpoints.write().remove(&id);
 
         {
@@ -1821,7 +1919,7 @@ impl RoutingTable {
             }
         }
 
-        Ok(removed)
+        removed
     }
 
     /// Gets an endpoint by ID.
@@ -1833,7 +1931,9 @@ impl RoutingTable {
     /// Updates endpoint state.
     ///
     /// **Security**: Requires admin-level capabilities to prevent endpoint state
-    /// manipulation attacks (br-asupersync-4p3xds).
+    /// manipulation attacks (br-asupersync-4p3xds). They come from the
+    /// `messaging-fabric` feature. Without it this method always refuses: use
+    /// [`Self::update_endpoint_state_with`].
     pub fn update_endpoint_state(
         &self,
         cx: &Cx,
@@ -1842,12 +1942,30 @@ impl RoutingTable {
     ) -> Result<bool, Error> {
         // br-asupersync-4p3xds: Add admin capability check to prevent state manipulation DoS
         self.require_admin_capability(cx)?;
+        Ok(self.set_endpoint_state(id, state))
+    }
 
-        let updated = self.endpoints.read().get(&id).is_some_and(|endpoint| {
+    /// Updates the state like [`Self::update_endpoint_state`], with the authority
+    /// that [`Self::new_with_admin`] handed out. Returns `false` for an unknown id.
+    ///
+    /// # Errors
+    ///
+    /// `AdmissionDenied` if the authority belongs to another table.
+    pub fn update_endpoint_state_with(
+        &self,
+        admin: &RoutingAdmin,
+        id: EndpointId,
+        state: EndpointState,
+    ) -> Result<bool, Error> {
+        self.require_admin(admin)?;
+        Ok(self.set_endpoint_state(id, state))
+    }
+
+    fn set_endpoint_state(&self, id: EndpointId, state: EndpointState) -> bool {
+        self.endpoints.read().get(&id).is_some_and(|endpoint| {
             endpoint.set_state(state);
             true
-        });
-        Ok(updated)
+        })
     }
 
     /// Adds a route.
@@ -2233,6 +2351,9 @@ pub enum DispatchStrategy {
 }
 
 /// Result of a dispatch operation.
+///
+/// Multicast and broadcast return it even when every send has failed, so read
+/// [`sent_to`](Self::sent_to) and [`failed_endpoints`](Self::failed_endpoints).
 #[derive(Debug)]
 pub struct DispatchResult {
     /// Number of successful dispatches.
@@ -2328,6 +2449,9 @@ impl Default for DispatchConfig {
 }
 
 /// The symbol dispatcher sends symbols to resolved endpoints.
+///
+/// A symbol for an endpoint without a sink goes nowhere and counts as sent,
+/// unless [`Self::with_required_sinks`] was called.
 pub struct SymbolDispatcher {
     /// The router.
     router: Arc<SymbolRouter>,
@@ -2346,6 +2470,12 @@ pub struct SymbolDispatcher {
 
     /// Registered sinks for endpoints.
     sinks: RwLock<EndpointSinkMap>,
+
+    /// Whether a send without a sink fails.
+    sinks_required: bool,
+
+    /// Whether an event has already said that a symbol went nowhere.
+    told_of_missing_sink: AtomicBool,
 }
 
 impl std::fmt::Debug for SymbolDispatcher {
@@ -2360,7 +2490,8 @@ impl std::fmt::Debug for SymbolDispatcher {
                 "sinks",
                 &format_args!("<{} sinks>", self.sinks.read().len()),
             )
-            .finish()
+            .field("sinks_required", &self.sinks_required)
+            .finish_non_exhaustive()
     }
 }
 
@@ -2388,20 +2519,87 @@ impl SymbolDispatcher {
             total_dispatched: AtomicU64::new(0),
             total_failures: AtomicU64::new(0),
             sinks: RwLock::new(HashMap::new()),
+            sinks_required: false,
+            told_of_missing_sink: AtomicBool::new(false),
         }
     }
 
-    /// Register a sink for an endpoint.
+    /// Makes a send fail when its endpoint has no sink.
+    ///
+    /// By default such a symbol goes nowhere and counts as sent, so that routing
+    /// can be simulated without sinks. A forgotten [`Self::add_sink`] then looks
+    /// like a delivery. With this switch the send fails with a
+    /// [`DispatchError::SendFailed`] that names the endpoint. It is not counted
+    /// as a failure of the endpoint, because nothing was lost on the way there.
+    ///
+    /// A sink then also ends with its endpoint: once the routing table has
+    /// removed or replaced the endpoint, the sink is not used any more, and an
+    /// endpoint that is added again under the same id needs a sink of its own. A
+    /// sink that was added before its endpoint belongs to the first one that a
+    /// send finds. An endpoint that only a route knows, and never the table,
+    /// keeps its sink.
+    #[must_use]
+    pub fn with_required_sinks(mut self) -> Self {
+        self.sinks_required = true;
+        self
+    }
+
+    /// Registers a sink for an endpoint, in the place of the one it had.
     pub fn add_sink(&self, endpoint: EndpointId, sink: Box<dyn SymbolSink>) {
-        self.sinks
-            .write()
-            .insert(endpoint, Arc::new(EndpointSinkSlot::new(sink)));
+        let entry = self.router.table().get_endpoint(endpoint);
+        let slot = Arc::new(EndpointSinkSlot::new(sink, entry.as_ref()));
+        // The old sink is dropped after the lock is released.
+        let replaced = self.sinks.write().insert(endpoint, slot);
+        drop(replaced);
+    }
+
+    /// Removes the sink of an endpoint. Returns whether it had one.
+    ///
+    /// A send that has already begun ends through the removed sink.
+    pub fn remove_sink(&self, endpoint: EndpointId) -> bool {
+        // The sink is dropped after the lock is released.
+        let removed = self.sinks.write().remove(&endpoint);
+        removed.is_some()
+    }
+
+    /// The sink to send through, if the endpoint has one.
+    fn sink_for(&self, endpoint: EndpointId) -> Option<Arc<EndpointSinkSlot>> {
+        let slot = self.sinks.read().get(&endpoint).cloned()?;
+        if self.sinks_required {
+            let entry = self.router.table().get_endpoint(endpoint);
+            if !slot.belongs_to(entry.as_ref()) {
+                return None;
+            }
+        }
+        Some(slot)
+    }
+
+    /// The time for endpoint metrics.
+    ///
+    /// br-asupersync-kfk19o: route timestamps through the caller's Cx so
+    /// endpoint health metrics observe meaningful time. The pre-fix shape
+    /// passed `Time::ZERO` into every `record_success` / `record_failure` call,
+    /// leaving `last_success` and `last_failure` permanently at Unix epoch zero:
+    /// circuit breakers tripping on 'no success in last 30s' fired on every
+    /// fresh endpoint, and recovery cooldowns either skipped or never advanced.
+    /// The timer driver gives replay determinism in the lab, and `wall_now()`
+    /// is the fallback without a driver.
+    fn now(cx: &Cx) -> Time {
+        cx.timer_driver()
+            .map_or_else(crate::time::wall_now, |driver| driver.now())
     }
 
     fn send_failed(endpoint: EndpointId) -> DispatchError {
         DispatchError::SendFailed {
             endpoint,
             reason: "Send failed".into(),
+        }
+    }
+
+    fn no_sink(endpoint: EndpointId) -> DispatchError {
+        DispatchError::SendFailed {
+            endpoint,
+            reason: "no sink registered".into(),
         }
     }
 
@@ -2412,19 +2610,35 @@ impl SymbolDispatcher {
         }
     }
 
+    /// Sends the symbol to one endpoint and records the result on it.
+    ///
+    /// Two results are not recorded. A cancelled send says nothing about the
+    /// endpoint. A missing sink is a mistake in the setup, while the failure rate
+    /// describes the path and decides how much repair data it gets
+    /// ([`Endpoint::encoding_path_quality`]).
     async fn send_to_endpoint(
         &self,
         cx: &Cx,
-        endpoint: EndpointId,
+        endpoint: &Endpoint,
         symbol: AuthenticatedSymbol,
     ) -> Result<(), DispatchError> {
-        let slot = {
-            let sinks = self.sinks.read();
-            sinks.get(&endpoint).cloned()
-        };
-
-        let Some(slot) = slot else {
+        let Some(slot) = self.sink_for(endpoint.id) else {
+            crate::tracing_compat::trace!(
+                endpoint = endpoint.id.0,
+                sent = !self.sinks_required,
+                "no sink registered"
+            );
+            if self.sinks_required {
+                return Err(Self::no_sink(endpoint.id));
+            }
             // Simulation mode when no concrete sink is registered.
+            if !self.told_of_missing_sink.swap(true, Ordering::Relaxed) {
+                crate::tracing_compat::warn!(
+                    endpoint = endpoint.id.0,
+                    "no sink registered: symbols for this endpoint go nowhere and count as sent"
+                );
+            }
+            endpoint.record_success(Self::now(cx));
             return Ok(());
         };
 
@@ -2433,31 +2647,42 @@ impl SymbolDispatcher {
         }
 
         let task = cx.task_id();
-        if slot.is_active_for(task) {
-            return Err(Self::reentrant_send_failed(endpoint));
-        }
-
-        match OwnedMutexGuard::lock(Arc::clone(&slot.sink), cx).await {
-            Ok(mut guard) => {
-                let _active = slot.mark_active(task);
-                let guard: &mut Box<dyn SymbolSink> = &mut guard;
-                match guard.send(symbol).await {
-                    Ok(()) => Ok(()),
-                    Err(crate::transport::error::SinkError::Cancelled) => {
-                        Err(DispatchError::Cancelled)
+        let result = if slot.is_active_for(task) {
+            Err(Self::reentrant_send_failed(endpoint.id))
+        } else {
+            match OwnedMutexGuard::lock(Arc::clone(&slot.sink), cx).await {
+                Ok(mut guard) => {
+                    let _active = slot.mark_active(task);
+                    let guard: &mut Box<dyn SymbolSink> = &mut guard;
+                    match guard.send(symbol).await {
+                        Ok(()) => Ok(()),
+                        Err(crate::transport::error::SinkError::Cancelled) => {
+                            Err(DispatchError::Cancelled)
+                        }
+                        Err(crate::transport::error::SinkError::Io { source })
+                            if source.kind() == std::io::ErrorKind::Interrupted
+                                && cx.checkpoint().is_err() =>
+                        {
+                            Err(DispatchError::Cancelled)
+                        }
+                        Err(_) => Err(Self::send_failed(endpoint.id)),
                     }
-                    Err(crate::transport::error::SinkError::Io { source })
-                        if source.kind() == std::io::ErrorKind::Interrupted
-                            && cx.checkpoint().is_err() =>
-                    {
-                        Err(DispatchError::Cancelled)
-                    }
-                    Err(_) => Err(Self::send_failed(endpoint)),
                 }
+                Err(crate::sync::LockError::Cancelled) => Err(DispatchError::Cancelled),
+                Err(_) => Err(DispatchError::Timeout),
             }
-            Err(crate::sync::LockError::Cancelled) => Err(DispatchError::Cancelled),
-            Err(_) => Err(DispatchError::Timeout),
+        };
+        match &result {
+            Ok(()) => endpoint.record_success(Self::now(cx)),
+            Err(DispatchError::Cancelled) => {}
+            Err(_) => endpoint.record_failure(Self::now(cx)),
         }
+        crate::tracing_compat::trace!(
+            endpoint = endpoint.id.0,
+            sent = result.is_ok(),
+            "symbol dispatched"
+        );
+        result
     }
 
     /// Dispatches a symbol using the default strategy.
@@ -2523,32 +2748,18 @@ impl SymbolDispatcher {
         cx: &Cx,
         symbol: AuthenticatedSymbol,
     ) -> Result<DispatchResult, DispatchError> {
-        // br-asupersync-kfk19o: see dispatch_multicast for rationale.
-        let now_fn = || {
-            cx.timer_driver()
-                .map_or_else(crate::time::wall_now, |d| d.now())
-        };
-        let route = self.router.route(symbol.symbol(), now_fn())?;
+        let route = self.router.route(symbol.symbol(), Self::now(cx))?;
 
         let _guard = route.endpoint.acquire_connection_guard();
 
-        match self.send_to_endpoint(cx, route.endpoint.id, symbol).await {
-            Ok(()) => {
-                route.endpoint.record_success(now_fn());
-                Ok(DispatchResult {
-                    successes: 1,
-                    failures: 0,
-                    sent_to: smallvec![route.endpoint.id],
-                    failed_endpoints: SmallVec::new(),
-                    duration: Time::ZERO,
-                })
-            }
-            Err(DispatchError::Cancelled) => Err(DispatchError::Cancelled),
-            Err(err) => {
-                route.endpoint.record_failure(now_fn());
-                Err(err)
-            }
-        }
+        self.send_to_endpoint(cx, &route.endpoint, symbol).await?;
+        Ok(DispatchResult {
+            successes: 1,
+            failures: 0,
+            sent_to: smallvec![route.endpoint.id],
+            failed_endpoints: SmallVec::new(),
+            duration: Time::ZERO,
+        })
         // _guard dropped here, releasing connection
     }
 
@@ -2570,26 +2781,10 @@ impl SymbolDispatcher {
             });
         }
 
-        // br-asupersync-kfk19o: route timestamps through the caller's
-        // Cx so endpoint health metrics observe meaningful time. The
-        // pre-fix shape passed Time::ZERO into every record_success /
-        // record_failure call, leaving last_success and last_failure
-        // permanently at Unix epoch zero — circuit breakers tripping
-        // on 'no success in last 30s' fired on every fresh endpoint
-        // (epoch-zero is older than any threshold under wall_now), and
-        // recovery cooldowns either skipped or never advanced. Mirror
-        // the asupersync-my0rls / asupersync-307rnt pattern:
-        // cx.timer_driver() for replay-determinism in the lab harness,
-        // wall_now() fallback for production builds without a driver.
-        let now_fn = || {
-            cx.timer_driver()
-                .map_or_else(crate::time::wall_now, |d| d.now())
-        };
-
         // Use router to resolve endpoints with load balancing strategy
         let routes = match self
             .router
-            .route_multicast(symbol.symbol(), count, now_fn())
+            .route_multicast(symbol.symbol(), count, Self::now(cx))
         {
             Ok(routes) => routes,
             Err(RoutingError::NoHealthyEndpoints { object_id }) => {
@@ -2614,15 +2809,13 @@ impl SymbolDispatcher {
             let endpoint = route.endpoint;
             let _guard = endpoint.acquire_connection_guard();
 
-            match self.send_to_endpoint(cx, endpoint.id, symbol.clone()).await {
+            match self.send_to_endpoint(cx, &endpoint, symbol.clone()).await {
                 Ok(()) => {
-                    endpoint.record_success(now_fn());
                     successes += 1;
                     sent_to.push(endpoint.id);
                 }
                 Err(DispatchError::Cancelled) => return Err(DispatchError::Cancelled),
                 Err(err) => {
-                    endpoint.record_failure(now_fn());
                     failures += 1;
                     failed.push((endpoint.id, err));
                 }
@@ -2651,12 +2844,6 @@ impl SymbolDispatcher {
             return Err(DispatchError::NoEndpoints);
         }
 
-        // br-asupersync-kfk19o: see dispatch_multicast for rationale.
-        let now_fn = || {
-            cx.timer_driver()
-                .map_or_else(crate::time::wall_now, |d| d.now())
-        };
-
         let mut successes = 0;
         let mut failures = 0;
         let mut sent_to = SmallVec::<[EndpointId; 16]>::new();
@@ -2669,15 +2856,13 @@ impl SymbolDispatcher {
 
             let _guard = route.acquire_connection_guard();
 
-            match self.send_to_endpoint(cx, route.id, symbol.clone()).await {
+            match self.send_to_endpoint(cx, &route, symbol.clone()).await {
                 Ok(()) => {
-                    route.record_success(now_fn());
                     successes += 1;
                     sent_to.push(route.id);
                 }
                 Err(DispatchError::Cancelled) => return Err(DispatchError::Cancelled),
                 Err(err) => {
-                    route.record_failure(now_fn());
                     failures += 1;
                     failed.push((route.id, err));
                 }
@@ -2710,12 +2895,6 @@ impl SymbolDispatcher {
             });
         }
 
-        // br-asupersync-kfk19o: see dispatch_multicast for rationale.
-        let now_fn = || {
-            cx.timer_driver()
-                .map_or_else(crate::time::wall_now, |d| d.now())
-        };
-
         let mut successes = 0;
         let mut failures = 0;
         let mut sent_to = SmallVec::<[EndpointId; 16]>::new();
@@ -2732,15 +2911,13 @@ impl SymbolDispatcher {
 
             let _guard = route.acquire_connection_guard();
 
-            match self.send_to_endpoint(cx, route.id, symbol.clone()).await {
+            match self.send_to_endpoint(cx, &route, symbol.clone()).await {
                 Ok(()) => {
-                    route.record_success(now_fn());
                     successes += 1;
                     sent_to.push(route.id);
                 }
                 Err(DispatchError::Cancelled) => return Err(DispatchError::Cancelled),
                 Err(err) => {
-                    route.record_failure(now_fn());
                     failures += 1;
                     failed.push((route.id, err));
                 }

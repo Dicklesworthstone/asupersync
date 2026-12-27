@@ -2393,3 +2393,302 @@ fn bounded_load_config_prevents_capacity_overflow_attacks() {
     // With many active connections, should reject further connections
     assert!(!normal_config.accepts(&high_conn_endpoint));
 }
+
+/// Notes the symbols that reach it, for a test that has given the sink away.
+struct RecordingSink {
+    received: Arc<ParkingMutex<Vec<u32>>>,
+}
+
+impl RecordingSink {
+    fn new() -> (Box<Self>, Arc<ParkingMutex<Vec<u32>>>) {
+        let received = Arc::new(ParkingMutex::new(Vec::new()));
+        let sink = Self {
+            received: Arc::clone(&received),
+        };
+        (Box::new(sink), received)
+    }
+}
+
+impl SymbolSink for RecordingSink {
+    fn poll_send(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        symbol: AuthenticatedSymbol,
+    ) -> Poll<Result<(), SinkError>> {
+        self.received.lock().push(symbol.symbol().esi());
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), SinkError>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), SinkError>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), SinkError>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Three endpoints behind the default route.
+fn three_endpoints() -> (Arc<RoutingTable>, RoutingAdmin, Vec<Arc<Endpoint>>) {
+    let (table, admin) = RoutingTable::new_with_admin();
+    let endpoints: Vec<_> = (1..=3)
+        .map(|id| table.register_endpoint(test_endpoint(id)))
+        .collect();
+    table.add_route(
+        RouteKey::Default,
+        RoutingEntry::new(endpoints.clone(), Time::ZERO),
+    );
+    (Arc::new(table), admin, endpoints)
+}
+
+fn dispatcher_with_required_sinks(table: &Arc<RoutingTable>) -> SymbolDispatcher {
+    let router = Arc::new(SymbolRouter::new(Arc::clone(table)));
+    SymbolDispatcher::new(router, DispatchConfig::default()).with_required_sinks()
+}
+
+fn dispatch(
+    dispatcher: &SymbolDispatcher,
+    esi: u32,
+    strategy: DispatchStrategy,
+) -> Result<DispatchResult, DispatchError> {
+    let cx: Cx = Cx::for_testing();
+    future::block_on(dispatcher.dispatch_with_strategy(
+        &cx,
+        test_authenticated_symbol(esi),
+        strategy,
+    ))
+}
+
+fn is_no_sink(error: &DispatchError, id: EndpointId) -> bool {
+    matches!(
+        error,
+        DispatchError::SendFailed { endpoint, reason }
+            if *endpoint == id && reason == "no sink registered"
+    )
+}
+
+/// br-asupersync-bi2462.212: without `messaging-fabric`, nothing could remove an endpoint or
+/// change its state by id.
+#[test]
+fn a_routing_table_hands_out_the_authority_over_its_endpoints() {
+    let (table, admin, endpoints) = three_endpoints();
+    let object_id = ObjectId::new_for_test(42);
+    table.add_route(
+        RouteKey::Object(object_id),
+        RoutingEntry::new(vec![Arc::clone(&endpoints[0])], Time::ZERO),
+    );
+
+    let updated = table.update_endpoint_state_with(&admin, EndpointId(2), EndpointState::Draining);
+    assert!(updated.expect("own table"));
+    assert_eq!(endpoints[1].state(), EndpointState::Draining);
+    let removed = table
+        .remove_endpoint_with(&admin.clone(), EndpointId(1))
+        .expect("own table")
+        .expect("a known endpoint");
+    assert!(Arc::ptr_eq(&removed, &endpoints[0]));
+    assert!(table.get_endpoint(EndpointId(1)).is_none());
+    assert!(
+        table
+            .lookup_without_default(&RouteKey::Object(object_id), Time::ZERO)
+            .is_none(),
+        "the route that is empty now goes too"
+    );
+    let default = table
+        .lookup(&RouteKey::Default, Time::ZERO)
+        .expect("default");
+    let left: Vec<_> = default.endpoints.iter().map(|entry| entry.id.0).collect();
+    assert_eq!(left, [2, 3]);
+
+    let unknown = EndpointId(99);
+    assert!(
+        table
+            .remove_endpoint_with(&admin, unknown)
+            .expect("own table")
+            .is_none()
+    );
+    let updated = table.update_endpoint_state_with(&admin, unknown, EndpointState::Healthy);
+    assert!(!updated.expect("own table"));
+}
+
+#[test]
+fn an_authority_over_one_routing_table_is_refused_by_every_other() {
+    let (_, stranger) = RoutingTable::new_with_admin();
+    let (guarded, _admin) = RoutingTable::new_with_admin();
+    for table in [guarded, RoutingTable::new()] {
+        let endpoint = table.register_endpoint(test_endpoint(5));
+        let refused = [
+            table.remove_endpoint_with(&stranger, endpoint.id).err(),
+            table
+                .update_endpoint_state_with(&stranger, endpoint.id, EndpointState::Removed)
+                .err(),
+        ];
+        for error in refused {
+            let error = error.expect("the authority of another table");
+            assert_eq!(error.kind(), ErrorKind::AdmissionDenied);
+        }
+        assert!(table.get_endpoint(endpoint.id).is_some());
+        assert_eq!(endpoint.state(), EndpointState::Healthy);
+    }
+}
+
+/// br-asupersync-bi2462.212: a symbol for an endpoint without a sink counted as sent.
+#[test]
+fn with_required_sinks_a_symbol_is_sent_exactly_where_a_sink_received_it() {
+    for with_sink in [&[][..], &[1][..], &[1, 3][..], &[1, 2, 3][..]] {
+        for strategy in [
+            DispatchStrategy::Unicast,
+            DispatchStrategy::Multicast { count: 3 },
+            DispatchStrategy::Broadcast,
+            DispatchStrategy::QuorumCast { required: 2 },
+        ] {
+            let what = format!("{strategy:?} with sinks for {with_sink:?}");
+            let (table, _admin, endpoints) = three_endpoints();
+            let dispatcher = dispatcher_with_required_sinks(&table);
+            let mut sinks = Vec::new();
+            for id in with_sink {
+                let (sink, received) = RecordingSink::new();
+                dispatcher.add_sink(EndpointId(*id), sink);
+                sinks.push((*id, received));
+            }
+
+            let result = dispatch(&dispatcher, 7, strategy);
+
+            let mut received: Vec<u64> = sinks
+                .iter()
+                .filter(|(_, symbols)| *symbols.lock() == [7])
+                .map(|(id, _)| *id)
+                .collect();
+            received.sort_unstable();
+            match (strategy, result) {
+                (_, Ok(result)) => {
+                    let mut sent_to: Vec<u64> = result.sent_to.iter().map(|id| id.0).collect();
+                    sent_to.sort_unstable();
+                    assert_eq!(sent_to, received, "{what}");
+                    assert_eq!(result.successes, received.len(), "{what}");
+                    assert_eq!(result.failures, result.failed_endpoints.len(), "{what}");
+                    for (id, error) in &result.failed_endpoints {
+                        assert!(!with_sink.contains(&id.0), "{what}");
+                        assert!(is_no_sink(error, *id), "{what}: {error:?}");
+                    }
+                }
+                (DispatchStrategy::Unicast, Err(error)) => {
+                    assert!(received.is_empty(), "{what}");
+                    let chosen = (1..=3).find(|id| is_no_sink(&error, EndpointId(*id)));
+                    let chosen = chosen.expect("an error that names the endpoint");
+                    assert!(!with_sink.contains(&chosen), "{what}");
+                }
+                (
+                    DispatchStrategy::QuorumCast { .. },
+                    Err(DispatchError::QuorumNotReached { achieved, required }),
+                ) => {
+                    assert_eq!((achieved, required), (received.len(), 2), "{what}");
+                    assert_eq!(received.len(), with_sink.len(), "{what}");
+                    assert!(received.len() < 2, "{what}");
+                }
+                (_, Err(error)) => panic!("{what}: {error:?}"),
+            }
+            for endpoint in &endpoints {
+                let failures = endpoint.failures.load(Ordering::Relaxed);
+                assert_eq!(
+                    failures, 0,
+                    "{what}: a missing sink is not loss on the path"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_required_sink_ends_with_the_endpoint_it_was_registered_for() {
+    let (table, admin, _endpoints) = three_endpoints();
+    let dispatcher = dispatcher_with_required_sinks(&table);
+    let broadcast = |esi| {
+        let result = dispatch(&dispatcher, esi, DispatchStrategy::Broadcast).expect("broadcast");
+        result.sent_to.iter().map(|id| id.0).collect::<Vec<_>>()
+    };
+    let received = [1, 2, 3].map(|id| {
+        let (sink, received) = RecordingSink::new();
+        dispatcher.add_sink(EndpointId(id), sink);
+        received
+    });
+    assert_eq!(broadcast(1), [1, 2, 3]);
+
+    table
+        .remove_endpoint_with(&admin, EndpointId(2))
+        .expect("own table");
+    assert_eq!(broadcast(2), [1, 3]);
+
+    // Added again under the same id, and once more in the place of itself.
+    for esi in [3, 4] {
+        table.register_endpoint(test_endpoint(2));
+        assert_eq!(broadcast(esi), [1, 3]);
+    }
+    let (sink, second) = RecordingSink::new();
+    dispatcher.add_sink(EndpointId(2), sink);
+    assert_eq!(broadcast(5), [1, 2, 3]);
+    assert_eq!(*received[0].lock(), [1, 2, 3, 4, 5]);
+    assert_eq!(*received[1].lock(), [1], "the first sink of endpoint 2");
+    assert_eq!(*second.lock(), [5]);
+
+    assert!(dispatcher.remove_sink(EndpointId(2)));
+    assert!(!dispatcher.remove_sink(EndpointId(2)));
+    assert_eq!(broadcast(6), [1, 3]);
+    assert_eq!(*second.lock(), [5]);
+}
+
+#[test]
+fn a_required_sink_that_came_before_its_endpoint_takes_the_first_one() {
+    let (table, admin) = RoutingTable::new_with_admin();
+    let table = Arc::new(table);
+    let dispatcher = dispatcher_with_required_sinks(&table);
+    let (sink, received) = RecordingSink::new();
+    dispatcher.add_sink(EndpointId(4), sink);
+
+    table.register_endpoint(test_endpoint(4));
+    let result = dispatch(&dispatcher, 1, DispatchStrategy::Broadcast).expect("first");
+    assert_eq!(result.sent_to.as_slice(), [EndpointId(4)]);
+
+    table
+        .remove_endpoint_with(&admin, EndpointId(4))
+        .expect("own table");
+    table.register_endpoint(test_endpoint(4));
+    let result = dispatch(&dispatcher, 2, DispatchStrategy::Broadcast).expect("second");
+    assert!(result.sent_to.is_empty());
+    assert_eq!(*received.lock(), [1]);
+
+    // An endpoint that only a route knows has no entry that could end.
+    let outside = Arc::new(test_endpoint(8));
+    table.add_route(
+        RouteKey::Default,
+        RoutingEntry::new(vec![outside], Time::ZERO),
+    );
+    let (sink, received) = RecordingSink::new();
+    dispatcher.add_sink(EndpointId(8), sink);
+    for esi in [3, 4] {
+        dispatch(&dispatcher, esi, DispatchStrategy::Unicast).expect("outside the table");
+    }
+    assert_eq!(*received.lock(), [3, 4]);
+}
+
+/// What `SymbolDispatcher::new` has done since v0.4.3 stays as it is: a missing sink is a
+/// simulation, and an endpoint that is registered again keeps its sink.
+#[test]
+fn by_default_a_missing_sink_counts_as_sent_and_a_sink_stays() {
+    let (table, _admin, endpoints) = three_endpoints();
+    let router = Arc::new(SymbolRouter::new(Arc::clone(&table)));
+    let dispatcher = SymbolDispatcher::new(router, DispatchConfig::default());
+    let (sink, received) = RecordingSink::new();
+    dispatcher.add_sink(EndpointId(2), sink);
+    table.register_endpoint(test_endpoint(2));
+
+    let result = dispatch(&dispatcher, 1, DispatchStrategy::Broadcast).expect("broadcast");
+
+    let sent_to: Vec<_> = result.sent_to.iter().map(|id| id.0).collect();
+    assert_eq!(sent_to, [1, 2, 3]);
+    assert_eq!(*received.lock(), [1]);
+    assert_eq!(endpoints[0].symbols_sent.load(Ordering::Relaxed), 1);
+}

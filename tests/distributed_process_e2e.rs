@@ -3,10 +3,11 @@
 //! The test process is the origin. Every replica is a process of its own with its own store and
 //! runtime, and so is the node that takes the region over. Each scenario prints rows behind
 //! `E2E_ROW `, one JSON object per step. Suite: asupersync-bi2462.294.11; its other scenarios join
-//! this file together with the repairs that they prove.
+//! this file together with the repairs that they prove. E2E-DIST-01 is about the symbol router and
+//! needs sockets, but no second process.
 //!
 //! `E2E_DIST_PLANT=old_sync` puts `RegionBridge::sync`, which sends nothing, in the place of
-//! `RegionBridge::sync_replicas`. Every scenario must fail then.
+//! `RegionBridge::sync_replicas`. E2E-DIST-02 and E2E-DIST-03 must fail then.
 
 #![cfg(all(
     unix,
@@ -34,6 +35,7 @@ use asupersync::distributed::{
     EncodingConfig, RegionBridge, RegionSnapshot, ReplicaSync, ReplicaSyncError, ReplicaSyncResult,
     StateEncoder, SyncResult, TaskState,
 };
+use asupersync::net::UdpSocket;
 use asupersync::record::distributed_region::{
     ConsistencyLevel, DistributedRegionConfig, ReplicaInfo,
 };
@@ -48,10 +50,14 @@ use asupersync::tls::{
     Certificate, CertificateChain, CertificatePin, CertificatePinSet, ClientAuth, PrivateKey,
     RootCertStore, TlsAcceptor, TlsAcceptorBuilder, TlsConnector, TlsConnectorBuilder,
 };
-use asupersync::types::{Budget, RegionId, TaskId, Time};
+use asupersync::transport::{
+    DispatchConfig, DispatchStrategy, Endpoint, EndpointId, RoutingTable, SymbolDatagramLimits,
+    SymbolDispatcher, SymbolRouter, UdpSymbolSink,
+};
+use asupersync::types::{Budget, ObjectId, RegionId, Symbol, SymbolId, SymbolKind, TaskId, Time};
 use asupersync::util::DetRng;
 use std::io::{self, BufRead, Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, UdpSocket as StdUdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -604,6 +610,147 @@ fn run<F: Future<Output = ()>>(scenario: impl FnOnce(Cx) -> F) {
     });
     assert!(runtime.diagnostics().find_leaked_obligations().is_empty());
     assert!(runtime.shutdown_timeout(Duration::from_secs(5)));
+}
+
+/// Three sockets that belong to nobody but the test, one behind each endpoint of a table.
+struct Sockets {
+    receivers: Vec<StdUdpSocket>,
+    table: Arc<RoutingTable>,
+    dispatcher: SymbolDispatcher,
+    sent: u32,
+}
+
+impl Sockets {
+    fn new(table: RoutingTable, required: bool) -> Self {
+        let table = Arc::new(table);
+        let router = Arc::new(SymbolRouter::new(Arc::clone(&table)));
+        let dispatcher = SymbolDispatcher::new(router, DispatchConfig::default());
+        let receivers = (1..=3)
+            .map(|id| {
+                let socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+                // Loopback delivers before `send_to` returns; this only bounds the empty reads.
+                socket
+                    .set_read_timeout(Some(Duration::from_millis(300)))
+                    .unwrap();
+                let address = socket.local_addr().unwrap().to_string();
+                table.register_endpoint(Endpoint::new(EndpointId(id), address));
+                socket
+            })
+            .collect();
+        Self {
+            receivers,
+            table,
+            dispatcher: if required {
+                dispatcher.with_required_sinks()
+            } else {
+                dispatcher
+            },
+            sent: 0,
+        }
+    }
+
+    async fn add_sink(&self, id: usize) {
+        let peer = self.receivers[id - 1].local_addr().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink = UdpSymbolSink::new(socket, peer, SymbolDatagramLimits::default()).unwrap();
+        let id = EndpointId(id as u64);
+        self.dispatcher.add_sink(id, Box::new(sink));
+    }
+
+    /// One symbol to every endpoint. Compares where the dispatcher says that it went with what
+    /// the sockets have, and prints both. A failed endpoint has to be named as one without a sink.
+    async fn broadcast(&mut self, cx: &Cx, step: &str, expected: &str) {
+        let started = Instant::now();
+        self.sent += 1;
+        let text = format!("symbol number {} of {step}", self.sent);
+        let id = SymbolId::new(ObjectId::new(2, 12), 0, self.sent);
+        let symbol = Symbol::new(id, text.clone().into_bytes(), SymbolKind::Source);
+        let symbol = SecurityContext::new(symbol_key()).sign_symbol(&symbol);
+        let result = self
+            .dispatcher
+            .dispatch_with_strategy(cx, symbol, DispatchStrategy::Broadcast)
+            .await
+            .expect("broadcast");
+
+        let sent_to: Vec<_> = result.sent_to.iter().map(|id| id.0).collect();
+        let mut without_sink = Vec::new();
+        for (id, error) in &result.failed_endpoints {
+            assert!(error.to_string().contains("no sink registered"), "{error}");
+            without_sink.push(id.0);
+        }
+        let mut received = Vec::new();
+        for (id, socket) in (1_u64..).zip(&self.receivers) {
+            let mut datagram = [0; 2048];
+            while let Ok(length) = socket.recv(&mut datagram) {
+                let found = datagram[..length]
+                    .windows(text.len())
+                    .any(|part| part == text.as_bytes());
+                assert!(found, "{step}: socket {id} has a datagram of another step");
+                received.push(id);
+            }
+        }
+        let observed =
+            format!("sent to {sent_to:?}, received by {received:?}, no sink {without_sink:?}");
+        let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
+        println!(
+            "E2E_ROW {{\"schema_version\":1,\"bead_id\":\"asupersync-bi2462.212\",\
+             \"scenario_id\":\"E2E-DIST-01\",\"step\":\"{step}\",\"commit\":\"{commit}\",\
+             \"pid\":{},\"messaging_fabric\":{},\"expected_outcome\":\"{expected}\",\
+             \"observed_outcome\":\"{observed}\",\"duration_ms\":{}}}",
+            std::process::id(),
+            cfg!(feature = "messaging-fabric"),
+            started.elapsed().as_millis()
+        );
+        assert_eq!(observed, expected, "{step}");
+    }
+}
+
+/// The suite is built without `messaging-fabric`, as every default build is. Until
+/// asupersync-bi2462.212 such a build could not remove an endpoint, and a dispatcher counted a
+/// symbol for an endpoint without a sink as sent. By default it still does; that is the control.
+#[test]
+fn e2e_dist_01_a_symbol_counts_as_sent_where_a_socket_received_it() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    run(|cx| async move {
+        let (table, admin) = RoutingTable::new_with_admin();
+        let mut sockets = Sockets::new(table, true);
+        for id in [1, 2] {
+            sockets.add_sink(id).await;
+        }
+        let two_of_three = "sent to [1, 2], received by [1, 2], no sink [3]";
+        sockets
+            .broadcast(&cx, "one of three without a sink", two_of_three)
+            .await;
+        sockets.add_sink(3).await;
+        let all = "sent to [1, 2, 3], received by [1, 2, 3], no sink []";
+        sockets.broadcast(&cx, "three sinks", all).await;
+
+        let second = EndpointId(2);
+        let removed = sockets.table.remove_endpoint_with(&admin, second).unwrap();
+        let address = removed.expect("endpoint 2").address.clone();
+        let removed = "sent to [1, 3], received by [1, 3], no sink []";
+        sockets.broadcast(&cx, "endpoint removed", removed).await;
+        sockets
+            .table
+            .register_endpoint(Endpoint::new(second, address));
+        let again = "sent to [1, 3], received by [1, 3], no sink [2]";
+        sockets
+            .broadcast(&cx, "added again, its old sink still there", again)
+            .await;
+        sockets.add_sink(2).await;
+        sockets
+            .broadcast(&cx, "added again, with a new sink", all)
+            .await;
+
+        let mut control = Sockets::new(RoutingTable::new(), false);
+        for id in [1, 2] {
+            control.add_sink(id).await;
+        }
+        let simulated = "sent to [1, 2, 3], received by [1, 2], no sink []";
+        control
+            .broadcast(&cx, "control: sinks not required", simulated)
+            .await;
+    });
 }
 
 #[test]
