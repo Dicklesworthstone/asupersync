@@ -8,6 +8,7 @@ use crate::http::h1::stream::{
     FramedIncomingRequestBodyWriter, IncomingBodyAdmissionError, IncomingBodyError,
     IncomingRequestBody, RequestHead, StreamingServerRequest,
 };
+use crate::tracing_compat::debug;
 use std::num::NonZeroU64;
 use std::task::Context;
 
@@ -319,6 +320,9 @@ impl LiveRequest {
 
     /// Stop taking request input while the response path keeps the stream.
     fn abandon(&mut self, error: IncomingBodyError) {
+        if !self.abandoned {
+            debug!(error = %error, "h2 request body abandoned");
+        }
         self.abandoned = true;
         self.pending_data.clear();
         self.pending_trailers = None;

@@ -2826,19 +2826,20 @@ PERIODIC_LANES = (
         min_passed=25,
     ),
     # The native runtime and its HTTP/1, HTTP/2, WebSocket and HTTP/3 servers against slow, silent and refused peers
-    # on real sockets. No other lane runs these suites. Some rows measure time, so the tests run one by one
-    # (bi2462.181, bi2462.202, bi2462.294).
+    # on real sockets. No other lane runs these suites. Some rows measure time, so the tests run one by one, and one
+    # reads the trace of the server (bi2462.181, bi2462.202, bi2462.204.2, bi2462.294).
     Periodic(
         "native-suites",
         (
             *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "-p", "asupersync", "--no-fail-fast", "--features",
-            "http2-streaming,http3,test-internals,tls", *(part for suite in NATIVE_SUITES for part in ("--test", suite)),
+            "http2-streaming,http3,test-internals,tls,tracing-integration",
+            *(part for suite in NATIVE_SUITES for part in ("--test", suite)),
             "--", "--nocapture", "--test-threads=1",
         ),
         dt.timedelta(days=7),
         "test",
         expected_targets=NATIVE_SUITES,
-        min_passed=75,
+        min_passed=79,
     ),
     # A Kafka configuration that would send credentials or records in plaintext is refused before any connection, for
     # every client type (bi2462.211). It needs no broker.

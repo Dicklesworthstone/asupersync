@@ -1824,3 +1824,780 @@ mod bi2462_310_answer_to_a_deadline_e2e {
         assert!(failed.is_empty(), "{failed:#?}");
     }
 }
+
+/// Companion scenario for `asupersync-bi2462.204.2` (`E2E-HTTP-06`).
+///
+/// A client uploads 100 MB to a handler that reads through a streaming
+/// extractor, and the request is cancelled on the way. The server runs in a
+/// child process. It logs why the request body ended, and counts what it still
+/// reads of an HTTP/1.1 upload; over HTTP/2 the client counts what it may send.
+#[cfg(all(feature = "http2-streaming", feature = "tracing-integration"))]
+mod bi2462_204_2_cancelled_upload_e2e {
+    use super::Owned;
+    use asupersync::Cx;
+    use asupersync::http::h1::codec::HttpError;
+    use asupersync::http::h1::server::{
+        HostPolicy, Http1Config, Http1StreamingConfig, Http1StreamingServer,
+    };
+    use asupersync::http::h1::stream::StreamingServerRequest;
+    use asupersync::http::h2::listener::{Http2Listener, Http2StreamingListenerConfig};
+    use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use asupersync::net::{TcpListener as AsyncTcpListener, TcpStream as AsyncTcpStream};
+    use asupersync::runtime::RuntimeBuilder;
+    use asupersync::types::CancelKind;
+    use asupersync::web::extract::{BodyLimits, Json};
+    use asupersync::web::multipart::{
+        MultipartLimits, StreamingMultipart, StreamingMultipartError,
+    };
+    use asupersync::web::{AsyncCxFnHandler1, FnHandler, RequestBodyPolicy, Router, get, post};
+    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::pin::Pin;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock, mpsc};
+    use std::task::{Context, Poll};
+    use std::time::{Duration, Instant};
+
+    const CASE: &str = "ASUPERSYNC_CANCELLED_UPLOAD_CASE";
+    const WHOLE: usize = 100 * 1024 * 1024;
+    /// What the server has taken when the request is cancelled.
+    const FIRST: usize = 4 * 1024 * 1024;
+    /// One read of the HTTP/1.1 server.
+    const READ: usize = 8 * 1024;
+    /// The credit of an HTTP/2 stream.
+    const CREDIT: usize = 65_535;
+    const DEADLINE: Duration = Duration::from_secs(3);
+    /// Bounds a failed run. No result depends on it.
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Protocol {
+        /// `Http1StreamingServer::serve`, behind `Http1Listener::run_streaming`.
+        Http1,
+        /// `serve_owned`, behind `run_streaming_owned_in`.
+        Http1Owned,
+        /// `serve_produced`, behind `run_produced`.
+        Http1Produced,
+        /// `serve_produced_owned`, behind `run_produced_owned_in`.
+        Http1ProducedOwned,
+        Http2,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum End {
+        Deadline,
+        Cancelled,
+        /// The handler answers without a look at the body.
+        Dropped,
+    }
+
+    struct Case {
+        name: &'static str,
+        protocol: Protocol,
+        route: &'static str,
+        end: End,
+    }
+
+    static CASES: [Case; 12] = [
+        case(
+            "HTTP/1.1 JSON deadline",
+            Protocol::Http1,
+            "/json",
+            End::Deadline,
+        ),
+        case(
+            "HTTP/1.1 parts cancelled",
+            Protocol::Http1,
+            "/parts",
+            End::Cancelled,
+        ),
+        case(
+            "HTTP/1.1 owned parts deadline",
+            Protocol::Http1Owned,
+            "/parts",
+            End::Deadline,
+        ),
+        case(
+            "HTTP/1.1 owned JSON cancelled",
+            Protocol::Http1Owned,
+            "/json",
+            End::Cancelled,
+        ),
+        case(
+            "HTTP/1.1 produced JSON deadline",
+            Protocol::Http1Produced,
+            "/json",
+            End::Deadline,
+        ),
+        case(
+            "HTTP/1.1 produced parts cancelled",
+            Protocol::Http1Produced,
+            "/parts",
+            End::Cancelled,
+        ),
+        case(
+            "HTTP/1.1 owned produced parts deadline",
+            Protocol::Http1ProducedOwned,
+            "/parts",
+            End::Deadline,
+        ),
+        case(
+            "HTTP/1.1 owned produced JSON cancelled",
+            Protocol::Http1ProducedOwned,
+            "/json",
+            End::Cancelled,
+        ),
+        case("HTTP/1.1 dropped", Protocol::Http1, "/drop", End::Dropped),
+        case(
+            "HTTP/2 JSON deadline",
+            Protocol::Http2,
+            "/json",
+            End::Deadline,
+        ),
+        case(
+            "HTTP/2 parts cancelled",
+            Protocol::Http2,
+            "/parts",
+            End::Cancelled,
+        ),
+        case("HTTP/2 dropped", Protocol::Http2, "/drop", End::Dropped),
+    ];
+
+    const fn case(name: &'static str, protocol: Protocol, route: &'static str, end: End) -> Case {
+        Case {
+            name,
+            protocol,
+            route,
+            end,
+        }
+    }
+
+    impl Case {
+        fn content_type(&self) -> &'static str {
+            match self.route {
+                "/parts" => "multipart/form-data; boundary=part",
+                _ => "application/json",
+            }
+        }
+
+        /// The start of a body that goes on with one long text.
+        fn opening(&self) -> &'static [u8] {
+            match self.route {
+                "/parts" => {
+                    b"--part\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\n"
+                }
+                _ => b"{\"text\":\"",
+            }
+        }
+    }
+
+    /// The connection of an upload. After its first part no byte arrives until the request is
+    /// cancelled, so that the handler and the server both wait at that moment; then the client's
+    /// next bytes are there at once. The cancellation wakes the request, so this needs no waker.
+    struct Upload {
+        inner: AsyncTcpStream,
+        request: Arc<OnceLock<Cx>>,
+        pauses: bool,
+        paused: Arc<AtomicBool>,
+        read: Arc<AtomicUsize>,
+        read_after: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for Upload {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            task: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let cancelled = self.request.get().is_some_and(Cx::is_cancel_requested);
+            if self.pauses && !cancelled && self.read.load(Ordering::SeqCst) >= FIRST {
+                self.paused.store(true, Ordering::SeqCst);
+                return Poll::Pending;
+            }
+            let before = buffer.filled().len();
+            let result = Pin::new(&mut self.inner).poll_read(task, buffer);
+            let count = buffer.filled().len() - before;
+            self.read.fetch_add(count, Ordering::SeqCst);
+            if cancelled {
+                self.read_after.fetch_add(count, Ordering::SeqCst);
+            }
+            result
+        }
+    }
+
+    impl AsyncWrite for Upload {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            task: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(task, bytes)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(task)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(task)
+        }
+    }
+
+    fn router(request: Arc<OnceLock<Cx>>) -> Router {
+        let limits = RequestBodyPolicy::new()
+            .max_total_body_size(2 * WHOLE)
+            .body_limits(BodyLimits::new().max_json_body_size(2 * WHOLE))
+            .multipart_limits(
+                MultipartLimits::new()
+                    .max_total_size(2 * WHOLE)
+                    .max_part_body_size(2 * WHOLE),
+            );
+        Router::new()
+            .without_default_trace()
+            .with_server_body_policy(limits)
+            .route(
+                "/json",
+                post(AsyncCxFnHandler1::<_, Json<serde_json::Value>>::new(
+                    |_cx: Cx, _body: Json<serde_json::Value>| async { "complete" },
+                )),
+            )
+            .route(
+                "/parts",
+                post(AsyncCxFnHandler1::<_, StreamingMultipart>::new(
+                    |cx: Cx, mut parts: StreamingMultipart| async move {
+                        while let Some(mut part) = parts.next_field(&cx).await? {
+                            while part.next_chunk(&cx).await?.is_some() {}
+                        }
+                        Ok::<_, StreamingMultipartError>("complete")
+                    },
+                )),
+            )
+            .route("/drop", post(FnHandler::new(|| "accepted")))
+            .route(
+                "/cancel",
+                get(FnHandler::new(move || {
+                    cancel(&request);
+                    "cancelled"
+                })),
+            )
+    }
+
+    fn cancel(request: &OnceLock<Cx>) {
+        request
+            .get()
+            .expect("the upload runs")
+            .cancel_with(CancelKind::User, Some("the upload is not wanted any more"));
+    }
+
+    fn ended<T>(connection: Result<T, HttpError>) -> String {
+        connection.map_or_else(|error| format!("{error:?}"), |_| "whole".to_owned())
+    }
+
+    /// The child process.
+    fn serve(name: &str) {
+        let case = CASES
+            .iter()
+            .find(|case| case.name == name)
+            .expect("a case of this module");
+        tracing_subscriber::fmt()
+            .with_env_filter("asupersync::http=debug")
+            .with_ansi(false)
+            .with_writer(io::stdout)
+            .init();
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(2)
+            .build()
+            .expect("build runtime");
+        let handle = runtime.handle();
+        runtime.block_on(async move {
+            let request = Arc::new(OnceLock::new());
+            let deadline = (case.end == End::Deadline).then_some(DEADLINE);
+            let hosts = HostPolicy::allow_list(vec!["localhost".to_owned()]);
+            let router = router(Arc::clone(&request));
+            if case.protocol == Protocol::Http2 {
+                let mut config = Http2StreamingListenerConfig::default();
+                config.listener = config
+                    .listener
+                    .host_policy(hosts)
+                    .request_timeout(deadline)
+                    .max_body_size(2 * WHOLE);
+                let (handler, config) = router.into_http2_streaming_parts(config);
+                let handler = move |head: StreamingServerRequest| {
+                    let (handler, request) = (handler.clone(), Arc::clone(&request));
+                    async move {
+                        // The first request is the upload.
+                        let _ = request.set(Cx::current().expect("the context of a request"));
+                        handler(head).await
+                    }
+                };
+                let listener =
+                    Http2Listener::bind_streaming_with_config("127.0.0.1:0", handler, config)
+                        .await
+                        .expect("bind the listener");
+                println!("port={}", listener.local_addr().expect("an address").port());
+                // Until the parent ends this process.
+                listener.run_streaming(&handle).await.expect("serve");
+                return;
+            }
+
+            let config = Http1Config::default()
+                .host_policy(hosts)
+                .request_timeout(deadline)
+                .max_body_size(2 * WHOLE);
+            // The control reads its answer although the rest of the upload is refused.
+            let config = Http1StreamingConfig::from(config)
+                .preserve_response_on_drain_failure(case.end == End::Dropped);
+            let paused = Arc::new(AtomicBool::new(false));
+            let read = Arc::new(AtomicUsize::new(0));
+            let read_after = Arc::new(AtomicUsize::new(0));
+            let listener = AsyncTcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the listener");
+            println!("port={}", listener.local_addr().expect("an address").port());
+            let (inner, _) = listener.accept().await.expect("accept the client");
+            let socket = Upload {
+                inner,
+                request: Arc::clone(&request),
+                pauses: case.end != End::Dropped,
+                paused: Arc::clone(&paused),
+                read: Arc::clone(&read),
+                read_after: Arc::clone(&read_after),
+            };
+            if case.end == End::Cancelled {
+                let (request, paused) = (Arc::clone(&request), Arc::clone(&paused));
+                std::thread::spawn(move || {
+                    while !paused.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    cancel(&request);
+                });
+            }
+            let owned = matches!(
+                case.protocol,
+                Protocol::Http1Owned | Protocol::Http1ProducedOwned
+            );
+            let cx = Cx::current().expect("the context of the runtime");
+            let connection = if matches!(case.protocol, Protocol::Http1 | Protocol::Http1Owned) {
+                let (handler, config) = router.into_http1_streaming_parts(config);
+                let handler = move |cx: Cx, head: StreamingServerRequest| {
+                    let _ = request.set(cx.clone());
+                    handler(cx, head)
+                };
+                let server = Http1StreamingServer::with_config(handler, config);
+                cx.spawn(move |cx| async move {
+                    if owned {
+                        ended(server.serve_owned(&cx, socket).await)
+                    } else {
+                        ended(server.serve(&cx, socket).await)
+                    }
+                })
+            } else {
+                let (handler, config) = router.into_http1_produced_parts(config);
+                let handler = move |cx: Cx, head: StreamingServerRequest| {
+                    let _ = request.set(cx.clone());
+                    handler(cx, head)
+                };
+                let server = Http1StreamingServer::with_config_produced(handler, config);
+                cx.spawn(move |cx| async move {
+                    if owned {
+                        ended(server.serve_produced_owned(&cx, socket).await)
+                    } else {
+                        ended(server.serve_produced(&cx, socket).await)
+                    }
+                })
+            };
+            let mut connection = connection.expect("spawn the connection");
+            let served = connection.join(&cx).await.expect("the connection ends");
+            println!(
+                "served={served} paused={} read={} read_after={}",
+                paused.load(Ordering::SeqCst),
+                read.load(Ordering::SeqCst),
+                read_after.load(Ordering::SeqCst),
+            );
+        });
+    }
+
+    /// What the client has seen.
+    struct Seen {
+        /// Body bytes sent, before and after the server's answer began.
+        sent: usize,
+        sent_after: usize,
+        /// The handler had taken everything sent, and no more credit came after that.
+        waited: bool,
+        answer: String,
+    }
+
+    fn connect(port: u16) -> TcpStream {
+        let peer = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        peer.set_nodelay(true).expect("set the option");
+        peer.set_read_timeout(Some(LIMIT))
+            .expect("set the read limit");
+        peer.set_write_timeout(Some(LIMIT))
+            .expect("set the write limit");
+        peer
+    }
+
+    /// Sends until the server closes, and reads the answer meanwhile.
+    fn upload_over_http1(case: &Case, port: u16) -> Seen {
+        let mut peer = connect(port);
+        let mut answers = peer.try_clone().expect("a second handle");
+        let answer = std::thread::spawn(move || {
+            let mut answer = Vec::new();
+            // The server closes while the client still sends, so this may end with a reset.
+            let _ = answers.read_to_end(&mut answer);
+            String::from_utf8_lossy(&answer).into_owned()
+        });
+        let head = format!(
+            "POST {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {}\r\nContent-Length: {WHOLE}\r\n\r\n",
+            case.route,
+            case.content_type()
+        );
+        peer.write_all(head.as_bytes()).expect("send the head");
+        peer.write_all(case.opening()).expect("send the opening");
+        let piece = vec![b'a'; 64 * 1024];
+        let mut sent = case.opening().len();
+        while sent < WHOLE {
+            match peer.write(&piece[..piece.len().min(WHOLE - sent)]) {
+                Ok(count) => sent += count,
+                Err(_) => break,
+            }
+        }
+        Seen {
+            sent,
+            sent_after: 0,
+            waited: false,
+            answer: answer.join().expect("the reader of the answer"),
+        }
+    }
+
+    fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+        let length = u32::try_from(payload.len()).expect("a short frame");
+        let mut frame = length.to_be_bytes()[1..].to_vec();
+        frame.extend([kind, flags]);
+        frame.extend(stream.to_be_bytes());
+        frame.extend(payload);
+        frame
+    }
+
+    /// A header field as text, under a name of HPACK's static table.
+    fn field(name: u8, value: &str) -> Vec<u8> {
+        let mut field = match name {
+            0..=14 => vec![name],
+            _ => vec![15, name - 15],
+        };
+        field.push(u8::try_from(value.len()).expect("a short value"));
+        field.extend(value.as_bytes());
+        field
+    }
+
+    fn word(bytes: &[u8]) -> usize {
+        let word = u32::from_be_bytes(bytes.try_into().expect("four bytes"));
+        usize::try_from(word).expect("a 64-bit machine")
+    }
+
+    /// Sends as far as the server's credit goes, stops after the first part until the answer has
+    /// begun, and then uses up the credit it has left.
+    fn upload_over_http2(case: &Case, port: u16) -> Seen {
+        const DATA: u8 = 0;
+        const HEADERS: u8 = 1;
+        const RST_STREAM: u8 = 3;
+        const SETTINGS: u8 = 4;
+        const GOAWAY: u8 = 7;
+        const WINDOW_UPDATE: u8 = 8;
+        const END_HEADERS: u8 = 4;
+        const END_STREAM: u8 = 1;
+
+        // `:method` POST or GET and `:scheme` http by index; `:authority`, `:path`,
+        // `content-type` and `content-length` as text.
+        let upload = [
+            vec![0x83, 0x86],
+            field(1, "localhost"),
+            field(4, case.route),
+            field(31, case.content_type()),
+            field(28, &WHOLE.to_string()),
+        ];
+        let cancel = [vec![0x82, 0x86], field(1, "localhost"), field(4, "/cancel")];
+        let mut peer = connect(port);
+        let opening = [
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec(),
+            frame(SETTINGS, 0, 0, &[]),
+            frame(HEADERS, END_HEADERS, 1, &upload.concat()),
+        ];
+        peer.write_all(&opening.concat()).expect("send the request");
+
+        let mut goal = if case.end == End::Dropped {
+            WHOLE
+        } else {
+            FIRST
+        };
+        let mut seen = Seen {
+            sent: 0,
+            sent_after: 0,
+            waited: false,
+            answer: String::new(),
+        };
+        // Credit granted by the server, of the stream and of the connection.
+        let (mut stream, mut connection) = (CREDIT, CREDIT);
+        let (mut returned, mut answered) = (0, false);
+        'exchange: loop {
+            while seen.sent < goal {
+                let room = stream.min(connection).saturating_sub(seen.sent);
+                let count = room.min(goal - seen.sent).min(16 * 1024);
+                if count == 0 {
+                    break;
+                }
+                let mut data = vec![b'a'; count];
+                if seen.sent == 0 {
+                    data[..case.opening().len()].copy_from_slice(case.opening());
+                }
+                if peer.write_all(&frame(DATA, 0, 1, &data)).is_err() {
+                    break 'exchange;
+                }
+                seen.sent += count;
+                if answered {
+                    seen.sent_after += count;
+                }
+            }
+            if !seen.waited && !answered && seen.sent == FIRST && returned == FIRST {
+                seen.waited = true;
+                if case.end == End::Cancelled {
+                    let ends = END_HEADERS | END_STREAM;
+                    peer.write_all(&frame(HEADERS, ends, 3, &cancel.concat()))
+                        .expect("send the second request");
+                }
+            }
+            let mut head = [0; 9];
+            if peer.read_exact(&mut head).is_err() {
+                break;
+            }
+            let mut payload = vec![0; word(&[0, head[0], head[1], head[2]])];
+            peer.read_exact(&mut payload).expect("read a frame");
+            match (head[3], head[4], word(&head[5..])) {
+                (SETTINGS, 0, _) => {
+                    for setting in payload.as_chunks::<6>().0 {
+                        // SETTINGS_INITIAL_WINDOW_SIZE
+                        if setting[..2] == [0, 4] {
+                            assert_eq!(word(&setting[2..]), CREDIT, "the default of the listener");
+                        }
+                    }
+                    peer.write_all(&frame(SETTINGS, 1, 0, &[]))
+                        .expect("acknowledge the settings");
+                }
+                (WINDOW_UPDATE, _, 0) => connection += word(&payload),
+                (WINDOW_UPDATE, _, 1) => {
+                    stream += word(&payload);
+                    returned += word(&payload);
+                }
+                (HEADERS, _, 1) => {
+                    answered = true;
+                    goal = WHOLE;
+                }
+                (DATA, _, 1) => seen.answer.push_str(&String::from_utf8_lossy(&payload)),
+                (RST_STREAM, _, 1) | (GOAWAY, _, _) => break,
+                _ => {}
+            }
+        }
+        seen.waited &= returned == FIRST;
+        seen
+    }
+
+    /// The first line of the child that `find` accepts.
+    fn wait_for<T>(lines: &mpsc::Receiver<String>, find: impl Fn(&str) -> Option<T>) -> T {
+        let started = Instant::now();
+        let mut read = Vec::new();
+        while let Ok(line) = lines.recv_timeout(LIMIT.saturating_sub(started.elapsed())) {
+            if let Some(found) = find(&line) {
+                return found;
+            }
+            read.push(line);
+        }
+        panic!("missing after {:?}: {read:#?}", started.elapsed());
+    }
+
+    /// One upload to a server of its own. Prints its row and says whether it is as expected.
+    fn run(test: &str, name: &str) -> Result<(), String> {
+        let case = CASES
+            .iter()
+            .find(|case| case.name == name)
+            .expect("a case of this module");
+        let started = Instant::now();
+        let test = format!("bi2462_204_2_cancelled_upload_e2e::{test}");
+        let mut child = Owned(
+            Command::new(std::env::current_exe().expect("this program"))
+                .args(["--exact", test.as_str(), "--nocapture", "--test-threads=1"])
+                .env(CASE, name)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("start the server"),
+        );
+        let output = child.0.stdout.take().expect("the output of the server");
+        let (sender, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let port = wait_for(&lines, |line| {
+            line.split_once("port=")
+                .and_then(|(_, port)| port.parse::<u16>().ok())
+        });
+        let (protocol, seen) = if case.protocol == Protocol::Http2 {
+            ("HTTP/2", upload_over_http2(case, port))
+        } else {
+            ("HTTP/1.1", upload_over_http1(case, port))
+        };
+        let reason = wait_for(&lines, |line| {
+            (line.contains("request body terminated") || line.contains("request body abandoned"))
+                .then(|| line.split_once("error=").map(|(_, error)| error.to_owned()))
+                .flatten()
+        });
+        let number = |line: &str, key: &str| {
+            line.split_whitespace()
+                .find_map(|word| word.strip_prefix(key)?.parse::<usize>().ok())
+        };
+        let (waited, read, drained) = if case.protocol == Protocol::Http2 {
+            (seen.waited, seen.sent, seen.sent_after)
+        } else {
+            wait_for(&lines, |line| {
+                let read = number(line, "read=")?;
+                let after = number(line, "read_after=")?;
+                let drained = if case.end == End::Dropped {
+                    read
+                } else {
+                    after
+                };
+                Some((line.contains("paused=true"), read, drained))
+            })
+        };
+
+        let answer = |texts: &[&str]| texts.iter().any(|text| seen.answer.contains(text));
+        let (reasons, most, answered): (&[&str], _, _) = match (case.end, case.protocol) {
+            // The request's own timer and the server race for the same deadline.
+            (End::Deadline, Protocol::Http2) => (
+                &[
+                    "request body cancelled (Deadline)",
+                    "request body cancelled (Timeout)",
+                ],
+                CREDIT,
+                answer(&["ASUP-E501"]),
+            ),
+            (End::Deadline, _) => (
+                &[
+                    "request body cancelled (Deadline)",
+                    "request body cancelled (Timeout)",
+                ],
+                READ,
+                seen.answer.starts_with("HTTP/1.1 503") && answer(&["ASUP-E501"]),
+            ),
+            (End::Cancelled, Protocol::Http2) => (
+                &["request body cancelled (User)"],
+                CREDIT,
+                answer(&["multipart request body cancelled"]),
+            ),
+            (End::Cancelled, _) => (
+                &["request body cancelled (User)"],
+                READ,
+                seen.answer.is_empty(),
+            ),
+            (End::Dropped, Protocol::Http2) => (
+                &["request body consumer dropped"],
+                CREDIT,
+                answer(&["accepted"]),
+            ),
+            // The bounded drain has run into its limit of 512 KiB or 8 frames.
+            (End::Dropped, _) => (
+                &["unread request body exceeds drain bounds"],
+                512 * 1024 + READ,
+                seen.answer.starts_with("HTTP/1.1 200") && answer(&["accepted"]),
+            ),
+        };
+        let as_expected = reasons.iter().any(|text| reason.starts_with(text))
+            && drained <= most
+            // The bound for a cancelled upload means something only if a drain goes beyond it.
+            && (case.end != End::Dropped || drained > READ)
+            && read < WHOLE / 2
+            && waited == (case.end != End::Dropped)
+            && answered;
+        let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
+        let expected = format!("{}, at most {most} bytes more", reasons[0]);
+        let observed = if as_expected {
+            expected.clone()
+        } else {
+            format!("{reason}, {drained} bytes more")
+        };
+        println!(
+            "E2E_ROW {{\"schema_version\":1,\"bead_id\":\"asupersync-bi2462.204.2\",\
+             \"scenario_id\":\"E2E-HTTP-06\",\"step\":\"{name}\",\"commit\":\"{commit}\",\
+             \"protocol\":\"{protocol}\",\"port\":{port},\"cancel_kind\":\"{reason}\",\
+             \"bytes_sent\":{},\"bytes_read\":{read},\"drained_bytes\":{drained},\
+             \"expected_outcome\":\"{expected}\",\"observed_outcome\":\"{observed}\",\
+             \"duration_ms\":{}}}",
+            seen.sent,
+            started.elapsed().as_millis()
+        );
+        if as_expected {
+            Ok(())
+        } else {
+            Err(format!(
+                "{name}: {observed}, {read} bytes read, both sides waited: {waited}, answer {:?}",
+                seen.answer
+            ))
+        }
+    }
+
+    /// Runs its cases side by side, each with a server process of its own.
+    fn judge(test: &str, select: impl Fn(&Case) -> bool) {
+        let failed: Vec<String> = std::thread::scope(|scope| {
+            let runs: Vec<_> = CASES
+                .iter()
+                .filter(|case| select(case))
+                .map(|case| scope.spawn(move || run(test, case.name)))
+                .collect();
+            runs.into_iter()
+                .filter_map(|run| run.join().expect("a run ends").err())
+                .collect()
+        });
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    #[test]
+    fn e2e_http06_a_cancelled_http1_upload_is_read_no_further() {
+        if let Ok(name) = std::env::var(CASE) {
+            serve(&name);
+            return;
+        }
+        judge(
+            "e2e_http06_a_cancelled_http1_upload_is_read_no_further",
+            |case| case.protocol != Protocol::Http2 && case.end != End::Dropped,
+        );
+    }
+
+    #[test]
+    fn e2e_http06_a_cancelled_http2_upload_gets_no_more_credit() {
+        if let Ok(name) = std::env::var(CASE) {
+            serve(&name);
+            return;
+        }
+        judge(
+            "e2e_http06_a_cancelled_http2_upload_gets_no_more_credit",
+            |case| case.protocol == Protocol::Http2 && case.end != End::Dropped,
+        );
+    }
+
+    /// The control: nothing is cancelled, the handler does not want the body.
+    #[test]
+    fn e2e_http06_an_upload_that_its_handler_drops_is_answered() {
+        if let Ok(name) = std::env::var(CASE) {
+            serve(&name);
+            return;
+        }
+        judge(
+            "e2e_http06_an_upload_that_its_handler_drops_is_answered",
+            |case| case.end == End::Dropped,
+        );
+    }
+}
