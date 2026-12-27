@@ -822,6 +822,7 @@ const H3_CLOSED_CRITICAL_STREAM: u64 = 0x104;
 const H3_FRAME_ERROR: u64 = 0x106;
 const H3_SETTINGS_ERROR: u64 = 0x109;
 const H3_REQUEST_CANCELLED: u64 = 0x10c;
+const H3_REQUEST_INCOMPLETE: u64 = 0x10d;
 const H3_MESSAGE_ERROR: u64 = 0x10e;
 
 /// RFC 9114 section 8.1 code for a session error that ends the connection.
@@ -1600,6 +1601,8 @@ struct ListenerConnection {
     // retained data is dropped before reservation credit becomes reusable.
     body_reservations: RequestBodyReservations,
     seen_requests: BTreeSet<StreamId>,
+    // The seen requests whose stream the QUIC connection still has to keep.
+    kept_requests: BTreeSet<StreamId>,
     assembly: BTreeMap<StreamId, (Time, ServerRequestDeadline)>,
     initial_receive_window: u64,
     retiring: bool,
@@ -1791,6 +1794,7 @@ impl ListenerState {
                             self.request_body_budget.clone(),
                         ),
                         seen_requests: BTreeSet::new(),
+                        kept_requests: BTreeSet::new(),
                         assembly: BTreeMap::new(),
                         initial_receive_window,
                         retiring: false,
@@ -2147,6 +2151,7 @@ impl ListenerConnection {
             let terminal =
                 stream.recv_reset.is_some() || stream.receive_stopped_error_code.is_some();
             self.seen_requests.insert(id);
+            self.kept_requests.insert(id);
             self.next_request = self.next_request.max(id.0 + 4);
             lifetime_exhausted |= index + 1 == config.max_requests_per_connection;
             if terminal {
@@ -2241,6 +2246,24 @@ impl ListenerConnection {
         Ok(progress)
     }
 
+    /// A request stream is open while it assembles, while its request work
+    /// runs, and while a produced response still streams on it.
+    fn is_request_open(&self, id: &StreamId) -> bool {
+        self.assembly.contains_key(id)
+            || self.requests.contains_key(id)
+            || self.bridge.produced.contains_key(id)
+    }
+
+    /// Let the QUIC connection drop the streams of finished requests. It
+    /// would keep each of them until the peer leaves (br-asupersync-bi2462.303).
+    fn forget_finished_requests(&mut self, connection: &mut QuicConnection) {
+        let mut kept = std::mem::take(&mut self.kept_requests);
+        kept.retain(|id| {
+            self.is_request_open(id) || !self.session.forget_request_stream(connection, *id)
+        });
+        self.kept_requests = kept;
+    }
+
     /// Grant MAX_STREAMS credit as request streams finish: the peer may keep
     /// the pending-request cap of request streams open, up to the lifetime
     /// (br-asupersync-nbixp2 M3). A draining or retiring connection grants
@@ -2254,16 +2277,10 @@ impl ListenerConnection {
         if draining || self.retiring {
             return false;
         }
-        // A request stream is open while it assembles, while its request work
-        // runs, and while a produced response still streams on it.
         let open = self
-            .seen_requests
+            .kept_requests
             .iter()
-            .filter(|id| {
-                self.assembly.contains_key(id)
-                    || self.requests.contains_key(id)
-                    || self.bridge.produced.contains_key(id)
-            })
+            .filter(|id| self.is_request_open(id))
             .count();
         let finished = self.seen_requests.len().saturating_sub(open);
         let credit = request_stream_credit(config, u64::try_from(finished).unwrap_or(u64::MAX));
@@ -2656,6 +2673,19 @@ impl ListenerConnection {
                         // closing must retain the cancelled outcome.
                         request.terminal = None;
                         request.cancel(cx, config.request_drain_timeout);
+                    } else if connection
+                        .inner()
+                        .streams()
+                        .stream(stream_id)
+                        .is_ok_and(|stream| {
+                            stream.send_reset.is_none() && stream.send_final_size.is_none()
+                        })
+                    {
+                        // The request ended before it was complete, so nothing
+                        // here will ever answer it. Say so: the client may
+                        // have reset only its own half and wait for a response
+                        // (RFC 9114 section 4.1).
+                        connection.reset_stream(cx, stream_id, H3_REQUEST_INCOMPLETE)?;
                     }
                 }
                 NativeH3RouterIngress::Event(NativeH3RouterEvent::RequestRefused {
@@ -2835,6 +2865,7 @@ impl ListenerConnection {
                 _ => {}
             }
         }
+        self.forget_finished_requests(connection);
         progress |= self.refresh_receive_credit(cx, connection)?;
         progress |= self.refresh_stream_credit(connection, config, draining);
         if self.retirement_forced && self.requests.is_empty() && self.assembly.is_empty() {

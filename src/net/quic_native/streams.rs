@@ -757,6 +757,34 @@ impl QuicStream {
             .map_or(0, |run| run.len)
     }
 
+    /// Received bytes that take no more room: read, or discarded by a reset or
+    /// a local receive stop.
+    fn consumed_receive_bytes(&self) -> u64 {
+        if self.recv_reset.is_some() || self.receive_stopped_error_code.is_some() {
+            self.recv_credit.used()
+        } else {
+            self.read_offset
+        }
+    }
+
+    /// Whether neither endpoint needs this stream's state any more
+    /// ([`StreamTable::forget_stream`]).
+    ///
+    /// RESET_STREAM and STOP_SENDING may still be unacknowledged: the
+    /// connection repeats them from its record of sent packets.
+    fn is_over(&self, role: StreamRole) -> bool {
+        let one_way = self.id.direction() == StreamDirection::Unidirectional;
+        let local = self.id.is_local_for(role);
+        let sent = (one_way && !local)
+            || ((self.send_reset.is_some() || self.send_final_size.is_some())
+                && self.pending_send_frames.is_empty()
+                && self.sent_stream_frames.is_empty());
+        // Also after a local stop: only the final size tells how much connection
+        // credit the peer has used up on this stream (RFC 9000 section 4.5).
+        let received = (one_way && local) || self.final_size == Some(self.consumed_receive_bytes());
+        sent && received
+    }
+
     /// Whether packet assembly has STREAM frames waiting for this stream.
     #[must_use]
     pub fn has_pending_stream_frames(&self) -> bool {
@@ -1348,6 +1376,47 @@ impl StreamWindows {
     }
 }
 
+/// Numbers of the streams that a table has dropped, for each stream type (the
+/// two low bits of the ID).
+///
+/// Neighbours merge into one range, so there is one entry for each gap: a
+/// stream that is still in the table or that the peer skipped.
+#[derive(Debug, Clone, Default)]
+struct ForgottenStreams {
+    /// First number of a range, and the first number after it.
+    ranges: [BTreeMap<u64, u64>; 4],
+    counts: [u64; 4],
+}
+
+impl ForgottenStreams {
+    fn position(id: StreamId) -> (usize, u64) {
+        ((id.0 & 0b11) as usize, id.0 >> 2)
+    }
+
+    /// The caller adds each stream once.
+    fn insert(&mut self, id: StreamId) {
+        let (kind, number) = Self::position(id);
+        self.counts[kind] += 1;
+        let ranges = &mut self.ranges[kind];
+        let end = ranges.remove(&(number + 1)).unwrap_or(number + 1);
+        if let Some((_, before_end)) = ranges.range_mut(..number).next_back()
+            && *before_end == number
+        {
+            *before_end = end;
+        } else {
+            ranges.insert(number, end);
+        }
+    }
+
+    fn contains(&self, id: StreamId) -> bool {
+        let (kind, number) = Self::position(id);
+        self.ranges[kind]
+            .range(..=number)
+            .next_back()
+            .is_some_and(|(_, &end)| number < end)
+    }
+}
+
 /// Stream table with local-open limits.
 #[derive(Debug, Clone)]
 pub struct StreamTable {
@@ -1386,6 +1455,13 @@ pub struct StreamTable {
     queued_send_bytes: u64,
     /// Writers that wait for room below the local bounds, not for credit.
     send_room_waiters: std::collections::BTreeSet<StreamId>,
+    /// Streams that their user has given up ([`Self::forget_stream`]) and that
+    /// are not over yet.
+    forgetting: std::collections::BTreeSet<StreamId>,
+    /// Streams that were given up, are over and have left the table.
+    forgotten: ForgottenStreams,
+    /// Their part of [`Self::consumed_connection_receive_bytes`].
+    forgotten_receive_bytes: u64,
 }
 
 impl StreamTable {
@@ -1445,7 +1521,81 @@ impl StreamTable {
             max_queued_connection_bytes: u64::MAX,
             queued_send_bytes: 0,
             send_room_waiters: std::collections::BTreeSet::new(),
+            forgetting: std::collections::BTreeSet::new(),
+            forgotten: ForgottenStreams::default(),
+            forgotten_receive_bytes: 0,
         }
+    }
+
+    /// Give a stream up: its user will not touch it again.
+    ///
+    /// The stream leaves the table as soon as both directions are over, at once
+    /// if they are already. A direction is over when
+    ///
+    /// - all sent bytes and the FIN are acknowledged, or it was reset;
+    /// - the peer has finished or reset it, and all its bytes were read. After
+    ///   [`Self::stop_receiving`] nobody has to read them.
+    ///
+    /// Until then it stays, and only its readiness is no longer reported. This
+    /// call ends no direction by itself: reset or stop first what is unfinished,
+    /// or the stream stays for as long as the peer likes.
+    ///
+    /// Frames that arrive later for a stream that has left are ignored, and its
+    /// ID never opens again. For other methods the ID is then an unknown stream.
+    /// Without this call a stream stays until the connection ends. Giving up a
+    /// stream twice has no effect.
+    ///
+    /// # Errors
+    ///
+    /// [`StreamTableError::UnknownStream`] for a stream that was never opened.
+    pub fn forget_stream(&mut self, id: StreamId) -> Result<(), StreamTableError> {
+        if self.is_forgotten(id) {
+            return Ok(());
+        }
+        self.stream(id)?;
+        self.forgetting.insert(id);
+        self.readable_streams.remove(&id);
+        self.drop_if_over(id);
+        Ok(())
+    }
+
+    /// Whether a stream was given up and has left the table.
+    pub(crate) fn is_forgotten(&self, id: StreamId) -> bool {
+        self.forgotten.contains(id)
+    }
+
+    /// Number of the peer's streams that were given up and have left the table.
+    pub(crate) fn forgotten_remote_streams(&self, direction: StreamDirection) -> u64 {
+        let peer = match self.role {
+            StreamRole::Client => StreamRole::Server,
+            StreamRole::Server => StreamRole::Client,
+        };
+        let (kind, _) = ForgottenStreams::position(StreamId::local(peer, direction, 0));
+        self.forgotten.counts[kind]
+    }
+
+    /// Drop a stream that its user has given up, if it is over.
+    fn drop_if_over(&mut self, id: StreamId) {
+        if !self.forgetting.contains(&id)
+            || !self
+                .streams
+                .get(&id)
+                .is_some_and(|stream| stream.is_over(self.role))
+        {
+            return;
+        }
+        let stream = self.streams.remove(&id).expect("looked up above");
+        self.forgotten_receive_bytes = self
+            .forgotten_receive_bytes
+            .saturating_add(stream.consumed_receive_bytes());
+        self.forgetting.remove(&id);
+        self.forgotten.insert(id);
+        self.readable_streams.remove(&id);
+        self.send_room_waiters.remove(&id);
+        // Nobody should wait here any more. Whoever does learns that the
+        // stream is unknown instead of waiting for ever.
+        self.wake_reader(id);
+        self.wake_writer(id);
     }
 
     /// Bound the payload that writes leave waiting for packet assembly, on one
@@ -1754,14 +1904,8 @@ impl StreamTable {
     pub(crate) fn consumed_connection_receive_bytes(&self) -> u64 {
         self.streams
             .values()
-            .fold(0_u64, |consumed, stream| {
-                let released =
-                    if stream.recv_reset.is_some() || stream.receive_stopped_error_code.is_some() {
-                        stream.recv_credit.used()
-                    } else {
-                        stream.read_offset
-                    };
-                consumed.saturating_add(released)
+            .fold(self.forgotten_receive_bytes, |consumed, stream| {
+                consumed.saturating_add(stream.consumed_receive_bytes())
             })
             .min(VARINT_MAX)
     }
@@ -2057,7 +2201,7 @@ impl StreamTable {
     }
 
     /// Bytes that have arrived on the connection, read or not.
-    #[cfg(feature = "http3")]
+    #[cfg(any(test, feature = "http3"))]
     pub(crate) fn connection_received_bytes(&self) -> u64 {
         self.recv_connection_credit.used()
     }
@@ -2203,6 +2347,7 @@ impl StreamTable {
         if is_fin && stream.recv_reset.is_none() && stream.receive_stopped_error_code.is_none() {
             self.mark_stream_readable(id);
         }
+        self.drop_if_over(id);
         Ok(())
     }
 
@@ -2364,9 +2509,14 @@ impl StreamTable {
                             .map(|(&start, run)| (start, start + run.len))
                             .collect()
                     }),
-                    reset: stream.is_some_and(|stream| {
-                        stream.recv_reset.is_some() || stream.receive_stopped_error_code.is_some()
-                    }),
+                    // Late data of a stream that has left the table is ignored.
+                    reset: stream.map_or_else(
+                        || self.is_forgotten(id),
+                        |stream| {
+                            stream.recv_reset.is_some()
+                                || stream.receive_stopped_error_code.is_some()
+                        },
+                    ),
                 }
             });
             match frame {
@@ -2434,6 +2584,7 @@ impl StreamTable {
         {
             self.mark_stream_readable(id);
         }
+        self.drop_if_over(id);
         Ok(())
     }
 
@@ -2467,6 +2618,7 @@ impl StreamTable {
         if self.stream_readiness(id)?.readable_bytes > 0 {
             self.mark_stream_readable(id);
         }
+        self.drop_if_over(id);
         Ok(bytes)
     }
 
@@ -2536,11 +2688,17 @@ impl StreamTable {
     }
 
     /// Requeue one previously emitted STREAM frame after packet loss.
+    ///
+    /// A stream that has left the table ([`Self::forget_stream`]) had all its
+    /// data acknowledged, in another packet than the lost one.
     pub fn requeue_sent_stream_frame(
         &mut self,
         id: StreamId,
         offset: u64,
     ) -> Result<(), StreamTableError> {
+        if self.is_forgotten(id) {
+            return Ok(());
+        }
         self.with_send_queue(id, |stream| stream.requeue_sent_stream_frame(offset))??;
         Ok(())
     }
@@ -2551,7 +2709,11 @@ impl StreamTable {
         id: StreamId,
         offset: u64,
     ) -> Result<(), StreamTableError> {
+        if self.is_forgotten(id) {
+            return Ok(());
+        }
         self.stream_mut(id)?.release_sent_stream_frame(offset);
+        self.drop_if_over(id);
         Ok(())
     }
 
@@ -2564,8 +2726,12 @@ impl StreamTable {
         data_len: usize,
         fin: bool,
     ) -> Result<(), StreamTableError> {
+        if self.is_forgotten(id) {
+            return Ok(());
+        }
         self.stream_mut(id)?
             .release_sent_stream_frame_if_matches(offset, data_len, fin);
+        self.drop_if_over(id);
         Ok(())
     }
 
@@ -2701,6 +2867,7 @@ impl StreamTable {
         if previous != Some(error_code) {
             self.mark_stream_readable(id);
         }
+        self.drop_if_over(id);
         Ok(())
     }
 
@@ -2721,6 +2888,7 @@ impl StreamTable {
             .consume(flow_delta)
             .map_err(|err| StreamTableError::Stream(QuicStreamError::Flow(err)))?;
         self.mark_stream_readable(id);
+        self.drop_if_over(id);
         Ok(())
     }
 
@@ -2734,6 +2902,7 @@ impl StreamTable {
         self.with_send_queue(id, |stream| stream.reset_send(error_code, final_size))??;
         self.wake_writer(id);
         self.wake_send_room_waiters();
+        self.drop_if_over(id);
         Ok(())
     }
 
@@ -2745,6 +2914,7 @@ impl StreamTable {
     ) -> Result<(), StreamTableError> {
         self.stream_mut(id)?.set_final_size(final_size)?;
         self.mark_stream_readable(id);
+        self.drop_if_over(id);
         Ok(())
     }
 
@@ -2928,6 +3098,7 @@ impl StreamTable {
             .streams
             .get(&id)
             .is_some_and(|stream| stream.reset_readiness_delivered)
+            || self.forgetting.contains(&id)
         {
             return;
         }
@@ -2952,7 +3123,7 @@ impl StreamTable {
     }
 
     fn insert_new_stream(&mut self, id: StreamId) -> Result<(), StreamTableError> {
-        if self.streams.contains_key(&id) {
+        if self.streams.contains_key(&id) || self.is_forgotten(id) {
             return Err(StreamTableError::DuplicateStream(id));
         }
         // RFC 9000 §18.2: each stream type has its own initial window; the

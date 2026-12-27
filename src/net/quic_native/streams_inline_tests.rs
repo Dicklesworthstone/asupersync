@@ -3796,3 +3796,137 @@ fn a_writer_that_keeps_to_the_reported_credit_is_never_refused() {
     assert_eq!(written, [3_000, 3_000]);
     assert_eq!(table.pending_stream_data_bytes(), 0);
 }
+
+#[test]
+fn forgotten_stream_numbers_merge_into_ranges() {
+    // Client-initiated and bidirectional: the two low bits are zero.
+    let id = |number: u64| StreamId(number << 2);
+    let mut forgotten = ForgottenStreams::default();
+    for number in [5, 3, 0, 1, 4] {
+        assert!(!forgotten.contains(id(number)), "{number}");
+        forgotten.insert(id(number));
+        assert!(forgotten.contains(id(number)), "{number}");
+    }
+    assert_eq!(forgotten.ranges[0], BTreeMap::from([(0, 2), (3, 6)]));
+    assert!(!forgotten.contains(id(2)));
+    assert!(!forgotten.contains(id(6)));
+    forgotten.insert(id(2));
+    assert_eq!(forgotten.ranges[0], BTreeMap::from([(0, 6)]));
+    assert_eq!(forgotten.counts, [6, 0, 0, 0]);
+
+    // Each kind of stream has numbers of its own.
+    for kind in 1..4 {
+        assert!(!forgotten.contains(StreamId(kind)));
+    }
+    forgotten.insert(StreamId(3));
+    assert_eq!(forgotten.counts, [6, 0, 0, 1]);
+    assert!(!forgotten.contains(StreamId(1)));
+}
+
+/// Every way to end each direction, in every order with giving the stream up.
+/// The stream leaves with the last of the three, and not before.
+#[test]
+fn a_forgotten_stream_leaves_when_both_directions_are_over() {
+    type End = fn(&mut StreamTable, StreamId);
+    let ends_of_sending: [End; 2] = [
+        |table, id| {
+            let ping = Bytes::from_static(b"ping");
+            table.write_stream_bytes(id, ping, true).unwrap();
+            assert_eq!(table.len(), 1, "the FIN is not sent");
+            let frame = table.pop_next_stream_frame(100).unwrap();
+            assert!(frame.fin);
+            table.requeue_sent_stream_frame(id, 0).unwrap();
+            assert_eq!(table.len(), 1, "the FIN was lost");
+            table.pop_next_stream_frame(100).unwrap();
+            assert_eq!(table.len(), 1, "the FIN is not acknowledged");
+            table.release_sent_stream_frame(id, 0).unwrap();
+        },
+        |table, id| table.reset_stream_send(id, 7, 0).unwrap(),
+    ];
+    let ends_of_receiving: [End; 4] = [
+        |table, id| {
+            let pong = Bytes::from_static(b"pong");
+            table.receive_stream_bytes(id, 0, pong, false).unwrap();
+            assert_eq!(table.read_stream_bytes(id, 100).unwrap().len(), 4);
+            assert_eq!(table.len(), 1, "the peer may send more");
+            let last = Bytes::from_static(b"!");
+            table.receive_stream_bytes(id, 4, last, true).unwrap();
+            assert_eq!(table.len(), 1, "the last byte is not read");
+            assert_eq!(table.read_stream_bytes(id, 100).unwrap().len(), 1);
+        },
+        |table, id| {
+            let pong = Bytes::from_static(b"pong");
+            table.receive_stream_bytes(id, 0, pong, false).unwrap();
+            table.reset_stream_receive(id, 7, 5).unwrap();
+        },
+        |table, id| {
+            table.stop_receiving(id, 7).unwrap();
+            assert_eq!(table.len(), 1, "the final size is not known");
+            let pong = Bytes::from_static(b"pong!");
+            table.receive_stream_bytes(id, 0, pong, true).unwrap();
+        },
+        |table, id| {
+            table.stop_receiving(id, 7).unwrap();
+            table.reset_stream_receive(id, 7, 5).unwrap();
+        },
+    ];
+    let forget: End = |table, id| table.forget_stream(id).unwrap();
+    let remote = StreamId::local(StreamRole::Server, StreamDirection::Bidirectional, 0);
+    for end_of_sending in ends_of_sending {
+        for end_of_receiving in ends_of_receiving {
+            for order in [
+                [forget, end_of_sending, end_of_receiving],
+                [forget, end_of_receiving, end_of_sending],
+                [end_of_sending, forget, end_of_receiving],
+                [end_of_receiving, forget, end_of_sending],
+                [end_of_sending, end_of_receiving, forget],
+                [end_of_receiving, end_of_sending, forget],
+            ] {
+                let mut table = StreamTable::new(StreamRole::Client, 1, 0, 100, 100);
+                table.accept_remote_stream(remote).unwrap();
+                for step in order {
+                    assert_eq!(table.len(), 1);
+                    step(&mut table, remote);
+                }
+                assert!(table.is_empty());
+                assert_eq!(table.connection_received_bytes(), 5);
+                assert_eq!(table.consumed_connection_receive_bytes(), 5);
+                assert_eq!(table.take_next_readable_stream(), None);
+                assert!(!table.has_pending_stream_frames());
+
+                // Late acknowledgements and losses find nothing to do.
+                table.release_sent_stream_frame(remote, 0).unwrap();
+                table.requeue_sent_stream_frame(remote, 0).unwrap();
+                table.forget_stream(remote).unwrap();
+                assert!(table.is_empty());
+                assert_eq!(
+                    table.stream(remote).unwrap_err(),
+                    StreamTableError::UnknownStream(remote)
+                );
+                assert_eq!(
+                    table.accept_remote_stream(remote).unwrap_err(),
+                    StreamTableError::DuplicateStream(remote)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_forgotten_stream_is_not_reported_as_readable_and_strands_nobody() {
+    let mut table = StreamTable::new(StreamRole::Client, 1, 0, 100, 100);
+    let id = table.open_local_bidi().unwrap();
+    let pong = || Bytes::from_static(b"pong");
+    table.receive_stream_bytes(id, 0, pong(), false).unwrap();
+    table.forget_stream(id).unwrap();
+    assert_eq!(table.take_next_readable_stream(), None, "an old report");
+    table.receive_stream_bytes(id, 4, pong(), false).unwrap();
+    assert_eq!(table.take_next_readable_stream(), None, "a new one");
+
+    let (wakes, waker) = counting_waker();
+    table.register_read_waker(id, &waker);
+    table.reset_stream_receive(id, 7, 8).unwrap();
+    assert_eq!((table.len(), wakes.count()), (1, 0));
+    table.reset_stream_send(id, 7, 0).unwrap();
+    assert_eq!((table.len(), wakes.count()), (0, 1));
+}

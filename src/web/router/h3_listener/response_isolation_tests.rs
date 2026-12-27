@@ -825,7 +825,7 @@ mod field_section_limits {
     const FIELD_LIMIT: u64 = 256;
     const SERVER_RECEIVE_WINDOW: u64 = 4_096;
 
-    fn identity() -> (Arc<rustls::ServerConfig>, CertificateDer<'static>) {
+    pub(super) fn identity() -> (Arc<rustls::ServerConfig>, CertificateDer<'static>) {
         let identities: serde_json::Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/atp_native_auth_identities.json"
@@ -846,7 +846,7 @@ mod field_section_limits {
         )
     }
 
-    fn field_head(extra: usize) -> Vec<u8> {
+    pub(super) fn field_head(extra: usize) -> Vec<u8> {
         // RFC field sizes: :method=43, :scheme=44, :authority=51,
         // :path=46, x-pad=37+35. The five fields total exactly 256 bytes,
         // independent of how QPACK compresses their wire representation.
@@ -870,7 +870,7 @@ mod field_section_limits {
         wire
     }
 
-    async fn partial_head(
+    pub(super) async fn partial_head(
         cx: &Cx,
         owner: &mut NativeQuicUdpConnection,
         session: &mut NativeH3Session,
@@ -1176,5 +1176,378 @@ mod field_section_limits {
         assert_eq!(report.live_tasks, 0);
         assert_eq!(report.pending_spawns, 0);
         assert_eq!(report.pending_obligations, 0);
+    }
+}
+
+/// A connection keeps the streams of the requests that are open, and not those
+/// of every request it ever carried (br-asupersync-bi2462.303).
+mod finished_requests {
+    use super::super::NativeH3ListenerReport;
+    use super::field_section_limits::{field_head, identity, partial_head};
+    use super::*;
+    use crate::bytes::Buf;
+    use crate::http::body::{Body, Frame};
+    use crate::web::AsyncCxFnHandler1;
+    use crate::web::extract::{RawBody, StreamingRawBody};
+    use std::collections::BTreeMap;
+    use std::num::NonZeroUsize;
+
+    const OPEN: usize = 8;
+    const REQUESTS: usize = 1_000;
+    /// Streams that client and server hold without a request: the control
+    /// stream of each side.
+    const AT_REST: (usize, usize) = (2, 2);
+    const H3_REQUEST_INCOMPLETE: u64 = 0x10d;
+
+    /// How many streams the server's QUIC connection holds.
+    #[derive(Default)]
+    struct Kept {
+        now: AtomicUsize,
+        most: AtomicUsize,
+    }
+
+    impl Kept {
+        fn see(&self, streams: usize) {
+            self.now.store(streams, Ordering::SeqCst);
+            self.most.fetch_max(streams, Ordering::SeqCst);
+        }
+    }
+
+    struct Client {
+        cx: Cx,
+        owner: NativeQuicUdpConnection,
+        session: NativeH3Session,
+        /// Streams of ended requests that the connection was not yet told to
+        /// drop.
+        ended: Vec<StreamId>,
+    }
+
+    impl Client {
+        fn streams(&self) -> usize {
+            self.owner.connection().inner().streams().len()
+        }
+
+        async fn turn(&mut self, wait: Duration) -> Vec<NativeH3Event> {
+            self.owner.flush(&self.cx).await.unwrap();
+            self.owner.drive_io_once(&self.cx, wait).await.unwrap();
+            let events = events(&self.cx, &mut self.session, &mut self.owner);
+            let (session, connection) = (&mut self.session, self.owner.connection_mut());
+            self.ended
+                .retain(|id| !session.forget_request_stream(connection, *id));
+            events
+        }
+
+        /// Wait until no side holds a request stream. The last ones leave with
+        /// the acknowledgement of their last packet.
+        async fn assert_at_rest(&mut self, kept: &Kept) {
+            for _ in 0..250 {
+                if self.ended.is_empty()
+                    && (self.streams(), kept.now.load(Ordering::SeqCst)) == AT_REST
+                {
+                    break;
+                }
+                for event in self.turn(ACK_POLL).await {
+                    assert!(matches!(event, NativeH3Event::StreamReset { .. }));
+                }
+            }
+            assert!(self.ended.is_empty(), "still in use: {:?}", self.ended);
+            assert_eq!(
+                (self.streams(), kept.now.load(Ordering::SeqCst)),
+                AT_REST,
+                "streams that client and server hold"
+            );
+        }
+    }
+
+    async fn collect(mut body: StreamingRawBody) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while let Some(frame) =
+            std::future::poll_fn(|task_cx| Pin::new(&mut body).poll_frame(task_cx)).await
+        {
+            match frame {
+                Ok(Frame::Data(data)) => bytes.extend_from_slice(data.chunk()),
+                // The client gave this request up.
+                Ok(Frame::Trailers(_)) | Err(_) => break,
+            }
+        }
+        bytes
+    }
+
+    /// Run one client against one listener and check what is left behind.
+    fn run<F>(
+        streaming: bool,
+        window: u64,
+        requests: usize,
+        journey: impl FnOnce(Client) -> F + Send + 'static,
+    ) -> NativeH3ListenerReport
+    where
+        F: Future<Output = Client> + Send + 'static,
+    {
+        let runtime = crate::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(crate::runtime::reactor::create_reactor().expect("native reactor"))
+            .build()
+            .unwrap();
+        let test: Pin<Box<dyn Future<Output = NativeH3ListenerReport> + Send>> = Box::pin(
+            async move {
+                let cx = Cx::current().unwrap();
+                let (tls, ca) = identity();
+                let echo = if streaming {
+                    post(AsyncCxFnHandler1::<_, StreamingRawBody>::new(
+                        |_cx: Cx, body: StreamingRawBody| async move {
+                            Response::new(StatusCode::OK, collect(body).await)
+                        },
+                    ))
+                } else {
+                    post(AsyncCxFnHandler1::<_, RawBody>::new(
+                        |_cx: Cx, body: RawBody| async move { Response::new(StatusCode::OK, body.0) },
+                    ))
+                };
+                let router = Router::new()
+                    .route("/echo", echo)
+                    .route(
+                        "/ignored",
+                        post(FnHandler::new(|| Response::new(StatusCode::OK, "ignored"))),
+                    )
+                    .without_default_trace();
+                let transport = NativeQuicConnectionConfig {
+                    max_local_bidi: OPEN as u64,
+                    max_local_uni: 8,
+                    recv_window: window,
+                    connection_recv_limit: 4 << 20,
+                    ..NativeQuicConnectionConfig::default()
+                };
+                let mut config = NativeH3ListenerConfig::default();
+                config.endpoint.max_connections = 1;
+                config.endpoint.connection_config = transport;
+                config.max_requests_per_connection = 4_096;
+                config.router = config
+                    .router
+                    .max_pending_requests(OPEN)
+                    .max_in_flight_dispatches(OPEN);
+                if streaming {
+                    config.streaming_request_body_buffer_bytes = NonZeroUsize::new(4_096);
+                }
+                let listener = NativeH3Listener::bind(
+                    &cx,
+                    "127.0.0.1:0".parse().unwrap(),
+                    router,
+                    tls,
+                    parameters(transport),
+                    config,
+                )
+                .await
+                .unwrap();
+                let address = listener.local_addr();
+                let kept = Kept::default();
+                let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+                let drained = AtomicBool::new(false);
+                let serving = async {
+                    let shutdown = async { shutdown_rx.recv(&cx).await.unwrap() };
+                    let report = listener
+                        .serve_watching_streams(&cx, shutdown, |streams| kept.see(streams))
+                        .await;
+                    drained.store(true, Ordering::SeqCst);
+                    report
+                };
+                let client = async {
+                    let transport = NativeQuicConnectionConfig {
+                        recv_window: 64 << 10,
+                        ..transport
+                    };
+                    let (owner, session) = connect(&cx, address, 41, transport, ca).await;
+                    let mut client = Client {
+                        cx: cx.clone(),
+                        owner,
+                        session,
+                        ended: Vec::new(),
+                    };
+                    client.assert_at_rest(&kept).await;
+                    let mut client = journey(client).await;
+                    client.assert_at_rest(&kept).await;
+                    // Far from one for each request. Streams that wait for an
+                    // acknowledgement come on top of the open ones.
+                    assert!(kept.most.load(Ordering::SeqCst) <= 12 * OPEN);
+                    shutdown_tx.send(&cx, ()).unwrap();
+                    acknowledge_goaway(
+                        &cx,
+                        &mut client.owner,
+                        &mut client.session,
+                        4 * requests as u64,
+                    )
+                    .await;
+                    while !drained.load(Ordering::SeqCst) {
+                        client.owner.drive_io_once(&cx, ACK_POLL).await.unwrap();
+                        client.owner.flush(&cx).await.unwrap();
+                    }
+                };
+                let (report, ()) =
+                    crate::time::timeout(cx.now(), Duration::from_secs(90), zip(serving, client))
+                        .await
+                        .expect("every request ends and the listener drains");
+                assert_eq!(cx.timer_driver().unwrap().pending_count(), 0);
+                report
+            },
+        );
+        let report = runtime.block_on(runtime.handle().spawn(test));
+        assert_eq!(runtime.draining_region_count(), 0);
+        assert_eq!(report.accepted_connections, 1);
+        assert_eq!(report.failed_connections, 0);
+        assert_eq!(report.refused_requests, 0);
+        assert_eq!(report.failed_request_cleanups, 0);
+        assert!(!report.drain_timed_out);
+        report
+    }
+
+    struct Open {
+        body: Vec<u8>,
+        received: Vec<u8>,
+        cancel: bool,
+    }
+
+    /// Answered requests, requests whose body the handler ignores, and requests
+    /// that the client cancels at once or one turn later.
+    async fn many_requests(mut client: Client) -> Client {
+        let cx = client.cx.clone();
+        let mut open: BTreeMap<StreamId, Open> = BTreeMap::new();
+        let (mut sent, mut answered, mut most) = (0, 0, 0);
+        while sent < REQUESTS || !open.is_empty() {
+            let late: Vec<_> = open
+                .iter()
+                .filter_map(|(id, request)| request.cancel.then_some(*id))
+                .collect();
+            for id in late {
+                open.remove(&id);
+                client
+                    .session
+                    .cancel_request(&cx, client.owner.connection_mut(), id)
+                    .unwrap();
+                client.ended.push(id);
+            }
+            while sent < REQUESTS {
+                let (path, body) = if sent % 5 == 1 {
+                    ("/ignored", vec![7; 3_000])
+                } else {
+                    ("/echo", format!("request {sent}").into_bytes())
+                };
+                let head = H3RequestHead::new(
+                    H3PseudoHeaders {
+                        method: Some("POST".to_owned()),
+                        scheme: Some("https".to_owned()),
+                        authority: Some("localhost".to_owned()),
+                        path: Some(path.to_owned()),
+                        ..H3PseudoHeaders::default()
+                    },
+                    Vec::new(),
+                )
+                .unwrap();
+                let connection = client.owner.connection_mut();
+                // The server lets the client have OPEN requests at a time.
+                let Ok(id) =
+                    client
+                        .session
+                        .send_request(&cx, connection, &head, Bytes::from(body.clone()))
+                else {
+                    break;
+                };
+                if sent % 10 == 3 {
+                    client.session.cancel_request(&cx, connection, id).unwrap();
+                    client.ended.push(id);
+                } else {
+                    let request = Open {
+                        body: if path == "/echo" {
+                            body
+                        } else {
+                            b"ignored".to_vec()
+                        },
+                        received: Vec::new(),
+                        cancel: sent % 10 == 7,
+                    };
+                    assert!(open.insert(id, request).is_none());
+                }
+                sent += 1;
+            }
+            most = most.max(client.streams());
+            for event in client.turn(IO_TIMEOUT).await {
+                match event {
+                    NativeH3Event::ResponseHeaders { stream_id, head } => {
+                        if open.contains_key(&stream_id) {
+                            assert_eq!(head.status, 200);
+                        }
+                    }
+                    NativeH3Event::Data { stream_id, bytes } => {
+                        if let Some(request) = open.get_mut(&stream_id) {
+                            request.received.extend_from_slice(&bytes);
+                        }
+                    }
+                    NativeH3Event::Finished { stream_id } => {
+                        if let Some(request) = open.remove(&stream_id) {
+                            assert_eq!(request.received, request.body);
+                            answered += 1;
+                            client.ended.push(stream_id);
+                        }
+                    }
+                    NativeH3Event::StreamReset { stream_id, .. } => {
+                        assert!(
+                            !open.contains_key(&stream_id),
+                            "only a cancelled request ends with a reset"
+                        );
+                    }
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            }
+        }
+        assert!(answered >= REQUESTS / 10 * 8, "{answered} answered");
+        assert!(most <= 12 * OPEN, "the client held {most} streams at once");
+        client
+    }
+
+    #[test]
+    fn a_thousand_buffered_requests_leave_no_stream_behind() {
+        let report = run(false, 64 << 10, REQUESTS, many_requests);
+        assert!(report.completed_requests >= REQUESTS as u64 / 10 * 8);
+    }
+
+    #[test]
+    fn a_thousand_streamed_requests_leave_no_stream_behind() {
+        let report = run(true, 64 << 10, REQUESTS, many_requests);
+        assert!(report.completed_requests >= REQUESTS as u64 / 10 * 8);
+    }
+
+    /// The client resets only its own half, and waits for what the server says.
+    #[test]
+    fn a_request_reset_before_it_is_complete_is_answered() {
+        for streaming in [false, true] {
+            let report = run(streaming, WINDOW, 1, |mut client| async move {
+                let cx = client.cx.clone();
+                // Returns when the listener has seen the stream and granted it
+                // the window of a request.
+                let id =
+                    partial_head(&cx, &mut client.owner, &mut client.session, &field_head(0)).await;
+                client
+                    .owner
+                    .connection_mut()
+                    .reset_stream(&cx, id, H3_REQUEST_CANCELLED)
+                    .unwrap();
+                let mut answer = Vec::new();
+                for _ in 0..250 {
+                    answer = client.turn(ACK_POLL).await;
+                    if !answer.is_empty() {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    answer,
+                    vec![NativeH3Event::StreamReset {
+                        stream_id: id,
+                        error_code: H3_REQUEST_INCOMPLETE,
+                        final_size: 0,
+                    }]
+                );
+                client.ended.push(id);
+                client
+            });
+            assert_eq!(report.completed_requests, 0);
+            assert_eq!(report.cancelled_requests, 0);
+        }
     }
 }

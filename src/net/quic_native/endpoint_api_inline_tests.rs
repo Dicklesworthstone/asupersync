@@ -415,8 +415,98 @@ fn receive_limits_are_raised_beyond_what_was_consumed_and_never_lowered() {
     client
         .open_bidi_stream(&cx)
         .expect_err("one stream was allowed");
-    server.raise_remote_stream_limits(2, 0);
+    server.set_remote_stream_window(2, 0);
     assert_eq!(server.inner().streams().remote_stream_limits(), (2, 1));
     pump_until_idle(&cx, &mut server, &mut client, 1200, 100).unwrap();
     client.open_bidi_stream(&cx).unwrap();
+}
+
+/// Without [`QuicConnection::forget_stream`] all of them stay, and without a
+/// window the peer opens no more than its first 128.
+#[test]
+fn ten_thousand_streams_one_after_another_leave_nothing_behind() {
+    const STREAMS: u64 = 10_000;
+    let cx = test_cx();
+    let (mut client, mut server) = established_pair(&cx);
+    server.set_remote_stream_window(4, 4);
+    for number in 0..STREAMS {
+        let stream = client
+            .open_bidi_stream(&cx)
+            .unwrap_or_else(|error| panic!("stream {number}: {error}"));
+        client
+            .write_stream(&cx, stream, Bytes::from_static(b"ping"), true)
+            .unwrap();
+        pump_until_idle(&cx, &mut client, &mut server, 1200, number).unwrap();
+        assert_eq!(server.read_stream(&cx, stream, 16).unwrap(), b"ping"[..]);
+        server
+            .write_stream(&cx, stream, Bytes::from_static(b"answer"), true)
+            .unwrap();
+        server.forget_stream(stream).unwrap();
+        assert_eq!(server.inner().streams().len(), 1, "not acknowledged yet");
+        pump_until_idle(&cx, &mut server, &mut client, 1200, number).unwrap();
+        assert_eq!(client.read_stream(&cx, stream, 16).unwrap(), b"answer"[..]);
+        client.forget_stream(stream).unwrap();
+        assert!(client.inner().streams().is_empty(), "stream {number}");
+        assert!(server.inner().streams().is_empty(), "stream {number}");
+    }
+    for (receiver, answer) in [(&server, "ping"), (&client, "answer")] {
+        let bytes = STREAMS * answer.len() as u64;
+        let streams = receiver.inner().streams();
+        assert_eq!(streams.connection_received_bytes(), bytes);
+        assert_eq!(streams.consumed_connection_receive_bytes(), bytes);
+    }
+}
+
+#[test]
+fn a_forgotten_stream_stays_until_its_lost_packets_are_repaired() {
+    let cx = test_cx();
+    let body = Bytes::from(vec![7; 3000]);
+    for forgotten_before_sending in [true, false] {
+        let (mut client, mut server) = established_pair(&cx);
+        let stream = client.open_uni_stream(&cx).unwrap();
+        client
+            .write_stream(&cx, stream, body.clone(), true)
+            .unwrap();
+        if forgotten_before_sending {
+            client.forget_stream(stream).unwrap();
+        }
+        let mut sent = Vec::new();
+        for _ in 0..3 {
+            let frames = client
+                .inner
+                .generate_frames(&cx, PacketNumberSpace::ApplicationData, 1200)
+                .unwrap();
+            assert!(!frames.is_empty());
+            sent.push(frames);
+        }
+        if !forgotten_before_sending {
+            client.forget_stream(stream).unwrap();
+        }
+        assert_eq!(client.inner().streams().len(), 1, "nothing has arrived");
+
+        // The first packet arrives, the other two do not.
+        let mut payload = BytesMut::new();
+        for frame in &sent[0] {
+            frame.encode(&mut payload).unwrap();
+        }
+        server
+            .inner
+            .process_packet_payload(&cx, PacketNumberSpace::ApplicationData, 0, &payload, 100)
+            .unwrap();
+        client.next_app_pn = 3;
+        client
+            .inner
+            .on_generated_frames_delivered(&sent[0])
+            .unwrap();
+        assert_eq!(client.inner().streams().len(), 1, "two packets are lost");
+        for frames in &sent[1..] {
+            client.inner.on_generated_frames_dropped(frames).unwrap();
+        }
+        assert_eq!(client.inner().streams().len(), 1);
+
+        pump_until_idle(&cx, &mut client, &mut server, 1200, 200).unwrap();
+        assert!(client.inner().streams().is_empty());
+        assert_eq!(read_all(&cx, &mut server, stream), body);
+        assert!(server.is_stream_eof(stream).unwrap());
+    }
 }

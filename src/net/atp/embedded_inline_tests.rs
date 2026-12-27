@@ -290,6 +290,8 @@ impl Link {
             assert_eq!(budget.active_transfers, 0);
             assert_eq!(budget.pending_retirement_transfers, 0);
             assert_eq!(budget.queued_chunks, 0);
+            // However the transfers ended, only the two hellos are left.
+            assert_eq!(side.connection.inner().streams().len(), 2);
         }
     }
 }
@@ -695,27 +697,28 @@ fn a_connection_carries_more_transfers_than_its_first_stream_credit() {
     }
 }
 
+/// Many more than a QUIC connection lets its peer open at first, and none of
+/// their streams stays.
 #[test]
-fn a_connection_ends_after_its_last_transfer() {
-    let mut link = Link::plain();
-    let session = &mut link.client.endpoint.peers.get_mut(&PEER).unwrap().session;
-    session.outbound_started = MAX_TRANSFERS_PER_CONNECTION - 1;
-    let bytes = payload(1, 10);
-    let last = link.client.start(&link.cx, link.now, &bytes);
-    let refused = link
-        .client
-        .endpoint
-        .start_send_at(&link.cx, link.now, PEER, bytes.clone());
-    assert_eq!(
-        refused.unwrap_err(),
-        EmbeddedAtpError::ConnectionUsedUp(PEER)
-    );
-    link.settle();
-    assert_eq!(
-        link.client.endpoint.outbound_outcome(last),
-        Some(&completed(&bytes))
-    );
-    link.assert_nothing_reserved();
+fn a_connection_carries_any_number_of_transfers() {
+    let mut link = Link::new(Setup::default(), Setup::default(), small_windows());
+    link.lose_every = 5;
+    for round in 0..500_u32 {
+        let bytes = payload(round as u8, 2000);
+        let up = link.client.start(&link.cx, link.now, &bytes);
+        let down = link.server.start(&link.cx, link.now, &bytes);
+        link.settle();
+        for (side, id) in [(&link.client, up), (&link.server, down)] {
+            assert_eq!(
+                side.endpoint.outbound_outcome(id),
+                Some(&completed(&bytes)),
+                "round {round}"
+            );
+        }
+        assert_eq!(link.server.take_all(), [bytes.to_vec()]);
+        assert_eq!(link.client.take_all(), [bytes.to_vec()]);
+        link.assert_nothing_reserved();
+    }
 }
 
 #[test]

@@ -6288,4 +6288,76 @@ mod buffered_receive_credit {
         );
         assert_eq!(serve(&mut pair, 100).2, 1, "the connection goes on");
     }
+
+    /// The session refuses to let a stream go while it still needs it, for each
+    /// reason alone (br-asupersync-bi2462.303).
+    #[test]
+    fn a_request_stream_leaves_once_the_session_is_done_with_it() {
+        fn forget(pair: &mut Pair, id: StreamId) -> bool {
+            pair.session.forget_request_stream(&mut pair.server, id)
+        }
+        fn next(pair: &mut Pair) -> Option<NativeH3Event> {
+            pair.session
+                .next_event(&pair.cx, &mut pair.server)
+                .expect("event")
+        }
+        fn send(pair: &mut Pair, id: StreamId, wire: &[u8], fin: bool) {
+            pair.client
+                .write_stream(&pair.cx, id, Bytes::copy_from_slice(wire), fin)
+                .expect("write");
+            while pair.pump(true) > 0 {}
+        }
+
+        let mut pair = Pair::new(H3ConnectionConfig::default());
+        let at_rest = pair.server.inner().streams().len();
+        let id = pair.client.open_bidi_stream(&pair.cx).expect("open");
+        assert!(!forget(&mut pair, id), "nothing of it has arrived");
+
+        let wire = post(b"whole", 5);
+        let (start, end) = wire.split_at(wire.len() - 1);
+        send(&mut pair, id, start, false);
+        assert!(matches!(
+            next(&mut pair),
+            Some(NativeH3Event::RequestHeaders { .. })
+        ));
+        assert_eq!(next(&mut pair), None);
+        assert!(!forget(&mut pair, id), "more of it can arrive");
+
+        send(&mut pair, id, end, true);
+        assert!(matches!(next(&mut pair), Some(NativeH3Event::Data { .. })));
+        assert!(!forget(&mut pair, id), "its last event was not taken");
+        assert_eq!(
+            next(&mut pair),
+            Some(NativeH3Event::Finished { stream_id: id })
+        );
+
+        let head = H3ResponseHead::new(200, Vec::new()).expect("response head");
+        let mut writer = pair
+            .session
+            .start_response_body_writer(&pair.cx, &mut pair.server, id, &head, true)
+            .expect("writer");
+        assert!(!forget(&mut pair, id), "a writer owns it");
+        let mut task_cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            writer
+                .poll_flush(&pair.cx, &mut pair.server, &mut task_cx)
+                .is_ready()
+        );
+        assert!(writer.is_finished());
+        // The session drops its record of the writer here.
+        assert_eq!(next(&mut pair), None);
+        assert!(forget(&mut pair, id));
+        assert!(
+            pair.server.inner().streams().stream(id).is_ok(),
+            "its last bytes are still to be delivered"
+        );
+
+        pair.exchange(&mut Vec::new());
+        assert_eq!(pair.server.inner().streams().len(), at_rest);
+        assert!(forget(&mut pair, id), "a second call changes nothing");
+        let never_opened = StreamId(id.0 + 4);
+        assert!(!forget(&mut pair, never_opened));
+        assert!(!forget(&mut pair, StreamId(3)), "not a request stream");
+        assert_eq!(pair.server.inner().streams().len(), at_rest);
+    }
 }

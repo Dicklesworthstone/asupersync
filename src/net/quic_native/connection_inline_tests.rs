@@ -979,6 +979,204 @@ fn blocked_and_credit_frames_open_a_peer_stream() {
     assert!(conn.streams.stream(StreamId(2)).is_err());
 }
 
+fn receive_frames(
+    conn: &mut NativeQuicConnection,
+    packet_number: u64,
+    frames: &[QuicFrame],
+) -> Result<(), NativeQuicConnectionError> {
+    let space = PacketNumberSpace::ApplicationData;
+    conn.process_packet_frames(&test_cx(), space, packet_number, frames, packet_number)
+}
+
+fn stream_frame(id: StreamId, data: &'static [u8], fin: bool) -> QuicFrame {
+    QuicFrame::Stream {
+        stream_id: VarInt(id.0),
+        offset: Some(VarInt(0)),
+        data: Bytes::from_static(data),
+        fin,
+    }
+}
+
+/// Send everything that waits, and let the peer acknowledge it.
+fn deliver_all(conn: &mut NativeQuicConnection) -> Vec<QuicFrame> {
+    let frames = conn
+        .generate_frames(&test_cx(), PacketNumberSpace::ApplicationData, 1200)
+        .unwrap();
+    conn.on_generated_frames_delivered(&frames).unwrap();
+    frames
+}
+
+#[test]
+fn late_frames_of_a_forgotten_stream_change_nothing() {
+    let cx = test_cx();
+    let mut conn = established_server_conn();
+    let request = StreamId(0);
+    receive_frames(&mut conn, 0, &[stream_frame(request, b"ping", true)]).unwrap();
+    assert_eq!(
+        conn.read_stream_bytes(&cx, request, 16).unwrap(),
+        b"ping"[..]
+    );
+    conn.write_stream_bytes(&cx, request, Bytes::from_static(b"pong"), true)
+        .unwrap();
+    conn.forget_stream(request).unwrap();
+    assert_eq!(conn.streams().len(), 1, "the answer is not sent yet");
+    deliver_all(&mut conn);
+    assert!(conn.streams().is_empty());
+    let unknown = conn.forget_stream(StreamId(4)).unwrap_err();
+    assert_eq!(
+        unknown,
+        NativeQuicConnectionError::StreamTable(StreamTableError::UnknownStream(StreamId(4)))
+    );
+
+    let stream_id = VarInt(request.0);
+    let late = [
+        stream_frame(request, b"ping", true),
+        QuicFrame::ResetStream {
+            stream_id,
+            error_code: VarInt(1),
+            final_size: VarInt(4),
+        },
+        QuicFrame::StopSending {
+            stream_id,
+            error_code: VarInt(1),
+        },
+        QuicFrame::MaxStreamData {
+            stream_id,
+            maximum_stream_data: VarInt(1 << 20),
+        },
+        QuicFrame::StreamDataBlocked {
+            stream_id,
+            maximum_stream_data: VarInt(4),
+        },
+    ];
+    let received = conn.streams().connection_received_bytes();
+    for (index, frame) in late.iter().enumerate() {
+        receive_frames(&mut conn, 1 + index as u64, std::slice::from_ref(frame)).unwrap();
+        assert!(conn.streams().is_empty(), "{frame:?}");
+    }
+    receive_frames(&mut conn, 9, &late).unwrap();
+    assert!(conn.streams().is_empty());
+    assert_eq!(conn.streams().connection_received_bytes(), received);
+    assert_eq!(conn.streams().consumed_connection_receive_bytes(), 4);
+    let answered = deliver_all(&mut conn);
+    assert!(
+        answered
+            .iter()
+            .all(|frame| matches!(frame, QuicFrame::Ack { .. })),
+        "{answered:?}"
+    );
+
+    // The next stream of the peer opens as usual.
+    receive_frames(&mut conn, 10, &[stream_frame(StreamId(4), b"next", true)]).unwrap();
+    assert_eq!(
+        conn.read_stream_bytes(&cx, StreamId(4), 16).unwrap(),
+        b"next"[..]
+    );
+}
+
+/// A frame for the wrong direction is an error of the peer (RFC 9000 section
+/// 19), whether the stream is still there or not.
+#[test]
+fn a_forgotten_stream_keeps_its_direction() {
+    let cx = test_cx();
+    let mut conn = established_server_conn();
+    let ours = conn.open_local_uni(&cx).unwrap();
+    conn.write_stream_bytes(&cx, ours, Bytes::from_static(b"hi"), true)
+        .unwrap();
+    deliver_all(&mut conn);
+    let theirs = StreamId(2);
+    receive_frames(&mut conn, 0, &[stream_frame(theirs, b"hi", true)]).unwrap();
+    conn.read_stream_bytes(&cx, theirs, 16).unwrap();
+    let kept = conn.clone();
+    conn.forget_stream(ours).unwrap();
+    conn.forget_stream(theirs).unwrap();
+    assert!(conn.streams().is_empty());
+
+    let (ours, theirs) = (VarInt(ours.0), VarInt(theirs.0));
+    let wrong = [
+        stream_frame(StreamId(ours.0), b"hi", true),
+        QuicFrame::ResetStream {
+            stream_id: ours,
+            error_code: VarInt(1),
+            final_size: VarInt(2),
+        },
+        QuicFrame::StreamDataBlocked {
+            stream_id: ours,
+            maximum_stream_data: VarInt(2),
+        },
+        QuicFrame::StopSending {
+            stream_id: theirs,
+            error_code: VarInt(1),
+        },
+        QuicFrame::MaxStreamData {
+            stream_id: theirs,
+            maximum_stream_data: VarInt(1 << 20),
+        },
+    ];
+    for frame in wrong {
+        let with_stream = receive_frames(&mut kept.clone(), 1, std::slice::from_ref(&frame));
+        let without = receive_frames(&mut conn.clone(), 1, std::slice::from_ref(&frame));
+        assert!(with_stream.is_err(), "{frame:?}");
+        assert_eq!(without, with_stream, "{frame:?}");
+    }
+}
+
+#[test]
+fn the_peer_gets_new_streams_as_old_ones_leave() {
+    let mut conn = established_server_conn();
+    conn.set_remote_stream_limits(8, 1);
+    conn.set_remote_stream_window(8, 1);
+    assert_eq!(
+        conn.streams().remote_stream_limits(),
+        (8, 1),
+        "no raise yet"
+    );
+    for number in 0..100 {
+        let id = StreamId(number * 4);
+        let refused = StreamId((number / 2 * 2 + 8) * 4);
+        assert!(
+            receive_frames(
+                &mut conn.clone(),
+                number,
+                &[stream_frame(refused, b"", true)]
+            )
+            .is_err(),
+            "stream {number}"
+        );
+        // Over in both directions, without an acknowledgement.
+        let ends = [
+            QuicFrame::ResetStream {
+                stream_id: VarInt(id.0),
+                error_code: VarInt(1),
+                final_size: VarInt(0),
+            },
+            QuicFrame::StopSending {
+                stream_id: VarInt(id.0),
+                error_code: VarInt(1),
+            },
+        ];
+        receive_frames(&mut conn, number, &ends).unwrap();
+        conn.forget_stream(id).unwrap();
+        assert!(conn.streams().is_empty());
+
+        // A quarter of the window at a time.
+        let raised = number % 2 == 1;
+        let limit = (number + 1) / 2 * 2 + 8;
+        assert_eq!(conn.streams().remote_stream_limits(), (limit, 1));
+        let granted: Vec<u64> = deliver_all(&mut conn)
+            .into_iter()
+            .filter_map(|frame| match frame {
+                QuicFrame::MaxStreams {
+                    maximum_streams,
+                    bidirectional: true,
+                } => Some(maximum_streams.value()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(granted, if raised { vec![limit] } else { vec![] });
+    }
+}
+
 /// The per-stream bound alone let a peer keep that many one-byte holes on
 /// every stream it could open, about 1M for the default stream limits.
 #[test]

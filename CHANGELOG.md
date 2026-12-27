@@ -18,6 +18,17 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Finished QUIC streams leave the connection
+    (`asupersync-bi2462.303`)**: a QUIC connection kept every stream that was
+    ever opened on it, and went through all of them to compute the credit it
+    gives. `QuicConnection::forget_stream` gives a stream up. It is dropped once
+    both directions are over and acknowledged, and late packets for it change
+    nothing. `QuicConnection::set_remote_stream_window` lets the peer open new
+    streams as old ones leave. The HTTP/3 listener and embedded ATP do both; a
+    program that sends many requests over one `NativeH3Session` calls
+    `forget_request_stream` for each. A client that resets a request before the
+    listener has dispatched it now gets a reset back (`H3_REQUEST_INCOMPLETE`)
+    instead of silence.
   - **Embedded ATP transfers run over QUIC (`asupersync-bi2462.199`, GitHub
     #99)**: `net::atp::embedded` spoke a format of its own in plain UDP
     datagrams. Two peers that sent to one hub collided, one lost datagram held

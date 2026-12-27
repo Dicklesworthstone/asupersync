@@ -613,14 +613,26 @@ impl QuicConnection {
         Ok(())
     }
 
-    /// Let the peer open streams up to these counts, over the life of the
-    /// connection. A count below the current one changes nothing.
-    pub(crate) fn raise_remote_stream_limits(&mut self, max_bidi: u64, max_uni: u64) {
-        let (bidi, uni) = self.inner.streams().remote_stream_limits();
-        if max_bidi > bidi || max_uni > uni {
-            self.inner
-                .set_remote_stream_limits(max_bidi.max(bidi), max_uni.max(uni));
-        }
+    /// Give a stream up: the caller will not touch it again.
+    ///
+    /// The connection drops the stream as soon as both directions are over, and
+    /// ignores what still arrives for it. An unfinished direction is not ended
+    /// by this call: reset or stop it first. A connection that opens streams for
+    /// as long as it lives needs this, or it keeps every one of them.
+    ///
+    /// # Errors
+    /// Returns a [`NativeQuicConnectionError`] if the stream was never opened.
+    pub fn forget_stream(&mut self, stream: StreamId) -> Result<(), NativeQuicConnectionError> {
+        self.inner.forget_stream(stream)
+    }
+
+    /// Let the peer have this many streams of each kind at a time.
+    ///
+    /// Without this the peer's limits count all streams over the connection's
+    /// life. With it they follow the streams that have left the connection
+    /// ([`Self::forget_stream`]). Call it on an established connection.
+    pub fn set_remote_stream_window(&mut self, bidi: u64, uni: u64) {
+        self.inner.set_remote_stream_window(bidi, uni);
     }
 
     /// Clamp one stream's send limit for a deterministic flow-control test.

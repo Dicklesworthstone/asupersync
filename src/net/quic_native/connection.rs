@@ -747,6 +747,9 @@ pub struct NativeQuicConnection {
     tls: QuicTlsMachine,
     transport: QuicTransportMachine,
     streams: StreamTable,
+    /// Bidirectional and unidirectional streams that the peer may have at a
+    /// time ([`Self::set_remote_stream_window`]). `None`: its limits are fixed.
+    remote_stream_window: Option<(u64, u64)>,
     /// One polling owner per direction, bounded even across abandoned waits.
     local_stream_open_waiters: [Option<ConnectionWaiter>; 2],
     next_packet_numbers: [u64; 3],
@@ -845,9 +848,9 @@ pub struct NativeQuicConnection {
 /// (all below the cap), so only a misbehaving peer is rejected. Override
 /// per-connection with [`NativeQuicConnection::set_remote_stream_limits`].
 ///
-/// NOTE: this is a static initial cap; dynamic credit extension via emitted
-/// `MAX_STREAMS` frames (so long-lived connections can open more streams as old
-/// ones close) is a separate enhancement.
+/// The cap is static: it counts all streams over the connection's life. With
+/// [`NativeQuicConnection::set_remote_stream_window`] it follows the streams
+/// that were given up.
 const DEFAULT_MAX_REMOTE_STREAMS: u64 = 128;
 
 /// Maximum number of decoded inbound DATAGRAM payloads buffered before newly
@@ -961,6 +964,7 @@ impl NativeQuicConnection {
             tls: QuicTlsMachine::new(),
             transport: QuicTransportMachine::new(),
             streams,
+            remote_stream_window: None,
             local_stream_open_waiters: [None, None],
             next_packet_numbers: [0, 0, 0],
             local_key_update_floor: None,
@@ -1436,6 +1440,84 @@ impl NativeQuicConnection {
                 self.queue_max_streams_frame(max_remote_uni, false);
             }
         }
+    }
+
+    /// Let the peer have this many streams of each kind at a time, for as long
+    /// as the connection lives.
+    ///
+    /// The limits of [`Self::set_remote_stream_limits`] count all streams the
+    /// peer ever opens. With a window they follow the streams that have left the
+    /// table ([`Self::forget_stream`]): MAX_STREAMS goes out each time that a
+    /// quarter of a window has become free. A limit never falls, so a window
+    /// below the current limit takes effect once that many streams have left.
+    ///
+    /// Call this on an established connection: before that the peer does not
+    /// learn of a raised limit.
+    pub fn set_remote_stream_window(&mut self, bidi: u64, uni: u64) {
+        self.remote_stream_window = Some((bidi, uni));
+        self.raise_remote_stream_limits_to_window(|_| 1);
+    }
+
+    /// Raise a limit once its raise is at least `step(window)`.
+    fn raise_remote_stream_limits_to_window(&mut self, step: impl Fn(u64) -> u64) {
+        let Some((bidi_window, uni_window)) = self.remote_stream_window else {
+            return;
+        };
+        let (bidi, uni) = self.streams.remote_stream_limits();
+        let raised = |direction, window: u64, current: u64| {
+            let limit = self
+                .streams
+                .forgotten_remote_streams(direction)
+                .saturating_add(window);
+            if limit.saturating_sub(current) >= step(window) {
+                limit
+            } else {
+                current
+            }
+        };
+        let new_bidi = raised(StreamDirection::Bidirectional, bidi_window, bidi);
+        let new_uni = raised(StreamDirection::Unidirectional, uni_window, uni);
+        if (new_bidi, new_uni) != (bidi, uni) {
+            self.set_remote_stream_limits(new_bidi, new_uni);
+        }
+    }
+
+    /// Streams may have left the table: see [`Self::set_remote_stream_window`].
+    fn follow_forgotten_streams(&mut self) {
+        self.raise_remote_stream_limits_to_window(|window| (window / 4).max(1));
+    }
+
+    /// Give a stream up: its user will not touch it again.
+    ///
+    /// See [`StreamTable::forget_stream`] for what must have ended before the
+    /// stream leaves the connection. Late frames for it are ignored then.
+    ///
+    /// # Errors
+    ///
+    /// An unknown stream, if it was never opened.
+    pub fn forget_stream(&mut self, id: StreamId) -> Result<(), NativeQuicConnectionError> {
+        self.streams
+            .forget_stream(id)
+            .map_err(map_stream_table_error)?;
+        self.follow_forgotten_streams();
+        Ok(())
+    }
+
+    /// Find the stream that a received frame names, and open it if it is a new
+    /// one of the peer (RFC 9000 section 3.2). `false` for a stream that was
+    /// given up and has left the table: the frame is late and says nothing new.
+    fn admit_frame_stream(
+        &mut self,
+        cx: &Cx,
+        id: StreamId,
+    ) -> Result<bool, NativeQuicConnectionError> {
+        if self.streams.is_forgotten(id) {
+            return Ok(false);
+        }
+        if self.streams.stream(id).is_err() {
+            self.accept_remote_stream(cx, id)?;
+        }
+        Ok(true)
     }
 
     fn queue_max_streams_frame(&mut self, maximum_streams: u64, bidirectional: bool) {
@@ -1988,7 +2070,9 @@ impl NativeQuicConnection {
     ) -> Result<(), NativeQuicConnectionError> {
         self.streams
             .release_sent_stream_frame(id, offset)
-            .map_err(map_stream_table_error)
+            .map_err(map_stream_table_error)?;
+        self.follow_forgotten_streams();
+        Ok(())
     }
 
     /// Release a retained STREAM copy only when its extent and FIN still
@@ -2004,7 +2088,9 @@ impl NativeQuicConnection {
     ) -> Result<(), NativeQuicConnectionError> {
         self.streams
             .release_sent_stream_frame_if_matches(id, offset, data_len, fin)
-            .map_err(map_stream_table_error)
+            .map_err(map_stream_table_error)?;
+        self.follow_forgotten_streams();
+        Ok(())
     }
 
     /// Account bytes received on a stream at an explicit offset.
@@ -3804,6 +3890,7 @@ impl NativeQuicConnection {
                 index = index.saturating_add(1);
             }
         }
+        self.follow_forgotten_streams();
 
         if ack_eliciting {
             // A packet whose only ack-eliciting content is window updates (the
@@ -3842,7 +3929,9 @@ impl NativeQuicConnection {
         frame: &QuicFrame,
         space: PacketNumberSpace,
     ) -> Result<(), NativeQuicConnectionError> {
-        self.process_frame_at(cx, frame, space, 0)
+        self.process_frame_at(cx, frame, space, 0)?;
+        self.follow_forgotten_streams();
+        Ok(())
     }
 
     /// Decode an ACK frame's ACK Delay field into microseconds for RTT
@@ -3900,8 +3989,12 @@ impl NativeQuicConnection {
                 fin,
             } => {
                 let id = StreamId(stream_id.value());
-                if self.streams.stream(id).is_err() {
-                    self.accept_remote_stream(cx, id)?;
+                // `receive_stream_bytes` refuses a send-only stream (RFC 9000
+                // 19.8), whether it is still in the table or not.
+                let send_only =
+                    id.direction() == StreamDirection::Unidirectional && id.is_local_for(self.role);
+                if !self.admit_frame_stream(cx, id)? && !send_only {
+                    return Ok(());
                 }
                 let frame_offset = offset.map_or(0, VarInt::value);
                 self.receive_stream_bytes(cx, id, frame_offset, data.clone(), *fin)?;
@@ -3924,10 +4017,9 @@ impl NativeQuicConnection {
                 if id.direction() == StreamDirection::Unidirectional && id.is_local_for(self.role) {
                     return Err(StreamTableError::StreamNotReadable(id).into());
                 }
-                if self.streams.stream(id).is_err() {
-                    self.accept_remote_stream(cx, id)?;
+                if self.admit_frame_stream(cx, id)? {
+                    self.reset_stream_receive(cx, id, error_code.value(), final_size.value())?;
                 }
-                self.reset_stream_receive(cx, id, error_code.value(), final_size.value())?;
                 Ok(())
             }
             QuicFrame::StopSending {
@@ -3935,10 +4027,13 @@ impl NativeQuicConnection {
                 error_code,
             } => {
                 let id = StreamId(stream_id.value());
-                if self.streams.stream(id).is_err() {
-                    self.accept_remote_stream(cx, id)?;
+                // `on_stop_sending` refuses a receive-only stream, whether it
+                // is still in the table or not.
+                let receive_only = id.direction() == StreamDirection::Unidirectional
+                    && !id.is_local_for(self.role);
+                if self.admit_frame_stream(cx, id)? || receive_only {
+                    self.on_stop_sending(cx, id, error_code.value())?;
                 }
-                self.on_stop_sending(cx, id, error_code.value())?;
                 Ok(())
             }
             QuicFrame::MaxData { maximum_data } => {
@@ -3956,6 +4051,9 @@ impl NativeQuicConnection {
                 if id.direction() == StreamDirection::Unidirectional && !id.is_local_for(self.role)
                 {
                     return Err(StreamTableError::StreamNotWritable(id).into());
+                }
+                if self.streams.is_forgotten(id) {
+                    return Ok(());
                 }
                 // RFC 9000 3.2: credit for the sending part of a peer's
                 // bidirectional stream also opens it. It can overtake the
@@ -4071,8 +4169,8 @@ impl NativeQuicConnection {
                 }
                 // RFC 9000 3.2: STREAM_DATA_BLOCKED opens a peer's stream,
                 // as STREAM and RESET_STREAM do.
-                if self.streams.stream(id).is_err() {
-                    self.accept_remote_stream(cx, id)?;
+                if !self.admit_frame_stream(cx, id)? {
+                    return Ok(());
                 }
                 if let Some(limit) = self
                     .streams

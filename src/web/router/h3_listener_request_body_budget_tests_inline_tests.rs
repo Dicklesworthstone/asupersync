@@ -1,5 +1,43 @@
 use super::*;
 
+impl NativeH3Listener {
+    /// [`Self::serve_with_shutdown`] for the tests of `web`, which cannot see the
+    /// listener's connections: calls `look` after every turn with the number of
+    /// streams that each of them holds.
+    pub(in crate::web) async fn serve_watching_streams(
+        mut self,
+        cx: &Cx,
+        shutdown: impl Future<Output = ()>,
+        mut look: impl FnMut(usize),
+    ) -> NativeH3ListenerReport {
+        let mut shutdown = std::pin::pin!(shutdown);
+        let mut state = ListenerState::new(self.router, self.config, self.max_peer_uni_streams);
+        self.endpoint
+            .run_event_loop_with_application(cx, |cx, endpoint, task_cx| {
+                if !state.draining && shutdown.as_mut().poll(task_cx).is_ready() {
+                    state.start_draining(cx, endpoint);
+                }
+                let turn = state.poll(cx, endpoint, task_cx);
+                for connection in &state.connections {
+                    if let Ok(streams) =
+                        endpoint.with_connection_mut(cx, connection.id, |connection| {
+                            connection.inner().streams().len()
+                        })
+                    {
+                        look(streams);
+                    }
+                }
+                turn
+            })
+            .await
+            .unwrap();
+        std::future::poll_fn(|task_cx| state.poll_cleanup(cx, task_cx)).await;
+        self.endpoint.shutdown(cx).await.unwrap();
+        assert!(state.failure.is_none());
+        state.report
+    }
+}
+
 #[test]
 fn request_reservation_defaults_preserve_unbounded_shared_admission() {
     let config = NativeH3ListenerConfig::default();

@@ -241,6 +241,21 @@ pub enum NativeH3Event {
     },
 }
 
+impl NativeH3Event {
+    fn request_stream(&self) -> Option<StreamId> {
+        match self {
+            Self::RequestHeaders { stream_id, .. }
+            | Self::ResponseHeaders { stream_id, .. }
+            | Self::Trailers { stream_id, .. }
+            | Self::Data { stream_id, .. }
+            | Self::Frame { stream_id, .. }
+            | Self::Finished { stream_id }
+            | Self::StreamReset { stream_id, .. } => Some(*stream_id),
+            Self::Settings(_) | Self::Goaway(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum IncomingStreamKind {
     AwaitingUniType,
@@ -1860,6 +1875,45 @@ impl NativeH3Session {
         stream_id: StreamId,
     ) -> Result<(), NativeH3SessionError> {
         self.reset_request(cx, connection, stream_id, H3_REQUEST_CANCELLED)
+    }
+
+    /// Let the connection drop the stream of a request that is over.
+    ///
+    /// A QUIC connection keeps every stream until its user gives it up. A
+    /// session that carries one request after another therefore calls this for
+    /// each of them, once it has taken the stream's last event
+    /// ([`NativeH3Event::Finished`] or [`NativeH3Event::StreamReset`]) and has
+    /// nothing more to write on it. The connection drops the stream when both
+    /// directions are over and acknowledged; then it is unknown there.
+    ///
+    /// Returns `false` and changes nothing while this session still needs the
+    /// stream: more can arrive on it, one of its events is still to be taken,
+    /// or an incremental writer owns it. Call it again after the next event. An
+    /// unfinished send direction is not ended here. Finish it, or use
+    /// [`Self::cancel_request`] first.
+    pub fn forget_request_stream(
+        &mut self,
+        connection: &mut QuicConnection,
+        stream_id: StreamId,
+    ) -> bool {
+        if !is_client_bidi(stream_id)
+            || !self.terminal_streams.contains(stream_id)
+            || self.request_writers.contains_key(&stream_id)
+            || self
+                .rejected_requests
+                .iter()
+                .any(|(id, _)| *id == stream_id)
+            || self
+                .events
+                .iter()
+                .any(|event| event.request_stream() == Some(stream_id))
+        {
+            return false;
+        }
+        // The only refusal is a stream that the connection does not know, and
+        // there is nothing left to drop then.
+        let _ = connection.forget_stream(stream_id);
+        true
     }
 
     /// Reset a request stream in both directions with `error_code`, for

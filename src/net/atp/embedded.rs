@@ -37,11 +37,10 @@
 //! - The budget counts payloads and the caller's fixed overhead. It does not
 //!   count what QUIC itself holds: receive windows, and sent payload whose
 //!   packets the peer has not acknowledged yet.
-//! - QUIC keeps a small record of every stream until the connection ends, so
-//!   each direction ends after [`MAX_TRANSFERS_PER_CONNECTION`] transfers and
-//!   needs a new connection then.
+//! - A transfer's stream leaves the connection once both sides are done with it,
+//!   so one connection carries any number of transfers, one after another.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,8 +69,6 @@ pub const ATP_EMBEDDED_PROTOCOL_V1: u32 = 1;
 pub const MAX_EMBEDDED_CHUNK_BYTES: usize = 64 * 1024;
 /// Maximum signature bytes allowed on the wire.
 pub const MAX_SIGNATURE_BYTES: usize = 128;
-/// Transfers that one connection carries in each direction.
-pub const MAX_TRANSFERS_PER_CONNECTION: u64 = 4096;
 
 const NONCE_BYTES: usize = 16;
 const HELLO_MAGIC: [u8; 8] = *b"ATP-EMB\0";
@@ -475,9 +472,6 @@ pub enum EmbeddedAtpError {
     /// The peer's connection has ended. Remove the peer and register it with a
     /// new connection.
     ConnectionLost(EmbeddedPeerId),
-    /// The connection has carried [`MAX_TRANSFERS_PER_CONNECTION`] transfers in
-    /// this direction.
-    ConnectionUsedUp(EmbeddedPeerId),
     /// Transfer payload exceeds the caller-derived maximum accepted size.
     ExceedsCallerCeiling {
         /// Requested payload bytes.
@@ -535,11 +529,6 @@ impl fmt::Display for EmbeddedAtpError {
             Self::ConnectionLost(peer) => {
                 write!(f, "the connection of peer {} has ended", peer.0)
             }
-            Self::ConnectionUsedUp(peer) => write!(
-                f,
-                "the connection of peer {} has carried {MAX_TRANSFERS_PER_CONNECTION} transfers",
-                peer.0
-            ),
             Self::ExceedsCallerCeiling {
                 payload_bytes,
                 max_accepted_bytes,
@@ -1013,8 +1002,16 @@ struct StreamEnd {
     code: u64,
     /// The peer may still be sending.
     stop: bool,
-    /// Last bytes to write; without them the send side is reset.
-    answer: Option<Bytes>,
+    send: SendEnd,
+}
+
+/// How this side stops sending on a stream.
+enum SendEnd {
+    /// It has stopped already, with FIN or a reset.
+    Over,
+    Reset,
+    /// With these last bytes.
+    Answer(Bytes),
 }
 
 enum Remote {
@@ -1043,9 +1040,6 @@ struct Session {
     inbound_streams: BTreeMap<StreamId, u64>,
     outbound_streams: BTreeMap<StreamId, u64>,
     ending: BTreeMap<StreamId, StreamEnd>,
-    /// Streams of the peer that are over on both sides.
-    finished: BTreeSet<StreamId>,
-    outbound_started: u64,
     /// Bytes the peer may have in flight on the whole connection.
     receive_window: Option<u64>,
     /// Bytes read since the peer last got credit for them.
@@ -1066,8 +1060,6 @@ impl Session {
             inbound_streams: BTreeMap::new(),
             outbound_streams: BTreeMap::new(),
             ending: BTreeMap::new(),
-            finished: BTreeSet::new(),
-            outbound_started: 0,
             receive_window: None,
             unreported_bytes: 0,
         }
@@ -1082,7 +1074,7 @@ impl Session {
             StreamEnd {
                 code,
                 stop: true,
-                answer: Some(Answer::refused(reason).encode()),
+                send: SendEnd::Answer(Answer::refused(reason).encode()),
             },
         );
     }
@@ -1166,22 +1158,25 @@ impl Peer {
         if let Some(stream) = transfer.stream {
             self.session.outbound_streams.remove(&stream);
             self.session.ready.remove(&stream);
-            // The answer ends the receiver's side, FIN ended this one.
+            // The answer ended the receiver's side.
             let answered = matches!(
                 outcome,
                 TransferTerminalOutcome::Completed { .. }
                     | TransferTerminalOutcome::RejectedByPeer { .. }
             );
-            if !(answered && transfer.send_done) {
-                self.session.ending.insert(
-                    stream,
-                    StreamEnd {
-                        code,
-                        stop: !answered,
-                        answer: None,
-                    },
-                );
-            }
+            let send = if answered && transfer.send_done {
+                SendEnd::Over
+            } else {
+                SendEnd::Reset
+            };
+            self.session.ending.insert(
+                stream,
+                StreamEnd {
+                    code,
+                    stop: !answered,
+                    send,
+                },
+            );
         }
         debug!(
             peer = self.id.0,
@@ -1480,7 +1475,7 @@ impl<S: ExternalTransferSigner> Turn<'_, S> {
             Some(StreamEnd {
                 code: CODE_PROTOCOL,
                 stop: true,
-                answer: Some(answer),
+                send: SendEnd::Answer(answer),
             }),
         );
     }
@@ -1530,7 +1525,7 @@ impl<S: ExternalTransferSigner> Turn<'_, S> {
                     Some(StreamEnd {
                         code: CODE_DEADLINE,
                         stop: true,
-                        answer: Some(
+                        send: SendEnd::Answer(
                             Answer::refused("the deadline passed before the payload was complete")
                                 .encode(),
                         ),
@@ -1558,6 +1553,11 @@ impl<S: ExternalTransferSigner> Turn<'_, S> {
     fn send_hello(&mut self) -> ConnectionResult<()> {
         if self.peer.session.receive_window.is_none() {
             self.peer.session.receive_window = Some(self.connection.connection_receive_window());
+            // Twice the grant: a stream stays until the peer has acknowledged
+            // the answer, and the next transfer should not wait for that.
+            let transfers = self.peer.grant.max_inflight_transfers as u64;
+            self.connection
+                .set_remote_stream_window(transfers.saturating_mul(2), 1);
         }
         if self.peer.session.hello_sent {
             return Ok(());
@@ -1666,13 +1666,11 @@ impl<S: ExternalTransferSigner> Turn<'_, S> {
             );
         }
         self.peer.session.pending.remove(&stream);
-        if !self.peer.session.finished.contains(&stream) {
-            self.peer.session.ending.entry(stream).or_insert(StreamEnd {
-                code: CODE_CANCELLED,
-                stop: false,
-                answer: None,
-            });
-        }
+        self.peer.session.ending.entry(stream).or_insert(StreamEnd {
+            code: CODE_CANCELLED,
+            stop: false,
+            send: SendEnd::Reset,
+        });
     }
 
     /// Read the peer's first message. `true`: nothing more to do now.
@@ -1802,7 +1800,7 @@ impl<S: ExternalTransferSigner> Turn<'_, S> {
             return Ok(true);
         }
         let session = &mut self.peer.session;
-        if session.finished.contains(&stream) || session.ending.contains_key(&stream) {
+        if session.ending.contains_key(&stream) {
             return Ok(true);
         }
         let deadline = deadline_after(self.now, self.transfer_timeout);
@@ -2041,7 +2039,7 @@ impl<S: ExternalTransferSigner> Turn<'_, S> {
                 Some(StreamEnd {
                     code: CODE_PROTOCOL,
                     stop: false,
-                    answer: Some(answer.encode()),
+                    send: SendEnd::Answer(answer.encode()),
                 }),
             );
         }
@@ -2164,7 +2162,8 @@ impl<S: ExternalTransferSigner> Turn<'_, S> {
         Ok(!fin)
     }
 
-    /// Write answers and bring abandoned streams to their end.
+    /// Write answers, bring abandoned streams to their end and give up every
+    /// stream whose transfer is over.
     fn end_streams(&mut self) -> ConnectionResult<()> {
         let streams: Vec<StreamId> = self.peer.session.ending.keys().copied().collect();
         for stream in streams {
@@ -2180,41 +2179,40 @@ impl<S: ExternalTransferSigner> Turn<'_, S> {
             let Some(end) = self.peer.session.ending.get(&stream) else {
                 continue;
             };
-            if let Some(answer) = &end.answer {
-                match stream_result(self.connection.stream_send_capacity(stream))? {
-                    // The answer waits for credit.
-                    Some(capacity) if capacity < answer.len() as u64 => continue,
-                    Some(_) => {
-                        stream_result(self.connection.write_stream(
-                            self.cx,
-                            stream,
-                            answer.clone(),
-                            true,
-                        ))?;
-                    }
-                    // The peer does not want it.
-                    None => {
-                        stream_result(self.connection.reset_stream(self.cx, stream, code))?;
+            match &end.send {
+                SendEnd::Answer(answer) => {
+                    match stream_result(self.connection.stream_send_capacity(stream))? {
+                        // The answer waits for credit.
+                        Some(capacity) if capacity < answer.len() as u64 => continue,
+                        Some(_) => {
+                            stream_result(self.connection.write_stream(
+                                self.cx,
+                                stream,
+                                answer.clone(),
+                                true,
+                            ))?;
+                        }
+                        // The peer does not want it.
+                        None => {
+                            stream_result(self.connection.reset_stream(self.cx, stream, code))?;
+                        }
                     }
                 }
-            } else {
-                stream_result(self.connection.reset_stream(self.cx, stream, code))?;
+                SendEnd::Reset => {
+                    stream_result(self.connection.reset_stream(self.cx, stream, code))?;
+                }
+                SendEnd::Over => {}
             }
             self.peer.session.ending.remove(&stream);
-            if !stream.is_local_for(self.connection.role()) {
-                self.peer.session.finished.insert(stream);
-            }
+            self.peer.session.ready.remove(&stream);
+            stream_result(self.connection.forget_stream(stream))?;
         }
         Ok(())
     }
 
-    /// Let the peer send as much, and open as many streams, as it has used up.
+    /// Let the peer send as much as this side has read.
     fn renew_credit(&mut self) -> ConnectionResult<()> {
         let session = &mut self.peer.session;
-        let streams = (session.finished.len() as u64)
-            .saturating_add(self.peer.grant.max_inflight_transfers as u64)
-            .min(MAX_TRANSFERS_PER_CONNECTION);
-        self.connection.raise_remote_stream_limits(streams, 1);
         let window = session.receive_window.unwrap_or(0);
         if session.unreported_bytes > 0 && session.unreported_bytes >= window / 16 {
             self.connection
@@ -2492,9 +2490,6 @@ impl<S: ExternalTransferSigner> EmbeddedAtpEndpoint<S> {
         if let Remote::Refused(refusal) = &peer.session.remote {
             return Err(refusal.clone());
         }
-        if peer.session.outbound_started >= MAX_TRANSFERS_PER_CONNECTION {
-            return Err(EmbeddedAtpError::ConnectionUsedUp(peer_id));
-        }
         let reserved_bytes = peer.check_admission(&self.budget, &self.ledger, payload.len())?;
         let required_chunks = 1 + chunks(payload.len(), self.budget.max_chunk_payload_bytes);
         if required_chunks > available_chunks {
@@ -2509,7 +2504,6 @@ impl<S: ExternalTransferSigner> EmbeddedAtpEndpoint<S> {
         let dropped_flag = Arc::new(AtomicBool::new(false));
         let payload_sha256: [u8; 32] = Sha256::digest(&payload).into();
         peer.reserve(&mut self.ledger, reserved_bytes);
-        peer.session.outbound_started += 1;
         debug!(
             peer = peer_id.0,
             transfer = number,
@@ -2592,7 +2586,7 @@ impl<S: ExternalTransferSigner> EmbeddedAtpEndpoint<S> {
             Some(StreamEnd {
                 code: CODE_CANCELLED,
                 stop: true,
-                answer: Some(answer),
+                send: SendEnd::Answer(answer),
             }),
         );
         Ok(())
