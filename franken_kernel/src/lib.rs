@@ -131,6 +131,23 @@ impl TraceId {
         (self.0 >> 80) as u64
     }
 
+    /// Parse the text that `Display` prints, and no other spelling.
+    ///
+    /// [`FromStr`] is wider: it also takes short texts, upper-case digits, a
+    /// leading `+`, and more than 32 digits if the first ones are 0. One
+    /// identifier then has many texts. Use this function where identifiers are
+    /// compared or stored as text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParseIdError`] unless `s` is exactly 32 digits `0-9a-f`.
+    pub fn parse_canonical(s: &str) -> Result<Self, ParseIdError> {
+        canonical_hex(s).map(Self).ok_or(ParseIdError {
+            kind: "TraceId",
+            input_len: s.len(),
+        })
+    }
+
     /// Return the raw 128-bit value.
     #[must_use]
     pub const fn as_u128(self) -> u128 {
@@ -233,6 +250,23 @@ impl DecisionId {
     #[must_use]
     pub const fn timestamp_ms(self) -> u64 {
         (self.0 >> 80) as u64
+    }
+
+    /// Parse the text that `Display` prints, and no other spelling.
+    ///
+    /// [`FromStr`] is wider: it also takes short texts, upper-case digits, a
+    /// leading `+`, and more than 32 digits if the first ones are 0. One
+    /// identifier then has many texts. Use this function where identifiers are
+    /// compared or stored as text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParseIdError`] unless `s` is exactly 32 digits `0-9a-f`.
+    pub fn parse_canonical(s: &str) -> Result<Self, ParseIdError> {
+        canonical_hex(s).map(Self).ok_or(ParseIdError {
+            kind: "DecisionId",
+            input_len: s.len(),
+        })
     }
 
     /// Return the raw 128-bit value.
@@ -1211,6 +1245,12 @@ impl fmt::Display for ParseVersionError {
     }
 }
 
+/// The value of exactly 32 digits `0-9a-f`, the form in which identifiers are printed.
+fn canonical_hex(s: &str) -> Option<u128> {
+    let digits = s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    digits.then(|| u128::from_str_radix(s, 16).ok()).flatten()
+}
+
 // ---------------------------------------------------------------------------
 // Serde helper: serialize u128 as hex string
 // ---------------------------------------------------------------------------
@@ -1688,6 +1728,70 @@ mod tests {
         assert!("not-hex".parse::<DecisionId>().is_err());
     }
 
+    /// Texts that `from_str_radix` takes although no identifier is printed so.
+    const OTHER_SPELLINGS: [&str; 6] = [
+        "ff",
+        "0123456789ABCDEF0123456789ABCDEF",
+        "0123456789abcdef0123456789abcdeF",
+        "+123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcde",
+        "00123456789abcdef0123456789abcdef",
+    ];
+
+    #[test]
+    fn parse_canonical_takes_only_the_printed_text() {
+        for raw in [0, 1, u128::MAX, 0x0123_4567_89AB_CDEF_0123_4567_89AB_CDEF] {
+            let (trace, decision) = (TraceId::from_raw(raw), DecisionId::from_raw(raw));
+            assert_eq!(TraceId::parse_canonical(&trace.to_string()), Ok(trace));
+            assert_eq!(
+                DecisionId::parse_canonical(&decision.to_string()),
+                Ok(decision)
+            );
+        }
+        let malformed = [
+            "",
+            "0x23456789abcdef0123456789abcdef",
+            " 123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcde ",
+            "0123456789abcdef0123456789abcdeg",
+            // 32 bytes, 31 characters; and an Arabic-Indic digit, also 32 bytes.
+            "0123456789abcdef0123456789abcd\u{e9}",
+            "0123456789abcdef0123456789abcd\u{661}",
+        ];
+        for text in OTHER_SPELLINGS.into_iter().chain(malformed) {
+            let err = TraceId::parse_canonical(text).unwrap_err();
+            assert_eq!(
+                (err.kind, err.input_len),
+                ("TraceId", text.len()),
+                "{text:?}"
+            );
+            let err = DecisionId::parse_canonical(text).unwrap_err();
+            assert_eq!(
+                (err.kind, err.input_len),
+                ("DecisionId", text.len()),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_str_still_takes_the_other_spellings() {
+        // Consumers rely on the established surface; only `parse_canonical` is narrow.
+        for text in OTHER_SPELLINGS {
+            let raw = u128::from_str_radix(text, 16).unwrap();
+            assert_eq!(text.parse::<TraceId>().unwrap(), TraceId::from_raw(raw));
+            assert_eq!(
+                text.parse::<DecisionId>().unwrap(),
+                DecisionId::from_raw(raw)
+            );
+            let json = std::format!("\"{text}\"");
+            assert_eq!(
+                serde_json::from_str::<TraceId>(&json).unwrap(),
+                TraceId::from_raw(raw)
+            );
+        }
+    }
+
     #[test]
     fn invalid_version_parse_fails() {
         assert!("1.2".parse::<SchemaVersion>().is_err());
@@ -2158,6 +2262,16 @@ mod proptest_tests {
         }
 
         #[test]
+        fn trace_id_canonical_iff_it_prints_back(raw: u128, at in 0_usize..32, c in "[0-9a-fA-F+ g]") {
+            // One character of a printed text is replaced. The wider parser and
+            // the printer together say which results are canonical.
+            let mut text = TraceId::from_raw(raw).to_string();
+            text.replace_range(at..=at, &c);
+            let printed_back = text.parse::<TraceId>().is_ok_and(|id| id.to_string() == text);
+            prop_assert_eq!(TraceId::parse_canonical(&text).is_ok(), printed_back);
+        }
+
+        #[test]
         fn trace_id_serde_roundtrip(raw: u128) {
             let id = TraceId::from_raw(raw);
             let json = serde_json::to_string(&id).unwrap();
@@ -2200,6 +2314,16 @@ mod proptest_tests {
             let hex = id.to_string();
             let parsed: DecisionId = hex.parse().unwrap();
             prop_assert_eq!(id, parsed);
+        }
+
+        #[test]
+        fn decision_id_canonical_iff_it_prints_back(raw: u128, at in 0_usize..32, c in "[0-9a-fA-F+ g]") {
+            // One character of a printed text is replaced. The wider parser and
+            // the printer together say which results are canonical.
+            let mut text = DecisionId::from_raw(raw).to_string();
+            text.replace_range(at..=at, &c);
+            let printed_back = text.parse::<DecisionId>().is_ok_and(|id| id.to_string() == text);
+            prop_assert_eq!(DecisionId::parse_canonical(&text).is_ok(), printed_back);
         }
 
         #[test]
