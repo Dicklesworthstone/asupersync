@@ -55,6 +55,7 @@
 use crate::bytes::{Bytes, BytesMut};
 use crate::cx::Cx;
 use crate::net::atp::protocol::quic_frames::QuicFrame;
+use crate::net::atp::protocol::varint::VARINT_MAX;
 use std::task::{Context as TaskContext, Poll};
 
 use super::connection::{
@@ -458,7 +459,6 @@ impl QuicConnection {
 
     /// Payload that a write to `stream` may carry now, by credit and by the
     /// local bounds on queued bytes; zero when it would have to wait.
-    #[cfg(feature = "http3")]
     pub(crate) fn stream_send_capacity(
         &self,
         stream: StreamId,
@@ -585,6 +585,42 @@ impl QuicConnection {
         limit: u64,
     ) -> Result<(), NativeQuicConnectionError> {
         self.inner.advertise_connection_recv_limit(cx, limit)
+    }
+
+    /// Bytes the peer may send now beyond what the application has consumed.
+    pub(crate) fn connection_receive_window(&self) -> u64 {
+        let streams = self.inner.streams();
+        streams
+            .connection_recv_limit()
+            .saturating_sub(streams.consumed_connection_receive_bytes())
+    }
+
+    /// Let the peer send `window` bytes beyond what the application has
+    /// consumed. Visits every stream of the connection.
+    pub(crate) fn extend_connection_receive_limit(
+        &mut self,
+        cx: &Cx,
+        window: u64,
+    ) -> Result<(), NativeQuicConnectionError> {
+        let streams = self.inner.streams();
+        let limit = streams
+            .consumed_connection_receive_bytes()
+            .saturating_add(window)
+            .min(VARINT_MAX);
+        if limit > streams.connection_recv_limit() {
+            self.inner.advertise_connection_recv_limit(cx, limit)?;
+        }
+        Ok(())
+    }
+
+    /// Let the peer open streams up to these counts, over the life of the
+    /// connection. A count below the current one changes nothing.
+    pub(crate) fn raise_remote_stream_limits(&mut self, max_bidi: u64, max_uni: u64) {
+        let (bidi, uni) = self.inner.streams().remote_stream_limits();
+        if max_bidi > bidi || max_uni > uni {
+            self.inner
+                .set_remote_stream_limits(max_bidi.max(bidi), max_uni.max(uni));
+        }
     }
 
     /// Clamp one stream's send limit for a deterministic flow-control test.

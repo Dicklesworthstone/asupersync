@@ -354,3 +354,69 @@ fn graceful_close_transitions_out_of_established() {
     client.begin_close(&cx, 5000, 0).expect("begin close");
     assert_ne!(client.state(), QuicConnectionState::Established);
 }
+
+/// Everything that has arrived. One read returns one run of it at most.
+fn read_all(cx: &Cx, connection: &mut QuicConnection, stream: StreamId) -> Bytes {
+    let mut all = Vec::new();
+    loop {
+        let run = connection.read_stream(cx, stream, 1 << 20).unwrap();
+        if run.is_empty() {
+            return Bytes::from(all);
+        }
+        all.extend_from_slice(&run);
+    }
+}
+
+#[test]
+fn receive_limits_are_raised_beyond_what_was_consumed_and_never_lowered() {
+    const WINDOW: u64 = 4096;
+    let cx = test_cx();
+    let config = NativeQuicConnectionConfig {
+        max_local_bidi: 1,
+        max_local_uni: 1,
+        connection_send_limit: WINDOW,
+        connection_recv_limit: WINDOW,
+        ..NativeQuicConnectionConfig::default()
+    };
+    let mut client = QuicConnection::client(config);
+    let mut server = QuicConnection::server(config);
+    server.inner_mut().set_remote_stream_limits(1, 1);
+    client.record_verified_server_identity();
+    establish_loopback(&cx, &mut client, &mut server).unwrap();
+
+    let stream = client.open_bidi_stream(&cx).unwrap();
+    let body = Bytes::from(vec![7; 3000]);
+    client
+        .write_stream(&cx, stream, body.clone(), false)
+        .unwrap();
+    pump_until_idle(&cx, &mut client, &mut server, 1200, 100).unwrap();
+    assert_eq!(
+        server.connection_receive_window(),
+        WINDOW,
+        "nothing is read"
+    );
+    assert_eq!(read_all(&cx, &mut server, stream), body);
+    assert_eq!(server.connection_receive_window(), WINDOW - 3000);
+    client
+        .write_stream(&cx, stream, body.clone(), false)
+        .expect_err("6000 bytes are more than the first window");
+
+    server.extend_connection_receive_limit(&cx, WINDOW).unwrap();
+    assert_eq!(server.connection_receive_window(), WINDOW);
+    server.extend_connection_receive_limit(&cx, 1).unwrap();
+    assert_eq!(server.connection_receive_window(), WINDOW, "not lowered");
+    pump_until_idle(&cx, &mut server, &mut client, 1200, 100).unwrap();
+    client
+        .write_stream(&cx, stream, body.clone(), false)
+        .unwrap();
+    pump_until_idle(&cx, &mut client, &mut server, 1200, 100).unwrap();
+    assert_eq!(read_all(&cx, &mut server, stream), body);
+
+    client
+        .open_bidi_stream(&cx)
+        .expect_err("one stream was allowed");
+    server.raise_remote_stream_limits(2, 0);
+    assert_eq!(server.inner().streams().remote_stream_limits(), (2, 1));
+    pump_until_idle(&cx, &mut server, &mut client, 1200, 100).unwrap();
+    client.open_bidi_stream(&cx).unwrap();
+}

@@ -1862,6 +1862,11 @@ path = "tests/typed_format_cross_version_e2e.rs"
 required-features = ["cli", "test-internals", "trace-compression"]
 
 [[test]]
+name = "ucr23_embedded_atp_managed_quic"
+path = "tests/ucr23_embedded_atp_managed_quic.rs"
+required-features = ["tls"]
+
+[[test]]
 name = "websocket_compression_native"
 path = "tests/websocket_compression_native.rs"
 required-features = ["compression", "test-internals"]

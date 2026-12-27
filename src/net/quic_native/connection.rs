@@ -1902,7 +1902,6 @@ impl NativeQuicConnection {
 
     /// Payload that a write to this stream may carry now, by credit and by the
     /// local bounds on queued bytes; zero when it would have to wait.
-    #[cfg(feature = "http3")]
     pub(crate) fn stream_send_capacity(
         &self,
         id: StreamId,

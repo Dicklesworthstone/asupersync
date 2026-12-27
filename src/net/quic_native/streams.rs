@@ -1751,7 +1751,6 @@ impl StreamTable {
     /// after a local stop count only when transport accounting accepts their
     /// byte range or final size; this never grants credit from unvalidated
     /// wire offsets.
-    #[cfg(any(test, feature = "http3"))]
     pub(crate) fn consumed_connection_receive_bytes(&self) -> u64 {
         self.streams
             .values()

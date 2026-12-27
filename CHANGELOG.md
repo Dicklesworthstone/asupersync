@@ -18,6 +18,18 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Embedded ATP transfers run over QUIC (`asupersync-bi2462.199`, GitHub
+    #99)**: `net::atp::embedded` spoke a format of its own in plain UDP
+    datagrams. Two peers that sent to one hub collided, one lost datagram held
+    the reservation until shutdown, and a forged datagram could complete a
+    transfer. Each transfer now has a stream on a QUIC connection of the
+    caller, with a signed manifest, a deadline, and one outcome on each side.
+    The caller registers a peer by its connection, can remove it and register
+    it again, and lends the endpoint to `drive_managed`; identifiers of sent
+    and received transfers have types of their own. The module was never in a
+    release and is still experimental. `ManagedQuicEndpoint` loses
+    `register_peer_route` and the three methods that sent or received raw
+    packets, which only this module used and no release had.
   - **Defects behind red library tests (`asupersync-bi2462.204`)**: a region
     could report that it had closed while the handle of its last task still
     said that the task was running, so an owner that awaited the close and then

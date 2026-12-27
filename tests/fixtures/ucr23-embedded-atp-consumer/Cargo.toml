@@ -7,4 +7,6 @@ publish = false
 [workspace]
 
 [dependencies]
-asupersync = { path = "../../.." }
+asupersync = { path = "../../..", features = ["tls"] }
+futures-lite = "2"
+rustls-pki-types = { version = "1", features = ["std"] }
