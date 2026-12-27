@@ -4217,3 +4217,24 @@ Per-regime geomean ATP/rsync (score_matrix.py): PRE bad 0.906 / broken 0.733; PO
 - The POST binary carries more than 9bb6pt; whole-object cells never reach the ybczmx proof-wait clock's >45 s regime and the fallback-driver changes only matter without an ambient I/O driver, so the movement is attributed to 9bb6pt, but that attribution is by reasoning, not by a 9bb6pt-only binary.
 - `50M/broken` and `tree_small/broken` cv is well above the spec's 5 % noise flag at 3–5 reps; their ratios should not be over-read in either direction.
 - The sizeku delta re-sync gate (rq lane, `/data/tmp/atp_resync_bench/20260910T084222Z_sizeku`) shows every changed cell shipping the full object (atp/full 1.003–1.016; 1pct at parity with rsync, append 57–576× and insert 2× more bytes than rsync) because RQ/QUIC reject missing-chunk delta "in this rollout"; that is a rollout gate, not a transport measurement, and the harness's `delta_mode_observed` label is a constant, not an observation.
+
+## 2026-12-25 (ChartreuseElk) — #105: one repair encoder per block and a 2 MiB window for QUIC deltas — MAINTENANCE, not a result against rsync
+
+**What changed (0e42d5647, 2026-12-22):** a bonded donor builds the RaptorQ encoder of a block once and not once per repair symbol, and a QUIC sender of changed chunks uses the 2 MiB window of the HelloAck in place of a fixed 256 KiB.
+
+**What that commit reports.** ATP after the change against ATP before it, in one process on one machine, 3 rounds, from the first version of `tests/fixtures/audit105-atp-qualification`. The numbers are copied from its commit message. The logs behind them are not in the repository and nobody has repeated the runs:
+
+| row | before | after | the commit says |
+|---|---:|---:|---|
+| 3 bonded donors, 8 MiB, loopback | 5,826 ms | 653.2 ms | 8.9x |
+| 3 bonded donors, 32 MiB, loopback | no result within 30 s | 958.4 ms | ">30x" |
+| QUIC delta, 8 MiB with 95 % known, delayed path | 503.6 ms | 403.8 ms | +24.7 %; waiting for stream credit 91.3 ms → 0.0 ms |
+
+### No-claim
+
+- Nothing here says anything about rsync. The comparison is with older ATP, which rule 1 above allows for finding a cause only. The rsync rows of that fixture were copies between two local directories, without a network and without encryption.
+- ">30x" is no measurement. The run before the change ended in a timeout, and the benchmark rules exclude those. What was seen is one row that did not finish and now does.
+- The fixture had no rate on any link, printed no cv and no RSS, and compared the SHA-256 in one test only. It also ended with exit code 0 after a failed round, so "0 errors" in the commit message was read from the text.
+- The delta row holds only when the receiver is newer than v0.7.0. Up to v0.7.0 a receiver grants 256 KiB for changed chunks. The sender of 0e42d5647 sent it more than that; since `asupersync-bi2462.296` it waits for the receiver's word, so an old receiver gets its old speed.
+
+**Retry condition for a claim:** the bonded and delta rows of `scripts/atp_bench/` against tuned rsync of the same crypto tier, on rate-capped links, with cv and RSS (`asupersync-bi2462.5`). The fixture stays a tool for finding bottlenecks. It now states rate and queue of each link, compares every file, prints cv, and fails when a round fails.

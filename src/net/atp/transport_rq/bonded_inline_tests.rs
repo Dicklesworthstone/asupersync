@@ -3511,6 +3511,105 @@ fn donor_serves_a_need_more_window_only_up_to_the_block_cap() {
     );
 }
 
+/// To build the encoder of a block costs far more than a repair symbol of it.
+/// Whichever way a donor sends, it builds one encoder for each block.
+#[test]
+fn a_donor_builds_one_repair_encoder_for_each_block_on_every_path() {
+    use crate::encoding::built_encoders;
+
+    let config = RqConfig {
+        repair_overhead: 1.2,
+        ..bonded_lab_config()
+    };
+    let root = bonded_e2e_tmp("encoder_per_block");
+    std::fs::create_dir_all(&root).unwrap();
+    // The length is this test's own. The object id follows from the content,
+    // and other tests build encoders at the same time.
+    std::fs::write(root.join("payload.bin"), bonded_e2e_payload(120_011)).unwrap();
+    let descriptor = bonded_e2e_descriptor(&root, &["payload.bin"], "payload.bin", false, &config);
+    let object = descriptor.entry_object_id(0);
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp_address = udp.local_addr().unwrap();
+    let assignment = DonorAssignment::new_static(0, 1, vec![udp_address], None);
+    let need = BondedNeedMore {
+        round: 1,
+        blocks: [0u8, 1]
+            .map(|sbn| {
+                let geometry = descriptor.entry_block_geometry(0, sbn).expect("two blocks");
+                let k = u32::from(geometry.source_symbols);
+                BondedBlockNeed {
+                    entry_index: 0,
+                    source_block_number: sbn,
+                    source_esis: vec![0],
+                    repair_windows: [k, k + 9]
+                        .map(|start_inclusive| EsiWindow {
+                            start_inclusive,
+                            end_exclusive: start_inclusive + 3,
+                        })
+                        .to_vec(),
+                }
+            })
+            .to_vec(),
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let control_address = listener.local_addr().unwrap();
+    let reader = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        std::io::copy(&mut stream, &mut std::io::sink()).unwrap()
+    });
+
+    let runtime = RuntimeBuilder::multi_thread()
+        .worker_threads(2)
+        .enable_platform_reactor(true)
+        .build()
+        .unwrap();
+    built_encoders::watch(object);
+    runtime.block_on(runtime.handle().spawn(async move {
+        let cx = Cx::current().unwrap();
+        let spray = donate_path(
+            &cx,
+            &descriptor,
+            &assignment,
+            udp_address,
+            &root,
+            config.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(spray.repair_symbols_sent > 2, "{spray:?}");
+        assert_eq!(built_encoders::take(object), [0, 1], "first datagrams");
+
+        let mut control = FrameTransport::new(TcpStream::connect(control_address).await.unwrap());
+        let spray = donate_bonded_control_path(
+            &cx,
+            &descriptor,
+            &assignment,
+            &root,
+            config.clone(),
+            &mut control,
+        )
+        .await
+        .unwrap();
+        assert!(spray.repair_symbols_sent > 2, "{spray:?}");
+        assert_eq!(built_encoders::take(object), [0, 1], "first frames");
+
+        let sent = bonded_donor_execute_need_more(
+            &cx,
+            &descriptor,
+            &assignment,
+            &root,
+            &config,
+            None,
+            &need,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent, 14, "one source and six repair symbols of each block");
+        assert_eq!(built_encoders::take(object), [0, 1], "symbols asked for");
+    }));
+    assert!(reader.join().unwrap() > 0);
+}
+
 #[test]
 fn bonded_donor_requires_a_consistent_successful_completion_proof() {
     for carrier in [

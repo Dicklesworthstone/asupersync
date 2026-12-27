@@ -80,6 +80,12 @@ struct Fixture {
 
 impl Fixture {
     fn new(mode: TransferMode) -> Self {
+        Self::of(mode, CHUNK)
+    }
+
+    /// A file of three equal parts. For changed chunks the receiver has it
+    /// already, except for the middle part.
+    fn of(mode: TransferMode, part: usize) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
         let stamp = std::time::SystemTime::now()
@@ -97,12 +103,12 @@ impl Fixture {
         let source = root.join("payload.bin");
         let destination = root.join("received");
         std::fs::create_dir(&destination).unwrap();
-        let baseline: Vec<u8> = (0..3 * CHUNK)
-            .map(|index| ((index * 31 + index / CHUNK * 47) % 251) as u8)
+        let baseline: Vec<u8> = (0..3 * part)
+            .map(|index| ((index * 31 + index / part * 47) % 251) as u8)
             .collect();
         let mut bytes = baseline.clone();
         if mode == TransferMode::ChangedChunks {
-            for byte in &mut bytes[CHUNK..2 * CHUNK] {
+            for byte in &mut bytes[part..2 * part] {
                 *byte ^= 0x5a;
             }
         }
@@ -590,5 +596,223 @@ fn real_staging_cleanup_failure_keeps_publication_and_proof_error_precedence() {
             assert_broken_pipe(retained.receipt_error.as_ref().unwrap());
             assert_broken_pipe(&retained.into_result().unwrap_err());
         }
+    }
+}
+
+/// Three MiB of changed chunks: more than any window for them.
+const CHANGED: usize = 3 * 1024 * 1024;
+/// How long nothing more may arrive before the sender counts as stopped.
+const QUIET: Duration = Duration::from_millis(500);
+/// The largest piece that the sender queues at once, so the most that it can
+/// leave unused of a window.
+const PIECE: u64 = 16 * 1024;
+
+/// Lets a receiver ask for changed chunks, acknowledge everything that arrives
+/// and read none of it until the sender has stopped. What is there then is
+/// what the receiver had to keep in memory.
+pub(super) struct UnreadProbe {
+    /// The window that the receiver grants instead of its own.
+    window: Option<u64>,
+    seen: Arc<Mutex<Option<Unread>>>,
+}
+
+/// Bytes on the control stream behind the last one that the receiver has read.
+#[derive(Clone, Copy, Debug)]
+struct Unread {
+    granted: u64,
+    arrived: u64,
+}
+
+impl QuicLink {
+    pub(super) fn probed_window(&self, own: u64) -> u64 {
+        self.unread_probe
+            .as_ref()
+            .and_then(|probe| probe.window)
+            .unwrap_or(own)
+    }
+
+    pub(super) async fn leave_unread(
+        &mut self,
+        cx: &Cx,
+        stream: StreamId,
+    ) -> Result<(), QuicTransportError> {
+        let Some(probe) = self.unread_probe.take() else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let mut last_arrival = started;
+        let mut unread = Unread {
+            granted: 0,
+            arrived: 0,
+        };
+        loop {
+            // A pause of a busy machine must not pass for a window that is
+            // used up.
+            let quiet = if unread.arrived + PIECE < unread.granted {
+                10 * QUIET
+            } else {
+                QUIET
+            };
+            if unread.arrived > 0 && last_arrival.elapsed() >= quiet {
+                break;
+            }
+            assert!(started.elapsed() < TIMEOUT, "still not quiet: {unread:?}");
+            self.pump_inbound_for(cx, Duration::from_millis(20)).await?;
+            self.flush(cx).await?;
+            let streams = self.conn.streams();
+            let state = streams.stream(stream).expect("open control stream");
+            let (_, limit) = streams
+                .bounded_recv_window_advertisements()
+                .into_iter()
+                .find(|(id, _)| *id == stream)
+                .expect("the control stream has a window");
+            unread.granted = limit - state.read_offset;
+            let arrived = state.recv_credit.used() - state.read_offset;
+            if arrived > unread.arrived {
+                unread.arrived = arrived;
+                last_arrival = Instant::now();
+            }
+        }
+        *probe.seen.lock().unwrap() = Some(unread);
+        Ok(())
+    }
+}
+
+/// Runs a transfer over a sender link of its own. Returns the receiver's
+/// report and the send limit that the control stream ends with.
+fn transfer_with_probe(
+    fixture: &Fixture,
+    offer_chunks: bool,
+    probe: Option<UnreadProbe>,
+) -> (ReceiveReport, u64) {
+    let source = fixture.source.clone();
+    let destination = fixture.destination.clone();
+    native(async move {
+        let cx = Cx::current().expect("native root authority");
+        let scope = cx.scope();
+        let (mut sender_config, mut receiver_config) = configs(TransferMode::ChangedChunks);
+        sender_config.chunk_size = 64 * 1024;
+        receiver_config.chunk_size = 64 * 1024;
+        let prepared = super::super::prepare_source_manifest(&cx, &source, &sender_config)
+            .await
+            .unwrap();
+        let endpoint = bind_server_endpoint(&cx, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = endpoint.local_addr();
+        let mut receiver = cx
+            .spawn_in(&scope, move |child| async move {
+                let (mut link, early) = accept(
+                    &child,
+                    endpoint,
+                    receiver_config.server_tls.as_ref().unwrap(),
+                    &receiver_config,
+                )
+                .await?;
+                link.queue_received_packets(early);
+                link.unread_probe = probe;
+                run_receiver_session(
+                    &child,
+                    &mut link,
+                    &destination,
+                    &receiver_config,
+                    "window-receiver",
+                    &QuicReceiveOptions::new().with_delta_chunks(true),
+                )
+                .await
+            })
+            .unwrap();
+        let mut sender = cx
+            .spawn_in(&scope, move |child| async move {
+                let config = prepared.effective_config(&sender_config);
+                let mut link = connect(
+                    &child,
+                    address,
+                    config.client_tls.as_ref().unwrap(),
+                    &config,
+                )
+                .await?;
+                erase_send(run_sender_session(
+                    &child,
+                    &mut link,
+                    &prepared,
+                    None,
+                    &config,
+                    "window-sender",
+                    super::super::QuicSendOptions::new().with_delta_chunks(offer_chunks),
+                    None,
+                ))
+                .await?;
+                // The sender opens its control stream before any other.
+                Ok::<_, QuicTransportError>(link.conn.stream_send_limit(StreamId(0)).unwrap())
+            })
+            .unwrap();
+        let received = crate::time::timeout(cx.now(), TIMEOUT, receiver.join(&cx))
+            .await
+            .expect("the receiver ends in time")
+            .expect("the receiver's task ends")
+            .expect("the receiver commits");
+        let limit = crate::time::timeout(cx.now(), TIMEOUT, sender.join(&cx))
+            .await
+            .expect("the sender ends in time")
+            .expect("the sender's task ends")
+            .expect("the sender has its receipt");
+        (received, limit)
+    })
+}
+
+fn changed_chunks_left_unread(window: Option<u64>) -> Unread {
+    let fixture = Fixture::of(TransferMode::ChangedChunks, CHANGED);
+    let seen = Arc::new(Mutex::new(None));
+    let probe = UnreadProbe {
+        window,
+        seen: Arc::clone(&seen),
+    };
+    let (report, _) = transfer_with_probe(&fixture, true, Some(probe));
+    assert!(report.committed);
+    assert_eq!(report.bytes_received, CHANGED as u64);
+    assert_eq!(
+        std::fs::read(fixture.destination.join("payload.bin")).unwrap(),
+        fixture.bytes
+    );
+    let unread = seen.lock().unwrap().take();
+    unread.expect("the receiver was asked for changed chunks")
+}
+
+/// Up to v0.7.0 a receiver names 2 MiB in its HelloAck, grants 256 KiB to the
+/// changed chunks and accepts more. The sender has to keep to what is granted.
+#[test]
+fn changed_chunks_stay_within_the_window_of_an_older_receiver() {
+    let unread = changed_chunks_left_unread(Some(256 * 1024));
+    assert_eq!(unread.granted, 256 * 1024);
+    assert!(
+        (unread.granted - PIECE..=unread.granted).contains(&unread.arrived),
+        "{unread:?}"
+    );
+}
+
+#[test]
+fn changed_chunks_use_the_whole_window_of_a_receiver_that_grants_more() {
+    let unread = changed_chunks_left_unread(None);
+    assert_eq!(unread.granted, 2 * 1024 * 1024);
+    assert!(
+        (unread.granted - PIECE..=unread.granted).contains(&unread.arrived),
+        "{unread:?}"
+    );
+}
+
+/// The offer of changed chunks costs the control stream nothing when the
+/// receiver wants the whole object, or nothing at all.
+#[test]
+fn an_offer_that_is_not_taken_leaves_the_control_stream_its_credit() {
+    for mode in [TransferMode::FullStream, TransferMode::AlreadyInSync] {
+        let limits = [true, false].map(|offer_chunks| {
+            let fixture = Fixture::new(mode);
+            let (report, limit) = transfer_with_probe(&fixture, offer_chunks, None);
+            assert!(report.committed);
+            assert_eq!(report.bytes_received, mode.transferred_bytes());
+            limit
+        });
+        assert_eq!(limits[0], limits[1], "{mode:?}");
     }
 }

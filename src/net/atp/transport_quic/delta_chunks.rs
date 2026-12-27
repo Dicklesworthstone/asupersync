@@ -3,8 +3,10 @@
 //! Fixed and authenticated CDC manifests share the bounded transfer mechanics.
 //! The existing fixed manifest and bound request/proof envelopes stay unchanged.
 //! Only peers that opt in and verify the manifest capability may select this
-//! mode. Its raw ObjectData payload is chunk index, target offset, then bytes;
-//! the v1 receive window is fixed so old Hello/request JSON needs no new fields.
+//! mode. Its raw ObjectData payload is chunk index, target offset, then bytes.
+//! No message carries the receive window: the receiver grants it with a
+//! MAX_STREAM_DATA on the control stream that follows its request, 256 KiB up to
+//! v0.7.0 and the window of its HelloAck since.
 
 use super::{
     AuthMode, AuthenticatedSymbol, AuthenticationTag, ContentId, DeltaChunkWire,

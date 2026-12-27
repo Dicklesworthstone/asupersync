@@ -9,12 +9,54 @@ use super::{
     AsyncReadExt, BTreeSet, Cx, Duration, Frame, FrameType, Instant, NativeQuicFrameTransport,
     Ordering, PROOF_WAIT_LIVENESS_MULTIPLIER, Path, QUIC_STAGING_SEQ, QuicConfig, QuicLink,
     QuicPreparedSource, QuicReceiveOptions, QuicReceiveOutcome, QuicStagedEntryReceive,
-    QuicStagingDirGuard, QuicTransportError, ReceiveReport, SendReport, TerminalProofRecovery,
-    TransferManifest, check_source_stream_control, close_after_sender_proof, commit_staged_entries,
-    create_quic_staging_dir_guard, drive_native_source_stream_flush, erase_send,
-    keep_peer_alive_while, queue_source_stream_frame, quic_staging_nonce_hex,
+    QuicStagingDirGuard, QuicTransportError, ReceiveReport, SendReport, StreamId,
+    TerminalProofRecovery, TransferManifest, check_source_stream_control, close_after_sender_proof,
+    commit_staged_entries, create_quic_staging_dir_guard, drive_native_source_stream_flush,
+    erase_send, keep_peer_alive_while, queue_source_stream_frame, quic_staging_nonce_hex,
     refuse_transfer_in_band, wait_source_stream_send_admission,
 };
+
+/// Cuts the send credit of the control stream to one window for changed chunks
+/// and returns the limit that the stream had.
+///
+/// That limit comes from the transport parameters and is many times what a
+/// receiver keeps free for changed chunks. Up to v0.7.0 a receiver grants
+/// [`delta::STREAM_WINDOW_BYTES`] and does not enforce it. A later one grants
+/// the window that its HelloAck named. Both say so with a MAX_STREAM_DATA that
+/// follows the request, so from here on only the receiver's own word raises the
+/// limit, or [`release_credit`] when the request is for something else.
+pub(super) fn hold_credit(
+    cx: &Cx,
+    link: &mut QuicLink,
+    stream: StreamId,
+) -> Result<u64, QuicTransportError> {
+    let limit = link.conn.stream_send_limit(stream).ok_or_else(|| {
+        QuicTransportError::Control("changed-chunk control stream is missing".to_string())
+    })?;
+    let sent = limit
+        .checked_sub(link.conn.stream_send_credit_remaining(stream))
+        .ok_or_else(|| QuicTransportError::Control("invalid control stream credit".to_string()))?;
+    let window = link
+        .source_stream_send_window
+        .map_or(delta::STREAM_WINDOW_BYTES, |window| {
+            window.min(delta::STREAM_WINDOW_BYTES)
+        });
+    let held = sent.saturating_add(window).min(limit);
+    link.conn.set_fresh_stream_send_limit(cx, stream, held)?;
+    Ok(limit)
+}
+
+/// Gives the control stream the limit back that [`hold_credit`] took: the
+/// receiver asked for no changed chunks, so it will not grant any window here.
+pub(super) fn release_credit(
+    cx: &Cx,
+    link: &mut QuicLink,
+    stream: StreamId,
+    limit: u64,
+) -> Result<(), QuicTransportError> {
+    link.conn.restore_stream_send_limit(cx, stream, limit)?;
+    Ok(())
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn send(
@@ -33,35 +75,13 @@ pub(super) async fn send(
     let mut raw_bytes_queued = 0u64;
     super::super::observe_send_progress(cx, &mut on_progress, 0, request.missing_bytes)?;
     let stream = control.stream;
-    let limit = link.conn.stream_send_limit(stream).ok_or_else(|| {
-        QuicTransportError::Control("changed-chunk control stream is missing".to_string())
-    })?;
-    let consumed = limit
-        .checked_sub(link.conn.stream_send_credit_remaining(stream))
-        .ok_or_else(|| QuicTransportError::Control("invalid control stream credit".to_string()))?;
-    let delta_window = link
-        .source_stream_send_window
-        .unwrap_or(delta::STREAM_WINDOW_BYTES);
-    let bounded_limit = consumed
-        .checked_add(delta_window)
-        .ok_or_else(|| QuicTransportError::Control("changed-chunk window overflow".to_string()))?
-        .min(limit);
-    let active_window = bounded_limit
-        .saturating_sub(consumed)
-        .max(delta::STREAM_WINDOW_BYTES.min(delta_window));
-    // Honor the negotiated window (falling back to the v1 256 KiB floor) while
-    // never exceeding the peer's advertised MAX_STREAM_DATA limit.
-    link.conn
-        .set_fresh_stream_send_limit(cx, stream, bounded_limit)
-        .map_err(|error| {
-            if cx.checkpoint().is_err() {
-                QuicTransportError::Cancelled
-            } else {
-                error.into()
-            }
-        })?;
+    // The credit was held when the manifest was out ([`hold_credit`]). What the
+    // receiver grants beyond that can still be on its way here; the stream uses
+    // it as soon as it arrives.
     let previous_stream = link.paced_source_stream.replace(stream);
-    let previous_window = link.source_stream_send_window.replace(active_window);
+    let previous_window = link.source_stream_send_window;
+    link.source_stream_send_window
+        .get_or_insert(delta::STREAM_WINDOW_BYTES);
     let pacing = link.source_stream_pacing_decision(config);
     pacing.trace_epoch(cx, 0);
     link.data_plane_pacer.configure_source_stream(&pacing);
@@ -590,6 +610,8 @@ pub(super) async fn receive(
             "QUIC resume request lost its exclusively owned durable cache".to_string(),
         ));
     }
+    #[cfg(test)]
+    link.leave_unread(cx, control.stream).await?;
     let mut guard = match staging_guard(dest_dir, manifest).await {
         Ok(guard) => guard,
         Err(error) => {

@@ -18,6 +18,17 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A QUIC delta sender keeps to the window that the receiver granted
+    (`asupersync-bi2462.296`)**: since the change for #105, `atp send` with
+    `--quic-delta-chunks` or another QUIC delta mode sent up to 2 MiB of changed
+    chunks at once to a receiver of v0.7.0 or older, which grants 256 KiB and
+    does not enforce it. Such a receiver only needed more memory than it had
+    announced; no transfer failed. The sender now starts with 256 KiB and uses
+    more only after the receiver has granted it. The higher speed of #105
+    therefore needs a receiver from after v0.7.0.
+  - A donor of a bonded transfer refuses a kept repair encoder that was built for
+    another block, symbol count or symbol size. All donors build one for each
+    block, so no transfer changes (`asupersync-bi2462.296`).
   - **Resource pressure policies now do what they say
     (`asupersync-bi2462.227`)**: a policy that an application installed with
     `DegradationEngine::add_policy` added to a counter and changed nothing. Check

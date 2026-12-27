@@ -26,6 +26,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -52,6 +53,28 @@ fn row(step: &str, observed: &Value, started: Instant) {
         "step": step, "observed": observed,
     });
     print_row(row, started);
+}
+
+struct Scenario {
+    id: &'static str,
+    bead: &'static str,
+}
+
+impl Scenario {
+    fn row(&self, step: &str, observed: &Value, started: Instant) {
+        let row = json!({
+            "bead_id": self.bead, "scenario_id": self.id, "step": step, "observed": observed,
+        });
+        print_row(row, started);
+    }
+
+    fn not_run(&self, step: &str, reason: &str, waits_for: &str) {
+        let row = json!({
+            "bead_id": self.bead, "scenario_id": self.id, "step": step,
+            "observed_outcome": "not_run", "reason": reason, "waits_for": waits_for,
+        });
+        print_row(row, Instant::now());
+    }
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -133,6 +156,12 @@ fn build_as_documented() -> PathBuf {
     target.join(profile).join("atp")
 }
 
+/// The documented build. It is a release build, and Cargo makes it once.
+fn documented_atp() -> &'static Path {
+    static ATP: OnceLock<PathBuf> = OnceLock::new();
+    ATP.get_or_init(build_as_documented)
+}
+
 /// One `atp` process. Both output streams arrive as lines, and no wait for a
 /// line or for the exit lasts longer than `STEP_LIMIT`.
 struct Peer {
@@ -204,6 +233,10 @@ impl Peer {
             let value: Value = serde_json::from_str(line).ok()?;
             (value["event"] == event).then_some(value)
         })
+    }
+
+    fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
     }
 
     fn finish(mut self) {
@@ -375,7 +408,7 @@ fn send_live(atp: &Path, identities: &Identities, root: &Path, payload: &[u8]) -
 
 #[test]
 fn e2e_atpfile_01_documented_build_moves_files_over_quic_and_live() {
-    let atp = build_as_documented();
+    let atp = documented_atp();
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
     let identities = Identities::write_below(root);
@@ -385,7 +418,7 @@ fn e2e_atpfile_01_documented_build_moves_files_over_quic_and_live() {
     let payload = pattern(300_000, 17);
     write(&source, &payload);
     let inbox = root.join("file-inbox");
-    send_over_quic(&atp, &identities, &source, &inbox);
+    send_over_quic(atp, &identities, &source, &inbox);
     // The whole inbox is compared, so a staging directory left behind fails too.
     let expected = BTreeMap::from([(PathBuf::from("payload.bin"), sha256(&payload))]);
     assert_eq!(digests(&inbox), expected);
@@ -402,7 +435,7 @@ fn e2e_atpfile_01_documented_build_moves_files_over_quic_and_live() {
     write(&tree.join("nested/second file.bin"), &pattern(70_000, 31));
     write(&tree.join("nested/deeper/third.bin"), &pattern(1, 1));
     let inbox = root.join("tree-inbox");
-    send_over_quic(&atp, &identities, &tree, &inbox);
+    send_over_quic(atp, &identities, &tree, &inbox);
     let expected: BTreeMap<_, _> = digests(&tree)
         .into_iter()
         .map(|(path, digest)| (Path::new("tree").join(path), digest))
@@ -413,7 +446,7 @@ fn e2e_atpfile_01_documented_build_moves_files_over_quic_and_live() {
 
     let started = Instant::now();
     let payload = pattern(40_000, 7);
-    let received = send_live(&atp, &identities, root, &payload);
+    let received = send_live(atp, &identities, root, &payload);
     assert_eq!(received, sha256(&payload));
     row(
         "live serve and live send",
@@ -432,39 +465,13 @@ mod daemon {
     use socket2::{Domain, Socket, Type};
     use std::io::{ErrorKind, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, OnceLock};
 
     const BUSY: &str = "busy: too many transfers at a time";
     const SOURCE_BUSY: &str = "busy: too many transfers from this source at a time";
 
-    struct Scenario {
-        id: &'static str,
-        bead: &'static str,
-    }
-
-    impl Scenario {
-        fn row(&self, step: &str, observed: &Value, started: Instant) {
-            let row = json!({
-                "bead_id": self.bead, "scenario_id": self.id, "step": step, "observed": observed,
-            });
-            print_row(row, started);
-        }
-
-        fn not_run(&self, step: &str, reason: &str, waits_for: &str) {
-            let row = json!({
-                "bead_id": self.bead, "scenario_id": self.id, "step": step,
-                "observed_outcome": "not_run", "reason": reason, "waits_for": waits_for,
-            });
-            print_row(row, Instant::now());
-        }
-    }
-
     impl Peer {
-        fn is_running(&mut self) -> bool {
-            self.child.try_wait().unwrap().is_none()
-        }
-
         /// The process ends with a failure and names `reason`.
         fn ends_refused(mut self, reason: &str) {
             self.wait(reason, |line| line.contains(reason).then_some(()));
@@ -1188,6 +1195,387 @@ mod daemon {
         drop(TcpListener::bind(tcp).expect("the TCP port is free"));
         let observed = json!({"exit": 0, "aborted": 2, "files_whole": 2, "ports_free": true});
         let step = "TCP, QUIC, a silent and a killed client, then SIGTERM";
+        SCENARIO.row(step, &observed, started);
+    }
+}
+
+/// Changed chunks between this tree and release 0.7.0, and a donor that is killed
+/// (asupersync-bi2462.296).
+mod changed_chunks_and_donors {
+    use super::*;
+    use asupersync::bytes::BytesMut;
+    use asupersync::codec::Decoder;
+    use asupersync::net::atp::protocol::{AtpFrameCodec, FrameType};
+    use std::io::Write;
+    use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const SCENARIO: Scenario = Scenario {
+        id: "E2E-ATPFILE-15",
+        bead: "asupersync-bi2462.296",
+    };
+
+    /// `atp` of release 0.7.0 as crates.io has it, built once in a directory of its own.
+    fn released_atp() -> Result<PathBuf, String> {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("atp-0.7.0");
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+        let build = Command::new(cargo)
+            .args(["install", "asupersync", "--version", "=0.7.0", "--locked"])
+            .args(["--features", "atp-cli", "--bin", "atp", "--root"])
+            .arg(&root)
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .current_dir(repo())
+            .output()
+            .unwrap();
+        if !build.status.success() {
+            let log = String::from_utf8_lossy(&build.stderr);
+            let end: Vec<&str> = log.lines().rev().take(3).collect();
+            return Err(format!("{}: {end:?}", build.status));
+        }
+        Ok(root.join("bin/atp"))
+    }
+
+    /// How long the recorder keeps every datagram of the receiver.
+    const DELAY: Duration = Duration::from_millis(100);
+
+    /// Takes the datagrams of one sender to a receiver at once, and the answers back after
+    /// `DELAY`. Whatever the sender sends within `DELAY`, it sends without a word about it from
+    /// the receiver, so the recorded times show the credit that it takes for granted.
+    struct Recorder {
+        entrance: SocketAddr,
+        arrivals: Arc<Mutex<Vec<(Instant, usize)>>>,
+        stopped: Arc<AtomicBool>,
+        threads: Vec<thread::JoinHandle<()>>,
+    }
+
+    impl Recorder {
+        fn start(receiver: SocketAddr) -> Self {
+            let [near, far] = [(), ()].map(|()| {
+                let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                // The system may grant less. What does not fit is lost, and the sender repeats it.
+                let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(8 << 20);
+                let tick = Some(Duration::from_millis(20));
+                socket.set_read_timeout(tick).unwrap();
+                Arc::new(socket)
+            });
+            far.connect(receiver).unwrap();
+            let entrance = near.local_addr().unwrap();
+            let arrivals = Arc::new(Mutex::new(Vec::new()));
+            let stopped = Arc::new(AtomicBool::new(false));
+            let sender = Arc::new(OnceLock::new());
+            let (answers, due) = mpsc::channel::<(Instant, Vec<u8>)>();
+            let forth = {
+                let (near, far) = (Arc::clone(&near), Arc::clone(&far));
+                let (arrivals, sender) = (Arc::clone(&arrivals), Arc::clone(&sender));
+                let stopped = Arc::clone(&stopped);
+                move || {
+                    let mut buffer = vec![0; 65536];
+                    while !stopped.load(Ordering::Relaxed) {
+                        if let Ok((length, address)) = near.recv_from(&mut buffer) {
+                            let _ = sender.set(address);
+                            arrivals.lock().unwrap().push((Instant::now(), length));
+                            let _ = far.send(&buffer[..length]);
+                        }
+                    }
+                }
+            };
+            let hold = {
+                let stopped = Arc::clone(&stopped);
+                move || {
+                    let mut buffer = vec![0; 65536];
+                    while !stopped.load(Ordering::Relaxed) {
+                        if let Ok(length) = far.recv(&mut buffer) {
+                            let answer = (Instant::now() + DELAY, buffer[..length].to_vec());
+                            let _ = answers.send(answer);
+                        }
+                    }
+                }
+            };
+            let back = move || {
+                for (at, answer) in due {
+                    thread::sleep(at.saturating_duration_since(Instant::now()));
+                    if let Some(sender) = sender.get() {
+                        let _ = near.send_to(&answer, sender);
+                    }
+                }
+            };
+            Self {
+                entrance,
+                arrivals,
+                stopped,
+                threads: vec![
+                    thread::spawn(forth),
+                    thread::spawn(hold),
+                    thread::spawn(back),
+                ],
+            }
+        }
+
+        /// All bytes of the sender, and the most of them that came within `DELAY`.
+        fn finish(mut self) -> (usize, usize) {
+            self.stopped.store(true, Ordering::Relaxed);
+            for thread in self.threads.drain(..) {
+                thread.join().unwrap();
+            }
+            let arrivals = self.arrivals.lock().unwrap();
+            let (mut oldest, mut within, mut most) = (0, 0, 0);
+            for &(at, length) in arrivals.iter() {
+                within += length;
+                while at - arrivals[oldest].0 >= DELAY {
+                    within -= arrivals[oldest].1;
+                    oldest += 1;
+                }
+                most = most.max(within);
+            }
+            (arrivals.iter().map(|&(_, length)| length).sum(), most)
+        }
+    }
+
+    /// Sends 16 MiB over QUIC to a receiver that has all of it but 4 MiB in the middle.
+    fn send_changed_chunks(
+        sender: &Path,
+        receiver: &Path,
+        identities: &Identities,
+        root: &Path,
+    ) -> Value {
+        const CHANGED: std::ops::Range<usize> = 4 << 20..8 << 20;
+        let old = pattern(16 << 20, 17);
+        let mut new = old.clone();
+        new[CHANGED].copy_from_slice(&pattern(CHANGED.len(), 31));
+        let source = root.join("source/payload.bin");
+        write(&source, &new);
+        let inbox = root.join("inbox");
+        write(&inbox.join("payload.bin"), &old);
+
+        let options = ["--quic-delta-chunks", "--rq-auth-key-hex", TRANSFER_KEY];
+        let mut receiving = Peer::start(
+            "receiver of changed chunks",
+            Command::new(receiver)
+                .arg("recv")
+                .arg(&inbox)
+                .args(["--listen", "127.0.0.1:0", "--transport", "quic", "--once"])
+                .arg("--server-cert")
+                .arg(identities.root.join("server.pem"))
+                .arg("--server-key")
+                .arg(identities.root.join("server.key"))
+                .args(options),
+        );
+        let address = receiving.wait("listen address", |line| {
+            let rest = line.strip_prefix("atp: quic listening on ")?;
+            rest.split_once(", dest ")?.0.parse().ok()
+        });
+        let recorder = Recorder::start(address);
+        let mut sending = Peer::start(
+            "sender of changed chunks",
+            Command::new(sender)
+                .arg("send")
+                .arg(&source)
+                .arg(recorder.entrance.to_string())
+                .args(["--transport", "quic", "--server-name", "localhost", "--ca"])
+                .arg(identities.root.join("ca.pem"))
+                .args(options),
+        );
+        let sent = sending.event("atp_send");
+        sending.finish();
+        let received = receiving.event("atp_receive");
+        receiving.finish();
+        let (bytes, most) = recorder.finish();
+        for report in [&sent, &received] {
+            assert_eq!(report["committed"], true, "{report}");
+        }
+        // The whole inbox is compared, so a staging directory left behind fails too.
+        let expected = BTreeMap::from([(PathBuf::from("payload.bin"), sha256(&new))]);
+        assert_eq!(digests(&inbox), expected);
+        assert!(
+            (CHANGED.len()..CHANGED.len() * 3 / 2).contains(&bytes),
+            "{bytes} bytes for {} that changed",
+            CHANGED.len()
+        );
+        let limiter = &sent["limiter"];
+        json!({
+            "transfer_id": sent["transfer_id"], "sha256": sha256(&new), "changed": CHANGED.len(),
+            "bytes_of_the_sender": bytes, "most_within_100_ms": most,
+            "peak_not_acknowledged": limiter["peak_stream_unacked_bytes"],
+            "peak_window": limiter["peak_stream_send_window_bytes"],
+            "lost_packets": limiter["lost_packets"],
+        })
+    }
+
+    #[test]
+    fn e2e_atpfile_15_changed_chunks_keep_to_the_window_of_the_receiver() {
+        const TO_THE_RELEASE: &str = "changed chunks to a receiver of 0.7.0";
+        const FROM_THE_RELEASE: &str = "changed chunks from a sender of 0.7.0";
+        let this = documented_atp();
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let identities = Identities::write_below(root);
+
+        let started = Instant::now();
+        let observed = send_changed_chunks(this, this, &identities, &root.join("this"));
+        // This receiver grants 2 MiB.
+        let most = observed["most_within_100_ms"].as_u64().unwrap();
+        assert!(most > 3 << 19, "{observed}");
+        SCENARIO.row(
+            "changed chunks to a receiver of this tree",
+            &observed,
+            started,
+        );
+
+        let released = match released_atp() {
+            Ok(released) => released,
+            Err(reason) => {
+                for step in [TO_THE_RELEASE, FROM_THE_RELEASE] {
+                    let waits_for = "a worker that can build asupersync 0.7.0 from crates.io";
+                    SCENARIO.not_run(step, &reason, waits_for);
+                }
+                return;
+            }
+        };
+        let started = Instant::now();
+        let observed = send_changed_chunks(this, &released, &identities, &root.join("to"));
+        // Release 0.7.0 grants 256 KiB. The rest is for headers and repeated packets.
+        let most = observed["most_within_100_ms"].as_u64().unwrap();
+        assert!(most <= 300 << 10, "{observed}");
+        SCENARIO.row(TO_THE_RELEASE, &observed, started);
+
+        let started = Instant::now();
+        let observed = send_changed_chunks(&released, this, &identities, &root.join("from"));
+        SCENARIO.row(FROM_THE_RELEASE, &observed, started);
+    }
+
+    /// The control connection of a donor that sends its symbols over it.
+    struct Carrier {
+        entrance: SocketAddr,
+        /// Says that the symbols have passed. From then on nothing passes.
+        passed: Receiver<()>,
+        /// Ends the connection.
+        cut: mpsc::Sender<()>,
+    }
+
+    impl Carrier {
+        fn start(receiver: SocketAddr, symbols: usize) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let entrance = listener.local_addr().unwrap();
+            let (has_passed, passed) = mpsc::channel();
+            let (cut, is_cut) = mpsc::channel();
+            thread::spawn(move || {
+                let (mut donor, _) = listener.accept().unwrap();
+                let mut receiver = TcpStream::connect(receiver).unwrap();
+                let mut answers = (receiver.try_clone().unwrap(), donor.try_clone().unwrap());
+                thread::spawn(move || std::io::copy(&mut answers.0, &mut answers.1));
+                let (mut codec, mut left) = (AtpFrameCodec::new(), symbols);
+                let (mut waiting, mut undecoded) = (Vec::new(), BytesMut::new());
+                let mut buffer = [0; 16384];
+                while left > 0 {
+                    let length = donor.read(&mut buffer).unwrap();
+                    assert!(length > 0, "the donor left before {left} more symbols");
+                    waiting.extend_from_slice(&buffer[..length]);
+                    undecoded.extend_from_slice(&buffer[..length]);
+                    while left > 0
+                        && let Some(frame) = codec.decode(&mut undecoded).unwrap()
+                    {
+                        let whole = waiting.len() - undecoded.len();
+                        receiver.write_all(&waiting[..whole]).unwrap();
+                        waiting.drain(..whole);
+                        let kind = frame.frame_type();
+                        assert_ne!(kind, FrameType::ObjectComplete, "{left} symbols too early");
+                        left -= usize::from(kind == FrameType::ObjectData);
+                    }
+                }
+                has_passed.send(()).unwrap();
+                let _ = is_cut.recv();
+                for stream in [donor, receiver] {
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+            });
+            Self {
+                entrance,
+                passed,
+                cut,
+            }
+        }
+    }
+
+    #[test]
+    fn e2e_atpfile_15_two_donors_finish_what_a_killed_one_left() {
+        const SYMBOLS: usize = 200;
+        const SYMBOL_BYTES: usize = 1400;
+        let started = Instant::now();
+        let atp = documented_atp();
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let source = root.join("source/object.bin");
+        let payload = pattern(4 << 20, 29);
+        write(&source, &payload);
+        let inbox = root.join("inbox");
+        let key = ["--rq-auth-key-hex", TRANSFER_KEY];
+
+        let mut receiver = Peer::start(
+            "bonded receiver",
+            Command::new(atp)
+                .arg("bond-recv")
+                .args([&inbox, &source])
+                .args(["--listen", "127.0.0.1:0", "--expect-donors", "3"])
+                .args(key),
+        );
+        let address = receiver.wait("listen address", |line| {
+            let rest = line.strip_prefix("atp: bonded control listening on ")?;
+            rest.split_once(" (udp on ")?.0.parse().ok()
+        });
+        let donor = |name, to: SocketAddr, options: &[&str]| {
+            Peer::start(
+                name,
+                Command::new(atp)
+                    .arg("bond-donate")
+                    .arg(&source)
+                    .args(["--to", &to.to_string()])
+                    .args(key)
+                    .args(options),
+            )
+        };
+        // At this rate its third of the file takes the donor more than a second.
+        let carrier = Carrier::start(address, SYMBOLS);
+        let slowly = ["--symbols-over-control", "--bwlimit", "1048576"];
+        let mut killed = donor("donor that is killed", carrier.entrance, &slowly);
+        let others = ["second donor", "third donor"].map(|name| donor(name, address, &[]));
+        if carrier.passed.recv_timeout(STEP_LIMIT).is_err() {
+            killed.seen.extend(killed.lines.try_iter());
+            panic!("{SYMBOLS} symbols have not passed: {:#?}", killed.seen);
+        }
+        assert!(killed.is_running(), "{:#?}", killed.seen);
+        killed.child.kill().unwrap();
+        killed.child.wait().unwrap();
+        carrier.cut.send(()).unwrap();
+
+        let (mut first, mut later) = (0, 0);
+        for mut donor in others {
+            let report = donor.event("atp_bond_donate");
+            donor.finish();
+            assert_eq!(report["committed"], true, "{report}");
+            assert_eq!(report["donor_count"], 3, "{report}");
+            let round0 = report["round0_symbols_sent"].as_u64().unwrap();
+            first += round0;
+            later += report["symbols_sent"].as_u64().unwrap() - round0;
+        }
+        let report = receiver.event("atp_bond_receive");
+        receiver.finish();
+        assert_eq!(report["committed"], true, "{report}");
+        assert_eq!(report["enrolled_donors"], 3, "{report}");
+        let expected = BTreeMap::from([(PathBuf::from("object.bin"), sha256(&payload))]);
+        assert_eq!(digests(&inbox), expected);
+        let observed = json!({
+            "bytes": payload.len(), "sha256": sha256(&payload),
+            "symbols_of_the_killed_donor": SYMBOLS,
+            "first_symbols_of_the_others": first, "later_symbols_of_the_others": later,
+            "feedback_rounds": report["feedback_rounds"],
+            "reallocated_repair_windows": report["reallocated_repair_windows"],
+            "donor_ingress": report["donor_ingress"],
+        });
+        // Without the later ones the file could not be put together.
+        let needed = u64::try_from(payload.len().div_ceil(SYMBOL_BYTES) - SYMBOLS).unwrap();
+        assert!(first < needed && later >= needed - first, "{observed}");
+        let step = "three donors, one killed after a counted number of its symbols";
         SCENARIO.row(step, &observed, started);
     }
 }

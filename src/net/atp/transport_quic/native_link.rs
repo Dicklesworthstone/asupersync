@@ -3392,6 +3392,8 @@ pub struct QuicLink {
     source_stream_window_request: Option<super::SourceStreamWindowProbe>,
     #[cfg(test)]
     outcome_proof_hook: Option<OutcomeProofHook>,
+    #[cfg(test)]
+    unread_probe: Option<outcome_tests::UnreadProbe>,
 }
 
 #[cfg(test)]
@@ -7074,6 +7076,8 @@ fn link_from_handshake(
         source_stream_window_request: None,
         #[cfg(test)]
         outcome_proof_hook: None,
+        #[cfg(test)]
+        unread_probe: None,
     })
 }
 
@@ -9704,6 +9708,11 @@ async fn run_sender_session(
     }
     link.flush(cx).await?;
     let manifest_frames = link.last_flushed_stream_frames();
+    let held_credit = if delta_session.is_some() && options.delta_chunks() {
+        Some(delta_chunks::hold_credit(cx, link, control.stream)?)
+    } else {
+        None
+    };
     let mut accepted_delta_full_request = None;
     if let Some(session) = delta_session {
         let request_frame = loop {
@@ -9739,6 +9748,11 @@ async fn run_sender_session(
         };
         let request = super::parse_json::<super::QuicDeltaObjectRequest>(&request_frame)?;
         let request_mode = super::validate_quic_delta_request(&request, session, manifest)?;
+        if let Some(limit) = held_credit
+            && request_mode != super::DeltaWireMode::DeltaChunks
+        {
+            delta_chunks::release_credit(cx, link, control.stream, limit)?;
+        }
         // Emit the transport ACK before source preparation or revalidation can
         // delay the receiver's request-delivery gate.
         link.flush(cx).await?;
@@ -9794,7 +9808,15 @@ async fn run_sender_session(
                         "receiver requested unoffered QUIC changed-chunk mode".to_string(),
                     ));
                 }
-                return erase_send(delta_chunks::send(
+                quic_rqtrace!(
+                    "sender: changed_chunk_window transfer={} stream={} receiver={} credit={} limit={:?}",
+                    manifest.transfer_id,
+                    control.stream.0,
+                    ack.peer_id,
+                    link.conn.stream_send_credit_remaining(control.stream),
+                    link.conn.stream_send_limit(control.stream),
+                );
+                let sent = erase_send(delta_chunks::send(
                     cx,
                     link,
                     &mut control,
@@ -9805,6 +9827,14 @@ async fn run_sender_session(
                     on_progress,
                 ))
                 .await;
+                quic_rqtrace!(
+                    "sender: changed_chunk_window_used transfer={} stream={} limit={:?} peak_unacked={}",
+                    manifest.transfer_id,
+                    control.stream.0,
+                    link.conn.stream_send_limit(control.stream),
+                    link.limiter.peak_stream_unacked_bytes,
+                );
+                return sent;
             }
         }
     }
@@ -12712,6 +12742,8 @@ async fn run_receiver_session_inner(
         if request_mode == super::DeltaWireMode::DeltaChunks {
             let delta_window =
                 source_stream_recv_window.unwrap_or(super::delta_chunks::STREAM_WINDOW_BYTES);
+            #[cfg(test)]
+            let delta_window = link.probed_window(delta_window);
             link.conn
                 .configure_stream_recv_window(cx, control.stream, delta_window)?;
         }

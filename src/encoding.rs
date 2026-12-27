@@ -284,13 +284,7 @@ impl EncodingPipeline {
                 reason: "cannot build single-block repair encoder for K=0 block".to_string(),
             });
         }
-        let source_symbols = build_source_symbols(data, &block, symbol_size);
-        let seed = seed_for_block(object_id, block.sbn);
-        let encoder = SystematicEncoder::new(&source_symbols, symbol_size, seed).ok_or_else(
-            || EncodingError::ComputationFailed {
-                details: "systematic encoder failed: singular constraint matrix".to_string(),
-            },
-        )?;
+        let encoder = build_systematic_encoder(object_id, data, &block, symbol_size)?;
         Ok(SingleBlockRepairEncoder {
             object_id,
             sbn: block.sbn,
@@ -730,12 +724,7 @@ impl EncodingCursor {
     ) -> Result<&SystematicEncoder, EncodingError> {
         let needs_rebuild = self.systematic_block_index != Some(self.block_index);
         if needs_rebuild {
-            let source_symbols = build_source_symbols(data, block, self.symbol_size);
-            let seed = seed_for_block(self.object_id, block.sbn);
-            let encoder = SystematicEncoder::new(&source_symbols, self.symbol_size, seed)
-                .ok_or_else(|| EncodingError::ComputationFailed {
-                    details: "systematic encoder failed: singular constraint matrix".to_string(),
-                })?;
+            let encoder = build_systematic_encoder(self.object_id, data, block, self.symbol_size)?;
             self.systematic_encoder = Some(encoder);
             self.systematic_block_index = Some(self.block_index);
         }
@@ -761,6 +750,21 @@ pub(crate) struct SingleBlockRepairEncoder {
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl SingleBlockRepairEncoder {
+    /// Whether this encoder was built for a block of this identity and shape.
+    /// The bytes of the block are not compared.
+    pub(crate) fn is_for(
+        &self,
+        object_id: ObjectId,
+        sbn: u8,
+        source_symbols: usize,
+        symbol_size: usize,
+    ) -> bool {
+        self.object_id == object_id
+            && self.sbn == sbn
+            && self.k == source_symbols
+            && self.symbol_size == symbol_size
+    }
+
     /// Emits the repair symbol at `esi` (`esi >= k`) for this block.
     pub(crate) fn emit_repair(&self, esi: u32) -> Result<Symbol, EncodingError> {
         let k_u32 = u32::try_from(self.k).unwrap_or(u32::MAX);
@@ -876,12 +880,8 @@ impl RepairEncodingIterator<'_> {
     ) -> Result<&SystematicEncoder, EncodingError> {
         let needs_rebuild = self.systematic_block_index != Some(self.block_index);
         if needs_rebuild {
-            let source_symbols = build_source_symbols(self.data, block, self.symbol_size);
-            let seed = seed_for_block(self.object_id, block.sbn);
-            let encoder = SystematicEncoder::new(&source_symbols, self.symbol_size, seed)
-                .ok_or_else(|| EncodingError::ComputationFailed {
-                    details: "systematic encoder failed: singular constraint matrix".to_string(),
-                })?;
+            let encoder =
+                build_systematic_encoder(self.object_id, self.data, block, self.symbol_size)?;
             self.systematic_encoder = Some(encoder);
             self.systematic_block_index = Some(self.block_index);
         }
@@ -941,6 +941,51 @@ fn seed_for(object_id: ObjectId, sbn: u8, esi: u32) -> u64 {
     seed ^= u64::from(sbn) << 56;
     seed ^= u64::from(esi);
     if seed == 0 { 1 } else { seed }
+}
+
+/// Solves the systematic encoder of one source block. That costs far more than
+/// a repair symbol does, so a caller keeps the result for the whole block.
+fn build_systematic_encoder(
+    object_id: ObjectId,
+    data: &[u8],
+    block: &BlockPlan,
+    symbol_size: usize,
+) -> Result<SystematicEncoder, EncodingError> {
+    #[cfg(test)]
+    built_encoders::note(object_id, block.sbn);
+    let source_symbols = build_source_symbols(data, block, symbol_size);
+    let seed = seed_for_block(object_id, block.sbn);
+    SystematicEncoder::new(&source_symbols, symbol_size, seed).ok_or_else(|| {
+        EncodingError::ComputationFailed {
+            details: "systematic encoder failed: singular constraint matrix".to_string(),
+        }
+    })
+}
+
+/// Tells a test for which blocks of its own object an encoder was built.
+#[cfg(test)]
+pub(crate) mod built_encoders {
+    use super::ObjectId;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    static WATCHED: Mutex<BTreeMap<ObjectId, Vec<u8>>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn note(object_id: ObjectId, sbn: u8) {
+        if let Some(blocks) = WATCHED.lock().unwrap().get_mut(&object_id) {
+            blocks.push(sbn);
+        }
+    }
+
+    pub(crate) fn watch(object_id: ObjectId) {
+        WATCHED.lock().unwrap().insert(object_id, Vec::new());
+    }
+
+    /// The block numbers since the last call, in the order of building.
+    pub(crate) fn take(object_id: ObjectId) -> Vec<u8> {
+        let mut watched = WATCHED.lock().unwrap();
+        std::mem::take(watched.get_mut(&object_id).expect("a watched object"))
+    }
 }
 
 fn build_source_symbols(data: &[u8], block: &BlockPlan, symbol_size: usize) -> Vec<Vec<u8>> {

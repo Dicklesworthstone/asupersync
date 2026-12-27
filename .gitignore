@@ -5,6 +5,7 @@ target-*/
 target_*/
 Cargo.lock
 !fuzz/Cargo.lock
+!tests/fixtures/audit105-atp-qualification/Cargo.lock
 !tests/fixtures/downstream-consumer-proof/Cargo.lock
 !tests/fixtures/process-gate-consumer/Cargo.lock
 !tests/fixtures/ucr19-runtime-raptorq-consumer/Cargo.lock

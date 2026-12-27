@@ -8874,6 +8874,56 @@ fn bonded_donor_symbols_stay_inside_static_residue_class() {
     }
 }
 
+/// A symbol names its object, block and ESI, but neither K nor the symbol
+/// size. One from an encoder with another shape would leave the donor unnoticed.
+#[test]
+fn a_kept_repair_encoder_serves_only_the_block_it_was_built_for() {
+    use crate::net::atp::bonding::{BondEntryBlockGeometry, BondedDonorSymbolKind};
+
+    let config = RqConfig {
+        symbol_size: 4,
+        max_block_size: 8,
+        ..RqConfig::default()
+    };
+    let wider = RqConfig {
+        symbol_size: 8,
+        ..config.clone()
+    };
+    let bytes = b"abcdefghijklmnop";
+    let descriptor = bonded_test_descriptor(bytes, &config);
+    let emission = |sbn, source_symbols| BondedDonorSymbolEmission {
+        donor_index: 0,
+        geometry: BondEntryBlockGeometry {
+            source_symbols,
+            ..descriptor.entry_block_geometry(0, sbn).expect("a block")
+        },
+        // Above every K here, so a repair symbol for each of them.
+        esi: 9,
+        kind: BondedDonorSymbolKind::Repair,
+        stagger_delay_slots: 0,
+    };
+
+    let mut kept = None;
+    let mut encode = |emission, block: &[u8], config: &RqConfig| {
+        encode_bonded_donor_emission_with_cache(emission, block, config, &mut kept)
+    };
+    let first = encode(emission(0, 2), &bytes[..8], &config).expect("the block itself");
+    let again = encode(emission(0, 2), &bytes[..8], &config).expect("the block once more");
+    assert_eq!(symbol_fingerprint(&first), symbol_fingerprint(&again));
+
+    for (what, block, bytes, config) in [
+        ("a smaller K", emission(0, 1), &bytes[..4], &config),
+        ("another symbol size", emission(0, 2), &bytes[..8], &wider),
+        ("the next block", emission(1, 2), &bytes[8..], &config),
+    ] {
+        let refused = encode(block, bytes, config);
+        assert!(
+            matches!(refused, Err(RqError::Coding(_))),
+            "{what}: {refused:?}"
+        );
+    }
+}
+
 #[test]
 fn bonded_donor_round0_pacing_decision_is_reported_and_bounded() {
     let config = RqConfig {

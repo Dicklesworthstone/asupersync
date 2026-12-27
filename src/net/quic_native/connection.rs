@@ -1910,6 +1910,21 @@ impl NativeQuicConnection {
             .map_err(map_stream_table_error)
     }
 
+    /// Give a stream the send limit back that it had before
+    /// [`Self::set_fresh_stream_send_limit`]. Never lowers the present one.
+    #[cfg(feature = "tls")]
+    pub(crate) fn restore_stream_send_limit(
+        &mut self,
+        cx: &Cx,
+        id: StreamId,
+        limit: u64,
+    ) -> Result<(), NativeQuicConnectionError> {
+        checkpoint(cx)?;
+        self.streams
+            .increase_stream_send_limit(id, limit)
+            .map_err(map_stream_table_error)
+    }
+
     /// Clamp one stream's send limit at or above bytes already consumed.
     ///
     /// This deterministic test hook plants an exact post-handshake

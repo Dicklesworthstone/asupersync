@@ -11807,6 +11807,21 @@ fn encode_bonded_donor_emission_with_cache(
                 repair_encoder.insert(built)
             }
         };
+        let geometry = &emission.geometry;
+        if !encoder.is_for(
+            geometry.object_id,
+            geometry.source_block_number,
+            usize::from(geometry.source_symbols),
+            usize::from(config.symbol_size),
+        ) {
+            return Err(RqError::Coding(format!(
+                "bonded donor repair encoder was not built for entry={} sbn={} k={} symbol_size={}",
+                geometry.entry_index,
+                geometry.source_block_number,
+                geometry.source_symbols,
+                config.symbol_size,
+            )));
+        }
         encoder
             .emit_repair(emission.esi)
             .map_err(|err| RqError::Coding(err.to_string()))?
