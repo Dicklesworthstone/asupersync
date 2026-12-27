@@ -34,7 +34,7 @@ use asupersync::net::atp::sdk::native_auth::live::{
 use asupersync::net::atp::sdk::{
     AtpSdk, NativeClientAuthorization, NativeClientCertificateId, NativeTlsIdentity, SessionConfig,
 };
-use asupersync::runtime::{RuntimeBuilder, TaskHandle, yield_now};
+use asupersync::runtime::{Runtime, RuntimeBuilder, TaskHandle, yield_now};
 use asupersync::tls::{TlsConnector, TlsStream};
 use asupersync::types::{CancelReason, Policy};
 use futures_lite::future::{or, zip};
@@ -165,6 +165,14 @@ async fn witness(cx: &Cx, condition: impl Fn() -> bool) {
     })
     .await
     .expect("required parked state was never reached");
+}
+/// Tasks that have not ended. One that has ended is not counted, even if nobody took its result yet.
+fn running_tasks() -> usize {
+    Runtime::current_handle()
+        .and_then(|runtime| runtime.task_inspector(Default::default()))
+        .unwrap()
+        .list_active_tasks()
+        .len()
 }
 fn start<P: Policy>(
     cx: &Cx,
@@ -990,6 +998,7 @@ fn revocation_does_not_relabel_an_uncollected_success_as_cancellation() {
         run(2, async move {
             let cx = Cx::current().unwrap();
             let scope = cx.scope();
+            let own = running_tasks();
             let receiver = receiver();
             let mut service = receiver
                 .bind_resumable_service::<Sink>(&cx, "127.0.0.1:0".parse().unwrap(), limits())
@@ -1020,12 +1029,16 @@ fn revocation_does_not_relabel_an_uncollected_success_as_cancellation() {
             )
             .await;
             let (key, probe) = store.client(id("allowed")).unwrap();
+            assert_eq!(running_tasks(), own + 2, "the worker and the sender");
             probe.release();
-            // Do not poll service.next while the worker finishes. The sender's
-            // verified Proof establishes completion, while the service still owns
-            // the uncollected server result and its admission reservation.
+            // Do not poll service.next while the worker finishes: the service still
+            // owns the uncollected server result and its admission reservation.
             let sent = poll_fn(|ctx| sending.poll_join(ctx)).await.unwrap();
             let receipt = sent.outcome.unwrap();
+            // The sender can read the Proof before the worker's own write returns, and
+            // a revocation in between is reported as an unconfirmed Proof. Only a
+            // worker that has ended has a success to keep.
+            witness(&cx, || running_tasks() == own).await;
             assert_eq!(
                 service.session_status(&key),
                 Some(ResumeSessionStatus::Active)
