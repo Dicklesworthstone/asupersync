@@ -18,6 +18,14 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A refused Redis Pub/Sub command no longer closes the healthy connection
+    (`asupersync-bi2462.311`)**: when `subscribe`, `psubscribe`, `unsubscribe`,
+    `punsubscribe` or `ping` of `RedisPubSub` was called with a `Cx` that was
+    already cancelled, or from a cancelled task, nothing was sent, but the
+    connection was closed and the messages already received were dropped. Such
+    a call now returns `RedisError::Cancelled` and changes nothing. A
+    cancellation while the command is on its way still closes the connection.
+    Affected: v0.4.3 to v0.7.0.
   - **A program that closes its descriptors in bulk no longer becomes deaf to
     Ctrl+C and SIGTERM (`asupersync-bi2462.180`)**: on Unix, signals reach
     `ctrl_c()` and `signal()` through an internal pipe. When a program closed

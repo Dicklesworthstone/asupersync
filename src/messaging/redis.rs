@@ -4690,6 +4690,9 @@ struct PubSubControlGuard<'a> {
     pubsub: &'a mut RedisPubSub,
     snapshot_channels: Vec<String>,
     snapshot_patterns: Vec<String>,
+    /// Whether the command may have reached the server and is not settled yet.
+    /// A guard dropped in this state gives the connection up, because the next
+    /// reply could belong to the abandoned command.
     active: bool,
     /// Whether this command has received any subscription acknowledgement.
     acknowledged: bool,
@@ -4702,7 +4705,7 @@ impl<'a> PubSubControlGuard<'a> {
             snapshot_channels: pubsub.channels.clone(),
             snapshot_patterns: pubsub.patterns.clone(),
             pubsub,
-            active: true,
+            active: false,
             acknowledged: false,
         })
     }
@@ -4711,8 +4714,22 @@ impl<'a> PubSubControlGuard<'a> {
         self.active = false;
     }
 
+    /// Sends the command. If `cx` or the task driving it is already cancelled,
+    /// the command is refused before its first byte. The guard is not active
+    /// then, so the refusal changes nothing (br-asupersync-bi2462.311).
     async fn write_command(&mut self, cx: &Cx, args: &[&[u8]]) -> Result<(), RedisError> {
-        self.pubsub.conn.write_command(cx, args).await
+        redis_checkpoint(cx)?;
+
+        let mut bytes = Vec::new();
+        encode_command_into(&mut bytes, args);
+        let Self { pubsub, active, .. } = self;
+        redis_io(cx, async {
+            // `redis_io` polls this only after it has seen no cancellation.
+            *active = true;
+            pubsub.conn.stream.write_all(&bytes).await?;
+            pubsub.conn.stream.flush().await
+        })
+        .await
     }
 
     /// Reads the next reply to this control command. An error reply before
@@ -5204,7 +5221,10 @@ impl RedisPubSub {
     ///
     /// A command the server refuses outright, such as an ACL `-NOPERM`,
     /// returns the server's error and leaves the existing subscriptions and
-    /// buffered messages usable.
+    /// buffered messages usable. So does a call whose `cx` is already
+    /// cancelled: it returns [`RedisError::Cancelled`] and sends nothing. A
+    /// cancellation after that, while the command is on its way, closes the
+    /// connection; call [`reconnect`](Self::reconnect) then.
     pub async fn subscribe(&mut self, cx: &Cx, channels: &[&str]) -> Result<(), RedisError> {
         if channels.is_empty() {
             return Err(RedisError::Protocol(
@@ -5239,7 +5259,8 @@ impl RedisPubSub {
 
     /// Subscribe to one or more glob-style patterns.
     ///
-    /// A refused command is handled as for [`subscribe`](Self::subscribe).
+    /// Refusals and cancellation are handled as for
+    /// [`subscribe`](Self::subscribe).
     pub async fn psubscribe(&mut self, cx: &Cx, patterns: &[&str]) -> Result<(), RedisError> {
         if patterns.is_empty() {
             return Err(RedisError::Protocol(
@@ -5275,6 +5296,8 @@ impl RedisPubSub {
     /// Unsubscribe from channels.
     ///
     /// Passing an empty slice unsubscribes from all channels currently tracked.
+    /// Refusals and cancellation are handled as for
+    /// [`subscribe`](Self::subscribe).
     pub async fn unsubscribe(&mut self, cx: &Cx, channels: &[&str]) -> Result<(), RedisError> {
         self.ensure_live()?;
         if channels.is_empty() && self.channels.is_empty() {
@@ -5312,6 +5335,8 @@ impl RedisPubSub {
     /// Unsubscribe from patterns.
     ///
     /// Passing an empty slice unsubscribes from all patterns currently tracked.
+    /// Refusals and cancellation are handled as for
+    /// [`subscribe`](Self::subscribe).
     pub async fn punsubscribe(&mut self, cx: &Cx, patterns: &[&str]) -> Result<(), RedisError> {
         self.ensure_live()?;
         if patterns.is_empty() && self.patterns.is_empty() {

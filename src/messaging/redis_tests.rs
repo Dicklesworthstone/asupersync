@@ -4902,6 +4902,129 @@ mod tests {
         server.join().expect("server join");
     }
 
+    /// Calls `command` on a healthy connection with one buffered message while
+    /// its `caller` or the `driver` polling it is already cancelled. Returns
+    /// what is wrong afterwards.
+    fn call_pubsub_cancelled(command: &str, cancelled: &str) -> Result<(), String> {
+        let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set read timeout");
+            write_hello3_ok(&mut stream);
+            assert_resp_command(read_resp_frame(&mut stream), &[b"SUBSCRIBE", b"chan"]);
+            stream
+                .write_all(&pubsub_subscription_frame(b"subscribe", b"chan", 1).encode())
+                .expect("acknowledge chan");
+            assert_resp_command(read_resp_frame(&mut stream), &[b"PSUBSCRIBE", b"news.*"]);
+            stream
+                .write_all(&pubsub_subscription_frame(b"psubscribe", b"news.*", 2).encode())
+                .expect("acknowledge news.*");
+            assert_resp_command(read_resp_frame(&mut stream), &[b"PING"]);
+            let mut outbound = Vec::new();
+            RespValue::Push(vec![
+                RespValue::BulkString(Some(b"message".to_vec())),
+                RespValue::BulkString(Some(b"chan".to_vec())),
+                RespValue::BulkString(Some(b"early".to_vec())),
+            ])
+            .encode_into(&mut outbound);
+            RespValue::SimpleString("PONG".to_string()).encode_into(&mut outbound);
+            stream.write_all(&outbound).expect("write message and pong");
+            // Nothing of the refused command may arrive before the next one.
+            if !matches!(stream.peek(&mut [0]), Ok(1)) {
+                return;
+            }
+            assert_resp_command(read_resp_frame(&mut stream), &[b"SUBSCRIBE", b"later"]);
+            stream
+                .write_all(&pubsub_subscription_frame(b"subscribe", b"later", 3).encode())
+                .expect("acknowledge later");
+        });
+
+        let mut verdict = Ok(());
+        let found = &mut verdict;
+        run_test_with_cx(|cx| async move {
+            let config = RedisConfig {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                ..Default::default()
+            };
+            let mut pubsub = RedisPubSub::connect(&cx, config)
+                .await
+                .expect("connect pubsub client");
+            pubsub.subscribe(&cx, &["chan"]).await.expect("subscribe");
+            pubsub
+                .psubscribe(&cx, &["news.*"])
+                .await
+                .expect("psubscribe");
+            pubsub.ping(&cx, None).await.expect("ping");
+
+            let dead = Cx::for_testing();
+            dead.cancel_fast(crate::types::CancelKind::User);
+            let outcome = {
+                let caller = if cancelled == "caller" { &dead } else { &cx };
+                let _driver = (cancelled == "driver").then(|| Cx::set_current(Some(dead.clone())));
+                let mut call: Pin<Box<dyn Future<Output = Result<(), RedisError>> + '_>> =
+                    match command {
+                        "subscribe" => Box::pin(pubsub.subscribe(caller, &["refused"])),
+                        "psubscribe" => Box::pin(pubsub.psubscribe(caller, &["refused.*"])),
+                        "unsubscribe" => Box::pin(pubsub.unsubscribe(caller, &["chan"])),
+                        "punsubscribe" => Box::pin(pubsub.punsubscribe(caller, &["news.*"])),
+                        _ => Box::pin(pubsub.ping(caller, None)),
+                    };
+                poll_once(call.as_mut())
+            };
+            let state = format!(
+                "{outcome:?}, closed={}, channels={:?}, patterns={:?}, buffered={}, dropped={}",
+                pubsub.poisoned,
+                pubsub.channels(),
+                pubsub.patterns(),
+                pubsub.pending_events.len(),
+                pubsub.pubsub_dropped_events()
+            );
+            if state
+                != r#"Ready(Err(Cancelled)), closed=false, channels=["chan"], patterns=["news.*"], buffered=1, dropped=0"#
+            {
+                *found = Err(state);
+                return;
+            }
+
+            pubsub
+                .subscribe(&cx, &["later"])
+                .await
+                .expect("the same connection still serves commands");
+            let event = pubsub.next_event(&cx).await.expect("the buffered message");
+            assert!(
+                matches!(&event, PubSubEvent::Message(message) if message.payload == b"early"),
+                "{event:?}"
+            );
+        });
+        server.join().expect("server join");
+        verdict
+    }
+
+    /// br-asupersync-bi2462.311: such a call used to close the healthy
+    /// connection and to drop the messages that had already arrived.
+    #[test]
+    fn a_pubsub_command_refused_before_its_first_byte_changes_nothing() {
+        let mut wrong = Vec::new();
+        for command in [
+            "subscribe",
+            "psubscribe",
+            "unsubscribe",
+            "punsubscribe",
+            "ping",
+        ] {
+            for cancelled in ["caller", "driver"] {
+                if let Err(state) = call_pubsub_cancelled(command, cancelled) {
+                    wrong.push(format!("{command}, {cancelled} cancelled: {state}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn pubsub_control_counts_span_channels_patterns_and_reconnect() {
         let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind test listener");
