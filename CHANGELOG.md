@@ -18,6 +18,24 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Resource pressure policies now do what they say
+    (`asupersync-bi2462.227`)**: a policy that an application installed with
+    `DegradationEngine::add_policy` added to a counter and changed nothing. Check
+    installed policies before upgrading. While the policy's own resource is at or
+    above its trigger level, `RejectNewWork` makes `try_spawn` return
+    `SpawnError::RegionAtCapacity` with `limit` and `live` at 0 (`spawn` still
+    admits), `CancelRegions` cancels child regions of `BestEffort` priority and no
+    others, and `ReduceLimits` caps the threads of the blocking pool.
+    `PauseRegions` and `Custom` still have no effect. None of this happens
+    without a policy, and none is installed by default. `regions_cancelled`,
+    `regions_paused` and `requests_rejected` count only real effects now, so they
+    drop; the new `DegradationEngine::suggested_actions` counts what a policy
+    asked for in vain. Affected: v0.4.3 to v0.7.0.
+  - **Memory pressure knows the limit of the container
+    (`asupersync-bi2462.227`)**: `RuntimeBuilder::resource_sampling` compared the
+    resident memory with `RLIMIT_AS` or the memory of the host, so a process in a
+    container saw no pressure on its way into the container's limit. On Linux it
+    now also reads the cgroup v2 limits, and the one closest to exhaustion counts.
   - **`combinator::bracket_in` releases its resource on every path
     (`asupersync-bi2462.250.3`)**: the release runs in a task of the caller's
     region, so it can wait for timers, sockets and other threads, also after a

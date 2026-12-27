@@ -89,6 +89,7 @@ fn test_blocking_inner_with_affinity(
         min_threads: 0,
         max_threads: 4,
         live_max_threads: AtomicUsize::new(4),
+        pressure_max_threads: AtomicUsize::new(4),
         default_sized: AtomicBool::new(false),
         active_threads: AtomicUsize::new(0),
         replacement_pending: AtomicUsize::new(0),
@@ -320,6 +321,79 @@ fn raising_the_cap_starts_threads_for_jobs_already_queued() {
         3,
         "all three jobs must run at once after the cap is raised"
     );
+}
+
+/// bi2462.227: what a `ReduceLimits` policy may ask of a pool.
+#[test]
+fn a_reduced_maximum_keeps_the_minimum_and_one_thread() {
+    let reduced = |min, max, factor| {
+        let pool = BlockingPool::new(min, max);
+        pool.handle().reduced_max_threads(factor)
+    };
+    assert_eq!(reduced(0, 8, 0.25), Some(2));
+    assert_eq!(reduced(0, 8, 0.99), Some(7));
+    assert_eq!(reduced(3, 8, 0.25), Some(3), "the minimum stays");
+    assert_eq!(reduced(0, 8, 0.0), Some(1));
+    assert_eq!(reduced(0, 8, -1.0), Some(1));
+    for factor in [1.0, 1.5, f64::INFINITY, f64::NAN] {
+        assert_eq!(reduced(0, 8, factor), None, "{factor} lowers nothing");
+    }
+    assert_eq!(reduced(0, 1, 0.5), None, "one thread is the least");
+}
+
+/// bi2462.227: the pressure cap does not save and restore the cap of `set_max_threads`,
+/// so a resize while the pool is capped is not lost when the pressure ends.
+#[test]
+fn the_pressure_cap_and_the_requested_cap_are_independent() {
+    let pool = BlockingPool::new(0, 8);
+    let handle = pool.handle();
+    assert_eq!(pool.set_max_threads(6), 6);
+    handle.limit_threads_under_pressure(Some(2));
+    assert_eq!(pool.current_max_threads(), 2);
+    assert_eq!(pool.set_max_threads(5), 5);
+    assert_eq!(pool.current_max_threads(), 2);
+    assert_eq!(pool.set_max_threads(1), 1);
+    assert_eq!(pool.current_max_threads(), 1, "the smaller one counts");
+    assert_eq!(pool.set_max_threads(5), 5);
+    handle.limit_threads_under_pressure(None);
+    assert_eq!(handle.current_max_threads(), 5);
+}
+
+/// bi2462.227: jobs submitted under the pressure cap wait in the queue, and the end of
+/// the cap starts their threads. Nobody submits another job then.
+#[test]
+fn the_end_of_a_pressure_cap_starts_threads_for_queued_jobs() {
+    let pool = BlockingPool::new(0, 4);
+    let handle = pool.handle();
+    handle.limit_threads_under_pressure(Some(1));
+    let (started, starts) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Arc::new(Mutex::new(released));
+    let jobs: Vec<_> = (0..3)
+        .map(|_| {
+            let (started, released) = (started.clone(), Arc::clone(&released));
+            pool.spawn(move || {
+                started.send(()).unwrap();
+                // Ends when the test drops `release`.
+                let _ = released.lock().recv();
+            })
+        })
+        .collect();
+
+    starts.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(starts.recv_timeout(Duration::from_millis(100)).is_err());
+    assert_eq!(pool.pending_count(), 2);
+
+    handle.limit_threads_under_pressure(None);
+    for _ in 0..2 {
+        starts.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    drop(release);
+    assert!(
+        jobs.iter()
+            .all(|job| job.wait_timeout(Duration::from_secs(5)))
+    );
+    assert!(pool.shutdown_and_wait(Duration::from_secs(5)));
 }
 
 #[test]
@@ -1289,6 +1363,7 @@ fn idle_retirement_claim_allows_only_one_thread_at_floor() {
         min_threads: 1,
         max_threads: 2,
         live_max_threads: AtomicUsize::new(2),
+        pressure_max_threads: AtomicUsize::new(2),
         default_sized: AtomicBool::new(false),
         active_threads: AtomicUsize::new(2),
         replacement_pending: AtomicUsize::new(0),
@@ -1398,6 +1473,7 @@ fn spawn_thread_on_inner_respects_max_threads() {
         min_threads: 0,
         max_threads: 2,
         live_max_threads: AtomicUsize::new(2),
+        pressure_max_threads: AtomicUsize::new(2),
         default_sized: AtomicBool::new(false),
         active_threads: AtomicUsize::new(2),
         replacement_pending: AtomicUsize::new(0),
@@ -1441,6 +1517,7 @@ fn spawn_thread_on_inner_rollback_on_overflow() {
         min_threads: 0,
         max_threads: 1,
         live_max_threads: AtomicUsize::new(1),
+        pressure_max_threads: AtomicUsize::new(1),
         default_sized: AtomicBool::new(false),
         active_threads: AtomicUsize::new(1),
         replacement_pending: AtomicUsize::new(0),

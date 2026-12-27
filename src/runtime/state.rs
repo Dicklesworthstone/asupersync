@@ -4054,6 +4054,7 @@ impl RuntimeState {
         &mut self,
         gateway: std::sync::Arc<crate::runtime::spawn_mailbox::SpawnGateway>,
     ) {
+        self.resource_monitor.engine().attach_gateway(&gateway);
         self.spawn_gateway = Some(gateway);
     }
 
@@ -4449,6 +4450,9 @@ impl RuntimeState {
 
     /// Sets the blocking pool handle for this runtime.
     pub fn set_blocking_pool(&mut self, handle: BlockingPoolHandle) {
+        self.resource_monitor
+            .engine()
+            .attach_blocking_pool(handle.clone());
         self.blocking_pool = Some(handle);
     }
 

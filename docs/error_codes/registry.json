@@ -153,11 +153,13 @@
       "summary": "Region admission rejected a spawn because the live-task limit was reached.",
       "probable_causes": [
         "The region has too many live child tasks.",
-        "Admission limits are lower than the workload envelope requires."
+        "Admission limits are lower than the workload envelope requires.",
+        "With limit=0 and live=0, a RejectNewWork policy of the application refuses new root tasks under resource pressure."
       ],
       "remediation": [
         "Await existing task completions before spawning more.",
-        "Raise the region admission limit only after proving the capacity envelope."
+        "Raise the region admission limit only after proving the capacity envelope.",
+        "Under a RejectNewWork policy, shed the work or try again later; the refusal ends with the pressure."
       ],
       "doc_path": "docs/error_codes/ASUP-E006.md",
       "since": "0.3.2",

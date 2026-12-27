@@ -9,11 +9,15 @@ limit was reached.
 
 - The region has too many live child tasks.
 - Admission limits are lower than the workload envelope requires.
+- The error says `limit=0 live=0`: a `RejectNewWork` policy that the application
+  installed refuses new root tasks while its resource is under pressure.
 
 ## Fix
 
 - Await existing task completions before spawning more.
 - Raise the region admission limit only after proving the capacity envelope.
+- Under a `RejectNewWork` policy, shed the work or try again later. The refusal ends
+  with the pressure; `runtime.resource_monitor()` shows its level.
 
 ## Example
 

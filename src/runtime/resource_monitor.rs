@@ -14,29 +14,35 @@
 //!
 //! # Integration
 //!
-//! The monitor integrates with existing runtime components:
-//! - Region creation checks resource availability
-//! - Scheduler responds to CPU pressure
-//! - IO driver handles file descriptor pressure
-//! - Memory allocators trigger on heap pressure
+//! Nothing here acts before something samples:
+//! [`RuntimeBuilder::resource_sampling`](crate::runtime::RuntimeBuilder::resource_sampling),
+//! or the application with [`ResourceMonitor::process_current_state`]. Then
+//! - child region creation refuses low priorities under pressure, and
+//! - the policies that the application installed with [`DegradationEngine::add_policy`]
+//!   refuse new work, cancel `BestEffort` regions, or limit the blocking pool, while
+//!   their resource is under pressure ([`PolicyAction`]).
+//!
+//! The scheduler, the I/O driver and memory allocation do not react to pressure.
 
 #![allow(missing_docs)]
 
 use crate::observability::spectral_health::{
     EarlyWarningSeverity, HealthClassification, SpectralHealthReport,
 };
+use crate::runtime::blocking_pool::BlockingPoolHandle;
 use crate::runtime::rch_health::{RchAdmissionDecision, RchWorkerAdmissionReceipt};
 use crate::runtime::scheduler::SchedulerEvidenceMetrics;
+use crate::runtime::spawn_mailbox::{RegionCommand, SpawnGateway};
 use crate::sync::LockMetricsSnapshot;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::lock_ordering::{LockModule, LockOrderAtlasSnapshot, LockRank};
-use crate::sync::pl::RwLock;
+use crate::sync::pl::{Mutex, RwLock};
 use crate::types::pressure::SystemPressure;
-use crate::types::{CapabilityBudget, RegionId};
+use crate::types::{CancelKind, CancelReason, CapabilityBudget, RegionId};
 #[cfg(feature = "full-serialization")]
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// Stable schema for operator-facing platform probe reports.
@@ -3481,21 +3487,55 @@ pub enum SheddingDecision {
 }
 
 /// Degradation decision engine for resource reclamation.
+///
+/// It carries out the policies of [`Self::add_policy`]. Every runtime has one
+/// ([`ResourceMonitor::engine`]), with no policy installed.
 #[derive(Debug)]
 pub struct DegradationEngine {
     /// Resource pressure tracker.
     pressure: Arc<ResourcePressure>,
     /// Trigger configuration per resource type.
     trigger_configs: RwLock<HashMap<ResourceType, TriggerConfig>>,
-    /// Region priority mapping.
-    region_priorities: RwLock<HashMap<RegionId, RegionPriority>>,
+    /// The live child regions of the runtime.
+    regions: RwLock<HashMap<RegionId, KnownRegion>>,
     /// Active degradation policies.
-    active_policies: RwLock<HashMap<ResourceType, Vec<DegradationPolicy>>>,
+    active_policies: RwLock<HashMap<ResourceType, Vec<InstalledPolicy>>>,
+    /// Held for a whole cycle of [`Self::enforce_policies`], so that the effects of
+    /// two cycles never mix. Taken before every other lock of the engine.
+    enforcement: Mutex<()>,
+    /// A policy refuses new root tasks now. The runtime reads this at every `try_spawn`.
+    refuses_root_tasks: AtomicBool,
+    /// Where cancellations go. Empty until a runtime owns the engine.
+    gateway: RwLock<Weak<SpawnGateway>>,
+    /// The pool that `ReduceLimits` limits.
+    blocking_pool: RwLock<Option<BlockingPoolHandle>>,
     /// Statistics tracking.
     stats: DegradationStats,
+    /// What policies asked for without an effect.
+    suggested: SuggestedActions,
+}
+
+/// A live child region as the engine knows it.
+#[derive(Debug, Clone, Copy)]
+struct KnownRegion {
+    priority: RegionPriority,
+    /// A policy has already asked for its cancellation.
+    cancel_requested: bool,
+}
+
+/// A policy, and whether it was in force in the last cycle.
+#[derive(Debug)]
+struct InstalledPolicy {
+    policy: DegradationPolicy,
+    in_force: bool,
 }
 
 /// Degradation policy for a specific resource type.
+///
+/// It is in force while the level of `resource_type` is at or above `trigger_level`.
+/// The levels of other resources do not matter. Every sampling cycle
+/// ([`ResourceMonitor::process_current_state`]) checks this again, so an effect starts
+/// and ends at a cycle.
 #[derive(Debug, Clone)]
 pub struct DegradationPolicy {
     /// Resource type this policy applies to.
@@ -3507,33 +3547,67 @@ pub struct DegradationPolicy {
 }
 
 /// Actions that can be taken by degradation policies.
+///
+/// [`DegradationEngine::suggested_actions`] counts what a policy asked for and the
+/// runtime did not do.
 #[derive(Debug, Clone)]
 pub enum PolicyAction {
     /// Reject new work of specified priority or lower.
+    ///
+    /// This refuses new root tasks, which count as [`RegionPriority::Normal`]:
+    /// [`RuntimeHandle::try_spawn`](crate::runtime::RuntimeHandle::try_spawn) and
+    /// `try_spawn_checked` return
+    /// [`SpawnError::RegionAtCapacity`](crate::runtime::SpawnError::RegionAtCapacity).
+    /// Every other way to start work goes on admitting. Naming only `Low` or
+    /// `BestEffort` has no effect: sampling alone already refuses new child regions of
+    /// these priorities under pressure.
     RejectNewWork(RegionPriority),
     /// Cancel regions of specified priority or lower.
+    ///
+    /// The runtime only cancels regions of [`RegionPriority::BestEffort`], with
+    /// everything inside them, and leaves others that the policy names running.
     CancelRegions(RegionPriority),
     /// Pause regions of specified priority or lower.
+    ///
+    /// The runtime cannot pause a region, so this has no effect.
     PauseRegions(RegionPriority),
     /// Reduce resource limits for new allocations.
+    ///
+    /// The blocking pool starts no thread beyond `factor` times its configured maximum,
+    /// but keeps its minimum and at least one thread. Threads above the limit end when
+    /// they have been idle for the pool's timeout. Of several policies the smallest
+    /// `factor` counts. A `factor` of 1 or more, or NaN, has no effect.
     ReduceLimits { factor: f64 },
     /// Custom action with callback.
+    ///
+    /// No callback can be registered, so this has no effect.
     Custom { name: String },
 }
 
 /// Statistics for degradation engine operations.
+///
+/// The counters of actions move only when the action had an effect.
 #[derive(Debug, Default)]
 pub struct DegradationStats {
     /// Number of degradation triggers fired.
     triggers_fired: AtomicU64,
-    /// Number of regions cancelled due to degradation.
+    /// Number of regions whose cancellation a policy requested.
     regions_cancelled: AtomicU64,
-    /// Number of regions paused due to degradation.
+    /// Number of regions paused due to degradation. Stays 0: nothing pauses a region.
     regions_paused: AtomicU64,
-    /// Number of new work requests rejected.
+    /// Number of new root tasks that a policy refused.
     requests_rejected: AtomicU64,
     /// Total time spent in degradation decisions.
     decision_time_nanos: AtomicU64,
+}
+
+/// The counters behind [`SuggestedActionsSnapshot`].
+#[derive(Debug, Default)]
+struct SuggestedActions {
+    regions_to_pause: AtomicU64,
+    regions_to_cancel: AtomicU64,
+    custom_actions: AtomicU64,
+    without_effect: AtomicU64,
 }
 
 impl DegradationEngine {
@@ -3558,9 +3632,14 @@ impl DegradationEngine {
         Self {
             pressure,
             trigger_configs: RwLock::new(trigger_configs),
-            region_priorities: RwLock::new(HashMap::new()),
+            regions: RwLock::new(HashMap::new()),
             active_policies: RwLock::new(HashMap::new()),
+            enforcement: Mutex::new(()),
+            refuses_root_tasks: AtomicBool::new(false),
+            gateway: RwLock::new(Weak::new()),
+            blocking_pool: RwLock::new(None),
             stats: DegradationStats::default(),
+            suggested: SuggestedActions::default(),
         }
     }
 
@@ -3577,30 +3656,81 @@ impl DegradationEngine {
 
     /// Set priority for a region.
     pub fn set_region_priority(&self, region_id: RegionId, priority: RegionPriority) {
-        let mut priorities = self.region_priorities.write();
-        priorities.insert(region_id, priority);
+        self.regions
+            .write()
+            .entry(region_id)
+            .and_modify(|region| region.priority = priority)
+            .or_insert(KnownRegion {
+                priority,
+                cancel_requested: false,
+            });
     }
 
     /// Clear the priority override for a region that left the runtime.
     pub fn clear_region_priority(&self, region_id: RegionId) -> Option<RegionPriority> {
-        let mut priorities = self.region_priorities.write();
-        priorities.remove(&region_id)
+        let removed = self.regions.write().remove(&region_id);
+        removed.map(|region| region.priority)
     }
 
     /// Add a degradation policy for a resource type.
+    ///
+    /// It takes effect with the next sampling cycle and cannot be removed.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use asupersync::runtime::RuntimeBuilder;
+    /// use asupersync::runtime::resource_monitor::{
+    ///     DegradationLevel, DegradationPolicy, PolicyAction, RegionPriority, ResourceType,
+    /// };
+    /// use std::time::Duration;
+    ///
+    /// let runtime = RuntimeBuilder::multi_thread()
+    ///     .resource_sampling(Duration::from_secs(1))
+    ///     .build()
+    ///     .expect("runtime");
+    /// // While memory is at `Heavy` or above, `try_spawn` refuses new root tasks.
+    /// runtime.resource_monitor().engine().add_policy(DegradationPolicy {
+    ///     resource_type: ResourceType::Memory,
+    ///     trigger_level: DegradationLevel::Heavy,
+    ///     action: PolicyAction::RejectNewWork(RegionPriority::Normal),
+    /// });
+    /// ```
     pub fn add_policy(&self, policy: DegradationPolicy) {
         let mut policies = self.active_policies.write();
         policies
             .entry(policy.resource_type.clone())
             .or_default()
-            .push(policy);
+            .push(InstalledPolicy {
+                policy,
+                in_force: false,
+            });
     }
 
     /// Process resource measurements and trigger degradation if needed.
+    ///
+    /// Brings the levels up to date with the last measurements, and the effects of the
+    /// policies up to date with the levels.
     pub fn process_measurements(
         &self,
     ) -> Result<Vec<(ResourceType, DegradationLevel)>, ResourceMonitorError> {
+        Ok(self.run_cycle(true))
+    }
+
+    /// [`Self::process_measurements`]; without `policies_act`, no policy is in force.
+    pub(crate) fn run_cycle(&self, policies_act: bool) -> Vec<(ResourceType, DegradationLevel)> {
         let start = Instant::now();
+        let triggered_changes = self.update_levels();
+        self.enforce_policies(policies_act);
+        let elapsed_nanos = start.elapsed().as_nanos() as u64;
+        self.stats
+            .decision_time_nanos
+            .fetch_add(elapsed_nanos, Ordering::Relaxed);
+        triggered_changes
+    }
+
+    /// Moves every level to what the last measurement calls for, and returns the changes.
+    fn update_levels(&self) -> Vec<(ResourceType, DegradationLevel)> {
         let mut triggered_changes = Vec::new();
 
         let configs = self.trigger_configs.read();
@@ -3629,79 +3759,164 @@ impl DegradationEngine {
                     triggered_changes.push((resource_type.clone(), final_level));
 
                     self.stats.triggers_fired.fetch_add(1, Ordering::Relaxed);
-
-                    // Apply policies for this degradation level
-                    self.apply_policies(resource_type, final_level)?;
                 }
             }
         }
 
-        let elapsed_nanos = start.elapsed().as_nanos() as u64;
-        self.stats
-            .decision_time_nanos
-            .fetch_add(elapsed_nanos, Ordering::Relaxed);
-
-        Ok(triggered_changes)
+        triggered_changes
     }
 
-    /// Apply degradation policies for a resource type and level.
-    fn apply_policies(
-        &self,
-        resource_type: &ResourceType,
-        level: DegradationLevel,
-    ) -> Result<(), ResourceMonitorError> {
-        let policies = self.active_policies.read();
-
-        if let Some(resource_policies) = policies.get(resource_type) {
-            for policy in resource_policies {
-                if level >= policy.trigger_level {
-                    self.execute_policy_action(&policy.action, level)?;
+    /// Works out from the present levels what the policies ask for, and does it.
+    ///
+    /// The result depends on the levels alone, never on what an earlier cycle did. So an
+    /// effect ends in the first cycle that finds the level below the trigger, and nothing
+    /// has to be saved and restored.
+    fn enforce_policies(&self, policies_act: bool) {
+        let _whole_cycle = self.enforcement.lock();
+        let gateway = self.gateway.read().upgrade();
+        let pool = self.blocking_pool.read().clone();
+        let mut refuses_root_tasks = false;
+        let mut thread_limit: Option<usize> = None;
+        let mut cancels = false;
+        {
+            let mut policies = self.active_policies.write();
+            if policies.is_empty() {
+                return;
+            }
+            for (resource_type, installed) in policies.iter_mut() {
+                let level = self.pressure.get_degradation_level(resource_type);
+                for InstalledPolicy { policy, in_force } in installed {
+                    let was_in_force = *in_force;
+                    *in_force = policies_act && level >= policy.trigger_level;
+                    if !*in_force {
+                        continue;
+                    }
+                    let has_effect = match &policy.action {
+                        PolicyAction::RejectNewWork(priority) => {
+                            let refuses = gateway.is_some() && *priority <= RegionPriority::Normal;
+                            refuses_root_tasks |= refuses;
+                            refuses
+                        }
+                        PolicyAction::CancelRegions(_) => {
+                            cancels = true;
+                            gateway.is_some()
+                        }
+                        PolicyAction::ReduceLimits { factor } => {
+                            let limit = pool.as_ref().and_then(|p| p.reduced_max_threads(*factor));
+                            thread_limit = thread_limit.into_iter().chain(limit).min();
+                            limit.is_some()
+                        }
+                        PolicyAction::PauseRegions(_) | PolicyAction::Custom { .. } => false,
+                    };
+                    if !was_in_force {
+                        self.note_suggestions(&policy.action, has_effect);
+                    }
                 }
             }
         }
 
-        Ok(())
+        self.refuses_root_tasks
+            .store(refuses_root_tasks, Ordering::Relaxed);
+        if let Some(pool) = pool {
+            pool.limit_threads_under_pressure(thread_limit);
+        }
+        if let Some(gateway) = gateway.filter(|_| cancels) {
+            self.cancel_best_effort_regions(&gateway);
+        }
     }
 
-    /// Execute a specific policy action.
-    fn execute_policy_action(
-        &self,
-        action: &PolicyAction,
-        _level: DegradationLevel,
-    ) -> Result<(), ResourceMonitorError> {
-        match action {
-            PolicyAction::RejectNewWork(_priority_threshold) => {
-                // This would integrate with the runtime's region creation logic
-                // to reject new work below the priority threshold
-                self.stats.requests_rejected.fetch_add(1, Ordering::Relaxed);
+    /// Counts what `action`, which has just come into force, asks for in vain.
+    fn note_suggestions(&self, action: &PolicyAction, has_effect: bool) {
+        let named = |threshold: RegionPriority, is_left_alone: fn(RegionPriority) -> bool| {
+            let regions = self.regions.read();
+            let named = regions
+                .values()
+                .filter(|region| region.priority >= threshold && is_left_alone(region.priority));
+            named.count() as u64
+        };
+        let (counter, by) = match action {
+            PolicyAction::PauseRegions(threshold) => (
+                &self.suggested.regions_to_pause,
+                named(*threshold, |_| true),
+            ),
+            PolicyAction::Custom { .. } => (&self.suggested.custom_actions, 1),
+            PolicyAction::CancelRegions(threshold) if has_effect => (
+                &self.suggested.regions_to_cancel,
+                named(*threshold, |priority| {
+                    priority != RegionPriority::BestEffort
+                }),
+            ),
+            _ if has_effect => return,
+            _ => (&self.suggested.without_effect, 1),
+        };
+        counter.fetch_add(by, Ordering::Relaxed);
+    }
+
+    /// Requests the cancellation of every `BestEffort` region that has not had such a
+    /// request yet. The scheduler carries them out, so this takes no runtime lock.
+    fn cancel_best_effort_regions(&self, gateway: &SpawnGateway) {
+        let mut chosen = Vec::new();
+        for (region_id, region) in self.regions.write().iter_mut() {
+            if region.priority == RegionPriority::BestEffort && !region.cancel_requested {
+                region.cancel_requested = true;
+                chosen.push(*region_id);
             }
-            PolicyAction::CancelRegions(_priority_threshold) => {
-                // This would integrate with the runtime to cancel regions
-                // below the priority threshold
+        }
+        // A map has no fixed order, and a lab run must be repeatable.
+        chosen.sort_unstable();
+        for region_id in chosen {
+            let reason = CancelReason::with_origin(
+                CancelKind::ResourceUnavailable,
+                region_id,
+                gateway.now(),
+            )
+            .with_message("resource pressure");
+            let command = RegionCommand::Cancel { region_id, reason };
+            if gateway.enqueue_region_command(command).is_ok() {
                 self.stats.regions_cancelled.fetch_add(1, Ordering::Relaxed);
             }
-            PolicyAction::PauseRegions(_priority_threshold) => {
-                // This would integrate with the scheduler to pause regions
-                // below the priority threshold
-                self.stats.regions_paused.fetch_add(1, Ordering::Relaxed);
-            }
-            PolicyAction::ReduceLimits { factor: _ } => {
-                // This would reduce resource allocation limits
-                // by the specified factor
-            }
-            PolicyAction::Custom { name: _name } => {
-                // Custom actions would be handled by registered callbacks
-            }
         }
+    }
 
-        Ok(())
+    /// Whether a policy in force refuses a new root task, which counts as a refusal.
+    /// One atomic load when none does.
+    pub(crate) fn refuses_root_task(&self) -> bool {
+        let refused = self.refuses_root_tasks.load(Ordering::Relaxed);
+        if refused {
+            self.stats.requests_rejected.fetch_add(1, Ordering::Relaxed);
+        }
+        refused
+    }
+
+    /// Names the runtime that carries out cancellations.
+    pub(crate) fn attach_gateway(&self, gateway: &Arc<SpawnGateway>) {
+        *self.gateway.write() = Arc::downgrade(gateway);
+    }
+
+    /// Names the pool that `ReduceLimits` limits.
+    pub(crate) fn attach_blocking_pool(&self, pool: BlockingPoolHandle) {
+        *self.blocking_pool.write() = Some(pool);
+    }
+
+    /// What policies asked for and the runtime did not do.
+    #[must_use]
+    pub fn suggested_actions(&self) -> SuggestedActionsSnapshot {
+        SuggestedActionsSnapshot {
+            regions_to_pause: self.suggested.regions_to_pause.load(Ordering::Relaxed),
+            regions_to_cancel: self.suggested.regions_to_cancel.load(Ordering::Relaxed),
+            custom_actions: self.suggested.custom_actions.load(Ordering::Relaxed),
+            without_effect: self.suggested.without_effect.load(Ordering::Relaxed),
+        }
     }
 
     /// Decide what to do with a specific region during degradation.
     pub fn should_shed_region(&self, region_id: RegionId) -> SheddingDecision {
         let composite_level = self.pressure.composite_degradation_level();
-        let priorities = self.region_priorities.read();
-        let region_priority = priorities.get(&region_id).copied().unwrap_or_default();
+        let regions = self.regions.read();
+        let region_priority = regions
+            .get(&region_id)
+            .map(|region| region.priority)
+            .unwrap_or_default();
 
         match (composite_level, region_priority) {
             (DegradationLevel::Emergency, RegionPriority::BestEffort) => {
@@ -3758,14 +3973,41 @@ impl DegradationEngine {
 }
 
 /// Snapshot of degradation statistics for reporting.
+///
+/// The counters of actions move only when the action had an effect. What a policy asked
+/// for without one is in [`SuggestedActionsSnapshot`].
 #[derive(Debug, Clone)]
 pub struct DegradationStatsSnapshot {
+    /// Changes of a degradation level.
     pub triggers_fired: u64,
+    /// `BestEffort` regions whose cancellation a [`PolicyAction::CancelRegions`] policy
+    /// requested.
     pub regions_cancelled: u64,
+    /// Always 0: nothing pauses a region.
     pub regions_paused: u64,
+    /// Root tasks that a [`PolicyAction::RejectNewWork`] policy refused.
     pub requests_rejected: u64,
     pub decision_time_nanos: u64,
     pub monitoring_overhead_nanos: u64,
+}
+
+/// What policies asked for and the runtime did not do, since the engine was created.
+///
+/// Each number grows when a policy comes into force, not in every cycle.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SuggestedActionsSnapshot {
+    /// Regions that a [`PolicyAction::PauseRegions`] policy named.
+    pub regions_to_pause: u64,
+    /// Regions that a [`PolicyAction::CancelRegions`] policy named and that keep running,
+    /// because their priority is above [`RegionPriority::BestEffort`].
+    pub regions_to_cancel: u64,
+    /// [`PolicyAction::Custom`] policies.
+    pub custom_actions: u64,
+    /// Policies whose action could change nothing: on an engine that no runtime owns, a
+    /// [`PolicyAction::RejectNewWork`] below [`RegionPriority::Normal`], and a
+    /// [`PolicyAction::ReduceLimits`] that would not lower the maximum of a blocking pool.
+    pub without_effect: u64,
 }
 
 impl DegradationStatsSnapshot {
@@ -5453,6 +5695,53 @@ mod platform {
         Ok(ADDRESS_SPACE_FALLBACK)
     }
 
+    /// Memory in use under the tightest cgroup v2 limit of this process, and that limit.
+    /// `None` without a limit.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn cgroup_memory() -> Option<(u64, u64)> {
+        let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let group = groups.lines().find_map(|line| line.strip_prefix("0::"))?;
+        tightest_cgroup_memory(std::path::Path::new("/sys/fs/cgroup"), group)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub fn cgroup_memory() -> Option<(u64, u64)> {
+        None
+    }
+
+    /// [`cgroup_memory`] for `group` in the hierarchy mounted at `mount`. A limit of any
+    /// group on the way up to the mount applies too; the one closest to exhaustion counts.
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    pub fn tightest_cgroup_memory(mount: &std::path::Path, group: &str) -> Option<(u64, u64)> {
+        let own = std::path::Path::new(group.trim_start_matches('/'));
+        let limits = own.ancestors().filter_map(|group| {
+            let read = |file| std::fs::read_to_string(mount.join(group).join(file)).ok();
+            // The file says "max" where there is no limit.
+            let limit: u64 = read("memory.max")?.trim().parse().ok()?;
+            let charged: u64 = read("memory.current")?.trim().parse().ok()?;
+            // File pages that nobody uses are charged too, but the kernel drops them
+            // before the group runs out.
+            let droppable: u64 = read("memory.stat")
+                .and_then(|stat| {
+                    let mut lines = stat.lines();
+                    let pages = lines.find_map(|line| line.strip_prefix("inactive_file "));
+                    pages?.trim().parse().ok()
+                })
+                .unwrap_or(0);
+            (limit > 0).then_some((charged.saturating_sub(droppable), limit))
+        });
+        limits.max_by(by_share)
+    }
+
+    /// Orders pairs of usage and limit by the share of the limit that is used.
+    pub fn by_share(
+        (used, limit): &(u64, u64),
+        (other_used, other_limit): &(u64, u64),
+    ) -> std::cmp::Ordering {
+        let share = u128::from(*used) * u128::from(*other_limit);
+        share.cmp(&(u128::from(*other_used) * u128::from(*limit)))
+    }
+
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn process_fd_count() -> std::io::Result<u64> {
         let count = std::fs::read_dir("/proc/self/fd")?.count();
@@ -6297,7 +6586,8 @@ impl SystemResourceCollector {
     /// br-asupersync-thfiyk: real platform read.
     /// - Linux: VmRSS from `/proc/self/status`; max from `RLIMIT_AS`,
     ///   falling back to `MemTotal` from `/proc/meminfo` when the
-    ///   address-space rlimit is `RLIM_INFINITY`.
+    ///   address-space rlimit is `RLIM_INFINITY`. If a cgroup v2 limit of the process is
+    ///   closer to exhaustion, that limit and the memory charged to it.
     /// - macOS/BSD: only `getrusage(RUSAGE_SELF).ru_maxrss` is read, the
     ///   lifetime peak, which [`current_rss_reading`] refuses as current
     ///   usage, so memory is not measured there.
@@ -6325,12 +6615,14 @@ impl SystemResourceCollector {
         let max_limit = max_limit_result.map_err(|e| ResourceMonitorError::SystemAccessFailed {
             reason: format!("memory max: {e}"),
         })?;
+        // In a container, the limit of its cgroup is the one that ends the process.
+        let own = (current_bytes, max_limit);
+        let (used, max_limit) = platform::cgroup_memory()
+            .filter(|group| platform::by_share(group, &own).is_gt())
+            .unwrap_or(own);
         let (soft_limit, hard_limit) = derive_thresholds(max_limit, 75, 90);
         Ok(ResourceMeasurement::new(
-            current_bytes,
-            soft_limit,
-            hard_limit,
-            max_limit,
+            used, soft_limit, hard_limit, max_limit,
         ))
     }
 
@@ -6473,7 +6765,8 @@ pub struct ResourceMonitor {
 pub struct MonitorConfig {
     /// Collection interval for system resources.
     pub collection_interval: Duration,
-    /// Whether to enable automatic degradation.
+    /// Whether to enable automatic degradation. With `false`, sampling still measures the
+    /// levels, but no [`DegradationPolicy`] is in force.
     pub enable_auto_degradation: bool,
     /// Maximum allowed monitoring overhead percentage.
     pub max_overhead_percent: f64,
@@ -6547,11 +6840,12 @@ impl ResourceMonitor {
         // Collect fresh measurements
         self.collector.collect_now()?;
 
+        let config = self.config.read().clone();
+
         // Process through degradation engine
-        let changes = self.engine.process_measurements()?;
+        let changes = self.engine.run_cycle(config.enable_auto_degradation);
 
         // Check overhead limits
-        let config = self.config.read();
         if config.enable_auto_degradation {
             let overhead_percent =
                 cycle_overhead_percentage(cycle_start.elapsed(), config.collection_interval);

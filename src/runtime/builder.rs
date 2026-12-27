@@ -181,7 +181,7 @@ use crate::runtime::deadline_monitor::{
 };
 use crate::runtime::io_driver::IoDriverHandle;
 use crate::runtime::reactor::{IoReactorCapabilitySnapshot, IoUringCapabilityPolicy, Reactor};
-use crate::runtime::resource_monitor::ResourceMonitor;
+use crate::runtime::resource_monitor::{DegradationEngine, ResourceMonitor};
 use crate::runtime::scheduler::three_lane::{
     AdaptiveBatchSizingProfile, PreemptionFairnessCertificate, SchedulerConstructionHandles,
 };
@@ -3480,15 +3480,20 @@ impl RuntimeBuilder {
     ///   so `Cx::pressure()` reports its headroom instead of `None`;
     /// - child region creation consults the sampled levels: under pressure
     ///   `Low` and `BestEffort` regions are refused, and at `Emergency`
-    ///   `Normal` ones too. `Critical` and `High` regions are always admitted.
+    ///   `Normal` ones too. `Critical` and `High` regions are always admitted;
+    /// - the policies that the application installed with
+    ///   [`DegradationEngine::add_policy`](crate::runtime::resource_monitor::DegradationEngine::add_policy)
+    ///   take effect. None is installed by default.
     ///
-    /// The probes read host-wide signals (on Linux, the load average per
-    /// online host CPU and every socket of the network namespace). In a
-    /// container they describe the host, not the container's CPU quota, so a
+    /// The CPU probe reads the load average of the host per online host CPU. In a
+    /// container it describes the host, not the container's CPU quota, so a
     /// busy shared host can reach `Emergency` and refuse `Normal`-priority
-    /// regions, the default for `open_child_region`. Sampling also makes a run
-    /// depend on real load, so it does not combine with schedule capture for
-    /// replay. On wasm32 it does nothing.
+    /// regions, the default for `open_child_region`. Memory on Linux is measured
+    /// against the container's cgroup v2 limit if that is the tightest one.
+    /// Descriptors and sockets are those of the process, against its own limit.
+    ///
+    /// Sampling makes a run depend on real load, so it does not combine with
+    /// schedule capture for replay. On wasm32 it does nothing.
     #[must_use]
     pub fn resource_sampling(mut self, interval: Duration) -> Self {
         self.resource_sampling = Some(interval);
@@ -7551,23 +7556,31 @@ impl RuntimeHandle {
     /// Called inside a task, it escapes that task's region (prefer `Cx::spawn` there):
     /// only root drain or shutdown cancels it. Panics if the runtime is unavailable or
     /// admission is rejected; [`RuntimeHandle::try_spawn`] returns those errors instead.
+    /// Having no way to report a refusal, it also admits work that a resource pressure
+    /// policy refuses to `try_spawn`.
     pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.try_spawn(future)
+        self.try_inner()
+            .and_then(|inner| inner.spawn(future, false))
             .expect("failed to create runtime task")
     }
 
     /// Like [`RuntimeHandle::spawn`] (root region, cancelled only by root drain or
     /// shutdown), but returns runtime-availability or admission errors instead of panicking.
+    ///
+    /// While a [`PolicyAction::RejectNewWork`] policy that the application installed is in
+    /// force, it returns [`SpawnError::RegionAtCapacity`] with `limit` and `live` 0.
+    ///
+    /// [`PolicyAction::RejectNewWork`]: crate::runtime::resource_monitor::PolicyAction::RejectNewWork
     pub fn try_spawn<F>(&self, future: F) -> Result<JoinHandle<F::Output>, SpawnError>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.try_inner()?.spawn(future)
+        self.try_inner()?.spawn(future, true)
     }
 
     /// Requests the same structured root close as [`Runtime::shutdown_drained`].
@@ -8007,6 +8020,8 @@ struct RuntimeInner {
     io_service: Option<IoDriverHandle>,
     worker_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     root_region: crate::types::RegionId,
+    /// Decides whether `try_spawn` admits, without the state lock.
+    degradation: Arc<DegradationEngine>,
     /// Lock-free spawn intake (Some only in `SpawnAdmissionMode::Mailbox`).
     spawn_mailbox: Option<Arc<crate::runtime::spawn_mailbox::SpawnMailbox>>,
     /// The mailbox every worker of this runtime owns its thread-local `!Send`
@@ -9009,6 +9024,11 @@ impl RuntimeInner {
         let deadline_monitor =
             host_services.start_deadline_monitor(&config, &state, scheduler.dispatch_task_table());
 
+        let degradation = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resource_monitor()
+            .engine();
         let blocking_pool = Self::create_blocking_pool(
             &config,
             blocking_queue_policy,
@@ -9056,6 +9076,7 @@ impl RuntimeInner {
                 io_service,
                 worker_threads: Mutex::new(Vec::new()),
                 root_region,
+                degradation,
                 spawn_mailbox,
                 local_lane_mailbox,
                 root_pending_spawns,
@@ -9245,13 +9266,22 @@ impl RuntimeInner {
         Ok(LocalJoinHandle::new(join_state))
     }
 
-    fn spawn<F>(&self, future: F) -> Result<JoinHandle<F::Output>, SpawnError>
+    /// Admits `future` to the root region. Resource pressure policies apply only to a
+    /// `refusable` task, one whose caller gets the error.
+    fn spawn<F>(&self, future: F, refusable: bool) -> Result<JoinHandle<F::Output>, SpawnError>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
         self.check_unscoped_spawn_authority()?;
         let spawn_guard = self.spawn_liveness_guard()?;
+        if refusable && self.degradation.refuses_root_task() {
+            return Err(SpawnError::RegionAtCapacity {
+                region: self.root_region,
+                limit: 0,
+                live: 0,
+            });
+        }
         // Mailbox admission mode (br-asupersync-dx-core-api-v2-u1z5hn.1.3):
         // reserve the root region's pending-spawn credit, then enqueue the
         // erased request without touching the RuntimeState lock. Scheduler
@@ -9901,8 +9931,7 @@ impl RuntimeHandle {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.try_spawn_checked(future)
-            .expect("failed to create runtime task")
+        CheckedJoinHandle::new(self.spawn(future))
     }
 
     /// Spawn a task with typed join errors, returning runtime-availability or

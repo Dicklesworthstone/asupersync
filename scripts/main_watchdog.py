@@ -2759,7 +2759,9 @@ ATP_PROOF_SUITES = (
 
 PROCESS_TREE_SUITES = ("bi2462_251_owned_process_tree_cleanup", "tokio_process_lifecycle_parity")
 
-TELEMETRY_SUITES = ("bi2462_226_otlp_resource_and_gauge_race", "otlp_metrics_request_golden")
+TELEMETRY_SUITES = (
+    "bi2462_226_otlp_resource_and_gauge_race", "otlp_metrics_request_golden", "pressure_policy_process_e2e",
+)
 
 NATIVE_SUITES = (
     "e2e_h1_graceful_drain", "e2e_h2_graceful_drain", "http2_listener_connect", "http_native_e2e", "native_runtime_e2e",
@@ -2818,7 +2820,8 @@ PERIODIC_LANES = (
         min_passed=60,
     ),
     # What a collector gets from the exporters, the official one among them; the worker downloads it once and checks its
-    # digest. And the counts of a million tasks while they are exported (bi2462.226).
+    # digest. And the counts of a million tasks while they are exported (bi2462.226), and what pressure policies do to a
+    # runtime, one of them under a memory limit (bi2462.227).
     Periodic(
         "telemetry",
         (
@@ -2829,7 +2832,7 @@ PERIODIC_LANES = (
         dt.timedelta(days=7),
         "test",
         expected_targets=TELEMETRY_SUITES,
-        min_passed=25,
+        min_passed=27,
     ),
     # The native runtime and its HTTP/1, HTTP/2, WebSocket and HTTP/3 servers against slow, silent and refused peers
     # on real sockets. No other lane runs these suites. Some rows measure time, so the tests run one by one, and one

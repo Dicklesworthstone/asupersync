@@ -703,6 +703,341 @@ fn the_engine_keeps_a_level_while_usage_hovers_at_its_threshold() {
     assert_eq!(level_after(60), DegradationLevel::None);
 }
 
+/// bi2462.227: a cgroup v2 hierarchy as files. Of each group: its path, `memory.max`,
+/// `memory.current` and `memory.stat`; an empty text means that the file is missing.
+fn tightest_of(groups: &[[&str; 4]], own: &str) -> Option<(u64, u64)> {
+    let mount = tempfile::tempdir().expect("a temporary directory");
+    for [group, max, current, stat] in groups {
+        let directory = mount.path().join(group);
+        fs::create_dir_all(&directory).expect("a group");
+        for (file, text) in [
+            ("memory.max", max),
+            ("memory.current", current),
+            ("memory.stat", stat),
+        ] {
+            if !text.is_empty() {
+                fs::write(directory.join(file), text).expect(file);
+            }
+        }
+    }
+    platform::tightest_cgroup_memory(mount.path(), own)
+}
+
+/// bi2462.227: only `RLIMIT_AS` and the memory of the host were read, so a process saw no
+/// pressure on its way into the limit of its container.
+#[test]
+fn the_cgroup_limit_closest_to_exhaustion_counts() {
+    // In a container, its own group is the root of the hierarchy it sees.
+    let root = [["", "1000\n", "700\n", ""]];
+    assert_eq!(tightest_of(&root, "/"), Some((700, 1000)));
+    // A limit of a parent applies too, and file pages that nobody uses do not count.
+    let parent = [
+        ["pod", "1000\n", "900\n", "anon 500\ninactive_file 300\n"],
+        ["pod/app", "max\n", "400\n", "inactive_file 100\n"],
+    ];
+    assert_eq!(tightest_of(&parent, "/pod/app"), Some((600, 1000)));
+    let own = [["pod", "1000", "200", ""], ["pod/app", "500", "300", ""]];
+    assert_eq!(tightest_of(&own, "/pod/app"), Some((300, 500)));
+    let neighbours = [["pod", "1000", "900", ""], ["pod/app", "500", "300", ""]];
+    assert_eq!(tightest_of(&neighbours, "/pod/app"), Some((900, 1000)));
+    let cached = [["app", "1000", "200", "inactive_file 300\n"]];
+    assert_eq!(tightest_of(&cached, "/app"), Some((0, 1000)));
+}
+
+#[test]
+fn without_a_usable_cgroup_limit_there_is_none() {
+    for group in [
+        ["app", "max\n", "700\n", ""],
+        ["app", "0\n", "700\n", ""],
+        ["app", "much\n", "700\n", ""],
+        ["app", "1000\n", "", ""],
+        ["app", "", "", ""],
+    ] {
+        assert_eq!(tightest_of(&[group], "/app"), None, "{group:?}");
+    }
+    assert_eq!(tightest_of(&[], "/gone"), None);
+}
+
+fn at_heavy(resource_type: ResourceType, action: PolicyAction) -> DegradationPolicy {
+    DegradationPolicy {
+        resource_type,
+        trigger_level: DegradationLevel::Heavy,
+        action,
+    }
+}
+
+/// bi2462.227: the counters used to move although nothing had happened.
+#[test]
+fn an_engine_without_a_runtime_only_suggests() {
+    let pressure = Arc::new(ResourcePressure::new());
+    let engine = DegradationEngine::new(Arc::clone(&pressure));
+    for priority in [
+        RegionPriority::BestEffort,
+        RegionPriority::Low,
+        RegionPriority::Normal,
+    ] {
+        engine.set_region_priority(RegionId::new_ephemeral(), priority);
+    }
+    for action in [
+        PolicyAction::RejectNewWork(RegionPriority::Normal),
+        PolicyAction::CancelRegions(RegionPriority::BestEffort),
+        PolicyAction::ReduceLimits { factor: 0.5 },
+        PolicyAction::PauseRegions(RegionPriority::Low),
+        PolicyAction::Custom {
+            name: "page somebody".to_owned(),
+        },
+    ] {
+        engine.add_policy(at_heavy(ResourceType::Memory, action));
+    }
+
+    for times in 0..=2 {
+        // Counted when a policy comes into force, not in every cycle.
+        let expected = SuggestedActionsSnapshot {
+            regions_to_pause: 2 * times,
+            regions_to_cancel: 0,
+            custom_actions: times,
+            without_effect: 3 * times,
+        };
+        assert_eq!(engine.suggested_actions(), expected);
+        for level in [DegradationLevel::None, DegradationLevel::Heavy] {
+            pressure.update_degradation_level(ResourceType::Memory, level);
+            for _ in 0..3 {
+                engine.process_measurements().expect("a cycle");
+            }
+        }
+        assert!(!engine.refuses_root_task());
+    }
+    let stats = engine.stats();
+    assert_eq!(stats.regions_cancelled, 0);
+    assert_eq!(stats.regions_paused, 0);
+    assert_eq!(stats.requests_rejected, 0);
+}
+
+/// bi2462.227: a policy looks at its own resource, not at the worst one, and of several
+/// `ReduceLimits` policies in force the smallest factor counts.
+#[test]
+fn a_policy_acts_on_the_level_of_its_own_resource() {
+    let pool = crate::runtime::blocking_pool::BlockingPool::new(0, 8);
+    let pressure = Arc::new(ResourcePressure::new());
+    let engine = DegradationEngine::new(Arc::clone(&pressure));
+    engine.attach_blocking_pool(pool.handle());
+    for (resource, factor) in [
+        (ResourceType::Memory, 0.25),
+        (ResourceType::FileDescriptors, 0.5),
+    ] {
+        engine.add_policy(at_heavy(resource, PolicyAction::ReduceLimits { factor }));
+    }
+    let threads_at = |resource, level| {
+        pressure.update_degradation_level(resource, level);
+        engine.process_measurements().expect("a cycle");
+        pool.current_max_threads()
+    };
+    let (emergency, heavy) = (DegradationLevel::Emergency, DegradationLevel::Heavy);
+    assert_eq!(threads_at(ResourceType::CpuLoad, emergency), 8);
+    assert_eq!(threads_at(ResourceType::FileDescriptors, heavy), 4);
+    assert_eq!(threads_at(ResourceType::Memory, emergency), 2);
+    assert_eq!(threads_at(ResourceType::Memory, DegradationLevel::Light), 4);
+    let light = DegradationLevel::Light;
+    assert_eq!(threads_at(ResourceType::FileDescriptors, light), 8);
+    assert_eq!(engine.suggested_actions(), Default::default());
+}
+
+/// bi2462.227: `enable_auto_degradation` ends every effect, also one that has begun.
+#[test]
+fn no_policy_is_in_force_while_automatic_degradation_is_off() {
+    let pool = crate::runtime::blocking_pool::BlockingPool::new(0, 8);
+    let monitor = ResourceMonitor::new(MonitorConfig::default());
+    let engine = monitor.engine();
+    engine.attach_blocking_pool(pool.handle());
+    // No probe measures this one, so the machine does not matter.
+    let load = ResourceType::Custom("load".to_owned());
+    let action = PolicyAction::ReduceLimits { factor: 0.25 };
+    engine.add_policy(at_heavy(load.clone(), action));
+    let pressure = monitor.pressure();
+    pressure.update_degradation_level(load, DegradationLevel::Heavy);
+    for (enable_auto_degradation, threads) in [(true, 2), (false, 8), (true, 2)] {
+        monitor.update_config(MonitorConfig {
+            enable_auto_degradation,
+            ..MonitorConfig::default()
+        });
+        monitor.process_current_state().expect("a cycle");
+        assert_eq!(pool.current_max_threads(), threads);
+    }
+}
+
+/// bi2462.227: every step of rising, holding and falling pressure in a lab runtime, where a
+/// cancellation takes the same way through the region commands as in a native one.
+mod in_a_lab_runtime {
+    use super::*;
+    use crate::cx::Cx;
+    use crate::lab::LabRuntime;
+    use crate::runtime::blocking_pool::BlockingPool;
+    use crate::types::Budget;
+    use std::task::Poll;
+
+    type End = Arc<Mutex<Option<CancelReason>>>;
+
+    fn region(lab: &mut LabRuntime, parent: RegionId, priority: RegionPriority) -> RegionId {
+        lab.state
+            .create_child_region_with_priority(parent, Budget::INFINITE, priority)
+            .expect("there is no pressure yet")
+    }
+
+    /// Starts a task in `region` that runs until it is cancelled, and tells the reason.
+    fn task(lab: &mut LabRuntime, region: RegionId) -> End {
+        let ended = End::default();
+        let end = Arc::clone(&ended);
+        let work = async move {
+            let cancelled = std::future::poll_fn(|_| {
+                let cx = Cx::current().expect("a task has a context");
+                cx.cancel_reason().map_or(Poll::Pending, Poll::Ready)
+            });
+            *end.lock() = Some(cancelled.await);
+        };
+        let (task, _handle) = lab
+            .state
+            .create_task(region, Budget::INFINITE, work)
+            .expect("a task");
+        lab.scheduler.lock().schedule(task, 0);
+        ended
+    }
+
+    #[test]
+    fn effects_follow_the_level_up_and_down_without_flapping() {
+        let mut lab = LabRuntime::with_seed(227);
+        let pool = BlockingPool::new(0, 8);
+        lab.state.set_blocking_pool(pool.handle());
+        let root = lab.state.create_root_region(Budget::INFINITE);
+        let best_effort = [
+            region(&mut lab, root, RegionPriority::BestEffort),
+            region(&mut lab, root, RegionPriority::BestEffort),
+        ];
+        let inside = region(&mut lab, best_effort[1], RegionPriority::Normal);
+        let others = [RegionPriority::Low, RegionPriority::Normal]
+            .map(|priority| region(&mut lab, root, priority));
+        let cancelled = best_effort.map(|region| task(&mut lab, region));
+        let cancelled_inside = task(&mut lab, inside);
+        let kept = others.map(|region| task(&mut lab, region));
+
+        let load = ResourceType::Custom("load".to_owned());
+        let monitor = lab.state.resource_monitor();
+        let (engine, pressure) = (monitor.engine(), monitor.pressure());
+        let config = TriggerConfig {
+            enabled: true,
+            cooldown: Duration::ZERO,
+            ..TriggerConfig::default_for_resource(&load)
+        };
+        engine
+            .register_resource_type(load.clone(), config)
+            .expect("a resource");
+        for (trigger_level, action) in [
+            (
+                DegradationLevel::Moderate,
+                PolicyAction::RejectNewWork(RegionPriority::Normal),
+            ),
+            (
+                DegradationLevel::Heavy,
+                PolicyAction::CancelRegions(RegionPriority::Low),
+            ),
+            (
+                DegradationLevel::Emergency,
+                PolicyAction::ReduceLimits { factor: 0.25 },
+            ),
+        ] {
+            engine.add_policy(DegradationPolicy {
+                resource_type: load.clone(),
+                trigger_level,
+                action,
+            });
+        }
+
+        let mut rejected = 0;
+        for (used, level, refuses, regions_cancelled, threads) in [
+            (50, DegradationLevel::None, false, 0, 8),
+            (78, DegradationLevel::Light, false, 0, 8),
+            (86, DegradationLevel::Moderate, true, 0, 8),
+            (92, DegradationLevel::Heavy, true, 2, 8),
+            // Usage hovers around the threshold of 90.
+            (88, DegradationLevel::Heavy, true, 2, 8),
+            (91, DegradationLevel::Heavy, true, 2, 8),
+            (97, DegradationLevel::Emergency, true, 2, 2),
+            (93, DegradationLevel::Emergency, true, 2, 2),
+            (84, DegradationLevel::Moderate, true, 2, 8),
+            (79, DegradationLevel::Light, false, 2, 8),
+            (60, DegradationLevel::None, false, 2, 8),
+            // The second time there is no region left to cancel.
+            (92, DegradationLevel::Heavy, true, 2, 8),
+            (60, DegradationLevel::None, false, 2, 8),
+        ] {
+            let measured = ResourceMeasurement::new(used, 75, 90, 100);
+            pressure.update_measurement(load.clone(), measured);
+            for cycle in 0..3 {
+                let changes = engine.process_measurements().expect("a cycle");
+                assert!(cycle == 0 || changes.is_empty(), "{used}: {changes:?}");
+                lab.run_until_idle();
+            }
+            assert_eq!(pressure.get_degradation_level(&load), level, "{used}");
+            assert_eq!(engine.refuses_root_task(), refuses, "{used}");
+            rejected += u64::from(refuses);
+            assert_eq!(pool.current_max_threads(), threads, "{used}");
+            let stats = engine.stats();
+            assert_eq!(stats.regions_cancelled, regions_cancelled, "{used}");
+            assert_eq!(stats.requests_rejected, rejected, "{used}");
+            assert_eq!(stats.regions_paused, 0);
+            for (region, end) in best_effort.iter().zip(&cancelled) {
+                let reason = end.lock().clone();
+                assert_eq!(reason.is_some(), regions_cancelled > 0, "{used}");
+                assert!(reason.is_none_or(|r| r.kind == CancelKind::ResourceUnavailable));
+                let closed = lab.state.region_was_closed(*region);
+                assert_eq!(closed, regions_cancelled > 0, "{used}");
+            }
+            for end in &kept {
+                assert_eq!(*end.lock(), None, "{used}: only BestEffort is cancelled");
+            }
+        }
+        let inside = cancelled_inside.lock().clone().expect("cancelled too");
+        assert_eq!(inside.root_cause().kind, CancelKind::ResourceUnavailable);
+        // `CancelRegions(Low)` named the `Low` region twice, and it is still there.
+        let suggested = engine.suggested_actions();
+        assert_eq!(suggested.regions_to_cancel, 2);
+        assert_eq!(suggested.without_effect, 0);
+
+        let gateway = lab.state.spawn_gateway().expect("a gateway");
+        gateway
+            .enqueue_region_command(RegionCommand::Cancel {
+                region_id: root,
+                reason: CancelReason::user("the test is over"),
+            })
+            .expect("a live runtime");
+        lab.run_until_quiescent();
+        assert!(kept.iter().all(|end| end.lock().is_some()));
+        assert_eq!(lab.check_invariants(), Vec::new());
+    }
+
+    /// New root tasks count as `Normal`: a policy that names only lower priorities does
+    /// not refuse them, and says so.
+    #[test]
+    fn rejecting_only_low_priorities_refuses_no_root_task() {
+        let lab = LabRuntime::with_seed(227);
+        let engine = lab.state.resource_monitor().engine();
+        for priority in [RegionPriority::Low, RegionPriority::BestEffort] {
+            let action = PolicyAction::RejectNewWork(priority);
+            engine.add_policy(at_heavy(ResourceType::Task, action));
+        }
+        let pressure = lab.state.resource_monitor().pressure();
+        pressure.update_degradation_level(ResourceType::Task, DegradationLevel::Emergency);
+        engine.process_measurements().expect("a cycle");
+        assert!(!engine.refuses_root_task());
+        assert_eq!(engine.suggested_actions().without_effect, 2);
+
+        let action = PolicyAction::RejectNewWork(RegionPriority::Critical);
+        engine.add_policy(at_heavy(ResourceType::Task, action));
+        engine.process_measurements().expect("a cycle");
+        assert!(engine.refuses_root_task());
+        assert_eq!(engine.suggested_actions().without_effect, 2);
+    }
+}
+
 fn sample_scheduler_metrics() -> SchedulerEvidenceMetrics {
     SchedulerEvidenceMetrics {
         wake_to_run_p50_ns: 8_000,

@@ -405,6 +405,9 @@ struct BlockingPoolInner {
     /// blocks new spawns — threads above the cap retire naturally via idle
     /// timeout, so the atomic claim/retire invariants are preserved.
     live_max_threads: AtomicUsize,
+    /// The cap while a `ReduceLimits` policy is in force, else `max_threads`. It never
+    /// touches `live_max_threads`; the smaller of the two counts.
+    pressure_max_threads: AtomicUsize,
     /// Set when the runtime sized this pool by default, for blocking I/O.
     default_sized: AtomicBool,
     /// Current number of active threads.
@@ -832,6 +835,7 @@ impl BlockingPool {
             min_threads,
             max_threads,
             live_max_threads: AtomicUsize::new(max_threads),
+            pressure_max_threads: AtomicUsize::new(max_threads),
             default_sized: AtomicBool::new(false),
             active_threads: AtomicUsize::new(0),
             replacement_pending: AtomicUsize::new(0),
@@ -1028,6 +1032,10 @@ impl BlockingPool {
     /// [`set_max_threads`](Self::set_max_threads) within
     /// `[min_threads, max_threads]`. `pool_sizing_bounds()` keeps reporting the
     /// configured floor/ceiling.
+    ///
+    /// Lower while a
+    /// [`ReduceLimits`](crate::runtime::resource_monitor::PolicyAction::ReduceLimits)
+    /// policy limits the pool.
     #[must_use]
     pub fn current_max_threads(&self) -> usize {
         blocking_pool_current_max_threads(&self.inner)
@@ -1330,6 +1338,32 @@ impl BlockingPoolHandle {
         !self.inner.default_sized.load(Ordering::Relaxed)
     }
 
+    /// `factor` times the configured maximum, but at least the minimum and one thread.
+    /// `None` if that does not lower the maximum.
+    pub(crate) fn reduced_max_threads(&self, factor: f64) -> Option<usize> {
+        let inner = &*self.inner;
+        if factor.is_nan() {
+            return None;
+        }
+        // The cast rounds down and turns a negative number into 0.
+        let share = (inner.max_threads as f64 * factor) as usize;
+        let reduced = share.max(inner.min_threads).max(1);
+        (reduced < inner.max_threads).then_some(reduced)
+    }
+
+    /// Caps the threads at `limit` until the next call, apart from what
+    /// [`Self::set_max_threads`] asked for; `None` ends the cap. Threads above it retire
+    /// when idle.
+    pub(crate) fn limit_threads_under_pressure(&self, limit: Option<usize>) {
+        let inner = &self.inner;
+        let limit = limit.unwrap_or(inner.max_threads);
+        let previous = inner.pressure_max_threads.swap(limit, Ordering::Relaxed);
+        // Jobs queued under the lower cap get their threads now.
+        if limit > previous && !inner.shutdown.load(Ordering::Acquire) {
+            maybe_spawn_thread_on_inner(inner);
+        }
+    }
+
     /// Records that the runtime sized this pool by default (kpmoy5.1.15).
     pub(crate) fn mark_default_sized(&self) {
         self.inner.default_sized.store(true, Ordering::Relaxed);
@@ -1432,7 +1466,8 @@ fn blocking_pool_sizing_bounds(inner: &BlockingPoolInner) -> PoolSizingBounds {
 }
 
 fn blocking_pool_current_max_threads(inner: &BlockingPoolInner) -> usize {
-    inner.live_max_threads.load(Ordering::Relaxed)
+    let requested = inner.live_max_threads.load(Ordering::Relaxed);
+    requested.min(inner.pressure_max_threads.load(Ordering::Relaxed))
 }
 
 fn blocking_pool_set_max_threads(inner: &Arc<BlockingPoolInner>, requested: usize) -> usize {
@@ -1774,12 +1809,12 @@ fn spawn_thread_on_inner(inner: &Arc<BlockingPoolInner>) {
     // from seeing stale counts and bypassing the limit simultaneously
     loop {
         let current = inner.active_threads.load(Ordering::Acquire);
-        if current >= inner.live_max_threads.load(Ordering::Relaxed) {
+        if current >= blocking_pool_current_max_threads(inner) {
             return;
         }
 
         // Double-check limit before increment to prevent TOCTOU bypass
-        if current + 1 > inner.live_max_threads.load(Ordering::Relaxed) {
+        if current + 1 > blocking_pool_current_max_threads(inner) {
             return;
         }
 
@@ -1920,7 +1955,7 @@ fn maybe_spawn_thread_on_inner(inner: &Arc<BlockingPoolInner>) {
         let busy = inner.busy_threads.load(Ordering::Relaxed);
         let pending = inner.pending_count.load(Ordering::Relaxed);
         let idle = active.saturating_sub(busy);
-        if active >= inner.live_max_threads.load(Ordering::Relaxed) || pending <= idle {
+        if active >= blocking_pool_current_max_threads(inner) || pending <= idle {
             return;
         }
         spawn_thread_on_inner(inner);
@@ -2121,7 +2156,7 @@ fn blocking_worker_loop(inner: &BlockingPoolInner, assigned_cohort: Option<usize
                         let mut current = inner.active_threads.load(Ordering::Relaxed);
                         let mut unretired = false;
                         loop {
-                            if current >= inner.live_max_threads.load(Ordering::Relaxed) {
+                            if current >= blocking_pool_current_max_threads(inner) {
                                 break;
                             }
                             match inner.active_threads.compare_exchange_weak(

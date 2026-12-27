@@ -2997,6 +2997,13 @@ impl SpawnGateway {
         self.liveness_guard().is_some()
     }
 
+    /// The runtime's time, or zero without a clock.
+    pub(crate) fn now(&self) -> Time {
+        self.clock
+            .as_ref()
+            .map_or(Time::ZERO, crate::time::TimerDriverHandle::now)
+    }
+
     /// Holds the runtime liveness token across producer-side publication.
     ///
     /// A successful upgrade means runtime drop must either let a worker admit
@@ -3016,10 +3023,7 @@ impl SpawnGateway {
                 .resolve_failed(SpawnError::RuntimeUnavailable);
             return Err(SpawnError::RuntimeUnavailable);
         };
-        let now = self
-            .clock
-            .as_ref()
-            .map_or(Time::ZERO, crate::time::TimerDriverHandle::now);
+        let now = self.now();
         self.mailbox.enqueue(request, now);
         (self.notify)();
         Ok(())
@@ -3047,10 +3051,7 @@ impl SpawnGateway {
             }
             return Err(SpawnError::RuntimeUnavailable);
         };
-        let now = self
-            .clock
-            .as_ref()
-            .map_or(Time::ZERO, crate::time::TimerDriverHandle::now);
+        let now = self.now();
         for request in requests {
             self.mailbox.enqueue(request, now);
         }
