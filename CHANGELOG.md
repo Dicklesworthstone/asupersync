@@ -439,6 +439,12 @@ artifacts.
   cgroup before its program starts, so descendants that call `setsid()` end
   with the region too.
 
+- **`asupersync-tokio-compat` compiles with `hyper-bridge` alone
+  (`asupersync-bi2462.307`).** The I/O adapter for hyper lost its imports
+  unless `tokio-io` was on as well, so a project that followed the feature table
+  of docs/integration.md got 27 compile errors. The releases from v0.4.3 to
+  v0.7.0 have this defect. `full` was not affected.
+
 - **PostgreSQL transaction streaming and bulk COPY.** Transaction handles now
   expose incremental simple/parameterized row queries, COPY FROM/TO handles,
   explicit COPY output-buffer limits, and fallible chunked imports. These

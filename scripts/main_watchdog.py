@@ -2276,8 +2276,8 @@ def git_target_exists(sha: str, name: str) -> bool:
     return _TARGET_EXISTS_CACHE[key]
 
 
-def manifest_at(sha: str) -> dict[str, Any]:
-    return tomllib.loads(git("show", f"{sha}:Cargo.toml"))
+def manifest_at(sha: str, folder: str = "") -> dict[str, Any]:
+    return tomllib.loads(git("show", f"{sha}:{folder}Cargo.toml"))
 
 
 def cargo_test_registry(sha: str) -> dict[str, dict[str, Any]]:
@@ -2874,8 +2874,26 @@ def feature_matrix(features: list[str], jobs: int) -> list[Periodic]:
     return rows
 
 
+def bridge_matrix(features: list[str], jobs: int) -> list[Periodic]:
+    """Each feature of the bridge to Tokio alone, weekly. It has no defaults that could hide a gap, and still
+    `hyper-bridge` compiled only together with `tokio-io` for nine months (bi2462.307)."""
+    check = ("cargo", "check", "-j", str(jobs), "-p", "asupersync-tokio-compat", "--lib", "--message-format=short")
+    return [
+        Periodic(
+            f"feature-matrix[tokio-compat {feature}]", (*check, "--features", feature), dt.timedelta(days=7), "build",
+            "WATCHDOG_MATRIX_WORKERS", target_dir="feature-matrix",
+        )
+        for feature in sorted(features)
+        if feature != "default"
+    ]
+
+
 def periodic_rows(head: str, jobs: int) -> list[Periodic]:
-    return [*PERIODIC_LANES, *feature_matrix(list(manifest_at(head).get("features", {})), jobs)]
+    return [
+        *PERIODIC_LANES,
+        *feature_matrix(list(manifest_at(head).get("features", {})), jobs),
+        *bridge_matrix(list(manifest_at(head, "asupersync-tokio-compat/").get("features", {})), jobs),
+    ]
 
 
 def periodic_schedule(rows: list[Periodic], runs: dict[str, Any], now: dt.datetime) -> tuple[list[Periodic], list[dict[str, Any]]]:
@@ -4716,6 +4734,9 @@ def main(argv: list[str]) -> int:
                     "exceptions": FEATURE_MATRIX_EXCEPTIONS,
                 }
                 for root in probes.get("feature_matrix", [])
+            ],
+            "bridge_matrix": [
+                [[row.id, " ".join(row.argv)] for row in bridge_matrix(list(features), 4)] for features in probes.get("bridge_matrix", [])
             ],
             "lane_limits": {lane: hours(limit) for lane, limit in lane_limits(list(PERIODIC_LANES)).items()} if "lane_limits" in probes else {},
             "lane_ages": [

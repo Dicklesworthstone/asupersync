@@ -3831,6 +3831,30 @@ fn the_feature_matrix_checks_every_feature_of_the_manifest_or_says_why_not() {
     }
 }
 
+/// `hyper-bridge` of the Tokio bridge compiled only together with `tokio-io` (bi2462.307).
+#[test]
+fn the_matrix_checks_every_feature_of_the_tokio_bridge_alone() {
+    let result = evaluate(&json!({
+        "plan": {"commits": [commit(1, DEV, "x")], "lanes": []},
+        "lane_logs": {},
+        "probes": {"bridge_matrix": [["tokio-io", "default", "hyper-bridge"]]},
+    }));
+    let check = "cargo check -j 4 -p asupersync-tokio-compat --lib --message-format=short";
+    assert_eq!(
+        result["probe_results"]["bridge_matrix"],
+        json!([[
+            [
+                "feature-matrix[tokio-compat hyper-bridge]",
+                format!("{check} --features hyper-bridge")
+            ],
+            [
+                "feature-matrix[tokio-compat tokio-io]",
+                format!("{check} --features tokio-io")
+            ],
+        ]])
+    );
+}
+
 /// `summary` always ended with 0 and named no lane, so a watchdog that had stopped looked well.
 #[test]
 fn summary_refuses_a_lane_that_is_too_old_or_had_a_gap() {
