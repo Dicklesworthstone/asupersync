@@ -372,6 +372,74 @@ where
     });
 }
 
+/// A config with atpd's own default limits. The options of `start` replace its addresses and directories.
+#[cfg(feature = "atpd-daemon")]
+const ATPD_CONFIG: &str = r#"
+[identity]
+peer_id = "peer-uninitialized"
+private_key_path = "identity/private.key"
+device_name = "loopback-test"
+team_memberships = []
+
+[network]
+bind_addr = "127.0.0.1:0"
+enable_quic = false
+enable_relay = false
+enable_mailbox = false
+
+[network.discovery]
+enable_local = false
+enable_relay_discovery = false
+relay_servers = []
+bootstrap_peers = []
+
+[storage]
+data_dir = "daemon"
+cache_dir = "daemon/cache"
+max_cache_size = 10_737_418_240
+cache_retention_secs = 2_592_000
+
+[storage.journal]
+enable = true
+journal_path = "daemon/journal"
+max_journal_size = 1_073_741_824
+rotation_policy = "daily"
+
+[transfers]
+max_concurrent = 16
+default_timeout_secs = 3600
+max_transfer_size = 107_374_182_400
+enable_bandwidth_limit = false
+
+[service]
+auto_start = false
+restart_policy = "OnFailure"
+shutdown_timeout_secs = 30
+
+[service.health_check]
+enable = true
+interval_secs = 30
+timeout_secs = 5
+failure_threshold = 3
+
+[diagnostics]
+enable_metrics = true
+enable_debug = false
+
+[diagnostics.logging]
+level = "info"
+format = "json"
+"#;
+
+/// Writes [`ATPD_CONFIG`] below `root`. atpd refuses a `--config` path that does not exist, and without
+/// the option it reads the config of this machine.
+#[cfg(feature = "atpd-daemon")]
+fn write_atpd_config(root: &Path) -> PathBuf {
+    let path = root.join("config.toml");
+    write_file(&path, ATPD_CONFIG.as_bytes());
+    path
+}
+
 #[cfg(feature = "atpd-daemon")]
 fn spawn_atpd_output_reader(child: &mut Child) -> mpsc::Receiver<String> {
     let stdout: ChildStdout = child.stdout.take().expect("daemon stdout is piped");
@@ -4046,7 +4114,7 @@ fn atpd_quic_listener_accepts_atp_send_and_reports_diagnostics() {
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_atpd"))
         .args([
             "--config",
-            root.join("missing-config.toml").to_str().unwrap(),
+            write_atpd_config(&root).to_str().unwrap(),
             "--pid-file",
             root.join("atpd.pid").to_str().unwrap(),
             "--log-level",
@@ -4136,4 +4204,566 @@ fn atpd_quic_listener_accepts_atp_send_and_reports_diagnostics() {
         String::from_utf8_lossy(&daemon.stdout),
         String::from_utf8_lossy(&daemon.stderr)
     );
+}
+
+/// An attacker on the path between `atp send` and a running `atpd`
+/// (asupersync-bi2462.234, item 4).
+///
+/// atpd's QUIC listener proves who it is with its certificate, and every packet is
+/// protected with the keys of the TLS handshake. It ignores `--rq-auth-key-hex`, so these
+/// scenarios pass no such key.
+#[cfg(feature = "atpd-daemon")]
+mod atpd_quic_on_path_attacker {
+    use super::*;
+    use std::net::{Shutdown, TcpListener, UdpSocket};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const TICK: Duration = Duration::from_millis(20);
+    const SEND_LIMIT: Duration = Duration::from_secs(120);
+
+    /// atpd with its QUIC listener, in a directory of its own.
+    struct Daemon {
+        _process: ChildKillGuard,
+        output: mpsc::Receiver<String>,
+        root: PathBuf,
+        quic: SocketAddr,
+        /// The plaintext listener that every atpd has.
+        tcp: SocketAddr,
+        diagnostics: SocketAddr,
+    }
+
+    impl Daemon {
+        fn start(label: &str) -> Self {
+            let root = unique_tmp(label);
+            let [cert, key] = ["tls/leaf.pem", "tls/leaf.key"].map(|name| root.join(name));
+            write_file(&cert, LEAF_CERT_PEM.as_bytes());
+            write_file(&key, LEAF_KEY_PEM.as_bytes());
+            write_file(&root.join("tls/ca.pem"), CA_CERT_PEM.as_bytes());
+            let data_dir = root.join("daemon");
+            let init = Command::new(env!("CARGO_BIN_EXE_atpd"))
+                .args(["init", "--data-dir"])
+                .arg(&data_dir)
+                .arg("--new-identity")
+                .output()
+                .expect("run atpd init");
+            assert!(init.status.success(), "atpd init failed: {init:?}");
+
+            let process = Command::new(env!("CARGO_BIN_EXE_atpd"))
+                .arg("--config")
+                .arg(write_atpd_config(&root))
+                .arg("--pid-file")
+                .arg(root.join("atpd.pid"))
+                .args(["--log-level", "info", "--foreground", "start"])
+                .args(["--bind", "127.0.0.1:0", "--data-dir"])
+                .arg(&data_dir)
+                .args(["--enable-quic", "--quic-server-cert"])
+                .arg(&cert)
+                .arg("--quic-server-key")
+                .arg(&key)
+                .args(["--diagnostics-bind", "127.0.0.1:0"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn atpd");
+            let mut process = ChildKillGuard::new(process);
+            let output = spawn_atpd_output_reader(process.child_mut());
+            let (quic, diagnostics) = wait_for_atpd_quic_and_diagnostics_addrs(&output);
+            let tcp = fetch_diagnostics_json(diagnostics)["transfer_listener_addr"]
+                .as_str()
+                .and_then(|address| address.parse().ok())
+                .expect("atpd reports its plaintext listener");
+            Self {
+                _process: process,
+                output,
+                root,
+                quic,
+                tcp,
+                diagnostics,
+            }
+        }
+
+        fn payload(&self, name: &str, len: u32) -> (PathBuf, Vec<u8>) {
+            let path = self.root.join("source").join(name);
+            let bytes: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+                .collect();
+            write_file(&path, &bytes);
+            (path, bytes)
+        }
+
+        /// `atp send`, started, trusting the CA in the file `ca` and nobody else.
+        fn send(&self, payload: &Path, to: SocketAddr, ca: &str, options: &[&str]) -> Child {
+            Command::new(env!("CARGO_BIN_EXE_atp"))
+                .arg("send")
+                .arg(payload)
+                .arg(to.to_string())
+                .args(["--no-delta", "--server-name", "localhost", "--ca"])
+                .arg(self.root.join(ca))
+                .args(options)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn atp send")
+        }
+
+        /// How many transfers atpd has committed and how many have failed.
+        fn transfers(&self) -> (u64, u64) {
+            let report = fetch_diagnostics_json(self.diagnostics);
+            let count = |name: &str| {
+                report["transfers"][name]
+                    .as_u64()
+                    .unwrap_or_else(|| panic!("atpd reports no {name}: {report}"))
+            };
+            (count("transfers_committed"), count("transfers_failed"))
+        }
+
+        fn wait_for_transfers(&self, expected: (u64, u64), limit: Duration) {
+            let deadline = Instant::now() + limit;
+            loop {
+                let seen = self.transfers();
+                if seen == expected {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "atpd counts (committed, failed) = {seen:?}, not {expected:?}; its log: {:#?}",
+                    self.output.try_iter().collect::<Vec<_>>()
+                );
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        fn inbox(&self) -> PathBuf {
+            self.root.join("daemon/inbox")
+        }
+
+        /// The names in the inbox. What atpd has only begun to receive counts as well.
+        fn inbox_names(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(self.inbox())
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.expect("read the inbox").file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Attack {
+        /// Forward every datagram as it is.
+        ListenOnly,
+        /// Alter every 1-RTT packet, in both directions.
+        AlterData,
+        /// Alter every fifth 1-RTT packet and send every datagram twice, in both directions.
+        AlterSomeRepeatAll,
+        /// Forward nothing.
+        Block,
+        /// Forward nothing, and answer like a server that speaks an old draft only.
+        ForgeVersions,
+    }
+
+    /// What the attacker does and what it has seen.
+    struct Wire {
+        attack: Mutex<Attack>,
+        sender: Mutex<Option<SocketAddr>>,
+        /// Every datagram of the sender, in order.
+        recorded: Mutex<Vec<Vec<u8>>>,
+        altered_to_daemon: AtomicUsize,
+        altered_to_sender: AtomicUsize,
+        plaintext_connections: AtomicUsize,
+        stopped: AtomicBool,
+    }
+
+    impl Wire {
+        /// What the attacker passes on for one datagram.
+        fn pass_on(
+            &self,
+            mut datagram: Vec<u8>,
+            seen: usize,
+            altered: &AtomicUsize,
+        ) -> Vec<Vec<u8>> {
+            let is_data = is_one_rtt(&datagram);
+            let attack = *self.attack.lock().expect("attack");
+            let alter_this = match attack {
+                Attack::Block | Attack::ForgeVersions => return Vec::new(),
+                Attack::ListenOnly => false,
+                Attack::AlterData => is_data,
+                Attack::AlterSomeRepeatAll => is_data && seen.is_multiple_of(5),
+            };
+            if alter_this {
+                alter(&mut datagram, altered.fetch_add(1, Ordering::Relaxed));
+            }
+            if matches!(attack, Attack::AlterSomeRepeatAll) {
+                vec![datagram.clone(), datagram]
+            } else {
+                vec![datagram]
+            }
+        }
+    }
+
+    fn is_one_rtt(datagram: &[u8]) -> bool {
+        datagram.first().is_some_and(|flags| flags & 0x80 == 0)
+    }
+
+    /// Flips one bit: in turn the key phase, the packet number, the first and the middle
+    /// byte after the header, and the authentication tag.
+    fn alter(packet: &mut [u8], nth: usize) {
+        let last = packet.len() - 1;
+        let places = [
+            (0, 0x04),
+            (8, 0x01),
+            (9, 0x01),
+            (last / 2, 0x10),
+            (last, 0x80),
+        ];
+        let (at, bit) = places[nth % places.len()];
+        packet[at.min(last)] ^= bit;
+    }
+
+    /// The answer of a server that speaks draft 29 only, to the sender's Initial. Nothing
+    /// authenticates such a packet (RFC 9000 section 17.2.1), so anyone who sees the
+    /// Initial can write one.
+    fn forged_versions(initial: &[u8]) -> Option<Vec<u8>> {
+        if is_one_rtt(initial) {
+            return None;
+        }
+        let connection_id = |at: usize| {
+            let len = usize::from(*initial.get(at)?);
+            initial.get(at + 1..at + 1 + len)
+        };
+        let daemon_id = connection_id(5)?;
+        let sender_id = connection_id(6 + daemon_id.len())?;
+        let mut answer = vec![0xc0, 0, 0, 0, 0];
+        for id in [sender_id, daemon_id] {
+            answer.push(u8::try_from(id.len()).ok()?);
+            answer.extend_from_slice(id);
+        }
+        answer.extend_from_slice(&0xff00_001d_u32.to_be_bytes());
+        Some(answer)
+    }
+
+    /// Hands one plaintext connection on to atpd, as if nobody were there.
+    fn forward_plaintext(sender: TcpStream, daemon: SocketAddr) {
+        sender.set_nonblocking(false).expect("blocking stream");
+        let Ok(server) = TcpStream::connect(daemon) else {
+            return;
+        };
+        let back = (
+            server.try_clone().expect("clone"),
+            sender.try_clone().expect("clone"),
+        );
+        for (mut from, mut to) in [(sender, server), back] {
+            thread::spawn(move || {
+                let _ = std::io::copy(&mut from, &mut to);
+                let _ = to.shutdown(Shutdown::Write);
+            });
+        }
+    }
+
+    /// The attacker itself. A sender reaches it instead of atpd, over QUIC and, at the same
+    /// port, over TCP.
+    struct OnPath {
+        address: SocketAddr,
+        wire: Arc<Wire>,
+        workers: Vec<thread::JoinHandle<()>>,
+    }
+
+    impl OnPath {
+        fn before(daemon: &Daemon, attack: Attack) -> Self {
+            let (front, plaintext) = (0..50)
+                .find_map(|_| {
+                    let udp = UdpSocket::bind("127.0.0.1:0").expect("bind UDP");
+                    let tcp = TcpListener::bind(udp.local_addr().expect("address")).ok()?;
+                    Some((udp, tcp))
+                })
+                .expect("a port that is free for UDP and TCP");
+            let back = UdpSocket::bind("127.0.0.1:0").expect("bind UDP");
+            back.connect(daemon.quic).expect("connect to atpd");
+            for socket in [&front, &back] {
+                socket.set_read_timeout(Some(TICK)).expect("read timeout");
+            }
+            plaintext.set_nonblocking(true).expect("nonblocking");
+            let address = front.local_addr().expect("address");
+            let wire = Arc::new(Wire {
+                attack: Mutex::new(attack),
+                sender: Mutex::new(None),
+                recorded: Mutex::new(Vec::new()),
+                altered_to_daemon: AtomicUsize::new(0),
+                altered_to_sender: AtomicUsize::new(0),
+                plaintext_connections: AtomicUsize::new(0),
+                stopped: AtomicBool::new(false),
+            });
+
+            // A datagram that cannot be sent or received is lost, as on any path.
+            let to_daemon = {
+                let wire = Arc::clone(&wire);
+                let front = front.try_clone().expect("clone");
+                let back = back.try_clone().expect("clone");
+                move || {
+                    let mut buffer = vec![0; 65_536];
+                    let mut seen = 0;
+                    while !wire.stopped.load(Ordering::Relaxed) {
+                        let Ok((len, sender)) = front.recv_from(&mut buffer) else {
+                            continue;
+                        };
+                        let datagram = buffer[..len].to_vec();
+                        *wire.sender.lock().expect("sender") = Some(sender);
+                        wire.recorded.lock().expect("record").push(datagram.clone());
+                        let attack = *wire.attack.lock().expect("attack");
+                        if matches!(attack, Attack::ForgeVersions)
+                            && let Some(answer) = forged_versions(&datagram)
+                        {
+                            let _ = front.send_to(&answer, sender);
+                        }
+                        for datagram in wire.pass_on(datagram, seen, &wire.altered_to_daemon) {
+                            let _ = back.send(&datagram);
+                        }
+                        seen += 1;
+                    }
+                }
+            };
+            let to_sender = {
+                let wire = Arc::clone(&wire);
+                move || {
+                    let mut buffer = vec![0; 65_536];
+                    let mut seen = 0;
+                    while !wire.stopped.load(Ordering::Relaxed) {
+                        let Ok(len) = back.recv(&mut buffer) else {
+                            continue;
+                        };
+                        let Some(sender) = *wire.sender.lock().expect("sender") else {
+                            continue;
+                        };
+                        let datagram = buffer[..len].to_vec();
+                        for datagram in wire.pass_on(datagram, seen, &wire.altered_to_sender) {
+                            let _ = front.send_to(&datagram, sender);
+                        }
+                        seen += 1;
+                    }
+                }
+            };
+            let in_plaintext = {
+                let wire = Arc::clone(&wire);
+                let daemon = daemon.tcp;
+                move || {
+                    while !wire.stopped.load(Ordering::Relaxed) {
+                        if let Ok((sender, _)) = plaintext.accept() {
+                            wire.plaintext_connections.fetch_add(1, Ordering::Relaxed);
+                            forward_plaintext(sender, daemon);
+                        } else {
+                            thread::sleep(TICK);
+                        }
+                    }
+                }
+            };
+            let workers = vec![
+                thread::spawn(to_daemon),
+                thread::spawn(to_sender),
+                thread::spawn(in_plaintext),
+            ];
+            Self {
+                address,
+                wire,
+                workers,
+            }
+        }
+
+        fn recorded(&self) -> Vec<Vec<u8>> {
+            self.wire.recorded.lock().expect("record").clone()
+        }
+    }
+
+    impl Drop for OnPath {
+        fn drop(&mut self) {
+            self.wire.stopped.store(true, Ordering::Relaxed);
+            for worker in self.workers.drain(..) {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    fn finish(sender: Child, label: &str) -> Output {
+        wait_with_deadline(sender, label, Instant::now() + SEND_LIMIT)
+    }
+
+    #[test]
+    fn altered_and_repeated_packets_change_nothing() {
+        let daemon = Daemon::start("attacker-alters");
+        let (path, payload) = daemon.payload("payload.bin", 64 * 1024);
+        let attacker = OnPath::before(&daemon, Attack::AlterData);
+        let wire = &attacker.wire;
+        let mut sender = ChildKillGuard::new(daemon.send(
+            &path,
+            attacker.address,
+            "tls/ca.pem",
+            &["--transport", "quic"],
+        ));
+
+        // The handshake is through and each place of a packet has been altered twice.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while wire.altered_to_daemon.load(Ordering::Relaxed) < 10 {
+            assert!(
+                Instant::now() < deadline,
+                "the sender sent too few data packets: {} altered",
+                wire.altered_to_daemon.load(Ordering::Relaxed)
+            );
+            let ended = sender.child_mut().try_wait().expect("poll the sender");
+            assert!(
+                ended.is_none(),
+                "altered packets ended the sender: {ended:?}"
+            );
+            thread::sleep(TICK);
+        }
+        assert_eq!(daemon.transfers(), (0, 0), "altered packets reached atpd");
+        assert_eq!(daemon.inbox_names(), Vec::<String>::new());
+
+        *wire.attack.lock().expect("attack") = Attack::AlterSomeRepeatAll;
+        let altered = wire.altered_to_daemon.load(Ordering::Relaxed);
+        let output = finish(sender.into_inner(), "sender whose packets are altered");
+        assert!(output.status.success(), "the transfer failed: {output:?}");
+        daemon.wait_for_transfers((1, 0), Duration::from_secs(30));
+        assert_eq!(daemon.inbox_names(), ["payload.bin"]);
+        let received = std::fs::read(daemon.inbox().join("payload.bin")).expect("read the inbox");
+        assert!(received == payload, "atpd committed other bytes");
+        assert!(wire.altered_to_daemon.load(Ordering::Relaxed) > altered);
+        assert!(wire.altered_to_sender.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn a_recorded_transfer_cannot_be_played_again() {
+        let daemon = Daemon::start("attacker-replays");
+        let (path, payload) = daemon.payload("payload.bin", 64 * 1024);
+        let attacker = OnPath::before(&daemon, Attack::ListenOnly);
+        let quic = ["--transport", "quic"];
+        let sender = daemon.send(&path, attacker.address, "tls/ca.pem", &quic);
+        let output = finish(sender, "recorded sender");
+        assert!(output.status.success(), "the transfer failed: {output:?}");
+        daemon.wait_for_transfers((1, 0), Duration::from_secs(30));
+        let received = daemon.inbox().join("payload.bin");
+        assert!(std::fs::read(&received).expect("read the inbox") == payload);
+        let recorded = attacker.recorded();
+        assert!(recorded.iter().any(|datagram| is_one_rtt(datagram)));
+        drop(attacker);
+
+        // The owner has edited the file. A second commit of the old one would show.
+        write_file(&received, b"edited after it arrived");
+        let replayer = UdpSocket::bind("127.0.0.1:0").expect("bind UDP");
+        replayer
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("read timeout");
+        let play = || {
+            for datagram in &recorded {
+                let _ = replayer.send_to(datagram, daemon.quic);
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut answer = [0; 2048];
+        loop {
+            play();
+            if let Ok((len, from)) = replayer.recv_from(&mut answer)
+                && from == daemon.quic
+                && !is_one_rtt(&answer[..len])
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "atpd did not answer the replay");
+        }
+        // atpd takes the replay for a new client. Now it also gets the rest once more.
+        play();
+        daemon.wait_for_transfers((1, 1), Duration::from_secs(100));
+        assert_eq!(daemon.inbox_names(), ["payload.bin"]);
+        assert_eq!(
+            std::fs::read(&received).expect("read the inbox"),
+            b"edited after it arrived"
+        );
+
+        let (path, payload) = daemon.payload("next.bin", 8 * 1024);
+        let sender = daemon.send(&path, daemon.quic, "tls/ca.pem", &quic);
+        let output = finish(sender, "sender after the replay");
+        assert!(output.status.success(), "the transfer failed: {output:?}");
+        daemon.wait_for_transfers((2, 1), Duration::from_secs(30));
+        assert!(std::fs::read(daemon.inbox().join("next.bin")).expect("read") == payload);
+    }
+
+    #[test]
+    fn a_blocked_or_forged_handshake_does_not_end_in_plaintext() {
+        let daemon = Daemon::start("attacker-downgrades");
+        let (path, payload) = daemon.payload("payload.bin", 8 * 1024);
+        let auto = ["--transport", "auto", "--quic-handshake-timeout-ms", "3000"];
+        let opted_in = [&auto[..], &["--allow-plaintext-fallback"]].concat();
+        // Without the opt-in no attack leads to plaintext. With it, silence does, as
+        // documented, but a forged answer still does not.
+        for (attack, options, reason) in [
+            (Attack::Block, &auto[..], "quic client handshake"),
+            (
+                Attack::ForgeVersions,
+                &auto[..],
+                "version_negotiation_mismatch",
+            ),
+            (
+                Attack::ForgeVersions,
+                &opted_in[..],
+                "version_negotiation_mismatch",
+            ),
+        ] {
+            let attacker = OnPath::before(&daemon, attack);
+            let sender = daemon.send(&path, attacker.address, "tls/ca.pem", options);
+            let output = finish(sender, "sender under attack");
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{options:?}: {log}");
+            assert!(log.contains(reason), "{options:?}: {log}");
+            assert!(!log.contains("trying tcp"), "{options:?}: {log}");
+            assert_eq!(
+                attacker.wire.plaintext_connections.load(Ordering::Relaxed),
+                0,
+                "{options:?}: {log}"
+            );
+            assert!(!attacker.recorded().is_empty());
+            assert_eq!(daemon.inbox_names(), Vec::<String>::new());
+        }
+
+        // The plaintext way was open all the time: with the opt-in the file arrives on it.
+        let attacker = OnPath::before(&daemon, Attack::Block);
+        let sender = daemon.send(&path, attacker.address, "tls/ca.pem", &opted_in);
+        let output = finish(sender, "sender with the opt-in");
+        assert!(output.status.success(), "the transfer failed: {output:?}");
+        assert!(attacker.wire.plaintext_connections.load(Ordering::Relaxed) > 0);
+        daemon.wait_for_transfers((1, 0), Duration::from_secs(30));
+        assert!(std::fs::read(daemon.inbox().join("payload.bin")).expect("read") == payload);
+    }
+
+    #[test]
+    fn a_daemon_without_a_trusted_certificate_gets_no_data() {
+        let daemon = Daemon::start("attacker-poses-as-daemon");
+        let (path, payload) = daemon.payload("payload.bin", 8 * 1024);
+        write_file(
+            &daemon.root.join("tls/other.pem"),
+            SELF_SIGNED_LEAF_CERT_PEM.as_bytes(),
+        );
+        let quic = ["--transport", "quic"];
+        let attacker = OnPath::before(&daemon, Attack::ListenOnly);
+        let sender = daemon.send(&path, attacker.address, "tls/other.pem", &quic);
+        let output = finish(sender, "sender that trusts another certificate");
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{log}");
+        assert!(log.contains("server_certificate_invalid"), "{log}");
+        let recorded = attacker.recorded();
+        assert!(!recorded.is_empty());
+        assert!(
+            !recorded.iter().any(|datagram| is_one_rtt(datagram)),
+            "the sender sent data to a daemon that it does not trust"
+        );
+        daemon.wait_for_transfers((0, 1), Duration::from_secs(100));
+        assert_eq!(daemon.inbox_names(), Vec::<String>::new());
+
+        // The same daemon still serves a sender that trusts it.
+        let sender = daemon.send(&path, daemon.quic, "tls/ca.pem", &quic);
+        let output = finish(sender, "sender that trusts the daemon");
+        assert!(output.status.success(), "the transfer failed: {output:?}");
+        daemon.wait_for_transfers((1, 1), Duration::from_secs(30));
+        assert!(std::fs::read(daemon.inbox().join("payload.bin")).expect("read") == payload);
+    }
 }

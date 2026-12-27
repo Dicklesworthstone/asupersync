@@ -358,6 +358,9 @@ END
     STEP_ENV=(STAND_IN_EMPTY=atpd_live_cli)
     lane_step "the security lane runs no test" planted 1 "atpd_live_cli (0 selected" \
         --lane atp_security --platform linux
+    STEP_ENV=(STAND_IN_EMPTY=atp_cli_quic_loopback)
+    lane_step "the security lane runs no attacker" planted 1 "atp_cli_quic_loopback (0 selected" \
+        --lane atp_security --platform linux
     STEP_ENV=(STAND_IN_EMPTY=atpd_sender_journal)
     lane_step "the last of several targets runs no test" planted 1 "atpd_sender_journal (0 selected" \
         --lane atp_e2e --platform linux

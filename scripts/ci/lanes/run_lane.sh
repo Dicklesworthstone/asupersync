@@ -355,6 +355,8 @@ case "$LANE_ID" in
 
         # Security tests are required: real atpd-live processes over mutual TLS
         run_tests atp-cli,tls atpd_live_cli "" --nocapture --test-threads=2
+        # An attacker between `atp send` and the QUIC listener of a running atpd
+        run_tests atp-cli,tls,atpd-daemon atp_cli_quic_loopback atpd_quic --nocapture --test-threads=2
 
         # Security audit is optional
         if [[ -f "scripts/ci/run_security_audit.sh" ]]; then

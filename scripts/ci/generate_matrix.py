@@ -232,7 +232,8 @@ PROOF_LANES = {
         "timeout": "60m",
         "platforms": ["linux"],
         "commands": [
-            "cargo test --features atp-cli,tls --test atpd_live_cli"
+            "cargo test --features atp-cli,tls --test atpd_live_cli",
+            "cargo test --features atp-cli,tls,atpd-daemon --test atp_cli_quic_loopback -- atpd_quic"
         ],
         "artifacts": [
             "security-report.json",
@@ -245,7 +246,9 @@ PROOF_LANES = {
         "guarantees": [
             "atpd-live refuses expired, revoked and unlisted certificates, wrong server names, "
             "and a replayed transfer, also after its process died",
-            "not proven: tampering on the wire, downgrade, the keyed QUIC listener of atpd"
+            "against atpd's QUIC listener, someone on the path cannot change or repeat a transfer, "
+            "nor lead `atp send` to an untrusted daemon or, without its opt-in, to plaintext",
+            "not proven: atpd's plaintext listener, which has no key (asupersync-bi2462.174)"
         ],
     },
 
