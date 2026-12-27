@@ -18,6 +18,9 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - From v0.6.0 to v0.7.0, the `Finished` event of a managed AppSpec route or worker could
+    name a task that no other event names: the provisional id from before the runtime
+    admitted the task. It now has the id of the `Started` event (`asupersync-bi2462.46`).
   - **Agent swarm control plane: credentials did not prove who sent them
     (`asupersync-bi2462.318`)**: from v0.4.3 to v0.7.0, `admit_agent` checks the
     signature of `AgentCredentials` with the public key inside the same

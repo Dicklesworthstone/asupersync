@@ -1271,10 +1271,16 @@ mod managed_execution {
                     };
                     poll_restricted(&restricted, future).await
                 });
-                let task_id = spawned.as_ref().ok().map(TaskHandle::task_id);
-                let result = match spawned {
-                    Ok(mut task) => join_work(&mut task, &region, &requester).await,
-                    Err(_) => Err(JoinError::Cancelled(CancelReason::resource_unavailable())),
+                let (result, task_id) = match spawned {
+                    Ok(mut task) => {
+                        let result = join_work(&mut task, &region, &requester).await;
+                        // The handle had a provisional id until the runtime admitted the task.
+                        (result, Some(task.task_id()))
+                    }
+                    Err(_) => {
+                        let refused = CancelReason::resource_unavailable();
+                        (Err(JoinError::Cancelled(refused)), None)
+                    }
                 };
                 let mut outcome = match &result {
                     Ok(response) if response.status.as_u16() < 400 => {
@@ -1468,19 +1474,24 @@ mod managed_execution {
                 };
                 poll_restricted(&restricted, future).await
             });
-            let task_id = task.as_ref().ok().map(TaskHandle::task_id);
+            let mut task_id = None;
             let mut outcome = match task {
-                Ok(mut task) => match join_work(&mut task, &region, &owner).await {
-                    Ok(Outcome::Ok(())) => Outcome::Ok(()),
-                    Ok(Outcome::Err(error)) => Outcome::Err(error),
-                    Ok(Outcome::Cancelled(reason)) | Err(JoinError::Cancelled(reason)) => {
-                        Outcome::Cancelled(reason)
+                Ok(mut task) => {
+                    let joined = join_work(&mut task, &region, &owner).await;
+                    // The handle had a provisional id until the runtime admitted the task.
+                    task_id = Some(task.task_id());
+                    match joined {
+                        Ok(Outcome::Ok(())) => Outcome::Ok(()),
+                        Ok(Outcome::Err(error)) => Outcome::Err(error),
+                        Ok(Outcome::Cancelled(reason)) | Err(JoinError::Cancelled(reason)) => {
+                            Outcome::Cancelled(reason)
+                        }
+                        Ok(Outcome::Panicked(payload)) | Err(JoinError::Panicked(payload)) => {
+                            Outcome::Panicked(payload)
+                        }
+                        Err(error) => Outcome::Err(ManagedAppWorkError::Join(error)),
                     }
-                    Ok(Outcome::Panicked(payload)) | Err(JoinError::Panicked(payload)) => {
-                        Outcome::Panicked(payload)
-                    }
-                    Err(error) => Outcome::Err(ManagedAppWorkError::Join(error)),
-                },
+                }
                 Err(error) => Outcome::Err(ManagedAppWorkError::Spawn(error)),
             };
             let mut phase = ManagedAppEventPhase::CloseFailed;
