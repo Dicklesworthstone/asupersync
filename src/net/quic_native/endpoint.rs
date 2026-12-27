@@ -18,6 +18,8 @@
 //!   so a bounded receive wait parks until a datagram arrives or the timeout
 //!   fires instead of re-polling in a hot loop (GH#67)
 
+#[cfg(feature = "tls")]
+use crate::channel::mpsc;
 use crate::cx::Cx;
 #[cfg(target_os = "macos")]
 use crate::net::udp::ReceiveInterface;
@@ -25,6 +27,8 @@ use crate::net::{
     UDP_MAX_GSO_SEGMENTS, UdpBufferConfig, UdpBufferTuneReport, UdpOutboundDatagram,
     UdpSendBatchStrategy, UdpSocket, UdpSocketCapabilities,
 };
+#[cfg(feature = "tls")]
+use crate::sync::atomic::AtomicUsize;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use smallvec::SmallVec;
 use std::io;
@@ -189,6 +193,114 @@ fn linux_udp_kernel_receive_snapshot(local_addr: SocketAddr) -> Option<UdpKernel
         .find_map(|line| parse_linux_proc_udp_snapshot_line(line, &local_key))
 }
 
+/// Bytes that wait in the queues between the task that reads a shared socket and its clients:
+/// those of one client, and those of all clients together.
+#[cfg(feature = "tls")]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct QueuedBytes {
+    pub(crate) client: Arc<AtomicUsize>,
+    pub(crate) all: Arc<AtomicUsize>,
+}
+
+/// Datagrams of one client on their way to its endpoint, see [`QuicUdpEndpoint::for_client`].
+/// They count in [`QueuedBytes`] until the endpoint has handed out the last of them, or until
+/// they are dropped with its queue.
+#[cfg(feature = "tls")]
+#[derive(Debug)]
+pub(crate) struct ClientDatagrams {
+    datagrams: std::vec::IntoIter<ReceivedPacket>,
+    cost: usize,
+    queued: QueuedBytes,
+}
+
+#[cfg(feature = "tls")]
+impl ClientDatagrams {
+    /// What one datagram holds beside its payload. Without it, a client could queue any number
+    /// of empty datagrams for nothing.
+    const OVERHEAD: usize = 128;
+
+    pub(crate) fn cost_of(datagram: &ReceivedPacket) -> usize {
+        datagram.data.len().saturating_add(Self::OVERHEAD)
+    }
+
+    pub(crate) fn new(datagrams: Vec<ReceivedPacket>, queued: QueuedBytes) -> Self {
+        let cost = datagrams.iter().map(Self::cost_of).sum();
+        queued.client.fetch_add(cost, Ordering::Relaxed);
+        queued.all.fetch_add(cost, Ordering::Relaxed);
+        Self {
+            datagrams: datagrams.into_iter(),
+            cost,
+            queued,
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+impl Drop for ClientDatagrams {
+    fn drop(&mut self) {
+        self.queued.client.fetch_sub(self.cost, Ordering::Relaxed);
+        self.queued.all.fetch_sub(self.cost, Ordering::Relaxed);
+    }
+}
+
+/// The receive side of an endpoint that shares its socket with others.
+#[cfg(feature = "tls")]
+#[derive(Debug)]
+struct ClientInbox {
+    queue: mpsc::UnboundedReceiver<ClientDatagrams>,
+    /// What the last batch had no room for.
+    rest: Option<ClientDatagrams>,
+}
+
+#[cfg(feature = "tls")]
+impl ClientInbox {
+    fn poll_batch(
+        &mut self,
+        cx: &Cx,
+        task_cx: &Context<'_>,
+        max_packets: usize,
+    ) -> Poll<io::Result<crate::net::udp::UdpRecvBatch>> {
+        if self.rest.is_none() {
+            let mut task_cx = Context::from_waker(task_cx.waker());
+            self.rest = Some(match self.queue.poll_recv(cx, &mut task_cx) {
+                Poll::Ready(Ok(datagrams)) => datagrams,
+                Poll::Ready(Err(mpsc::RecvError::Cancelled)) => {
+                    return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+                }
+                Poll::Ready(Err(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "the listener's socket is gone",
+                    )));
+                }
+                Poll::Pending => return Poll::Pending,
+            });
+        }
+        let mut batch = crate::net::udp::UdpRecvBatch::default();
+        while let Some(mut datagrams) = self.rest.take() {
+            let room = max_packets - batch.packets.len();
+            for datagram in datagrams.datagrams.by_ref().take(room) {
+                batch.report.bytes_processed += datagram.data.len();
+                batch.packets.push(crate::net::udp::UdpInboundDatagram {
+                    src_addr: datagram.src_addr,
+                    payload: datagram.data,
+                    possibly_truncated: false,
+                });
+            }
+            self.rest = if datagrams.datagrams.len() == 0 {
+                self.queue.try_recv().ok()
+            } else {
+                Some(datagrams)
+            };
+            if batch.packets.len() == max_packets {
+                break;
+            }
+        }
+        batch.report.packets_processed = batch.packets.len();
+        Poll::Ready(Ok(batch))
+    }
+}
+
 /// Native UDP endpoint for QUIC packet exchange.
 ///
 /// Integrates with the Asupersync reactor and provides cancel-correct
@@ -196,6 +308,10 @@ fn linux_udp_kernel_receive_snapshot(local_addr: SocketAddr) -> Option<UdpKernel
 #[derive(Debug)]
 pub struct QuicUdpEndpoint {
     socket: UdpSocket,
+    /// Set on one client's end of a shared socket: datagrams come from here, and `socket` only
+    /// sends.
+    #[cfg(feature = "tls")]
+    inbox: Option<ClientInbox>,
     #[cfg(target_os = "macos")]
     receive_interface: Option<ReceiveInterface>,
     /// Separate registration prevents pending reads and writes replacing each other's interest.
@@ -212,6 +328,9 @@ pub struct QuicUdpEndpoint {
     /// Errors the next managed sends report as if the socket returned them.
     #[cfg(test)]
     injected_send_errors: std::collections::VecDeque<io::Error>,
+    /// Errors the next receives report as if the socket returned them.
+    #[cfg(test)]
+    injected_receive_errors: Arc<parking_lot::Mutex<std::collections::VecDeque<io::Error>>>,
 }
 
 /// Endpoint metrics for observability.
@@ -345,6 +464,8 @@ impl QuicUdpEndpoint {
 
         Ok(Self {
             socket,
+            #[cfg(feature = "tls")]
+            inbox: None,
             #[cfg(target_os = "macos")]
             receive_interface: None,
             managed_send_socket: None,
@@ -357,6 +478,37 @@ impl QuicUdpEndpoint {
             recv_payload_pool: Vec::new(),
             #[cfg(test)]
             injected_send_errors: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            injected_receive_errors: Arc::default(),
+        })
+    }
+
+    /// The end of one client on this socket. It sends from the same address through a handle of
+    /// its own and receives only what arrives in `queue`; whoever keeps this endpoint reads the
+    /// socket and sorts the datagrams. When the sender of `queue` is dropped, the client's
+    /// receives fail.
+    #[cfg(feature = "tls")]
+    pub(crate) fn for_client(
+        &self,
+        queue: mpsc::UnboundedReceiver<ClientDatagrams>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            socket: self.socket.try_clone()?,
+            inbox: Some(ClientInbox { queue, rest: None }),
+            #[cfg(target_os = "macos")]
+            receive_interface: None,
+            managed_send_socket: None,
+            config: self.config.clone(),
+            local_addr: self.local_addr,
+            socket_capabilities: self.socket_capabilities.clone(),
+            buffer_report: self.buffer_report,
+            endpoint_id: generate_endpoint_id(),
+            metrics: Arc::new(EndpointMetrics::default()),
+            recv_payload_pool: Vec::new(),
+            #[cfg(test)]
+            injected_send_errors: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            injected_receive_errors: Arc::default(),
         })
     }
 
@@ -395,6 +547,15 @@ impl QuicUdpEndpoint {
     #[cfg(test)]
     pub(crate) fn inject_send_errors(&mut self, errors: impl IntoIterator<Item = io::Error>) {
         self.injected_send_errors.extend(errors);
+    }
+
+    /// Errors that the next receives report instead of reading the socket. A test can still add
+    /// some when a listener owns the endpoint.
+    #[cfg(all(test, feature = "tls"))]
+    pub(crate) fn injected_receive_errors(
+        &self,
+    ) -> Arc<parking_lot::Mutex<std::collections::VecDeque<io::Error>>> {
+        Arc::clone(&self.injected_receive_errors)
     }
 
     /// Get the endpoint ID for logging and tracing.
@@ -468,7 +629,7 @@ impl QuicUdpEndpoint {
             return Poll::Ready(Err(QuicUdpEndpointError::Cancelled));
         }
 
-        let batch = match self.poll_udp_batch(task_cx, effective_max) {
+        let batch = match self.poll_udp_batch(cx, task_cx, effective_max) {
             Poll::Ready(Ok(batch)) => batch,
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
@@ -594,9 +755,18 @@ impl QuicUdpEndpoint {
 
     fn poll_udp_batch(
         &mut self,
+        #[cfg_attr(not(feature = "tls"), allow(unused_variables))] cx: &Cx,
         task_cx: &Context<'_>,
         effective_max: usize,
     ) -> Poll<io::Result<crate::net::udp::UdpRecvBatch>> {
+        #[cfg(test)]
+        if let Some(error) = self.injected_receive_errors.lock().pop_front() {
+            return Poll::Ready(Err(error));
+        }
+        #[cfg(feature = "tls")]
+        if let Some(inbox) = &mut self.inbox {
+            return inbox.poll_batch(cx, task_cx, effective_max);
+        }
         #[cfg(target_os = "macos")]
         if let Some(interface) = self.receive_interface {
             let polled = self.socket.poll_recv_interface_batch_from_reusing(

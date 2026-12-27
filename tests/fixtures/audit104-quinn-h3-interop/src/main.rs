@@ -28,6 +28,9 @@ use asupersync::http::h3_native::{H3PseudoHeaders, H3RequestHead, H3Settings};
 use asupersync::http::h3_quic::NativeH3Session;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use asupersync::net::atp::crypto::TransportCipherSuite;
+use asupersync::net::atp::transport_common::TransferLimit;
+use asupersync::net::atp::transport_quic::QuicReceiveOutcome;
+use asupersync::net::atp::transport_quic::listener::{QuicListenEvent, QuicListenOptions, listen};
 use asupersync::net::quic_core::{
     ConnectionId, ProtectedHeaderPrefix, TransportParameters, encode_version_negotiation,
 };
@@ -2208,7 +2211,7 @@ macro_rules! asupersync_peer {
                 })
             }
 
-            fn atp_config() -> Result<QuicConfig, String> {
+            pub fn atp_config() -> Result<QuicConfig, String> {
                 let alpn = || vec![ATP_QUIC_ALPN.to_vec()];
                 let mut config = QuicConfig::default().use_transport_authenticated_symbols();
                 config.client_tls = Some(QuicClientTls {
@@ -2308,6 +2311,112 @@ async fn case_atp_transfer(
         return Err("the received file differs".into());
     }
     Ok(format!("file={}B identical=true", payload.len()))
+}
+
+/// Two senders of the published 0.7.0 at one listener of this checkout. The large transfer has its
+/// place before the small one starts, and the small one ends first, so both ran at the same time.
+async fn case_atp_two_published_senders_at_one_listener() -> Result<String, String> {
+    const LARGE: u32 = 16 * 1024 * 1024;
+    const SMALL: u32 = 300_000;
+
+    let directory = std::env::temp_dir().join(format!("audit104-{}-two-old", std::process::id()));
+    let inbox = directory.join("received");
+    std::fs::create_dir_all(&inbox).map_err(|e| format!("{}: {e}", inbox.display()))?;
+    let files = [("large.bin", LARGE), ("small.bin", SMALL)].map(|(name, length)| {
+        let bytes: Vec<u8> = (0..length).map(|i| (i * 31 % 253) as u8).collect();
+        (name, bytes)
+    });
+    for (name, bytes) in &files {
+        std::fs::write(directory.join(name), bytes).map_err(|e| format!("{name}: {e}"))?;
+    }
+
+    let limit = TransferLimit::new(2, 2);
+    let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (cx_tx, cx_rx) = tokio::sync::oneshot::channel();
+    let destination = inbox.clone();
+    let places = limit.clone();
+    let listener = tokio::task::spawn_blocking(move || {
+        run_asup(move |cx| async move {
+            let _ = cx_tx.send(cx.clone());
+            listen(
+                &cx,
+                "127.0.0.1:0".parse().unwrap(),
+                destination,
+                this_checkout::atp_config()?,
+                "audit104-receiver".to_string(),
+                QuicListenOptions::new().with_transfer_limit(places),
+                move |event| {
+                    let _ = event_tx.send(event);
+                },
+            )
+            .await
+            .map_err(|e| format!("{e:?}"))
+        })
+    });
+
+    let transfers = async {
+        let address = match events.recv().await {
+            Some(QuicListenEvent::Listening(address)) => address,
+            other => return Err(format!("no listener: {other:?}")),
+        };
+        let send = |name: &str| {
+            let source = directory.join(name);
+            tokio::task::spawn_blocking(move || published_0_7_0::atp_send(address, source))
+        };
+        let large = send("large.bin");
+        while limit.running() == 0 {
+            if large.is_finished() {
+                return Err(format!("the large sender got no place: {:?}", large.await));
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let small = send("small.bin").await;
+        let large = large.await;
+        if !matches!((&small, &large), (Ok(Ok(())), Ok(Ok(())))) {
+            return Err(format!("small: {small:?}, large: {large:?}"));
+        }
+        let mut received = Vec::new();
+        while received.len() < 2 {
+            match events.recv().await {
+                Some(QuicListenEvent::Finished { result, .. }) => {
+                    let report = result
+                        .and_then(QuicReceiveOutcome::into_result)
+                        .map_err(|e| format!("a transfer failed: {e:?}"))?;
+                    received.push(report.bytes_received);
+                }
+                other => return Err(format!("instead of a finished transfer: {other:?}")),
+            }
+        }
+        if received == [u64::from(SMALL), u64::from(LARGE)] {
+            Ok(())
+        } else {
+            Err(format!(
+                "the small transfer did not end first: {received:?}"
+            ))
+        }
+    };
+    let transfers = tokio::time::timeout(Duration::from_secs(120), transfers)
+        .await
+        .unwrap_or_else(|_| Err("not done after two minutes".into()));
+
+    if let Ok(cx) = cx_rx.await {
+        cx.cancel_with(CancelKind::User, Some("audit104-two-old"));
+    }
+    let stopped = tokio::time::timeout(Duration::from_secs(10), listener).await;
+    let copies = files
+        .each_ref()
+        .map(|(name, bytes)| std::fs::read(inbox.join(name)).is_ok_and(|copy| copy == *bytes));
+    let _ = std::fs::remove_dir_all(&directory);
+    transfers?;
+    if !matches!(stopped, Ok(Ok(Ok(())))) {
+        return Err(format!("the listener did not stop cleanly: {stopped:?}"));
+    }
+    if copies != [true, true] {
+        return Err(format!("large and small file identical: {copies:?}"));
+    }
+    Ok(format!(
+        "files={LARGE}B+{SMALL}B identical=true overlapped=true"
+    ))
 }
 
 /// quinn closes the handshake with TRANSPORT_PARAMETER_ERROR; the caller has to
@@ -2685,6 +2794,10 @@ async fn main() {
                 this_checkout::atp_send,
             )
             .await,
+        ),
+        (
+            "atp_two_published_0_7_0_senders_at_one_listener",
+            case_atp_two_published_senders_at_one_listener().await,
         ),
     ];
 

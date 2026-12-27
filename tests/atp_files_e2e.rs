@@ -1,9 +1,11 @@
 //! ATP file transfer as a user meets it: the documented build, real processes,
 //! loopback sockets, digests compared at the end.
 //!
-//! The binary under test is not the one Cargo built for this test. The build
-//! command is read from AGENTS.md and executed, so a document that names a
-//! build without QUIC turns this file red (br-asupersync-bi2462.173).
+//! In E2E-ATPFILE-01, the binary under test is not the one Cargo built for this
+//! test. The build command is read from AGENTS.md and executed, so a document
+//! that names a build without QUIC turns this file red
+//! (br-asupersync-bi2462.173). The scenarios with an `atpd` need the features
+//! `atpd-daemon` and `tls` and run the binaries that Cargo built.
 //!
 //! Each scenario prints rows behind `E2E_ROW `, one JSON object per step.
 //! Suite: asupersync-bi2462.294.9. Its other scenarios join this file together
@@ -35,15 +37,21 @@ fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn row(step: &str, observed: &Value, started: Instant) {
+/// Prints `row` with what every row has.
+fn print_row(mut row: Value, started: Instant) {
     let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap();
-    let row = json!({
-        "schema_version": 1, "bead_id": "asupersync-bi2462.173",
-        "scenario_id": "E2E-ATPFILE-01", "step": step, "commit": commit,
-        "observed": observed, "duration_ms": duration_ms,
-    });
+    row["schema_version"] = json!(1);
+    row["commit"] = json!(commit);
+    row["duration_ms"] = json!(u64::try_from(started.elapsed().as_millis()).unwrap());
     println!("E2E_ROW {row}");
+}
+
+fn row(step: &str, observed: &Value, started: Instant) {
+    let row = json!({
+        "bead_id": "asupersync-bi2462.173", "scenario_id": "E2E-ATPFILE-01",
+        "step": step, "observed": observed,
+    });
+    print_row(row, started);
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -412,4 +420,564 @@ fn e2e_atpfile_01_documented_build_moves_files_over_quic_and_live() {
         &json!({"bytes": payload.len(), "sha256": received}),
         started,
     );
+}
+
+/// One `atpd` with several clients at a time (asupersync-bi2462.268).
+#[cfg(all(feature = "atpd-daemon", feature = "tls"))]
+mod daemon {
+    use super::*;
+    use std::io::Write;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
+
+    const BUSY: &str = "busy: too many transfers at a time";
+    const SOURCE_BUSY: &str = "busy: too many transfers from this source at a time";
+
+    struct Scenario {
+        id: &'static str,
+        bead: &'static str,
+    }
+
+    impl Scenario {
+        fn row(&self, step: &str, observed: &Value, started: Instant) {
+            let row = json!({
+                "bead_id": self.bead, "scenario_id": self.id, "step": step, "observed": observed,
+            });
+            print_row(row, started);
+        }
+
+        fn not_run(&self, step: &str, reason: &str, waits_for: &str) {
+            let row = json!({
+                "bead_id": self.bead, "scenario_id": self.id, "step": step,
+                "observed_outcome": "not_run", "reason": reason, "waits_for": waits_for,
+            });
+            print_row(row, Instant::now());
+        }
+    }
+
+    impl Peer {
+        fn is_running(&mut self) -> bool {
+            self.child.try_wait().unwrap().is_none()
+        }
+
+        /// The process ends with a failure and names `reason`.
+        fn ends_refused(mut self, reason: &str) {
+            self.wait(reason, |line| line.contains(reason).then_some(()));
+            let deadline = Instant::now() + STEP_LIMIT;
+            while self.is_running() {
+                assert!(Instant::now() < deadline, "{}: still running", self.name);
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!self.child.wait().unwrap().success(), "{:#?}", self.seen);
+        }
+    }
+
+    struct Daemon {
+        process: Peer,
+        root: PathBuf,
+        identities: Identities,
+        tcp: SocketAddr,
+        quic: SocketAddr,
+        diagnostics: SocketAddr,
+    }
+
+    impl Daemon {
+        /// Runs in the new directory `root`. Without `max_transfers`, the limit is the one of the
+        /// config file, which is 1. The options say where the data is, the file is wrong about it.
+        fn start(root: PathBuf, max_transfers: impl Into<Option<usize>>) -> Self {
+            let identities = Identities::write_below(&root);
+            let (data, wrong) = (root.join("data"), root.join("wrong"));
+            let config = json!({
+                "identity": {
+                    "peer_id": "peer-uninitialized", "device_name": "many-clients",
+                    "private_key_path": wrong.join("identity/private.key"), "team_memberships": [],
+                },
+                "network": {
+                    "bind_addr": "127.0.0.1:0", "enable_quic": false, "enable_relay": false,
+                    "enable_mailbox": false,
+                    "discovery": {
+                        "enable_local": false, "enable_relay_discovery": false,
+                        "relay_servers": [], "bootstrap_peers": [],
+                    },
+                },
+                "storage": {
+                    "data_dir": wrong, "cache_dir": wrong.join("cache"),
+                    "max_cache_size": 1 << 20, "cache_retention_secs": 60,
+                    "journal": {
+                        "enable": true, "journal_path": wrong.join("journal"),
+                        "max_journal_size": 1 << 20, "rotation_policy": "daily",
+                    },
+                },
+                "transfers": {
+                    "max_concurrent": 1, "default_timeout_secs": 60,
+                    "max_transfer_size": 1 << 30, "enable_bandwidth_limit": false,
+                },
+                "service": {
+                    "auto_start": false, "restart_policy": "Never", "shutdown_timeout_secs": 30,
+                    "health_check": {
+                        "enable": false, "interval_secs": 30, "timeout_secs": 1,
+                        "failure_threshold": 1,
+                    },
+                },
+                "diagnostics": {
+                    "enable_metrics": true, "enable_debug": false,
+                    "logging": { "level": "info", "format": "json" },
+                },
+            });
+            let config_file = root.join("config.toml");
+            write(&config_file, toml::to_string(&config).unwrap().as_bytes());
+            let atpd = || {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_atpd"));
+                command.env("NO_COLOR", "1").arg("--config");
+                command.arg(&config_file).arg("--pid-file");
+                command.arg(root.join("atpd.pid"));
+                command
+            };
+            let init = atpd()
+                .args(["init", "--new-identity", "--data-dir"])
+                .arg(&data)
+                .output()
+                .unwrap();
+            assert!(init.status.success(), "atpd init: {init:?}");
+            let mut start = atpd();
+            start
+                .args(["--foreground", "start", "--bind", "127.0.0.1:0"])
+                .args(["--diagnostics-bind", "127.0.0.1:0", "--data-dir"])
+                .arg(&data)
+                .args(["--enable-quic", "--quic-server-cert"])
+                .arg(identities.root.join("server.pem"))
+                .arg("--quic-server-key")
+                .arg(identities.root.join("server.key"));
+            if let Some(max_transfers) = max_transfers.into() {
+                start.args(["--max-transfers", &max_transfers.to_string()]);
+            }
+            let mut process = Peer::start("atpd", &mut start);
+            let mut address = |listener: &str| {
+                process.wait(listener, |line| {
+                    let line = line.contains(listener).then_some(line)?;
+                    let mut words = line.split_whitespace();
+                    let address = words.find_map(|word| word.strip_prefix("bind_addr="))?;
+                    address.parse().ok()
+                })
+            };
+            let tcp = address("ATP transfer listener bound and accepting");
+            let quic = address("ATP QUIC transfer listener bound and accepting");
+            let diagnostics = address("ATP daemon diagnostics endpoint started");
+            Self {
+                process,
+                root,
+                identities,
+                tcp,
+                quic,
+                diagnostics,
+            }
+        }
+
+        fn signal(&self, signal: Signal) {
+            let process = i32::try_from(self.process.child.id()).unwrap();
+            kill(Pid::from_raw(process), signal).unwrap();
+        }
+
+        /// Writes another limit into the config file and has atpd read it.
+        fn reload(&mut self, max_concurrent: usize) {
+            let path = self.root.join("config.toml");
+            let config = std::fs::read_to_string(&path).unwrap();
+            let mut config: Value = toml::from_str(&config).unwrap();
+            config["transfers"]["max_concurrent"] = json!(max_concurrent);
+            std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+            self.signal(Signal::SIGHUP);
+            let done = "ATP daemon configuration reloaded";
+            let is_done = |line: &str| line.contains(done).then_some(());
+            self.process.wait(done, is_done);
+        }
+
+        fn source(&self, name: &str, length: usize) -> PathBuf {
+            let path = self.root.join("source").join(name);
+            let factor = 1 + name.bytes().map(usize::from).sum::<usize>();
+            write(&path, &pattern(length, factor));
+            path
+        }
+
+        /// The files that `source` wrote, without those of the silent clients.
+        fn sources(&self) -> BTreeMap<PathBuf, String> {
+            let mut files = digests(&self.root.join("source"));
+            files.retain(|name, _| !name.to_str().unwrap().starts_with("silent-"));
+            files
+        }
+
+        fn inbox(&self) -> PathBuf {
+            self.root.join("data/inbox")
+        }
+
+        /// Starts `atp send`.
+        fn send(&self, source: &Path, to: SocketAddr, options: &[&str]) -> Peer {
+            Peer::start(
+                "sender",
+                Command::new(env!("CARGO_BIN_EXE_atp"))
+                    .arg("send")
+                    .arg(source)
+                    .arg(to.to_string())
+                    .arg("--no-delta")
+                    .args(options),
+            )
+        }
+
+        fn send_over_quic(&self, source: &Path, to: SocketAddr, options: &[&str]) -> Peer {
+            let ca = self.identities.root.join("ca.pem");
+            let mut all = vec!["--transport", "quic", "--server-name", "localhost", "--ca"];
+            all.push(ca.to_str().unwrap());
+            all.extend(options);
+            self.send(source, to, &all)
+        }
+
+        /// The transfers that atpd counts: committed, failed and refused.
+        fn transfers(&self) -> [u64; 3] {
+            let mut stream = TcpStream::connect(self.diagnostics).unwrap();
+            stream.set_read_timeout(Some(STEP_LIMIT)).unwrap();
+            stream.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            let (_, report) = response.split_once("\r\n\r\n").unwrap();
+            let report: Value = serde_json::from_str(report).unwrap();
+            // An atpd that refuses nobody has no count of refusals.
+            ["committed", "failed", "refused"].map(|kind| {
+                let count = &report["transfers"][format!("transfers_{kind}")];
+                count.as_u64().unwrap_or_default()
+            })
+        }
+
+        /// atpd counts a transfer when it is over for atpd, a little after the sender has ended.
+        fn wait_for_transfers(&mut self, what: &str, reached: impl Fn([u64; 3]) -> bool) {
+            let deadline = Instant::now() + STEP_LIMIT;
+            loop {
+                let seen = self.transfers();
+                if reached(seen) {
+                    return;
+                }
+                if Instant::now() > deadline {
+                    self.process.seen.extend(self.process.lines.try_iter());
+                    let log = &self.process.seen;
+                    panic!(
+                        "expected {what}, but atpd has committed, failed and refused {seen:?} \
+                         transfers; its log: {log:#?}"
+                    );
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    /// Takes the datagrams of one `atp send` to atpd and back.
+    struct Relay {
+        entrance: SocketAddr,
+        handshake_done: Receiver<()>,
+        stopped: Arc<AtomicBool>,
+        threads: Vec<thread::JoinHandle<()>>,
+    }
+
+    impl Relay {
+        /// atpd sees the datagrams come from the address `from`. If the relay is `lossy`, it
+        /// drops whatever the sender sends after its handshake.
+        fn start(from: Ipv4Addr, atpd: SocketAddr, lossy: bool) -> Self {
+            let near = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+            let far = Arc::new(UdpSocket::bind((from, 0)).unwrap());
+            far.connect(atpd).unwrap();
+            for socket in [&near, &far] {
+                let tick = Some(Duration::from_millis(20));
+                socket.set_read_timeout(tick).unwrap();
+            }
+            let entrance = near.local_addr().unwrap();
+            let stopped = Arc::new(AtomicBool::new(false));
+            let sender = Arc::new(OnceLock::new());
+            let (done, handshake_done) = mpsc::channel();
+            let forth = {
+                let (near, far) = (Arc::clone(&near), Arc::clone(&far));
+                let (stopped, sender) = (Arc::clone(&stopped), Arc::clone(&sender));
+                move || {
+                    let mut buffer = vec![0; 65536];
+                    while !stopped.load(Ordering::Relaxed) {
+                        let Ok((length, address)) = near.recv_from(&mut buffer) else {
+                            continue;
+                        };
+                        let _ = sender.set(address);
+                        // Only the packets of the handshake have a long header.
+                        let in_handshake = buffer[0] & 0x80 != 0;
+                        if !in_handshake {
+                            let _ = done.send(());
+                        }
+                        if in_handshake || !lossy {
+                            let _ = far.send(&buffer[..length]);
+                        }
+                    }
+                }
+            };
+            let back = {
+                let stopped = Arc::clone(&stopped);
+                move || {
+                    let mut buffer = vec![0; 65536];
+                    while !stopped.load(Ordering::Relaxed) {
+                        if let (Ok(length), Some(sender)) = (far.recv(&mut buffer), sender.get()) {
+                            let _ = near.send_to(&buffer[..length], sender);
+                        }
+                    }
+                }
+            };
+            Self {
+                entrance,
+                handshake_done,
+                stopped,
+                threads: vec![thread::spawn(forth), thread::spawn(back)],
+            }
+        }
+    }
+
+    impl Drop for Relay {
+        fn drop(&mut self) {
+            self.stopped.store(true, Ordering::Relaxed);
+            for thread in self.threads.drain(..) {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// An `atp send` of which atpd hears nothing more after the handshake.
+    fn silent_client(daemon: &Daemon, from: Ipv4Addr) -> (Peer, Relay) {
+        let relay = Relay::start(from, daemon.quic, true);
+        let source = daemon.source(&format!("silent-{}", relay.entrance.port()), 1000);
+        let mut sender = daemon.send_over_quic(&source, relay.entrance, &[]);
+        if relay.handshake_done.recv_timeout(STEP_LIMIT).is_err() {
+            sender.seen.extend(sender.lines.try_iter());
+            panic!("no handshake with atpd: {:#?}", sender.seen);
+        }
+        (sender, relay)
+    }
+
+    #[test]
+    fn e2e_atpfile_07_a_silent_quic_client_and_many_senders() {
+        const SCENARIO: Scenario = Scenario {
+            id: "E2E-ATPFILE-07",
+            bead: "asupersync-bi2462.268",
+        };
+        let scratch = tempfile::tempdir().unwrap();
+        let idle = Daemon::start(scratch.path().join("idle"), 1);
+        let idle_since = Instant::now();
+        // Three quarters of twelve places are for one address: the silent client and eight more.
+        let mut daemon = Daemon::start(scratch.path().join("busy"), 12);
+
+        let started = Instant::now();
+        let mut silent = silent_client(&daemon, Ipv4Addr::LOCALHOST);
+        let source = daemon.source("beside", 5 << 20);
+        daemon.send_over_quic(&source, daemon.quic, &[]).finish();
+        daemon.wait_for_transfers("one committed and none failed", |seen| seen == [1, 0, 0]);
+        assert!(silent.0.is_running());
+        let observed = json!({"bytes": 5 << 20, "silent_client_connected": true});
+        SCENARIO.row("5 MiB beside a silent client", &observed, started);
+
+        let started = Instant::now();
+        let sources = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        let sources = sources.map(|name| daemon.source(name, 1 << 20));
+        let senders = sources.map(|source| daemon.send_over_quic(&source, daemon.quic, &[]));
+        senders.into_iter().for_each(Peer::finish);
+        daemon.wait_for_transfers("eight more committed, none refused", |seen| {
+            seen[0] == 9 && seen[2] == 0
+        });
+        let observed = json!({"senders": 8, "bytes_each": 1 << 20, "committed": 8, "refused": 0});
+        SCENARIO.row("eight senders at once", &observed, started);
+
+        // It has half a minute for its first frame. Then it is the one failure.
+        let started = Instant::now();
+        daemon.wait_for_transfers("the silent client failed", |seen| seen == [9, 1, 0]);
+        drop(silent);
+        let step = "the silent client loses its place";
+        SCENARIO.row(step, &json!({"failed": 1}), started);
+
+        let started = Instant::now();
+        for number in 0..200 {
+            let source = daemon.source(&format!("in-a-row-{number:03}"), 1000 + number);
+            daemon.send_over_quic(&source, daemon.quic, &[]).finish();
+        }
+        daemon.wait_for_transfers("200 more committed", |seen| seen == [209, 1, 0]);
+        let expected = daemon.sources();
+        assert_eq!(expected.len(), 209);
+        assert_eq!(digests(&daemon.inbox()), expected);
+        let observed = json!({"senders": 200, "refused": 0, "files_whole": 209});
+        SCENARIO.row("200 senders in a row", &observed, started);
+
+        // Both trees have the same names, so a mix of the two has a file of each.
+        let started = Instant::now();
+        let sources = ["one", "two"].map(|source| {
+            for number in 0..30 {
+                daemon.source(&format!("{source}/shared/{number}"), 20_000);
+            }
+            daemon.root.join("source").join(source).join("shared")
+        });
+        let whole = sources.each_ref().map(|tree| digests(tree));
+        for round in 0..10 {
+            let over_quic = daemon.send_over_quic(&sources[round % 2], daemon.quic, &[]);
+            let options = ["--transport", "tcp"];
+            let over_tcp = daemon.send(&sources[1 - round % 2], daemon.tcp, &options);
+            over_quic.finish();
+            over_tcp.finish();
+            let received = digests(&daemon.inbox().join("shared"));
+            assert!(whole.contains(&received), "round {round}: {received:#?}");
+        }
+        let observed = json!({"rounds": 10, "files": 30, "mixed": 0});
+        let step = "two trees of one name, over QUIC and TCP at once";
+        SCENARIO.row(step, &observed, started);
+
+        // An atpd that gives up its wait for a client after a minute, and calls that a failed
+        // transfer, has done so by now.
+        thread::sleep(Duration::from_secs(65).saturating_sub(idle_since.elapsed()));
+        assert_eq!(idle.transfers(), [0, 0, 0]);
+        let observed = json!({"idle_seconds": idle_since.elapsed().as_secs(), "failed": 0});
+        SCENARIO.row("an idle atpd", &observed, idle_since);
+    }
+
+    /// Measures only. Compare two commits on one machine, with the release profile.
+    #[test]
+    fn e2e_atpfile_07_the_time_of_one_transfer_alone() {
+        const SCENARIO: Scenario = Scenario {
+            id: "E2E-ATPFILE-07",
+            bead: "asupersync-bi2462.268",
+        };
+        // An unoptimized build only shows that the measurement works.
+        const BYTES: usize = (if cfg!(debug_assertions) { 4 } else { 64 }) << 20;
+        let scratch = tempfile::tempdir().unwrap();
+        let mut daemon = Daemon::start(scratch.path().join("alone"), 1);
+        let started = Instant::now();
+        let mut times = [0; 7].map(|_: u8| {
+            let source = daemon.source("alone", BYTES);
+            let started = Instant::now();
+            daemon.send_over_quic(&source, daemon.quic, &[]).finish();
+            started.elapsed().as_millis()
+        });
+        daemon.wait_for_transfers("seven committed", |seen| seen == [7, 0, 0]);
+        assert_eq!(digests(&daemon.inbox()), daemon.sources());
+        times.sort_unstable();
+        let times = times.map(|time| u64::try_from(time).unwrap());
+        let observed = json!({
+            "bytes": BYTES, "sorted_ms": times, "median_ms": times[3],
+            "release": !cfg!(debug_assertions),
+        });
+        let step = "a measurement: one transfer alone";
+        SCENARIO.row(step, &observed, started);
+    }
+
+    #[test]
+    fn e2e_atpfile_08_the_limit_of_transfers_holds_over_quic() {
+        const SCENARIO: Scenario = Scenario {
+            id: "E2E-ATPFILE-08",
+            bead: "asupersync-bi2462.268",
+        };
+        let scratch = tempfile::tempdir().unwrap();
+
+        let started = Instant::now();
+        let mut daemon = Daemon::start(scratch.path().join("two"), 2);
+        let _silent = [(); 2].map(|()| silent_client(&daemon, Ipv4Addr::LOCALHOST));
+        let source = daemon.source("third", 1 << 20);
+        let third = daemon.send_over_quic(&source, daemon.quic, &[]);
+        third.ends_refused(BUSY);
+        daemon.wait_for_transfers("one refused", |seen| seen == [0, 0, 1]);
+        assert_eq!(digests(&daemon.inbox()), BTreeMap::new());
+        let step = "limit 2: the third QUIC client is refused";
+        SCENARIO.row(step, &json!({"reason": BUSY}), started);
+
+        let started = Instant::now();
+        let mut daemon = Daemon::start(scratch.path().join("three"), 3);
+        let _silent = [(); 2].map(|()| silent_client(&daemon, Ipv4Addr::LOCALHOST));
+        let source = daemon.source("third", 1 << 20);
+        daemon.send_over_quic(&source, daemon.quic, &[]).finish();
+        daemon.wait_for_transfers("one committed", |seen| seen == [1, 0, 0]);
+        let step = "limit 3: the third QUIC client is served";
+        SCENARIO.row(step, &json!({"committed": 1}), started);
+
+        let started = Instant::now();
+        let mut daemon = Daemon::start(scratch.path().join("reload"), None);
+        let _silent = silent_client(&daemon, Ipv4Addr::LOCALHOST);
+        let source = daemon.source("second", 1 << 20);
+        let second = daemon.send_over_quic(&source, daemon.quic, &[]);
+        second.ends_refused(BUSY);
+        daemon.reload(2);
+        daemon.send_over_quic(&source, daemon.quic, &[]).finish();
+        daemon.wait_for_transfers("one of each", |seen| seen == [1, 0, 1]);
+        assert_eq!(digests(&daemon.inbox()), daemon.sources());
+        let step = "a reload raises the limit of the config file from 1 to 2";
+        let observed = json!({"before": BUSY, "after": "committed"});
+        SCENARIO.row(step, &observed, started);
+
+        let step = "a greedy source leaves a place for others";
+        if cfg!(target_os = "linux") {
+            let started = Instant::now();
+            let greedy = Ipv4Addr::new(127, 0, 0, 2);
+            let mut daemon = Daemon::start(scratch.path().join("four"), 4);
+            let _silent = [(); 3].map(|()| silent_client(&daemon, greedy));
+            let relay = Relay::start(greedy, daemon.quic, false);
+            let source = daemon.source("greedy", 1000);
+            let fourth = daemon.send_over_quic(&source, relay.entrance, &[]);
+            fourth.ends_refused(SOURCE_BUSY);
+            let source = daemon.source("honest", 1 << 20);
+            daemon.send_over_quic(&source, daemon.quic, &[]).finish();
+            daemon.wait_for_transfers("one of each", |seen| seen == [1, 0, 1]);
+            let mut expected = daemon.sources();
+            expected.remove(Path::new("greedy"));
+            assert_eq!(digests(&daemon.inbox()), expected);
+            let observed = json!({"greedy": SOURCE_BUSY, "honest": "committed"});
+            SCENARIO.row(step, &observed, started);
+        } else {
+            let reason = "this system has no address 127.0.0.2 until somebody adds it";
+            SCENARIO.not_run(step, reason, "a Linux machine");
+        }
+        let reason = "atpd does not limit its TCP transfers yet";
+        let step = "the same limits over TCP";
+        SCENARIO.not_run(step, reason, "asupersync-bi2462.232");
+    }
+
+    #[test]
+    fn e2e_atpfile_14_a_stop_keeps_the_finished_files_and_nothing_else() {
+        const SCENARIO: Scenario = Scenario {
+            id: "E2E-ATPFILE-14",
+            bead: "asupersync-bi2462.268",
+        };
+        let started = Instant::now();
+        let scratch = tempfile::tempdir().unwrap();
+        let mut daemon = Daemon::start(scratch.path().join("stopped"), 8);
+
+        // 64 KiB a second, so this one is far from done when it is killed.
+        let source = daemon.source("killed", 8 << 20);
+        let mut killed = daemon.send_over_quic(&source, daemon.quic, &["--bwlimit", "65536"]);
+        let deadline = Instant::now() + STEP_LIMIT;
+        while std::fs::read_dir(daemon.inbox()).map_or(0, Iterator::count) == 0 {
+            assert!(Instant::now() < deadline, "nothing of the slow file came");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(killed.is_running());
+        killed.child.kill().unwrap();
+        killed.child.wait().unwrap();
+
+        let _silent = silent_client(&daemon, Ipv4Addr::LOCALHOST);
+        let source = daemon.source("over-quic", 1 << 20);
+        daemon.send_over_quic(&source, daemon.quic, &[]).finish();
+        let source = daemon.source("over-tcp", 1 << 20);
+        let sender = daemon.send(&source, daemon.tcp, &["--transport", "tcp"]);
+        sender.finish();
+        daemon.wait_for_transfers("two committed", |seen| seen == [2, 0, 0]);
+
+        daemon.signal(Signal::SIGTERM);
+        // atpd was still waiting for more from the killed client and from the silent one.
+        let summary = "aborted_receives=2";
+        let is_summary = |line: &str| line.contains(summary).then_some(());
+        daemon.process.wait(summary, is_summary);
+        let (tcp, quic, inbox) = (daemon.tcp, daemon.quic, daemon.inbox());
+        let mut expected = daemon.sources();
+        daemon.process.finish();
+        expected.remove(Path::new("killed"));
+        assert_eq!(expected.len(), 2);
+        assert_eq!(digests(&inbox), expected);
+        drop(UdpSocket::bind(quic).expect("the QUIC port is free"));
+        drop(TcpListener::bind(tcp).expect("the TCP port is free"));
+        let observed = json!({"exit": 0, "aborted": 2, "files_whole": 2, "ports_free": true});
+        let step = "TCP, QUIC, a silent and a killed client, then SIGTERM";
+        SCENARIO.row(step, &observed, started);
+    }
 }

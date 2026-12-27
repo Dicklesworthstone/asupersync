@@ -3,6 +3,7 @@
 //! `transport_common` owns transport-agnostic bounded-memory primitives that
 //! TCP, RaptorQ, and native QUIC can reuse without copying private helpers.
 
+pub mod admission;
 pub(crate) mod bandwidth;
 pub mod codec;
 pub mod compression;
@@ -15,11 +16,13 @@ pub mod mirror;
 pub mod multi_object;
 pub mod multisource;
 pub mod progress;
+pub(crate) mod publication;
 mod source_io;
 mod source_root;
 mod source_walk;
 pub mod streaming;
 
+pub use admission::{TransferLimit, TransferRefusal};
 pub use codec::{
     ChunkCodec, ChunkCodecError, CodecAccept, CodecOffer, CompressionLevel, CompressionMode,
     DecodeCapability, WireCodec,

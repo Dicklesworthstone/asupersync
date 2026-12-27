@@ -2361,6 +2361,43 @@ impl StreamTable {
             .sum()
     }
 
+    /// Whether a packet with these frames would take the unread bytes of all streams together
+    /// above `limit`. A stream counts from its read offset to the end of its furthest data, holes
+    /// included. A frame that ends before that adds nothing, so one that closes a gap stays
+    /// admissible however much is unread.
+    #[cfg(any(feature = "tls", test))]
+    pub(crate) fn unread_bytes_would_exceed(&self, frames: &[QuicFrame], limit: u64) -> bool {
+        let discards = |stream: &QuicStream| {
+            stream.recv_reset.is_some() || stream.receive_stopped_error_code.is_some()
+        };
+        let added = frames.iter().fold(0_u64, |added, frame| {
+            let QuicFrame::Stream {
+                stream_id,
+                offset,
+                data,
+                ..
+            } = frame
+            else {
+                return added;
+            };
+            let id = StreamId(stream_id.value());
+            let received = match self.streams.get(&id) {
+                Some(stream) if discards(stream) => return added,
+                Some(stream) => stream.recv_credit.used(),
+                None if self.is_forgotten(id) => return added,
+                None => 0,
+            };
+            let start = offset.map_or(0, |offset| offset.value());
+            let end = start.saturating_add(data.len() as u64);
+            added.saturating_add(end.saturating_sub(received))
+        });
+        let unread = self.streams.values().filter(|stream| !discards(stream));
+        added > 0
+            && unread.fold(added, |sum, stream| {
+                sum.saturating_add(stream.recv_credit.used().saturating_sub(stream.read_offset))
+            }) > limit
+    }
+
     /// Check whether accepting a STREAM payload would exceed a fragment cap.
     ///
     /// This is a read-only preflight so callers can reject hostile

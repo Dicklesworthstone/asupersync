@@ -146,7 +146,8 @@ struct StartArgs {
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
-    /// Maximum concurrent transfers
+    /// Maximum concurrent QUIC transfers; from four on, one source address gets
+    /// at most three quarters of them, rounded up
     #[arg(long)]
     max_transfers: Option<u32>,
 
@@ -354,7 +355,9 @@ pub struct JournalConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferConfig {
-    /// Maximum concurrent transfers
+    /// Maximum concurrent QUIC transfers. Zero counts as one. From four on, one
+    /// source address gets at most three quarters of them, rounded up. Transfers
+    /// over TCP are not limited yet.
     pub max_concurrent: u32,
     /// Default transfer timeout in seconds
     pub default_timeout_secs: u64,
@@ -817,8 +820,8 @@ fn spawn_quic_transfer_listener(
     transfer_stats: Arc<TransferStats>,
     listener_events: mpsc::Sender<DaemonSignal>,
 ) -> Result<SocketAddr> {
-    use asupersync::net::atp::transport_quic::native_link::{
-        bind_server_endpoint, receive_on_endpoint,
+    use asupersync::net::atp::transport_quic::listener::{
+        self, QuicListenEvent, QuicListenOptions,
     };
 
     let quic_config = atpd_quic_config(config).map_err(|err| {
@@ -826,6 +829,7 @@ fn spawn_quic_transfer_listener(
             "[ASUP-E702] ATP QUIC transfer listener is enabled but misconfigured: {err}"
         ))
     })?;
+    let options = QuicListenOptions::new().with_transfer_limit(transfer_stats.limit.clone());
     let bind_addr = config.network.bind_addr;
     let inbox_dir = config.storage.data_dir.join("inbox");
     let peer_label = identity.peer_id_hex();
@@ -847,46 +851,30 @@ fn spawn_quic_transfer_listener(
             let _ = bind_tx.send(Err("daemon stopped before QUIC listener startup".into()));
             return;
         }
-        let first_endpoint = match bind_server_endpoint(&cx, bind_addr).await {
-            Ok(endpoint) => endpoint,
-            Err(err) => {
-                let _ = bind_tx.send(Err(format!("bind QUIC UDP {bind_addr}: {err}")));
-                return;
+        let mut bind_tx = Some(bind_tx);
+        let on_event = |event| {
+            if let QuicListenEvent::Listening(address) = &event
+                && let Some(bind_tx) = bind_tx.take()
+            {
+                let _ = bind_tx.send(Ok(*address));
             }
+            transfer_stats.record_quic_event(event);
         };
-        let local_addr = first_endpoint.local_addr();
-        let _ = bind_tx.send(Ok(local_addr));
-        info!(bind_addr = %local_addr, "ATP QUIC transfer listener bound and accepting");
-
-        let rebind_addr = local_addr;
-        let mut next_endpoint = Some(first_endpoint);
-        while !transfer_stats.shutdown.requested() {
-            let endpoint = if let Some(endpoint) = next_endpoint.take() {
-                endpoint
-            } else {
-                match bind_server_endpoint(&cx, rebind_addr).await {
-                    Ok(endpoint) => endpoint,
-                    Err(_) if transfer_stats.shutdown.requested() => break,
-                    Err(err) => {
-                        transfer_stats.record_failed();
-                        warn!("ATP QUIC transfer listener failed to rebind {rebind_addr}: {err}");
-                        break;
-                    }
-                }
-            };
-            let heard = endpoint.metrics();
-            match receive_on_endpoint(&cx, endpoint, &inbox_dir, &quic_config, &peer_label).await {
-                Ok(report) => {
-                    transfer_stats.record_committed(report.bytes_received);
-                    info!(
-                        transfer_id = %report.transfer_id,
-                        bytes = report.bytes_received,
-                        files = report.files,
-                        "ATP QUIC transfer committed to inbox"
-                    );
-                }
-                Err(err) => transfer_stats.record_failed_quic_receive(&err, &heard),
+        let result = listener::listen(
+            &cx,
+            bind_addr,
+            inbox_dir,
+            quic_config,
+            peer_label,
+            options,
+            on_event,
+        )
+        .await;
+        match (result, bind_tx) {
+            (Err(err), Some(bind_tx)) => {
+                let _ = bind_tx.send(Err(format!("bind QUIC UDP {bind_addr}: {err}")));
             }
+            (result, _) => transfer_stats.log_listener_exit("ATP QUIC transfer listener", &result),
         }
     });
 
@@ -960,11 +948,24 @@ impl DiagnosticsEndpoint {
 struct TransferStats {
     committed: asupersync::sync::atomic::AtomicU64,
     failed: asupersync::sync::atomic::AtomicU64,
+    /// Turned away because of a limit, so they are no failed transfers.
+    refused: asupersync::sync::atomic::AtomicU64,
     bytes_received: asupersync::sync::atomic::AtomicU64,
+    /// Why no QUIC socket is bound at the moment.
+    quic_socket_lost: Mutex<Option<String>>,
+    /// How many transfers may run at a time.
+    limit: asupersync::net::atp::transport_common::TransferLimit,
     shutdown: Arc<ListenerShutdown>,
 }
 
 impl TransferStats {
+    /// Applies `max_concurrent`, also to the listeners that are running. From four places on, one
+    /// source address cannot take them all.
+    fn set_limit(&self, transfers: &TransferConfig) {
+        let max = transfers.max_concurrent.max(1) as usize;
+        self.limit.set(max, max - max / 4);
+    }
+
     fn record_committed(&self, bytes: u64) {
         self.committed.fetch_add(1, Ordering::Relaxed);
         self.bytes_received.fetch_add(bytes, Ordering::Relaxed);
@@ -976,10 +977,18 @@ impl TransferStats {
 
     fn as_json(&self) -> serde_json::Value {
         serde_json::json!({
+            "transfers_running": self.limit.running(),
             "transfers_committed": self.committed.load(Ordering::Relaxed),
             "transfers_failed": self.failed.load(Ordering::Relaxed),
+            "transfers_refused": self.refused.load(Ordering::Relaxed),
             "bytes_received_total": self.bytes_received.load(Ordering::Relaxed),
         })
+    }
+
+    fn quic_socket_lost(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.quic_socket_lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -1545,6 +1554,16 @@ fn serve_diagnostics_connection(
             map.insert("status".to_string(), serde_json::json!("failed"));
             map.insert("failed_listener".to_string(), serde_json::json!(listener));
         }
+        if let Some(error) = &*transfer_stats.quic_socket_lost() {
+            map.insert(
+                "quic_transfer_listener_addr".to_string(),
+                serde_json::Value::Null,
+            );
+            map.insert(
+                "quic_transfer_listener_error".to_string(),
+                serde_json::json!(error),
+            );
+        }
     }
     let body = serde_json::to_vec_pretty(&body_value)?;
     let status = if failed_listener.is_some() {
@@ -1616,7 +1635,7 @@ fn start_daemon(cli: AtpdCli, args: StartArgs) -> Result<()> {
     // Load configuration
     let mut config = load_daemon_config(&cli.config)?;
 
-    apply_start_overrides(&mut config, args);
+    apply_start_overrides(&mut config, args.clone());
 
     prepare_daemon_directories(&config)?;
     // Held until this function returns, on every path out of the daemon.
@@ -1642,7 +1661,7 @@ fn start_daemon(cli: AtpdCli, args: StartArgs) -> Result<()> {
 
     // Enter the runtime and run the daemon
     runtime
-        .block_on(async { run_daemon_service(config, cli.config.clone(), runtime_handle).await })?;
+        .block_on(async { run_daemon_service(config, cli.config, args, runtime_handle).await })?;
 
     info!("ATP daemon stopped");
     Ok(())
@@ -1691,6 +1710,7 @@ fn apply_start_overrides(config: &mut AtpdConfig, args: StartArgs) {
 async fn run_daemon_service(
     mut config: AtpdConfig,
     config_path: PathBuf,
+    start_args: StartArgs,
     runtime_handle: asupersync::runtime::RuntimeHandle,
 ) -> Result<()> {
     prepare_daemon_directories(&config)?;
@@ -1745,6 +1765,7 @@ async fn run_daemon_service(
     // for the drain below instead of killing an in-flight receive by the
     // default action and leaving its staging behind (asupersync-fas2rq).
     let transfer_stats = Arc::new(TransferStats::default());
+    transfer_stats.set_limit(&config.transfers);
     let (listener_events, signal_rx) =
         install_signal_listener(Arc::clone(&transfer_stats.shutdown))?;
     // All later startup failures must retire accepted receives before the
@@ -1914,7 +1935,9 @@ async fn run_daemon_service(
                 .max(1),
         )) {
             Ok(DaemonSignal::Reload) => {
-                let loaded = load_daemon_config(&config_path).and_then(|reloaded| {
+                let loaded = load_daemon_config(&config_path).and_then(|mut reloaded| {
+                    // What the command line said still goes before the file.
+                    apply_start_overrides(&mut reloaded, start_args.clone());
                     prepare_daemon_directories(&reloaded)?;
                     let identity = load_identity_store(&identity_store_path(&reloaded))?;
                     Ok((reloaded, identity))
@@ -1951,6 +1974,7 @@ async fn run_daemon_service(
                 config = reloaded;
                 daemon_state.config = config.clone();
                 listener_drain.timeout_secs = config.service.shutdown_timeout_secs;
+                transfer_stats.set_limit(&config.transfers);
                 reload_count = reload_count.saturating_add(1);
                 let Ok(mut snapshot) = health_snapshot.lock() else {
                     reload_failure = Some(cli_error("diagnostics snapshot mutex poisoned"));
@@ -2846,21 +2870,55 @@ impl TransferStats {
         warn!("{context}: {error}");
     }
 
-    /// Records a failed QUIC receive, unless the stop ended an idle accept.
-    ///
-    /// The stop cancels a receive whether or not a sender has reached it. One
-    /// whose endpoint never got a datagram was still waiting for a client, so
-    /// it was not a transfer and is neither counted nor logged.
+    /// Counts and logs what the QUIC listener reports.
     #[cfg(feature = "tls")]
-    fn record_failed_quic_receive(
+    fn record_quic_event(
         &self,
-        error: &impl std::fmt::Display,
-        heard: &asupersync::net::quic_native::EndpointMetrics,
+        event: asupersync::net::atp::transport_quic::listener::QuicListenEvent,
     ) {
-        if self.shutdown.requested() && heard.packets_received.load(Ordering::Relaxed) == 0 {
-            return;
+        use asupersync::net::atp::transport_quic::QuicReceiveOutcome;
+        use asupersync::net::atp::transport_quic::listener::QuicListenEvent;
+
+        match event {
+            QuicListenEvent::Listening(address) => {
+                *self.quic_socket_lost() = None;
+                info!(bind_addr = %address, "ATP QUIC transfer listener bound and accepting");
+            }
+            QuicListenEvent::SocketLost(error) => {
+                warn!("ATP QUIC transfer listener lost its socket and binds it again: {error}");
+                *self.quic_socket_lost() = Some(error);
+            }
+            QuicListenEvent::Refused { client, reason } => {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    address = %client.address,
+                    connection_id = ?client.connection_id,
+                    running = self.limit.running(),
+                    "ATP QUIC transfer refused: {reason}"
+                );
+            }
+            QuicListenEvent::Finished { client, result } => {
+                match result.and_then(QuicReceiveOutcome::into_result) {
+                    Ok(report) => {
+                        self.record_committed(report.bytes_received);
+                        info!(
+                            address = %client.address,
+                            connection_id = ?client.connection_id,
+                            transfer_id = %report.transfer_id,
+                            bytes = report.bytes_received,
+                            files = report.files,
+                            "ATP QUIC transfer committed to inbox"
+                        );
+                    }
+                    Err(error) => {
+                        let (address, id) = (client.address, client.connection_id);
+                        let context = format!("ATP QUIC transfer failed ({address}, {id:?})");
+                        self.record_failed_receive(&context, &error);
+                    }
+                }
+            }
+            _ => {}
         }
-        self.record_failed_receive("ATP QUIC transfer failed", error);
     }
 
     /// Logs how a listener task ended: drained on the stop request, or failed.
@@ -3926,20 +3984,41 @@ mod tests {
         }
     }
 
-    /// br-asupersync-vlf155: a stopped QUIC accept with no datagram is idle.
+    /// Diagnostics never show the address of a QUIC socket that is gone.
     #[cfg(feature = "tls")]
     #[test]
-    fn stopped_idle_quic_accept_is_not_a_failed_transfer() {
-        let stats = TransferStats::default();
-        let idle = asupersync::net::quic_native::EndpointMetrics::default();
-        let contacted = asupersync::net::quic_native::EndpointMetrics::default();
-        contacted.packets_received.store(1, Ordering::Relaxed);
+    fn diagnostics_say_so_while_the_quic_socket_is_lost() {
+        use asupersync::net::atp::transport_quic::listener::QuicListenEvent;
 
-        stats.shutdown.request();
-        stats.record_failed_quic_receive(&"cancelled", &idle);
-        assert_eq!(stats.failed.load(Ordering::Relaxed), 0);
-        stats.record_failed_quic_receive(&"cancelled", &contacted);
-        assert_eq!(stats.failed.load(Ordering::Relaxed), 1);
-        assert_eq!(stats.shutdown.aborted(), 1);
+        let stats = TransferStats::default();
+        let snapshot = Arc::new(Mutex::new(test_health_snapshot()));
+        let health = || {
+            let listener = TcpListener::bind(loopback(0)).expect("bind diagnostics");
+            let address = listener.local_addr().expect("diagnostics address");
+            let mut client = TcpStream::connect(address).expect("connect");
+            client
+                .write_all(b"GET /health HTTP/1.1\r\n\r\n")
+                .expect("request");
+            let (stream, _) = listener.accept().expect("accept");
+            serve_diagnostics_connection(stream, &snapshot, &stats).expect("serve");
+            let mut response = String::new();
+            client.read_to_string(&mut response).expect("response");
+            let (header, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+            assert!(header.starts_with("HTTP/1.1 200 OK"), "{header}");
+            serde_json::from_str::<serde_json::Value>(body).expect("JSON")
+        };
+        stats.record_quic_event(QuicListenEvent::Listening(loopback(8472)));
+        let bound = health();
+        assert_eq!(bound["quic_transfer_listener_addr"], "127.0.0.1:8472");
+        assert!(bound.get("quic_transfer_listener_error").is_none());
+
+        stats.record_quic_event(QuicListenEvent::SocketLost("network is down".into()));
+        let lost = health();
+        assert!(lost["quic_transfer_listener_addr"].is_null());
+        assert_eq!(lost["quic_transfer_listener_error"], "network is down");
+        assert_eq!(lost["transfers"]["transfers_failed"], 0);
+
+        stats.record_quic_event(QuicListenEvent::Listening(loopback(8472)));
+        assert_eq!(health(), bound);
     }
 }

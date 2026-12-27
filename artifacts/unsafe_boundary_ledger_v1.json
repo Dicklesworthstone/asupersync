@@ -1686,27 +1686,27 @@
         },
         {
           "kind": "unsafe_block",
-          "line": 1254,
+          "line": 1263,
           "pattern": "let result = unsafe { libc::kill(pid, 0) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 2054,
+          "line": 2078,
           "pattern": "let term_result = unsafe { libc::kill(native_pid, libc::SIGTERM) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 2066,
+          "line": 2090,
           "pattern": "let check_result = unsafe { libc::kill(native_pid, 0) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 2075,
+          "line": 2099,
           "pattern": "let _ = unsafe { libc::kill(native_pid, libc::SIGKILL) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 2256,
+          "line": 2280,
           "pattern": "let signal_result = unsafe { libc::kill(native_pid, libc::SIGHUP) };"
         }
       ]

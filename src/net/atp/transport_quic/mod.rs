@@ -72,6 +72,8 @@ mod delta_cdc;
 #[cfg(any(feature = "tls", test))]
 mod delta_chunks;
 #[cfg(feature = "tls")]
+pub mod listener;
+#[cfg(feature = "tls")]
 pub mod native_link;
 #[cfg(any(feature = "tls", test))]
 mod resume;
@@ -11216,6 +11218,17 @@ async fn commit_decoded_entries(
     .await
 }
 
+/// Waits until no other transfer of this process publishes into the destination of `manifest`.
+async fn begin_publication(
+    cx: &Cx,
+    dest_dir: &Path,
+    manifest: &TransferManifest,
+) -> Result<crate::sync::OwnedSemaphorePermit, QuicTransportError> {
+    crate::net::atp::transport_common::publication::begin(cx, dest_dir, &manifest.root_name)
+        .await
+        .map_err(|_| QuicTransportError::Cancelled)
+}
+
 async fn commit_decoded_entries_with_options(
     cx: &Cx,
     dest_dir: &Path,
@@ -11238,6 +11251,7 @@ async fn commit_decoded_entries_with_options(
 
     prepare_quic_destination_root(dest_dir).await?;
     let base = quic_safe_base_for_root_name(dest_dir, &manifest.root_name)?;
+    let _turn = begin_publication(cx, dest_dir, manifest).await?;
     reject_quic_existing_symlink(dest_dir).await?;
     let mut committed_paths = Vec::with_capacity(manifest.entries.len().saturating_add(1));
     let mut parent_syncs = DeferredParentSyncs::default();

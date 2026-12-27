@@ -79,6 +79,7 @@ use crate::net::atp::transport_common::metadata::{
 use crate::net::atp::transport_common::metadata::{
     SyncedStagedFile, sync_staged_regular_file_sync,
 };
+use crate::net::atp::transport_common::publication;
 use crate::net::atp::transport_common::streaming::{
     collect_entries_with_policy, collect_entries_with_policy_filtered,
 };
@@ -3385,6 +3386,17 @@ async fn reject_non_directory_metadata_target(path: &Path) -> Result<(), Transpo
     Ok(())
 }
 
+/// Waits until no other transfer of this process publishes into the destination of `manifest`.
+async fn begin_publication(
+    cx: &Cx,
+    dest_dir: &Path,
+    manifest: &TransferManifest,
+) -> Result<crate::sync::OwnedSemaphorePermit, TransportError> {
+    publication::begin(cx, dest_dir, &manifest.root_name)
+        .await
+        .map_err(|_| TransportError::Cancelled)
+}
+
 async fn commit_verified_staging(
     cx: &Cx,
     dest_dir: &Path,
@@ -3394,6 +3406,7 @@ async fn commit_verified_staging(
 ) -> Result<Vec<PathBuf>, TransportError> {
     let mut committed_paths = Vec::new();
     let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
+    let _turn = begin_publication(cx, dest_dir, manifest).await?;
     reject_manifest_destination_link_prefixes(dest_dir, &base, manifest).await?;
     let mut parent_syncs = DeferredParentSyncs::default();
     create_directory_metadata_paths(&base, manifest, &mut parent_syncs).await?;
@@ -5331,6 +5344,7 @@ where
             // Drop its potentially large chunk maps before rebuilding them.
             drop(delta_state);
             cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
+            let turn = begin_publication(cx, dest_dir, &manifest).await?;
             let revalidated_mode = with_transport_timeout(
                 cx,
                 config.idle_timeout,
@@ -5397,6 +5411,7 @@ where
             parent_syncs.sync().await?;
             mirror_committed_manifest(cx, dest_dir, &manifest, config.mirror_policy).await?;
             apply_directory_metadata_best_effort(cx, &base, &manifest).await?;
+            drop(turn);
             cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
             let receipt = ReceiveReceipt {
                 committed: true,
@@ -5670,6 +5685,7 @@ where
         // path is sanitized so a hostile `root_name` cannot escape `dest_dir`.
         let commit: Result<(), TransportError> = async {
             let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
+            let _turn = begin_publication(cx, dest_dir, &manifest).await?;
             reject_manifest_destination_link_prefixes(dest_dir, &base, &manifest).await?;
             let mut parent_syncs = DeferredParentSyncs::default();
             create_directory_metadata_paths(&base, &manifest, &mut parent_syncs).await?;

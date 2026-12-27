@@ -139,7 +139,7 @@ macro_rules! quic_rqtrace {
     };
 }
 
-const ATP_QUIC_INITIAL_DCID: &[u8] = &[0xA7, 0x9C, 0x10, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6];
+pub(super) const ATP_QUIC_INITIAL_DCID: &[u8] = &[0xA7, 0x9C, 0x10, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6];
 /// Length of the client's per-connection random source connection ID.
 const ATP_QUIC_CLIENT_SCID_LEN: usize = 8;
 /// Server source connection ID carried in the server's handshake long headers.
@@ -3148,9 +3148,33 @@ fn inbound_udp_packet_receive_limit(
     INBOUND_PUMP_BATCH.min(remaining_datagram_capacity / max_datagram_frames_per_packet.max(1))
 }
 
+/// What a listener for many clients ([`super::listener`]) decides about one of them when its
+/// handshake is done. The default changes nothing.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ClientTerms {
+    /// How long the client may take to its first frame, instead of the idle timeout.
+    pub(super) first_frame_timeout: Option<Duration>,
+    /// Refuses the transfer for this reason, in the answer to the client's hello.
+    pub(super) refusal: Option<&'static str>,
+    /// Most stream bytes that wait here to be read, see [`client_stream_limit`]. A packet with
+    /// more is dropped like a lost one, and its sender repeats it.
+    pub(super) stream_limit: Option<u64>,
+}
+
+/// Bytes that all streams of one client together may leave unread: 16 MiB unless the windows were
+/// configured. The source stream's window grows to at most a quarter of it. The control stream
+/// has a window only in delta transfers and gets the rest, because one turn of the receiver can
+/// take in much of a long manifest before it reads.
+pub(super) fn client_stream_limit() -> u64 {
+    quic_source_stream_recv_window_max_bytes()
+        .max(quic_source_stream_recv_window_bytes())
+        .saturating_mul(4)
+}
+
 /// An established native QUIC connection plus everything needed to drive its
 /// 1-RTT application data plane over a real UDP socket.
 pub struct QuicLink {
+    terms: ClientTerms,
     conn: NativeQuicConnection,
     endpoint: QuicUdpEndpoint,
     protection: AtpPacketProtection,
@@ -5492,6 +5516,14 @@ impl QuicLink {
         } else {
             decoded_frames
         };
+        if self.terms.stream_limit.is_some_and(|limit| {
+            self.conn
+                .streams()
+                .unread_bytes_would_exceed(process_frames, limit)
+        }) {
+            cx.trace("atp_quic.receive.stream_limit");
+            return Ok(InboundPacketDisposition::ReassemblyDropped);
+        }
         self.clock = self.clock.saturating_add(CLOCK_STEP_MICROS);
         match self.conn.process_packet_frames(
             cx,
@@ -6895,6 +6927,7 @@ fn link_from_handshake(
         AtpPacketProtection::from_provider(Box::new(provider), QuicLink::protection_config());
 
     Ok(QuicLink {
+        terms: ClientTerms::default(),
         conn,
         endpoint,
         protection,
@@ -6962,7 +6995,7 @@ fn link_from_handshake(
 /// Connect to `addr` as a QUIC client: bind an ephemeral UDP socket, run the real
 /// TLS-1.3 handshake (verifying the server identity), and return an established
 /// [`QuicLink`].
-async fn connect(
+pub(super) async fn connect(
     cx: &Cx,
     addr: SocketAddr,
     client_tls: &QuicClientTls,
@@ -11055,6 +11088,8 @@ async fn publish_staged_entries(
         )
         .await?;
         let base = super::quic_safe_base_for_root_name(dest_dir, &manifest.root_name)?;
+        let turn = super::begin_publication(cx, dest_dir, manifest);
+        let _turn = keep_peer_alive_while(cx, link, control, turn).await?;
         let mut parent_syncs =
             crate::net::atp::transport_common::metadata::DeferredParentSyncs::default();
         if manifest.is_directory && manifest.entries.is_empty() {
@@ -12179,9 +12214,15 @@ async fn run_receiver_session_inner(
     let mut control = NativeQuicFrameTransport::for_stream(super::first_client_bidi_stream());
 
     // Hello + ack.
-    let hello_frame = link
-        .next_control_frame(cx, &mut control, "receive sender handshake")
-        .await?;
+    let terms = link.terms;
+    let operation = "receive sender handshake";
+    let hello = link.next_control_frame(cx, &mut control, operation);
+    let hello_frame = match terms.first_frame_timeout {
+        Some(timeout) => crate::time::timeout(cx.now(), timeout, hello)
+            .await
+            .map_err(|_elapsed| QuicTransportError::Timeout { operation, timeout })??,
+        None => hello.await?,
+    };
     if hello_frame.frame_type() != FrameType::Handshake {
         return Err(QuicTransportError::Unexpected {
             got: hello_frame.frame_type(),
@@ -12189,7 +12230,8 @@ async fn run_receiver_session_inner(
         });
     }
     let hello: QuicHello = super::parse_json(&hello_frame)?;
-    let reason = super::reject_hello_reason(&hello, &config, symbol_auth_enabled);
+    let reason = super::reject_hello_reason(&hello, &config, symbol_auth_enabled)
+        .or_else(|| terms.refusal.map(str::to_owned));
     let accepted = reason.is_none();
     let tree_sender_nonce = if accepted && options.tree_delta() && config.enable_delta {
         match super::quic_delta_control_auth_context(&config) {
@@ -12592,6 +12634,8 @@ async fn run_receiver_session_inner(
                         complete.round, complete.round_symbols_sent
                     )));
                 }
+                let turn = super::begin_publication(cx, dest_dir, &manifest);
+                let turn = keep_peer_alive_while(cx, link, &mut control, turn).await?;
                 let revalidated = keep_peer_alive_while(
                     cx,
                     link,
@@ -12645,6 +12689,7 @@ async fn run_receiver_session_inner(
                     Ok(())
                 })
                 .await?;
+                drop(turn);
                 let receipt = ReceiveReceipt {
                     committed: true,
                     bytes_received: 0,
@@ -13420,9 +13465,18 @@ pub async fn receive_on_endpoint_with_options(
     peer_id: &str,
     options: QuicReceiveOptions,
 ) -> Result<ReceiveReport, QuicTransportError> {
-    receive_on_endpoint_inner(cx, endpoint, dest_dir, config, peer_id, options, false)
-        .await?
-        .into_result()
+    receive_on_endpoint_inner(
+        cx,
+        endpoint,
+        dest_dir,
+        config,
+        peer_id,
+        options,
+        false,
+        std::future::ready(ClientTerms::default()),
+    )
+    .await?
+    .into_result()
 }
 
 /// [`receive_on_endpoint`] retaining verified local publication independently
@@ -13459,7 +13513,34 @@ pub async fn receive_on_endpoint_with_options_and_outcome(
     peer_id: &str,
     options: QuicReceiveOptions,
 ) -> Result<QuicReceiveOutcome, QuicTransportError> {
-    receive_on_endpoint_inner(cx, endpoint, dest_dir, config, peer_id, options, true).await
+    receive_on_endpoint_inner(
+        cx,
+        endpoint,
+        dest_dir,
+        config,
+        peer_id,
+        options,
+        true,
+        std::future::ready(ClientTerms::default()),
+    )
+    .await
+}
+
+/// [`receive_on_endpoint_with_options_and_outcome`] for one client of [`super::listener`].
+/// `terms` is awaited when the client has finished its handshake.
+pub(super) async fn receive_client(
+    cx: &Cx,
+    endpoint: QuicUdpEndpoint,
+    dest_dir: &Path,
+    config: &QuicConfig,
+    peer_id: &str,
+    options: QuicReceiveOptions,
+    terms: impl Future<Output = ClientTerms> + Send,
+) -> Result<QuicReceiveOutcome, QuicTransportError> {
+    receive_on_endpoint_inner(
+        cx, endpoint, dest_dir, config, peer_id, options, true, terms,
+    )
+    .await
 }
 
 async fn receive_on_endpoint_inner(
@@ -13470,6 +13551,7 @@ async fn receive_on_endpoint_inner(
     peer_id: &str,
     options: QuicReceiveOptions,
     retain_outcome: bool,
+    terms: impl Future<Output = ClientTerms> + Send,
 ) -> Result<QuicReceiveOutcome, QuicTransportError> {
     let work = async {
         options.validate()?;
@@ -13485,6 +13567,7 @@ async fn receive_on_endpoint_inner(
             )
         })?;
         let (mut link, early_data) = accept(cx, endpoint, server_tls, config).await?;
+        link.terms = terms.await;
         // Replay any 1-RTT packets that raced ahead of the handshake's completion
         // (the client finishes first and may start the data plane immediately), so
         // the receiver session sees the sender's Hello / early symbols. Keep them in

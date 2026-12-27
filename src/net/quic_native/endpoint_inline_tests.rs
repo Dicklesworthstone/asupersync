@@ -474,3 +474,87 @@ fn test_cancellation_before_bind_fails_closed() {
         assert!(matches!(result, Err(QuicUdpEndpointError::Cancelled)));
     });
 }
+
+/// One client's end of a shared socket receives what the listener queues for it, and sends from
+/// the shared address.
+#[cfg(feature = "tls")]
+#[test]
+fn a_client_endpoint_receives_from_its_queue_and_counts_what_waits_there() {
+    run_test_with_cx(|cx| async move {
+        let config = QuicUdpEndpointConfig::default();
+        let address = "127.0.0.1:0".parse().unwrap();
+        let shared = QuicUdpEndpoint::bind(&cx, address, config.clone())
+            .await
+            .expect("bind shared");
+        let mut peer = QuicUdpEndpoint::bind(&cx, address, config)
+            .await
+            .expect("bind peer");
+        let peer_address = peer.local_addr();
+        let waiting = QueuedBytes::default();
+        let run = |payloads: &[&str]| {
+            let datagrams = payloads.iter().map(|payload| ReceivedPacket {
+                src_addr: peer_address,
+                data: payload.as_bytes().to_vec(),
+                receive_time: Instant::now(),
+                transmit_time: None,
+            });
+            ClientDatagrams::new(datagrams.collect(), waiting.clone())
+        };
+        let counted = || {
+            let client = waiting.client.load(Ordering::Relaxed);
+            assert_eq!(client, waiting.all.load(Ordering::Relaxed));
+            client
+        };
+        let texts = |batch: Vec<ReceivedPacket>| {
+            let texts = batch.into_iter().map(|packet| {
+                assert_eq!(packet.src_addr, peer_address);
+                String::from_utf8(packet.data).expect("text")
+            });
+            texts.collect::<Vec<_>>()
+        };
+
+        let (queue, datagrams) = mpsc::unbounded();
+        let mut client = shared.for_client(datagrams).expect("client");
+        queue.send(run(&["1", "22", "333"])).expect("queued");
+        queue.send(run(&["4444"])).expect("queued");
+        let all = 10 + 4 * ClientDatagrams::OVERHEAD;
+        assert_eq!(counted(), all);
+        let batch = client.receive_batch(&cx, 2).await.expect("receive");
+        assert_eq!(texts(batch), ["1", "22"]);
+        assert_eq!(counted(), all, "a run counts until its last datagram");
+        let batch = client.receive_batch(&cx, 8).await.expect("receive");
+        assert_eq!(texts(batch), ["333", "4444"]);
+        assert_eq!(counted(), 0);
+
+        let answer = OutgoingPacket {
+            dst_addr: peer_address,
+            data: b"answer".to_vec(),
+            send_time: None,
+        };
+        client.send_batch(&cx, &[answer]).await.expect("send");
+        let answers = peer.receive_batch(&cx, 1).await.expect("receive");
+        assert_eq!(answers[0].data, b"answer");
+        assert_eq!(answers[0].src_addr, shared.local_addr());
+
+        // What a client leaves behind no longer counts, whether it has begun with it or not.
+        queue.send(run(&["5", "6"])).expect("queued");
+        queue.send(run(&["7"])).expect("queued");
+        let batch = client.receive_batch(&cx, 1).await.expect("receive");
+        assert_eq!(texts(batch), ["5"]);
+        assert_ne!(counted(), 0);
+        drop(client);
+        assert_eq!(counted(), 0);
+
+        let (queue, datagrams) = mpsc::unbounded();
+        let mut client = shared.for_client(datagrams).expect("client");
+        queue.send(run(&["last"])).expect("queued");
+        drop(queue);
+        let batch = client.receive_batch(&cx, 8).await.expect("receive");
+        assert_eq!(texts(batch), ["last"]);
+        let ended = client.receive_batch(&cx, 8).await.expect_err("no socket");
+        assert!(
+            ended.to_string().contains("the listener's socket is gone"),
+            "{ended}"
+        );
+    });
+}

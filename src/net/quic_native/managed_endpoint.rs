@@ -173,14 +173,14 @@ fn clamp_receive_windows(
 /// Limits how fast stateless answers leave, whatever asks for them.
 #[cfg(feature = "tls")]
 #[derive(Debug, Default)]
-struct StatelessAnswerBudget {
+pub(crate) struct StatelessAnswerBudget {
     /// Until when the answers so far have used up the rate.
     used_until: Option<Instant>,
 }
 
 #[cfg(feature = "tls")]
 impl StatelessAnswerBudget {
-    fn take(&mut self, now: Instant) -> bool {
+    pub(crate) fn take(&mut self, now: Instant) -> bool {
         let used_until =
             self.used_until.map_or(now, |until| until.max(now)) + STATELESS_ANSWER_INTERVAL;
         let allowed = used_until.saturating_duration_since(now)

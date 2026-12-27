@@ -619,6 +619,87 @@ mod tests {
         });
     }
 
+    /// A packet above the limit is dropped like a lost one. The sender repeats it, and then there
+    /// may be room.
+    #[test]
+    fn stream_bytes_above_the_limit_are_dropped_without_an_ack_until_some_are_read() {
+        use crate::net::atp::protocol::varint::VarInt;
+        use crate::net::quic_native::handshake_driver::tests::{
+            CA_CERT_PEM, LEAF_CERT_PEM, leaf_key, parse_one_cert,
+        };
+        use crate::net::quic_native::handshake_driver::{client_config, server_config};
+        use futures_lite::future::{block_on, zip};
+
+        block_on(async {
+            let cx = Cx::for_testing();
+            let config = QuicConfig::default();
+            let endpoint = bind_endpoint(&cx, "127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let address = endpoint.local_addr();
+            let alpn = vec![ATP_QUIC_ALPN.to_vec()];
+            let roots = vec![parse_one_cert(CA_CERT_PEM)];
+            let chain = vec![parse_one_cert(LEAF_CERT_PEM)];
+            let client_tls = QuicClientTls {
+                server_name: ServerName::try_from("localhost").unwrap(),
+                config: client_config(roots, alpn.clone()).unwrap(),
+            };
+            let server_tls = QuicServerTls {
+                config: server_config(chain, leaf_key(), alpn).unwrap(),
+            };
+            let (client, server) = zip(
+                connect(&cx, address, &client_tls, &config),
+                accept(&cx, endpoint, &server_tls, &config),
+            )
+            .await;
+            let _client = client.unwrap();
+            let (mut server, early) = server.unwrap();
+            server.ingest_packets(&cx, early).unwrap();
+            server.terms.stream_limit = Some(1000);
+            let id = StreamId(0);
+            server.conn.accept_remote_stream(&cx, id).unwrap();
+            // Whether the packet with these stream bytes was taken in.
+            let take = |server: &mut QuicLink, packet_number, offset, len| {
+                let frame = QuicFrame::Stream {
+                    stream_id: VarInt(id.0),
+                    offset: Some(VarInt(offset)),
+                    data: Bytes::from(vec![7; len]),
+                    fin: false,
+                };
+                let packet = DecodedOneRttPacket {
+                    packet_number,
+                    frames: vec![frame],
+                };
+                server.pending_decoded_packets.push_back(packet);
+                let report = server.ingest_pending_received_packets(&cx, 1).unwrap();
+                assert_eq!(report.packets_consumed, 1);
+                assert!(!report.receive_backpressure);
+                assert!(server.pending_decoded_packets.is_empty());
+                report.one_rtt_packets_processed == 1
+            };
+
+            assert!(take(&mut server, 10, 0, 900));
+            assert!(!take(&mut server, 11, 900, 101));
+            assert!(take(&mut server, 12, 900, 100));
+            let answers = server
+                .conn
+                .generate_frames(&cx, PacketNumberSpace::ApplicationData, 65535)
+                .unwrap();
+            assert!(
+                answers.iter().any(|frame| matches!(frame,
+                    QuicFrame::Ack { largest_acknowledged, first_ack_range, .. }
+                        if largest_acknowledged.value() == 12 && first_ack_range.value() == 0
+                )),
+                "the dropped packet 11 must not be acknowledged: {answers:?}"
+            );
+
+            assert!(!take(&mut server, 13, 1000, 101));
+            let read = server.conn.read_stream_bytes(&cx, id, 101).unwrap();
+            assert_eq!(read.len(), 101);
+            assert!(take(&mut server, 14, 1000, 101));
+        });
+    }
+
     fn clean_window(bps: u64) -> DeliveryWindow {
         DeliveryWindow {
             max_bps: Some(bps),

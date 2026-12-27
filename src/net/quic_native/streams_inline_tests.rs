@@ -261,6 +261,41 @@ fn recv_reassembly_connection_budget_spans_streams_and_packets() {
 }
 
 #[test]
+fn unread_bytes_are_limited_across_streams_and_gaps_can_always_close() {
+    use crate::net::atp::protocol::varint::VarInt;
+    let mut table = StreamTable::new(StreamRole::Server, 0, 0, 1 << 20, 1 << 20);
+    let (a, b, new) = (StreamId(0), StreamId(4), StreamId(8));
+    let frame = |id: StreamId, offset: u64, len: usize| QuicFrame::Stream {
+        stream_id: VarInt(id.0),
+        offset: Some(VarInt(offset)),
+        data: Bytes::from(vec![7; len]),
+        fin: false,
+    };
+    for (id, offset, len) in [(a, 0, 100), (b, 50, 10)] {
+        table.accept_remote_stream(id).expect("stream");
+        table
+            .receive_stream_bytes(id, offset, Bytes::from(vec![7; len]), false)
+            .expect("receive");
+    }
+
+    // Stream a holds 100 bytes, and b counts 60 with its hole.
+    assert!(!table.unread_bytes_would_exceed(&[frame(a, 100, 40)], 200));
+    assert!(table.unread_bytes_would_exceed(&[frame(a, 100, 41)], 200));
+    assert!(table.unread_bytes_would_exceed(&[frame(new, 0, 41)], 200));
+    assert!(table.unread_bytes_would_exceed(&[frame(a, 100, 20), frame(b, 60, 21)], 200));
+    // One byte far ahead counts as much as everything before it.
+    assert!(table.unread_bytes_would_exceed(&[frame(b, 1000, 1)], 200));
+    // The rest of a's data and b's missing head pass at any limit.
+    assert!(!table.unread_bytes_would_exceed(&[frame(a, 60, 40), frame(b, 0, 50)], 0));
+
+    // Reading makes room, and a stopped stream keeps nothing.
+    assert_eq!(table.read_stream_bytes(a, 100).expect("read").len(), 100);
+    assert!(!table.unread_bytes_would_exceed(&[frame(a, 100, 140)], 200));
+    table.stop_receiving(b, 0).expect("stop");
+    assert!(!table.unread_bytes_would_exceed(&[frame(a, 100, 200), frame(b, 60, 900)], 200));
+}
+
+#[test]
 fn recv_reassembly_counts_one_hole_as_two_runs() {
     const FRAME_LEN: usize = 1024;
     const FRAMES: usize = 8192;
