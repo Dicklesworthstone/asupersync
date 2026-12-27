@@ -67,7 +67,7 @@ target-normal consumer edges. Root and excluded-fuzz manifest/lock hashes are
 joined from the child policy artifacts.
 
 The refreshed downstream lane uses `nightly-2026-12-12` and
-`-Z direct-minimal-versions`. Remote job `30170088586845780` passed on
+`-Z direct-minimal-versions`. Remote job `30170088586846575` passed on
 December 26. The separate full-transitive probe, job `30170088586845922`,
 still fails at
 `asupersync 0.4.4 -> nkeys 0.4.5 -> ed25519-dalek 2.0.0 -> curve25519-dalek 4.0.0`

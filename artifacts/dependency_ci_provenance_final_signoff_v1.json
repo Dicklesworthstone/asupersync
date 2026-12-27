@@ -36,8 +36,8 @@
     },
     {
       "path": "artifacts/downstream_consumer_proof_v1.json",
-      "sha256": "9b744f277cbbcb1d041888b2fd4fb0dba7e3d26100728ff1a2b0a28668775cc3",
-      "reviewed_prior_sha256": "d05ddf80091b5141a93cde95d9a01c51cdfd3bfe3a8c0ebf3c413f3243c817df",
+      "sha256": "86713e0b5bd073442f95b8a62489e16f01c847fd9cab57a60e9cee5321edb45e",
+      "reviewed_prior_sha256": "9b744f277cbbcb1d041888b2fd4fb0dba7e3d26100728ff1a2b0a28668775cc3",
       "owner_bead_id": "asupersync-mnotoo.3.5"
     },
     {
@@ -280,9 +280,9 @@
     "resolution_policy": "direct-minimal-versions",
     "tracked_package_count": 225,
     "direct_minimal_status": "pass",
-    "direct_minimal_rch_job_id": 30170088586845780,
-    "direct_minimal_rch_worker": "hz3",
-    "direct_minimal_observed_at": "2026-12-26T19:33:22Z",
+    "direct_minimal_rch_job_id": 30170088586846575,
+    "direct_minimal_rch_worker": "vmi1156319",
+    "direct_minimal_observed_at": "2026-12-26T22:44:04Z",
     "full_transitive_minimal_status": "blocked_upstream_transitive_range",
     "full_transitive_minimal_rch_job_id": 30170088586845922,
     "full_transitive_minimal_observed_at": "2026-12-26T19:51:50Z",

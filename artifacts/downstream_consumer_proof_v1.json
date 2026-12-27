@@ -12,7 +12,7 @@
     "toolchain_sha256": "f08eb8f735877d8829d0aa77fa61cffab975795b4e76ae72ad3273ba3f602e27",
     "toolchain_channel": "nightly-2026-12-12",
     "root_manifest_path": "Cargo.toml",
-    "root_manifest_sha256": "f9ec802790d8d7d00b3f90cdde3d1db203ab57914d476b1c7dba5579a3cb2627",
+    "root_manifest_sha256": "8156e7447da84be3155417f62587d25a9fe8fc48109de9da234b95fc0a4f9e65",
     "fixture_manifest_sha256": "d47df61ac5359be24bef210d62f4d72b4a45b3d6c4c7189f2766c509a71fc3b3",
     "tracked_lock_path": "tests/fixtures/downstream-consumer-proof/Cargo.lock",
     "tracked_lock_sha256": "7249817d7c9bba9a483db048a6f12d514c605b1ad1dd49146e53ca7e8b6f473a",
@@ -28,14 +28,14 @@
       "transitive_minimal_receipt": {"worker_id": "ovh-a", "job_id": 30013852322103473, "exit_code": 101, "diagnostic": "E0635 unknown feature stdsimd"}
     },
     "fresh_remote_receipt": {
-      "worker_id": "hz3",
-      "job_id": 30170088586845780,
+      "worker_id": "vmi1156319",
+      "job_id": 30170088586846575,
       "exit_code": 0,
-      "duration_ms": 152603,
-      "observed_at": "2026-12-26T19:33:22Z",
-      "source_base": "49d3048af94e29e171c1343f6a1356c6a30becb3",
+      "duration_ms": 369383,
+      "observed_at": "2026-12-26T22:44:04Z",
+      "source_base": "9ae68b5a9b89eb8d4db3593548cd0a4e3bd1725f",
       "overlay_fingerprint": "fe0d5151031be8fda7951fe7fe1f42f7ce344018fdb3ed21e6ada866b230b195",
-      "scope": "Locked default external-consumer compilation only; no runtime, full-transitive-minimal, other-feature, or other-platform claim. source_base is an unpublished candidate of this change with the same manifests, locks and toolchain; repairs for new Clippy findings followed it."
+      "scope": "Locked default external-consumer compilation only; no runtime, full-transitive-minimal, other-feature, or other-platform claim. source_base is an unpublished candidate with the same manifests, locks and toolchain; other changes of the same landing followed it."
     },
     "transitive_minimal_probe": {
       "status": "blocked_upstream_transitive_range",
