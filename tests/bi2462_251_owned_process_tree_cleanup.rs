@@ -304,7 +304,7 @@ fn cancelled_owned_process_polite_tree_exits_on_sigterm_without_sigkill() {
 
     runtime.block_on(async {
         let cx = Cx::current().expect("runtime root Cx");
-        let mut child = group_shell_command(r#"(echo ready; exec sleep 600) & wait"#)
+        let mut child = group_shell_command("(echo ready; exec sleep 600) & wait")
             .spawn_owned(&cx, OwnedProcessConfig::new(Duration::from_secs(5)))
             .await
             .expect("spawn_owned");

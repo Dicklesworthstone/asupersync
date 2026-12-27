@@ -98,7 +98,7 @@ pub const KNOWN_FINDINGS: &[AmbientFinding] = &[
     },
     AmbientFinding {
         file: "runtime/blocking_pool.rs",
-        line: 62,
+        line: 119,
         evidence_pattern: "Instant::now()",
         category: AmbientCategory::Time,
         severity: Severity::Low,
@@ -109,7 +109,7 @@ pub const KNOWN_FINDINGS: &[AmbientFinding] = &[
     // ── Spawn ───────────────────────────────────────────────────────────
     AmbientFinding {
         file: "time/sleep.rs",
-        line: 1087,
+        line: 1261,
         evidence_pattern: "std::thread::spawn",
         category: AmbientCategory::Spawn,
         severity: Severity::Medium,
@@ -119,7 +119,7 @@ pub const KNOWN_FINDINGS: &[AmbientFinding] = &[
     },
     AmbientFinding {
         file: "runtime/blocking_pool.rs",
-        line: 1451,
+        line: 1790,
         evidence_pattern: "thread::Builder::new()",
         category: AmbientCategory::Spawn,
         severity: Severity::Low,
@@ -155,13 +155,13 @@ pub const KNOWN_FINDINGS: &[AmbientFinding] = &[
     },
     AmbientFinding {
         file: "net/atp/transport_common/metadata.rs",
-        line: 2863,
+        line: 3060,
         evidence_pattern: "std::fs::metadata",
         category: AmbientCategory::Io,
         severity: Severity::Low,
-        description: "Blocking-pool metadata read for applying committed entry timestamps",
+        description: "Blocking-pool entry metadata read on targets that are neither Unix nor Windows",
         exempt: true,
-        exemption_reason: Some("ATP metadata applier owns this filesystem provider boundary"),
+        exemption_reason: Some("ATP metadata reader owns this filesystem provider boundary"),
     },
 ];
 

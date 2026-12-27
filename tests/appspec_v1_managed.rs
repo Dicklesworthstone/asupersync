@@ -451,7 +451,7 @@ mod typed_actors {
         for missing_spawn in [false, true] {
             let state = Arc::new(State::default());
             let (binding, receiver) = binding(&state, false, false);
-            let mut declaration = manifest(Some(if missing_spawn { 1 } else { 0 }));
+            let mut declaration = manifest(Some(u32::from(missing_spawn)));
             if missing_spawn {
                 declaration["services"][0]["actors"][0]["required_capabilities"]["cx_capabilities"] =
                     json!(["pure"]);
@@ -4772,7 +4772,7 @@ mod service_budgets {
                     .as_array_mut()
                     .unwrap()
                     .push(json!({"name": "service", "poll_quota": 32}));
-                let index = if invalid_name == "service" { 1 } else { 0 };
+                let index = usize::from(invalid_name == "service");
                 declaration["budgets"][index][field] = value;
                 let calls = Arc::new(AtomicUsize::new(0));
                 let factory_calls = Arc::clone(&calls);

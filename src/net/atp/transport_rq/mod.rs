@@ -13175,6 +13175,7 @@ pub async fn receive_connection_with_outcome(
 }
 
 /// [`receive_connection_with_outcome`] with explicit receiver-only options.
+///
 /// Late cancellation is acknowledged only after complete publication and
 /// cooperative cleanup, as in [`receive_once_with_options_and_outcome`].
 #[allow(clippy::too_many_arguments)]
@@ -19606,9 +19607,10 @@ where
     .await
 }
 
-/// [`serve_with_outcome`] with explicit receiver-only options. A late
-/// cancellation is acknowledged after publication and cleanup, before the
-/// final callback; the accept loop then follows its existing stop behavior.
+/// [`serve_with_outcome`] with explicit receiver-only options.
+///
+/// A late cancellation is acknowledged after publication and cleanup, before
+/// the final callback; the accept loop then follows its existing stop behavior.
 #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 pub async fn serve_with_options_and_outcome<F>(
     cx: &Cx,

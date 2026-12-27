@@ -2212,13 +2212,15 @@ pub async fn receive_bonded_with_preflight_timeout(
     .await
 }
 
-/// Receive from a bounded number of donors. The upper bound determines the
-/// wire assignments; the lower bound is the number of accepted welcomes needed
-/// to proceed. Once the lower bound is met, further enrollments get one
-/// shared `accept_timeout` window. Missing systematic symbols are requested
-/// from the surviving donors through normal authenticated repair. A singleton
-/// range retains strict enrollment. An optional initial preflight timeout
-/// covers path probes before the first enrollment.
+/// Receive from a bounded number of donors.
+///
+/// The upper bound determines the wire assignments; the lower bound is the
+/// number of accepted welcomes needed to proceed. Once the lower bound is met,
+/// further enrollments get one shared `accept_timeout` window. Missing
+/// systematic symbols are requested from the surviving donors through normal
+/// authenticated repair. A singleton range retains strict enrollment. An
+/// optional initial preflight timeout covers path probes before the first
+/// enrollment.
 #[allow(clippy::too_many_arguments)]
 pub async fn receive_bonded_with_enrollment_range(
     cx: &Cx,

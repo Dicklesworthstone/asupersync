@@ -131,7 +131,7 @@ impl Admission {
             future.as_mut().poll(&mut task),
             Poll::Ready(Err(Failure::Bulkhead(BulkheadAcquireError::Admission(
                 BulkheadError::QueueFull
-            )))) | Poll::Ready(Err(Failure::Rate(RateLimitAcquireError::Admission(
+            )) | Failure::Rate(RateLimitAcquireError::Admission(
                 RateLimitError::RateLimitExceeded
             ))))
         ));
@@ -176,8 +176,10 @@ fn registrations(cx: &Cx) -> usize {
 
 fn assert_cancelled(result: &Result<(), Failure>, reason: &CancelReason) {
     match result {
-        Err(Failure::Bulkhead(BulkheadAcquireError::Cancelled(actual)))
-        | Err(Failure::Rate(RateLimitAcquireError::Cancelled(actual))) => {
+        Err(
+            Failure::Bulkhead(BulkheadAcquireError::Cancelled(actual))
+            | Failure::Rate(RateLimitAcquireError::Cancelled(actual)),
+        ) => {
             assert_eq!(actual, reason);
         }
         other => panic!("admission must preserve the complete cancellation reason: {other:?}"),

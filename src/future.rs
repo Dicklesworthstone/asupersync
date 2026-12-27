@@ -132,7 +132,7 @@ struct ZipProj<'a, F1: Future, F2: Future> {
 impl<F1: Future, F2: Future> Zip<F1, F2> {
     #[allow(unsafe_code)]
     fn project(self: Pin<&mut Self>) -> ZipProj<'_, F1, F2> {
-        // SAFETY: `future1` and `future2` are structurally pinned; `output1` and `output2` are never moved while pinned.
+        // SAFETY: `future1` and `future2` are structurally pinned; `output1` and `output2` are not pinned.
         let this = unsafe { self.get_unchecked_mut() };
         ZipProj {
             future1: unsafe { Pin::new_unchecked(&mut this.future1) },

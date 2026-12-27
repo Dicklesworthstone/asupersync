@@ -704,9 +704,10 @@ impl PendingCancelReason {
 }
 
 /// One-shot handoff from canonical identity admission to runnable-lane
-/// publication. Cached handle aborts are replayed and the effective Cx
-/// cancellation state is sampled before the admitted task becomes
-/// scheduler-visible.
+/// publication.
+///
+/// Cached handle aborts are replayed and the effective Cx cancellation state is
+/// sampled before the admitted task becomes scheduler-visible.
 #[doc(hidden)]
 #[must_use = "admitted tasks must cross the runnable publication boundary"]
 pub struct AdmissionPublication {

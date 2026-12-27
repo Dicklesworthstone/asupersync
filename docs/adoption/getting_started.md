@@ -243,9 +243,10 @@ links. Clock skew/reset move the clock of the participant they name, which
 only lease roles read; this fixture has none. Disk pressure/recovery, delayed
 cleanup, and process stall/resume affect a synthetic effect summary. Host
 crash/restart are recorded but do not simulate those behaviors. The network
-section shapes saga, replication, lease and hub messages, as described above. The
-cancellation section is validation-only, and participant names validate fault
-references.
+section shapes saga, replication, lease and hub messages, as described above.
+`frankenlab cancel` executes the cancellation section. `run`, `replay` and seed
+exploration only validate it, and `explore --exact` refuses a scenario that has
+one. Participant names validate fault references.
 
 ## JSON result output
 

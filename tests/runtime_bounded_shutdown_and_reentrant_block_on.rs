@@ -759,9 +759,10 @@ fn assert_blocking_worker_last_owner_teardown(unwind: bool) {
             release_rx
                 .recv()
                 .expect("parent releases the blocking owner");
-            if unwind {
-                panic!("intentional last runtime handle unwind on blocking worker");
-            }
+            assert!(
+                !unwind,
+                "intentional last runtime handle unwind on blocking worker"
+            );
             drop(owner);
             result_tx.send(42_u32).expect("report completed owner drop");
         })

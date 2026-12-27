@@ -339,28 +339,32 @@ fn public_retirement_oracle_negative_control_minimizes_mismatch_and_emits_report
     fn execute_schedule(steps: &[Step]) -> Result<(), Violation> {
         let mut lab = LabRuntime::new(LabConfig::new(110_999));
         let root = lab.state.create_root_region(Budget::INFINITE);
-        let mut admitted: BTreeMap<usize, (TaskId, bool)> = BTreeMap::new();
+        let mut admitted: BTreeMap<usize, (TaskId, TaskHandle<u64>, bool)> = BTreeMap::new();
         let mut noop_cx = Context::from_waker(Waker::noop());
         let observer_cx = Cx::for_testing();
 
         for (step_index, &step) in steps.iter().enumerate() {
             match step {
                 Step::Admit(logical) => {
-                    let (task_id, _handle) = lab
+                    let (task_id, handle) = lab
                         .state
                         .create_task(root, Budget::INFINITE, async move { logical as u64 })
                         .expect("admit task");
-                    admitted.insert(logical, (task_id, false));
+                    admitted.insert(logical, (task_id, handle, false));
                 }
                 Step::DeliverAndCheckPrematureJoin {
                     logical,
                     bypass_retirement,
                 } => {
-                    let Some(&(task_id, retired)) = admitted.get(&logical) else {
+                    let Some((task_id, handle, retired)) = admitted.get_mut(&logical) else {
                         continue;
                     };
+                    let (task_id, retired) = (*task_id, *retired);
                     if let Some(stored) = lab.state.get_stored_future(task_id) {
-                        let _ = stored.poll(&mut noop_cx);
+                        assert!(
+                            stored.poll(&mut noop_cx).is_ready(),
+                            "the task has sent its result"
+                        );
                     }
                     if bypass_retirement {
                         // Negative control: pair the still-unretired admitted record
@@ -382,13 +386,10 @@ fn public_retirement_oracle_negative_control_minimizes_mismatch_and_emits_report
                             });
                         }
                     } else {
-                        // Positive control: spawn through real Cx::spawn inside Lab
-                        // and verify its task is not retired until `task_completed`.
-                        let mut join_done = false;
-                        if retired && lab.state.task(task_id).is_none() {
-                            join_done = true;
-                        }
-                        if join_done && !retired {
+                        // Positive control: the handle of the admitted record has its
+                        // result, and must not show it while the record is unretired.
+                        let mut poll_cx = Context::from_waker(Waker::noop());
+                        if handle.poll_join(&mut poll_cx).is_ready() && !retired {
                             return Err(Violation {
                                 logical,
                                 task_id,
@@ -398,7 +399,7 @@ fn public_retirement_oracle_negative_control_minimizes_mismatch_and_emits_report
                     }
                 }
                 Step::Retire(logical) => {
-                    if let Some((task_id, retired)) = admitted.get_mut(&logical)
+                    if let Some((task_id, _, retired)) = admitted.get_mut(&logical)
                         && !*retired
                     {
                         let _ = lab.state.task_completed(*task_id);

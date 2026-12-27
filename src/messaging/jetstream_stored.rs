@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn stored_message_rejects_invalid_or_misbound_response() {
         for reply in [
-            br#"{}"#.as_slice(),
+            b"{}".as_slice(),
             br#"{"subject":"orders.one","seq":7,"time":"2026-11-30T21:00:00Z","message":{}}"#,
             br#"{"message":{"subject":"orders.one","seq":7,"seq":8,"time":"t"}}"#,
             br#"{"message":{"subject":"orders.one","seq":7,"time":"t","data":"AA=A"}}"#,

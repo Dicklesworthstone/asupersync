@@ -98,6 +98,7 @@ pub enum NativeRemoteAdmissionError {
 }
 
 /// Refusal before an admitted invocation has acquired its owning child region.
+///
 /// Later native dispatch failures and actual protocol outcomes remain in the
 /// returned [`RemoteRunReport`] or [`RemoteRunHandle`].
 #[derive(Debug, thiserror::Error)]
