@@ -209,7 +209,11 @@ fn non_main_ref_is_refused_instead_of_reused() {
     assert_eq!(receipt["decision"].as_str(), Some("refuse-cache-key"));
     assert_eq!(receipt["cache_key_valid"].as_bool(), Some(false));
     assert_eq!(receipt["cache_key"].as_str(), Some(""));
-    assert!(refusal_codes(&receipt).contains(&"non-main-ref".to_string()));
+    assert!(
+        refusal_codes(&receipt)
+            .iter()
+            .any(|item| item == "non-main-ref")
+    );
 }
 
 #[test]
@@ -221,7 +225,11 @@ fn unknown_head_sha_is_refused_instead_of_reused() {
 
     assert_eq!(receipt["decision"].as_str(), Some("refuse-cache-key"));
     assert_eq!(receipt["cache_key_valid"].as_bool(), Some(false));
-    assert!(refusal_codes(&receipt).contains(&"unknown-head-sha".to_string()));
+    assert!(
+        refusal_codes(&receipt)
+            .iter()
+            .any(|item| item == "unknown-head-sha")
+    );
 }
 
 #[test]

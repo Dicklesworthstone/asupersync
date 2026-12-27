@@ -482,7 +482,7 @@ fn service_drain_keeps_committing_workers_and_their_receipts() {
         .await;
         service.stop_accepting();
         {
-            let mut drain = Box::pin(service.drain_next());
+            let mut drain = std::pin::pin!(service.drain_next());
             assert!(
                 drain
                     .as_mut()

@@ -373,8 +373,8 @@ fn relay_direction(
                     data_payload_bytes.fetch_add(frame.payload.len(), Ordering::SeqCst);
                 }
                 let target = Some(frame.frame_type()) == attack.target();
-                let authenticated = if target {
-                    match &attack {
+                let authenticated = target
+                    && match &attack {
                         Attack::StripOffer | Attack::TamperOffer | Attack::ObserveSchema(_) => {
                             frame
                                 .header
@@ -415,10 +415,7 @@ fn relay_direction(
                             .header
                             .extensions
                             .contains_key(&CONTROL_AUTH_EXTENSION),
-                    }
-                } else {
-                    false
-                };
+                    };
                 if target && authenticated && !observed.swap(true, Ordering::SeqCst) {
                     match &attack {
                         Attack::Pass => unreachable!("pass-through relay has no attack target"),

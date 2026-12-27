@@ -102,8 +102,8 @@
     "lockfile_tracked": true,
     "toolchain": {
       "path": "rust-toolchain.toml",
-      "sha256": "99838b6a25561af2c5b180941bb81adad3ef25f22ae297a6f7ddec2caa151c6f",
-      "channel": "nightly-2026-08-31",
+      "sha256": "f08eb8f735877d8829d0aa77fa61cffab975795b4e76ae72ad3273ba3f602e27",
+      "channel": "nightly-2026-12-12",
       "components": ["rustfmt", "clippy"],
       "inheritance": "The excluded fuzz workspace is below the repository root and therefore inherits this parent rustup override."
     },
@@ -135,7 +135,7 @@
         "dependencies": ["arbitrary", "cc"]
       },
       "cc": {
-        "version": "1.4.4",
+        "version": "1.16.0",
         "dependencies": ["find-msvc-tools", "jobserver", "libc", "shlex"],
         "prerequisites": "A working C/C++ compiler, linker, archiver, and the pinned nightly Rust toolchain are required to build libFuzzer targets."
       }

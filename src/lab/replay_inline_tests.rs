@@ -1418,7 +1418,8 @@ fn divergence_corpus_entry_tracks_lineage_and_promotion_state() {
     assert!(
         entry
             .mismatch_fields
-            .contains(&"semantics.obligation_balance.balanced".to_string()),
+            .iter()
+            .any(|item| item == "semantics.obligation_balance.balanced"),
         "mismatch fields should retain the semantic mismatch path"
     );
     assert!(
@@ -1801,7 +1802,8 @@ fn differential_bundle_artifacts_capture_repro_and_minimization_lineage() {
         bundle
             .repro_manifest
             .repro_commands
-            .contains(&"cargo test divergence.registry.case -- --nocapture".to_string())
+            .iter()
+            .any(|item| item == "cargo test divergence.registry.case -- --nocapture")
     );
     assert!(
         bundle

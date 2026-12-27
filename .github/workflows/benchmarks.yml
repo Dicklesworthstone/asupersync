@@ -17,7 +17,7 @@ env:
   RUST_BACKTRACE: 1
   # Keep in sync with rust-toolchain.toml (issue #53: CI must exercise the
   # same pinned nightly that local/rch/downstream builds resolve).
-  RUST_TOOLCHAIN: nightly-2026-07-05
+  RUST_TOOLCHAIN: nightly-2026-12-12
   RCH_BIN: ./scripts/rch_ci_fallback.sh
   # Reduce benchmark noise
   CARGO_INCREMENTAL: 0

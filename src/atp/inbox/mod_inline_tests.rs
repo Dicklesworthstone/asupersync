@@ -643,5 +643,5 @@ fn daemon_diagnostics_have_stable_rows() {
     let rows = diagnostics.stable_human_lines();
     assert_eq!(rows[0], "lifecycle running");
     assert_eq!(rows[1], "platform linux-x8...");
-    assert!(rows.contains(&"disk_available_bytes 4096".to_string()));
+    assert!(rows.iter().any(|item| item == "disk_available_bytes 4096"));
 }

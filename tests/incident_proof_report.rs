@@ -318,7 +318,8 @@ fn aggregation_distinguishes_fixture_blocked_flaky_unsupported_no_win_and_fail()
     assert!(
         blocked
             .block_kinds
-            .contains(&"stale_fixture_hash".to_string())
+            .iter()
+            .any(|item| item == "stale_fixture_hash")
     );
     let blocked_validation =
         validate_incident_proof_report(&blocked, IncidentProofReportGateConfig::default());
@@ -333,7 +334,7 @@ fn aggregation_distinguishes_fixture_blocked_flaky_unsupported_no_win_and_fail()
         flaky.support_class,
         IncidentProofSupportClass::FollowUpRequired
     );
-    assert!(flaky.block_kinds.contains(&"flaky_oracle".to_string()));
+    assert!(flaky.block_kinds.iter().any(|item| item == "flaky_oracle"));
 
     let no_win = proof_report_for_minimizer_scenario(
         "budget-exhausted",
@@ -341,7 +342,12 @@ fn aggregation_distinguishes_fixture_blocked_flaky_unsupported_no_win_and_fail()
     );
     assert_eq!(no_win.status, IncidentProofReportStatus::NoWin);
     assert_eq!(no_win.support_class, IncidentProofSupportClass::NoWin);
-    assert!(no_win.block_kinds.contains(&"budget_exhausted".to_string()));
+    assert!(
+        no_win
+            .block_kinds
+            .iter()
+            .any(|item| item == "budget_exhausted")
+    );
 
     let unsupported = proof_report_for_promotion_scenario("unsupported-conformance-target");
     assert_eq!(unsupported.status, IncidentProofReportStatus::Unsupported);
@@ -352,7 +358,8 @@ fn aggregation_distinguishes_fixture_blocked_flaky_unsupported_no_win_and_fail()
     assert!(
         unsupported
             .block_kinds
-            .contains(&"unsupported_promotion_target".to_string())
+            .iter()
+            .any(|item| item == "unsupported_promotion_target")
     );
 
     let mut failing = proof_report_for_promotion_scenario("promote-crashpack-unit-proof");

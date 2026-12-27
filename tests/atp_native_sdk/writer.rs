@@ -93,7 +93,7 @@ fn native_writer_delivers_exact_bytes_and_shutdown_waits_for_the_peer() {
             // ready, even for an empty object. Dropping this wait must retain
             // the worker and the same EOF, not abort or manufacture a receipt.
             {
-                let mut shutdown = Box::pin(writer.shutdown());
+                let mut shutdown = std::pin::pin!(writer.shutdown());
                 assert!(
                     shutdown
                         .as_mut()
@@ -172,7 +172,7 @@ fn native_writer_pending_write_is_cancel_safe_and_capacity_is_pre_enqueued() {
                 Pin::new(&mut writer).poll_write(&mut ctx, b"123456789"),
                 Poll::Ready(Ok(7))
             ));
-            let mut pending = Box::pin(writer.write_all(b"not-accepted"));
+            let mut pending = std::pin::pin!(writer.write_all(b"not-accepted"));
             for _ in 0..16 {
                 assert!(pending.as_mut().poll(&mut ctx).is_pending());
             }

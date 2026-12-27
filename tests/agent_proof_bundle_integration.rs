@@ -104,7 +104,8 @@ fn replay_instructions_categorize_commands_by_safety() {
         bundle
             .replay_instructions
             .safe_commands
-            .contains(&"cargo test".to_string())
+            .iter()
+            .any(|item| item == "cargo test")
     );
 }
 

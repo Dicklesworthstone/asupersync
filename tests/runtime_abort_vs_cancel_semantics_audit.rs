@@ -130,6 +130,8 @@
 //!     without destructor unwinding),
 //!     would all be caught by the behavioral and structural pins below.
 
+#![recursion_limit = "256"]
+
 use asupersync::channel::mpsc::{self, SendError};
 use asupersync::channel::oneshot;
 use asupersync::cx::Cx;

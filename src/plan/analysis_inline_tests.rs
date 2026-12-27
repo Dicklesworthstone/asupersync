@@ -511,8 +511,8 @@ fn obligation_flow_join_combines_children() {
     let f2 = ObligationFlow::leaf_with_obligation("obl:b".to_string());
     let joined = f1.join(f2);
     assert_eq!(joined.reserves.len(), 2);
-    assert!(joined.reserves.contains(&"obl:a".to_string()));
-    assert!(joined.reserves.contains(&"obl:b".to_string()));
+    assert!(joined.reserves.iter().any(|item| item == "obl:a"));
+    assert!(joined.reserves.iter().any(|item| item == "obl:b"));
 }
 
 #[test]
@@ -522,8 +522,8 @@ fn obligation_flow_race_adds_leak_risk() {
     let raced = f1.race(f2);
     // Both are started, loser may leak.
     assert!(!raced.leak_on_cancel.is_empty());
-    assert!(raced.leak_on_cancel.contains(&"obl:a".to_string()));
-    assert!(raced.leak_on_cancel.contains(&"obl:b".to_string()));
+    assert!(raced.leak_on_cancel.iter().any(|item| item == "obl:a"));
+    assert!(raced.leak_on_cancel.iter().any(|item| item == "obl:b"));
 }
 
 #[test]
@@ -541,7 +541,8 @@ fn analyzer_tracks_obligation_flow_for_annotated_leaves() {
         join_node
             .obligation_flow
             .reserves
-            .contains(&"obl:permit".to_string())
+            .iter()
+            .any(|item: &String| item == "obl:permit")
     );
 }
 
@@ -576,7 +577,8 @@ fn timeout_over_obligation_leaf_reports_cancel_leak_risk() {
         timeout_node
             .obligation_flow
             .leak_on_cancel
-            .contains(&"obl:lease".to_string())
+            .iter()
+            .any(|item| item == "obl:lease")
     );
     assert_eq!(timeout_node.obligation, ObligationSafety::MayLeak);
     assert_eq!(timeout_node.cancel, CancelSafety::MayOrphan);

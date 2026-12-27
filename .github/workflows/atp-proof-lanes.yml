@@ -114,7 +114,7 @@ jobs:
     - name: Setup pinned Rust toolchain
       uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # upstream branch snapshot 2026-07-16
       with:
-        toolchain: nightly-2026-07-05
+        toolchain: nightly-2026-12-12
         targets: x86_64-unknown-linux-gnu
 
     - name: Verify clean commit-bound checkout

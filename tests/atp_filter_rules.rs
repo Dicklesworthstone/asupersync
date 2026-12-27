@@ -33,15 +33,15 @@ fn acceptance_excludes_target_and_tmp_but_keeps_a_needed_subdir() {
     // target/ subtree fully pruned.
     assert!(!selected.iter().any(|p| p.starts_with("target")));
     // *.tmp excluded everywhere it is matched by the basename rule...
-    assert!(selected.contains(&"src/main.rs".to_string()));
-    assert!(selected.contains(&"src/keep".to_string()));
-    assert!(selected.contains(&"src/keep/important.rs".to_string()));
+    assert!(selected.iter().any(|item| item == "src/main.rs"));
+    assert!(selected.iter().any(|item| item == "src/keep"));
+    assert!(selected.iter().any(|item| item == "src/keep/important.rs"));
     // The include rule matched the *directory* src/keep (rescue), but *.tmp still
     // excludes individual tmp files (first-match: "+ src/keep/" only matches the
     // dir, not the tmp file, so "- *.tmp" wins for the file).
-    assert!(!selected.contains(&"src/keep/cache.tmp".to_string()));
-    assert!(!selected.contains(&"src/scratch.tmp".to_string()));
-    assert!(!selected.contains(&"notes.tmp".to_string()));
+    assert!(!selected.iter().any(|item| item == "src/keep/cache.tmp"));
+    assert!(!selected.iter().any(|item| item == "src/scratch.tmp"));
+    assert!(!selected.iter().any(|item| item == "notes.tmp"));
 }
 
 #[test]

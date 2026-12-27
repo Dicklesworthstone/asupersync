@@ -582,7 +582,8 @@ fn failure_fixtures_and_non_claims_fail_closed() {
     assert!(
         missing_trace_ledger
             .missing_required_fields
-            .contains(&"trace_summary".to_string())
+            .iter()
+            .any(|item| item == "trace_summary")
     );
 
     let mut missing_locks = heatmap_input("quiet-baseline");
@@ -595,7 +596,8 @@ fn failure_fixtures_and_non_claims_fail_closed() {
     assert!(
         missing_locks_ledger
             .missing_required_fields
-            .contains(&"lock_metrics".to_string())
+            .iter()
+            .any(|item| item == "lock_metrics")
     );
 
     let mut missing_lanes = heatmap_input("quiet-baseline");
@@ -608,7 +610,8 @@ fn failure_fixtures_and_non_claims_fail_closed() {
     assert!(
         missing_lanes_ledger
             .missing_required_fields
-            .contains(&"scheduler_lanes".to_string())
+            .iter()
+            .any(|item| item == "scheduler_lanes")
     );
 
     assert!(bool_field(&artifact["proof_lane"], "remote_required"));

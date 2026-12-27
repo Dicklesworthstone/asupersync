@@ -646,5 +646,5 @@ fn fault_channel_convenience_constructor() {
     while let Ok(v) = rx.try_recv() {
         received.push(v);
     }
-    assert!(received.contains(&"hello".to_string()));
+    assert!(received.iter().any(|item: &String| item == "hello"));
 }

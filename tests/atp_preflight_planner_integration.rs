@@ -83,7 +83,8 @@ async fn test_cache_hit_scenario() {
     assert!(
         plan.cache_analysis
             .cache_locations
-            .contains(&"local".to_string())
+            .iter()
+            .any(|item: &String| item == "local")
     );
 }
 

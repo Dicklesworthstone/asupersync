@@ -296,14 +296,13 @@ fn encoder_yields_while_emitting_large_frames_to_a_ready_writer() {
         assert_eq!(pending, 0);
         assert_eq!(encoder.get_ref().writes, 0);
 
-        let mut poll =
-            |enc: Pin<&mut ZstdEncoder<ReadyWriter>>, cx: &mut Context<'_>| match operation {
-                "write" => enc.poll_write(cx, b"+"),
-                "flush" => enc.poll_flush(cx).map_ok(|()| 0),
-                "shutdown" => enc.poll_shutdown(cx).map_ok(|()| 0),
-                _ => unreachable!(),
-            };
-        let first = checked_encoder_poll(&mut encoder, &wakes, &mut cx, &mut poll);
+        let poll = |enc: Pin<&mut ZstdEncoder<ReadyWriter>>, cx: &mut Context<'_>| match operation {
+            "write" => enc.poll_write(cx, b"+"),
+            "flush" => enc.poll_flush(cx).map_ok(|()| 0),
+            "shutdown" => enc.poll_shutdown(cx).map_ok(|()| 0),
+            _ => unreachable!(),
+        };
+        let first = checked_encoder_poll(&mut encoder, &wakes, &mut cx, poll);
         assert!(
             first.is_pending(),
             "{operation} must yield before draining 8 MiB"

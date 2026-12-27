@@ -437,7 +437,7 @@ pub mod native {
             .context("receipt", report)
             .suggestion("Inspect the observed receipt and retained recovery paths before retrying; output failure does not roll back filesystem effects")
         };
-        output.write(report).map_err(&failed)?;
+        output.write(report).map_err(failed)?;
         output.flush().map_err(failed)
     }
 

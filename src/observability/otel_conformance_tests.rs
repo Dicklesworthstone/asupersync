@@ -18659,7 +18659,8 @@ fn validate_reserved_key_handling_logic(result: &ReservedKeyHandlingResult) -> R
     // Critical check: extracted scope values should match found reserved keys
     if result
         .reserved_keys_found
-        .contains(&"otel.scope.name".to_string())
+        .iter()
+        .any(|item| item == "otel.scope.name")
         && result.extracted_scope_name.is_none()
     {
         return Err("CRITICAL: otel.scope.name found but not extracted to scope".to_string());
@@ -18667,7 +18668,8 @@ fn validate_reserved_key_handling_logic(result: &ReservedKeyHandlingResult) -> R
 
     if result
         .reserved_keys_found
-        .contains(&"otel.scope.version".to_string())
+        .iter()
+        .any(|item| item == "otel.scope.version")
         && result.extracted_scope_version.is_none()
     {
         return Err("CRITICAL: otel.scope.version found but not extracted to scope".to_string());

@@ -1551,8 +1551,8 @@ fn validate_cross_cutting_and_gates(
     let unowned_resource_count = resource_rows
         .iter()
         .filter(|row| {
-            !row.get("implementation_owner").is_some_and(&is_resolved)
-                || !row.get("verification_owner").is_some_and(&is_resolved)
+            !row.get("implementation_owner").is_some_and(is_resolved)
+                || !row.get("verification_owner").is_some_and(is_resolved)
                 || row
                     .get("terminal_gates")
                     .and_then(Value::as_array)
@@ -1564,8 +1564,8 @@ fn validate_cross_cutting_and_gates(
     let unowned_operation_count = operation_rows
         .iter()
         .filter(|row| {
-            !row.get("implementation_owner").is_some_and(&is_resolved)
-                || !row.get("verification_owner").is_some_and(&is_resolved)
+            !row.get("implementation_owner").is_some_and(is_resolved)
+                || !row.get("verification_owner").is_some_and(is_resolved)
                 || row
                     .get("terminal_gates")
                     .and_then(Value::as_array)
@@ -1578,7 +1578,7 @@ fn validate_cross_cutting_and_gates(
                     .is_none_or(|transitions| {
                         transitions
                             .iter()
-                            .any(|transition| !transition.get("owner").is_some_and(&is_resolved))
+                            .any(|transition| !transition.get("owner").is_some_and(is_resolved))
                     })
         })
         .count();
@@ -1589,7 +1589,7 @@ fn validate_cross_cutting_and_gates(
     }
 
     for invariant in invariants {
-        if !invariant.get("owner").is_some_and(&is_resolved) {
+        if !invariant.get("owner").is_some_and(is_resolved) {
             return Err(format!(
                 "{} has an unresolved invariant owner",
                 text(invariant, "invariant_id")?
@@ -1601,7 +1601,7 @@ fn validate_cross_cutting_and_gates(
         .get("authority")
         .ok_or_else(|| "authority is missing".to_owned())?;
     for key in AUTHORITY_KEYS.iter().filter(|key| key.ends_with("_owner")) {
-        if !authority.get(*key).is_some_and(&is_resolved) {
+        if !authority.get(*key).is_some_and(is_resolved) {
             return Err(format!(
                 "authority field {key} has an unresolved tracker owner"
             ));
@@ -1613,7 +1613,7 @@ fn validate_cross_cutting_and_gates(
         .ok_or_else(|| "ownership_and_gates is missing".to_owned())?;
     exact_keys(gates, OWNERSHIP_KEYS, "ownership_and_gates")?;
     for key in OWNERSHIP_KEYS.iter().filter(|key| key.ends_with("_owner")) {
-        if !gates.get(*key).is_some_and(&is_resolved) {
+        if !gates.get(*key).is_some_and(is_resolved) {
             return Err(format!(
                 "ownership field {key} has an unresolved tracker owner"
             ));

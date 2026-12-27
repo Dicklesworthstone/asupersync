@@ -22,7 +22,7 @@ const GEAR: [u64; 256] = {
     table
 };
 
-pub(crate) struct LongDistanceFinder {
+pub struct LongDistanceFinder {
     positions: Vec<usize>,
     local: DoubleFastFinder,
     local_matches: Vec<Match>,

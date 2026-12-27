@@ -831,7 +831,8 @@ fn ucr19_mutation_extra_runtime_line_rejected_with_exact_path() {
     assert!(
         dup_062
             .enabled_features
-            .contains(&"proc-macros".to_string())
+            .iter()
+            .any(|item: &String| item == "proc-macros")
     );
 }
 
@@ -893,7 +894,12 @@ fn ucr19_mutation_distinct_raptorq_codec_source_rejected_with_exact_path() {
             "raptorq@2.0.2"
         ]
     );
-    assert!(ext_violation.enabled_features.contains(&"std".to_string()));
+    assert!(
+        ext_violation
+            .enabled_features
+            .iter()
+            .any(|item: &String| item == "std")
+    );
 }
 
 #[test]
@@ -945,7 +951,8 @@ fn ucr19_mutation_renamed_duplicates_and_different_revision_rejected() {
     assert!(
         renamed_rt
             .enabled_features
-            .contains(&"runtime-core".to_string())
+            .iter()
+            .any(|item: &String| item == "runtime-core")
     );
 
     let renamed_rq = renamed_report
@@ -1020,7 +1027,8 @@ fn ucr19_mutation_renamed_duplicates_and_different_revision_rejected() {
     assert!(
         src_violation
             .enabled_features
-            .contains(&"native-runtime".to_string())
+            .iter()
+            .any(|item: &String| item == "native-runtime")
     );
 
     // Part C: Same crates.io registry source + version 0.7.0 with mutated lockfile checksum -> rejected!
@@ -1100,12 +1108,14 @@ fn ucr19_mutation_unified_transitive_features_detected_and_attributed() {
     assert!(
         feat_violation
             .enabled_features
-            .contains(&"test-internals".to_string())
+            .iter()
+            .any(|item: &String| item == "test-internals")
     );
     assert!(
         feat_violation
             .enabled_features
-            .contains(&"runtime-core".to_string())
+            .iter()
+            .any(|item: &String| item == "runtime-core")
     );
 }
 

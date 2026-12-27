@@ -149,7 +149,8 @@ fn test_k_prime_boundary_conditions() {
             assert!(
                 conformance
                     .verified_guarantees
-                    .contains(&"inactivation_decode_correctness".to_string())
+                    .iter()
+                    .any(|item| item == "inactivation_decode_correctness")
             );
         }
 
@@ -204,7 +205,8 @@ fn test_corrupted_symbol_fallback() {
     assert!(
         conformance
             .verified_guarantees
-            .contains(&"linear_algebra_gf256".to_string())
+            .iter()
+            .any(|item| item == "linear_algebra_gf256")
     );
 
     println!(
@@ -284,7 +286,8 @@ fn test_comprehensive_conformance_validation() {
         assert!(
             conformance
                 .verified_guarantees
-                .contains(&guarantee.to_string()),
+                .iter()
+                .any(|item| item == guarantee),
             "Missing guarantee: {}",
             guarantee
         );

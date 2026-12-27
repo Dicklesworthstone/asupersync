@@ -30,7 +30,7 @@ fn tick_after_advance_to_fires_timer_at_deadline_only() {
         "empty wheel should produce no wakers during initial advance"
     );
 
-    let mut node = Box::pin(TimerNode::new());
+    let mut node = std::pin::pin!(TimerNode::new());
     let deadline = base + Duration::from_millis(6);
     unsafe {
         wheel.insert(node.as_mut(), deadline, counter_waker(Arc::clone(&counter)));

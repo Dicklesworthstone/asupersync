@@ -658,7 +658,8 @@ fn conformance_scenario_lifecycle_with_invariants() {
     assert!(
         result
             .expected_invariants
-            .contains(&"no_task_leaks".to_string())
+            .iter()
+            .any(|item| item == "no_task_leaks")
     );
 
     crate::test_complete!("conformance_scenario_lifecycle_with_invariants");

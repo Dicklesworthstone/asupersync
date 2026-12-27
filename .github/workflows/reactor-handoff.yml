@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RUST_TOOLCHAIN: nightly-2026-07-05
+  RUST_TOOLCHAIN: nightly-2026-12-12
   RCH_BIN: ./scripts/rch_ci_fallback.sh
   CARGO_TERM_COLOR: never
   CARGO_BUILD_JOBS: 2

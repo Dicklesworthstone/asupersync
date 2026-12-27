@@ -252,6 +252,8 @@ pub mod process_group {
         }
     }
 
+    // Released with this trait. `FromStr` beside it would be a second name for `new`.
+    #[allow(clippy::try_from_instead_of_from_str)]
     impl TryFrom<&str> for GroupName {
         type Error = GroupNameError;
 

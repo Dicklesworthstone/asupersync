@@ -15360,39 +15360,55 @@ mod otlp_wire_format_tests {
 
         // Verify that sensitive labels are present without privacy filtering
         assert!(
-            attrs_no_privacy.contains(&"user_id".to_string()),
+            attrs_no_privacy
+                .iter()
+                .any(|item: &String| item == "user_id"),
             "Baseline should contain user_id"
         );
         assert!(
-            attrs_no_privacy.contains(&"request_id".to_string()),
+            attrs_no_privacy
+                .iter()
+                .any(|item: &String| item == "request_id"),
             "Baseline should contain request_id"
         );
         assert!(
-            attrs_no_privacy.contains(&"user_email".to_string()),
+            attrs_no_privacy
+                .iter()
+                .any(|item: &String| item == "user_email"),
             "Baseline should contain user_email"
         );
 
         // Verify that sensitive labels are removed with privacy filtering
         assert!(
-            !attrs_with_privacy.contains(&"user_id".to_string()),
+            !attrs_with_privacy
+                .iter()
+                .any(|item: &String| item == "user_id"),
             "Privacy filtering should remove user_id"
         );
         assert!(
-            !attrs_with_privacy.contains(&"request_id".to_string()),
+            !attrs_with_privacy
+                .iter()
+                .any(|item: &String| item == "request_id"),
             "Privacy filtering should remove request_id"
         );
         assert!(
-            !attrs_with_privacy.contains(&"user_email".to_string()),
+            !attrs_with_privacy
+                .iter()
+                .any(|item: &String| item == "user_email"),
             "Privacy filtering should remove user_email"
         );
 
         // Verify that safe labels are preserved
         assert!(
-            attrs_with_privacy.contains(&"method".to_string()),
+            attrs_with_privacy
+                .iter()
+                .any(|item: &String| item == "method"),
             "Safe labels should be preserved"
         );
         assert!(
-            attrs_with_privacy.contains(&"endpoint".to_string()),
+            attrs_with_privacy
+                .iter()
+                .any(|item: &String| item == "endpoint"),
             "Safe labels should be preserved"
         );
 

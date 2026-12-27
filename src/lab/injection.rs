@@ -972,7 +972,7 @@ impl LabInjectionRunner {
 
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
-        let mut pinned = Box::pin(future);
+        let mut pinned = std::pin::pin!(future);
         let mut polls = 0u64;
 
         loop {

@@ -47,7 +47,7 @@ fn test_split_utf8_read_line() {
         chunks: VecDeque::from([vec![0xF0, 0x9F], vec![0x94, 0xA5, b'\n']]),
     };
     let mut line = String::new();
-    let mut fut = Box::pin(asupersync::io::read_line(&mut reader, &mut line));
+    let mut fut = std::pin::pin!(asupersync::io::read_line(&mut reader, &mut line));
     let waker = std::task::Waker::noop();
     let mut cx = Context::from_waker(waker);
     match fut.as_mut().poll(&mut cx) {

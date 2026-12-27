@@ -1329,7 +1329,8 @@ fn signed_profile_bundle_manual_overrides_take_precedence_and_are_recorded() {
     assert!(
         host_plan
             .manual_overrides_applied
-            .contains(&"worker_threads".to_string())
+            .iter()
+            .any(|item| item == "worker_threads")
     );
 
     let bundle = request.plan();
@@ -1341,7 +1342,8 @@ fn signed_profile_bundle_manual_overrides_take_precedence_and_are_recorded() {
         bundle
             .manifest
             .manual_override_fields
-            .contains(&"worker_threads".to_string())
+            .iter()
+            .any(|item| item == "worker_threads")
     );
 }
 

@@ -32,7 +32,7 @@ fn repro_broadcast_stale_waker() {
     let waker_a = FlagWaker::new();
     let waker_b = FlagWaker::new();
 
-    let mut fut = Box::pin(rx.recv(&cx));
+    let mut fut = std::pin::pin!(rx.recv(&cx));
 
     // 1. Poll with Waker A
     {

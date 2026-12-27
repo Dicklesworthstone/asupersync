@@ -149,7 +149,7 @@ impl CompatStats {
     pub fn record_skipped(&mut self, event_type: Option<&str>) {
         self.events_skipped += 1;
         if let Some(ty) = event_type {
-            if !self.unknown_event_types.contains(&ty.to_string()) {
+            if !self.unknown_event_types.iter().any(|known| known == ty) {
                 self.unknown_event_types.push(ty.to_string());
             }
         }

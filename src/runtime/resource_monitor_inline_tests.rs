@@ -1864,7 +1864,8 @@ fn runtime_pressure_snapshot_folds_rch_proof_lane_receipts() {
     assert!(
         snapshot.rch_proof_lanes[0]
             .reason_codes
-            .contains(&"local_fallback_refused".to_string())
+            .iter()
+            .any(|item: &String| item == "local_fallback_refused")
     );
     assert!(
         snapshot.rch_proof_lanes[1]
@@ -2339,7 +2340,8 @@ fn admission_aware_runtime_pressure_atlas_requires_explicit_trapped_cycle_witnes
     assert!(
         advisory
             .missing_required_sections
-            .contains(&"trapped_cycle_witness".to_string())
+            .iter()
+            .any(|item| item == "trapped_cycle_witness")
     );
     assert_eq!(
         advisory.spectral_wait_graph[0].deadlock_proven, false,
@@ -2398,7 +2400,8 @@ fn admission_aware_runtime_pressure_atlas_rejects_unvalidated_trapped_cycle_witn
     assert!(
         atlas
             .missing_required_sections
-            .contains(&"trapped_cycle_witness".to_string())
+            .iter()
+            .any(|item| item == "trapped_cycle_witness")
     );
     assert_eq!(
         atlas.trapped_cycle_witness[0].proof_status,
@@ -2950,7 +2953,8 @@ fn resource_monitor_folds_externally_captured_rch_receipts() {
     assert!(
         snapshot.rch_proof_lanes[0]
             .reason_codes
-            .contains(&"cache_warm_capacity_present".to_string())
+            .iter()
+            .any(|item: &String| item == "cache_warm_capacity_present")
     );
 }
 

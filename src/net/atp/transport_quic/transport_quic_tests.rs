@@ -5653,7 +5653,8 @@ mod tests {
             outcome
                 .receipt
                 .committed_paths
-                .contains(&"/quic-memory/payload/nested/beta.bin".to_string())
+                .iter()
+                .any(|item| item == "/quic-memory/payload/nested/beta.bin")
         );
     }
 

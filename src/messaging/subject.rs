@@ -367,11 +367,7 @@ fn overlaps_tokens(left: &[SubjectToken], right: &[SubjectToken]) -> bool {
         | (Some((SubjectToken::Tail, _)), Some(_))
         | (Some(_), Some((SubjectToken::Tail, _))) => true,
         (Some((left_head, left_tail)), Some((right_head, right_tail))) => {
-            if segments_can_match(left_head, right_head) {
-                overlaps_tokens(left_tail, right_tail)
-            } else {
-                false
-            }
+            segments_can_match(left_head, right_head) && overlaps_tokens(left_tail, right_tail)
         }
     }
 }

@@ -272,7 +272,8 @@ fn verifier_accepts_pass_no_win_and_fail_closed_rows() {
     assert!(
         no_win
             .reason_codes
-            .contains(&"p999_budget_exceeded".to_string())
+            .iter()
+            .any(|item| item == "p999_budget_exceeded")
     );
 
     let fail_closed = verify_tail_latency_budget_certificate(
@@ -296,12 +297,14 @@ fn verifier_accepts_pass_no_win_and_fail_closed_rows() {
     assert!(
         fail_closed
             .reason_codes
-            .contains(&"missing_quantiles_mean_only_evidence".to_string())
+            .iter()
+            .any(|item| item == "missing_quantiles_mean_only_evidence")
     );
     assert!(
         fail_closed
             .reason_codes
-            .contains(&"stale_calibration".to_string())
+            .iter()
+            .any(|item| item == "stale_calibration")
     );
 
     let missing_identity = verify_tail_latency_budget_certificate(
@@ -331,12 +334,14 @@ fn verifier_accepts_pass_no_win_and_fail_closed_rows() {
     assert!(
         missing_identity
             .reason_codes
-            .contains(&"empty_candidate_id".to_string())
+            .iter()
+            .any(|item| item == "empty_candidate_id")
     );
     assert!(
         missing_identity
             .reason_codes
-            .contains(&"empty_fallback_profile".to_string())
+            .iter()
+            .any(|item| item == "empty_fallback_profile")
     );
 }
 

@@ -66,13 +66,13 @@ profiles, four targets, the `x86_64-unknown-linux-gnu` host, and normal plus
 target-normal consumer edges. Root and excluded-fuzz manifest/lock hashes are
 joined from the child policy artifacts.
 
-The refreshed downstream lane uses `nightly-2026-08-31` and
-`-Z direct-minimal-versions`. Remote job `30013852322103469` passed on
-September 9. The separate full-transitive probe, job `30013852322103473`,
+The refreshed downstream lane uses `nightly-2026-12-12` and
+`-Z direct-minimal-versions`. Remote job `30170088586845780` passed on
+December 26. The separate full-transitive probe, job `30170088586845922`,
 still fails at
-`asupersync -> nkeys 0.4.5 -> ed25519-dalek 2.0.0 -> curve25519-dalek 4.0.0`
+`asupersync 0.4.4 -> nkeys 0.4.5 -> ed25519-dalek 2.0.0 -> curve25519-dalek 4.0.0`
 with `E0635 unknown feature stdsimd`. The aggregate preserves both outcomes
-and the original July-toolchain receipts in
+and the September receipts in
 `prior_downstream_minimum_version_receipt`. The action-reference count is
 now 191 after nine additional call sites reused existing reviewed SHAs; this
 remains a static review without executing GitHub Actions.

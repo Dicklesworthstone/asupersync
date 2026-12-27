@@ -13388,18 +13388,15 @@ where
         }
     }
     let mut ack_frame = json_frame(FrameType::HandshakeAck, &ack)?;
-    let merkle_v2 = if accepted {
-        accept_rq_merkle_v2(
+    let merkle_v2 = accepted
+        && accept_rq_merkle_v2(
             &hello_frame,
             &mut ack_frame,
             &hello,
             &ack,
             strict_delta_context.filter(|_| authenticated_delta_nonce.is_some()),
             delta_handshake.is_some(),
-        )?
-    } else {
-        false
-    };
+        )?;
     if accepted && let Ok(Some(request)) = mirror {
         let grant = MirrorGrant::new(cx, request, symbol_auth.as_ref());
         grant.announce(&mut ack_frame);

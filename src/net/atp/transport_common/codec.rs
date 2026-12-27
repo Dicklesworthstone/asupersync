@@ -508,6 +508,8 @@ pub enum ChunkCodecError {
 /// The zstd window log of a frame whose content is `raw_len` bytes: a
 /// single-segment frame's window is its content size.
 #[cfg(feature = "zstd")]
+// `bit_width` is not stable yet in Rust 1.95, the oldest stable version that is checked.
+#[allow(clippy::manual_bit_width)]
 fn window_log_for(raw_len: usize) -> u8 {
     u8::try_from(usize::BITS - raw_len.saturating_sub(1).leading_zeros()).unwrap_or(u8::MAX)
 }
@@ -518,6 +520,8 @@ fn window_log_for(raw_len: usize) -> u8 {
 pub fn local_decode_capability(max_chunk_raw: u32) -> DecodeCapability {
     #[cfg(feature = "zstd")]
     {
+        // `bit_width` is not stable yet in Rust 1.95, the oldest stable version that is checked.
+        #[allow(clippy::manual_bit_width)]
         let window_log =
             u8::try_from(u32::BITS - max_chunk_raw.saturating_sub(1).leading_zeros()).unwrap_or(u8::MAX);
         DecodeCapability::new(WireCodec::Zstd.bit(), window_log, max_chunk_raw)

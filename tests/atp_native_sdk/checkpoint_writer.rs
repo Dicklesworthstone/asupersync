@@ -77,7 +77,7 @@ fn checkpoint_writer_survives_producer_exit_and_reuses_receipt() {
             {
                 // Current-thread worker cannot finish publication during this
                 // synchronous poll. Dropping the wait must retain its EOF.
-                let mut shutdown = Box::pin(writer.shutdown());
+                let mut shutdown = std::pin::pin!(writer.shutdown());
                 assert!(
                     shutdown
                         .as_mut()
@@ -215,7 +215,7 @@ fn checkpoint_writer_bounds_input_and_reserves_before_enqueue() {
                 Pin::new(&mut writer).poll_write(&mut ctx, b"123456789"),
                 Poll::Ready(Ok(7))
             ));
-            let mut pending = Box::pin(writer.write_all(b"not accepted"));
+            let mut pending = std::pin::pin!(writer.write_all(b"not accepted"));
             for _ in 0..16 {
                 assert!(pending.as_mut().poll(&mut ctx).is_pending());
             }

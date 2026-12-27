@@ -1,6 +1,9 @@
 //! Foreground executable integration for the authenticated live-transfer profile.
 //! No legacy daemon listener, PID protocol, RPC, or configuration is enabled.
 
+// The code that clap derives for `Command` has a large frame in a build without optimization.
+#![allow(clippy::large_unopt_stack_frames)]
+
 mod journal_catalog;
 mod ledger;
 mod ledger_sink;

@@ -597,18 +597,12 @@ impl PlatformCapabilities {
                 .is_ok();
             drop(file);
 
-            let sparse = if probe_ok {
-                match std::fs::metadata(&test_file) {
-                    Ok(metadata) => {
-                        let logical_len = metadata.len();
-                        let allocated_bytes = metadata.blocks().saturating_mul(512);
-                        logical_len > sparse_offset && allocated_bytes < logical_len / 2
-                    }
-                    Err(_) => false,
-                }
-            } else {
-                false
-            };
+            let sparse = probe_ok
+                && std::fs::metadata(&test_file).is_ok_and(|metadata| {
+                    let logical_len = metadata.len();
+                    let allocated_bytes = metadata.blocks().saturating_mul(512);
+                    logical_len > sparse_offset && allocated_bytes < logical_len / 2
+                });
 
             let _ = std::fs::remove_file(&test_file);
             sparse

@@ -446,7 +446,7 @@ fn live_sync_snapshot_reports_barrier_waiters_and_cancellation() {
     assert_eq!(one_waiter.waiter_count, 1);
     assert_eq!(one_waiter.state, "waiting");
 
-    let mut second = Box::pin(barrier.wait(&cx));
+    let mut second = std::pin::pin!(barrier.wait(&cx));
     assert_pending(second.as_mut().poll(&mut task_cx), "second barrier waiter");
     let two_waiters = barrier.telemetry_snapshot(602);
     assert_eq!(two_waiters.occupied_units, 2);
@@ -458,12 +458,12 @@ fn live_sync_snapshot_reports_barrier_waiters_and_cancellation() {
     assert_eq!(after_drop.waiter_count, 1);
     assert_eq!(after_drop.cancellation_count, 1);
 
-    let mut replacement = Box::pin(barrier.wait(&cx));
+    let mut replacement = std::pin::pin!(barrier.wait(&cx));
     assert_pending(
         replacement.as_mut().poll(&mut task_cx),
         "replacement barrier waiter",
     );
-    let mut leader = Box::pin(barrier.wait(&cx));
+    let mut leader = std::pin::pin!(barrier.wait(&cx));
     let leader_result = ready_ok(leader.as_mut().poll(&mut task_cx), "barrier leader");
     assert!(leader_result.is_leader());
 

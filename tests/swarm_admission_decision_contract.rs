@@ -895,7 +895,8 @@ fn what_if_planner_handles_empty_10_50_and_200_agent_waves() {
     assert!(
         two_hundred_plan
             .deferred_workload_ids
-            .contains(&"artifact-200".to_string())
+            .iter()
+            .any(|item| item == "artifact-200")
     );
 }
 

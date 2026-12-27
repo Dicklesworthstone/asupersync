@@ -1405,8 +1405,8 @@ impl RetryCondition {
     #[must_use]
     pub fn matches(&self, error: &AtpError) -> bool {
         match self {
-            Self::ErrorCode(codes) => codes.contains(&error.code().to_string()),
-            Self::ErrorClass(classes) => classes.contains(&error.domain().to_string()),
+            Self::ErrorCode(codes) => codes.iter().any(|item| item == error.code()),
+            Self::ErrorClass(classes) => classes.iter().any(|item| item == error.domain()),
             Self::RetryableErrors => error.is_retryable(),
             Self::AlwaysRetry => true,
             Self::NeverRetry => false,

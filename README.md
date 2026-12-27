@@ -1070,7 +1070,7 @@ no archive and not in the package on crates.io. Cargo builds them from this repo
 toolchain that `rust-toolchain.toml` names:
 
 ```bash
-cargo +nightly-2026-08-31 install asupersync --locked \
+cargo +nightly-2026-12-12 install asupersync --locked \
   --git https://github.com/Dicklesworthstone/asupersync \
   --features atp-cli,atpd-daemon --bin atp --bin atpd
 ```
@@ -1088,7 +1088,7 @@ toolchain in `rust-toolchain.toml`, so the crate's own tests and examples keep
 
 The stable lane checks the default features and the minimal subset (default
 features disabled, `proc-macros` enabled) on Rust 1.95.0. That is the oldest
-stable compiler the dependency graph accepts today (`sysinfo` 0.39 requires
+stable compiler the dependency graph accepts today (`sysinfo` 0.40 requires
 1.95):
 
 ```bash
@@ -1106,7 +1106,7 @@ Asupersync's repository `Cargo.lock` governs this workspace; it does not pin a
 downstream consumer's resolution. Default-feature consumers on stable Rust
 need 1.95 or newer, the floor that today's dependency graph sets. Consumers who
 want `?` on `Outcome` should use the contributor/release nightly pin,
-`nightly-2026-08-31`, from `rust-toolchain.toml`; another nightly works only if
+`nightly-2026-12-12`, from `rust-toolchain.toml`; another nightly works only if
 its `Try` traits still match. `Cargo.toml` does not declare `rust-version`, so
 1.95 is the lane's checked floor, not a promised lower bound.
 

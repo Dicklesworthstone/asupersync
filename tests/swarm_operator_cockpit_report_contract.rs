@@ -409,12 +409,14 @@ fn cockpit_incomplete_trace_rejects_missing_quiescence_and_obligations() {
     assert!(
         report
             .missing_required_fields
-            .contains(&"trace_summary.quiescence_verdict".to_string())
+            .iter()
+            .any(|item| item == "trace_summary.quiescence_verdict")
     );
     assert!(
         report
             .missing_required_fields
-            .contains(&"trace_summary.obligation_verdict".to_string())
+            .iter()
+            .any(|item| item == "trace_summary.obligation_verdict")
     );
     assert_eq!(
         report.obligation_verdict,
@@ -433,7 +435,8 @@ fn cockpit_missing_scenario_id_is_malformed() {
     assert!(
         report
             .missing_required_fields
-            .contains(&"scenario.scenario_id".to_string())
+            .iter()
+            .any(|item| item == "scenario.scenario_id")
     );
 }
 
@@ -453,7 +456,8 @@ fn cockpit_rejects_proof_lane_from_different_scenario() {
     assert!(
         report
             .missing_required_fields
-            .contains(&"proof_lanes.scenario_id".to_string())
+            .iter()
+            .any(|item| item == "proof_lanes.scenario_id")
     );
 }
 
@@ -469,7 +473,8 @@ fn cockpit_rejects_contention_ledger_from_different_scenario() {
     assert!(
         report
             .missing_required_fields
-            .contains(&"contention_ledger.scenario_id".to_string())
+            .iter()
+            .any(|item| item == "contention_ledger.scenario_id")
     );
 }
 
@@ -486,7 +491,8 @@ fn cockpit_rejects_minimizer_report_from_different_scenario() {
     assert!(
         report
             .missing_required_fields
-            .contains(&"minimizer_report.original_scenario_id".to_string())
+            .iter()
+            .any(|item| item == "minimizer_report.original_scenario_id")
     );
 }
 
@@ -549,7 +555,8 @@ fn cockpit_missing_remote_rch_provenance_is_blocked_not_green() {
     assert!(
         report
             .missing_required_fields
-            .contains(&"proof_lanes.remote_provenance".to_string())
+            .iter()
+            .any(|item| item == "proof_lanes.remote_provenance")
     );
     assert_eq!(
         report.blocked_proof_lane_ids,
@@ -569,6 +576,7 @@ fn cockpit_unredacted_secret_like_values_are_malformed() {
     assert!(
         report
             .missing_required_fields
-            .contains(&"redaction.secret_like_values".to_string())
+            .iter()
+            .any(|item| item == "redaction.secret_like_values")
     );
 }

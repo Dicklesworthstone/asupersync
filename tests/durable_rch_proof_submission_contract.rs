@@ -351,7 +351,11 @@ fn duplicate_lane_head_with_different_command_is_rejected() {
     ]);
 
     assert_eq!(record["decision"].as_str(), Some("refused"));
-    assert!(reason_codes(&record).contains(&"duplicate-submission-conflict".to_string()));
+    assert!(
+        reason_codes(&record)
+            .iter()
+            .any(|item| item == "duplicate-submission-conflict")
+    );
     assert_eq!(
         record["submission"]["lease"]["duplicate_action"].as_str(),
         Some("rejected-conflicting-lane-head-command")
@@ -368,7 +372,11 @@ fn missing_remote_required_command_fails_closed_as_local_fallback_refusal() {
     ]);
 
     assert_eq!(record["decision"].as_str(), Some("refused"));
-    assert!(reason_codes(&record).contains(&"command-mismatch".to_string()));
+    assert!(
+        reason_codes(&record)
+            .iter()
+            .any(|item| item == "command-mismatch")
+    );
     assert_eq!(
         record["submission"]["lifecycle_state"].as_str(),
         Some("terminal_fail")
@@ -396,8 +404,8 @@ fn non_main_branch_and_stale_head_are_rejected_before_execution() {
 
     assert_eq!(record["decision"].as_str(), Some("refused"));
     let reasons = reason_codes(&record);
-    assert!(reasons.contains(&"branch-mismatch".to_string()));
-    assert!(reasons.contains(&"stale-head".to_string()));
+    assert!(reasons.iter().any(|item| item == "branch-mismatch"));
+    assert!(reasons.iter().any(|item| item == "stale-head"));
     assert_eq!(
         record["submission"]["proof_evidence_status"].as_str(),
         Some("refused")
@@ -414,7 +422,11 @@ fn dirty_overlap_with_lane_source_paths_is_rejected() {
     ]);
 
     assert_eq!(record["decision"].as_str(), Some("refused"));
-    assert!(reason_codes(&record).contains(&"dirty-frontier-overlap".to_string()));
+    assert!(
+        reason_codes(&record)
+            .iter()
+            .any(|item| item == "dirty-frontier-overlap")
+    );
 }
 
 #[test]
@@ -437,7 +449,11 @@ fn record_output_writes_to_explicit_tmp_path_and_rejects_tracker_paths() {
 
     let refused = submission_json(&["--record-output", ".beads/durable-submission.json"]);
     assert_eq!(refused["decision"].as_str(), Some("refused"));
-    assert!(reason_codes(&refused).contains(&"output-path-not-allowed".to_string()));
+    assert!(
+        reason_codes(&refused)
+            .iter()
+            .any(|item| item == "output-path-not-allowed")
+    );
     assert_eq!(
         refused["submission"]["terminal_classification"].as_str(),
         Some("cargo_failure")
@@ -589,7 +605,11 @@ fn query_terminal_fail_includes_refusal_reasons_and_receipt() {
 
     assert_eq!(record["operation"].as_str(), Some("query"));
     assert_eq!(record["decision"].as_str(), Some("refused"));
-    assert!(reason_codes(&record).contains(&"failed-proof-status".to_string()));
+    assert!(
+        reason_codes(&record)
+            .iter()
+            .any(|item| item == "failed-proof-status")
+    );
     assert_eq!(
         record["receipt"]["terminal_classification"].as_str(),
         Some("cargo_failure")
@@ -647,7 +667,11 @@ fn unknown_submission_is_machine_readable_refusal() {
 
     assert_eq!(record["decision"].as_str(), Some("refused"));
     assert_eq!(record["lifecycle_state"].as_str(), Some("unknown"));
-    assert!(reason_codes(&record).contains(&"unknown-submission-id".to_string()));
+    assert!(
+        reason_codes(&record)
+            .iter()
+            .any(|item| item == "unknown-submission-id")
+    );
 }
 
 #[test]
@@ -676,7 +700,11 @@ fn query_refuses_unsupported_broad_claim_even_with_pass_receipt() {
     ]);
 
     assert_eq!(record["decision"].as_str(), Some("refused"));
-    assert!(reason_codes(&record).contains(&"broad-claim-unsupported".to_string()));
+    assert!(
+        reason_codes(&record)
+            .iter()
+            .any(|item| item == "broad-claim-unsupported")
+    );
     assert_eq!(record["receipt_available"].as_bool(), Some(true));
     assert_eq!(record["claim_boundaries"]["citable"].as_bool(), Some(false));
     assert_eq!(

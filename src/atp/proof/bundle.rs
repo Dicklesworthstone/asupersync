@@ -1282,7 +1282,8 @@ impl AtpProofBundle {
         if !self
             .peer_identity
             .key_fingerprints
-            .contains(&key_fingerprint.to_string())
+            .iter()
+            .any(|item| item == key_fingerprint)
         {
             return Err("Key fingerprint not found in peer identity".into());
         }

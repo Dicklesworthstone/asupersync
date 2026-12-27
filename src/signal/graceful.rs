@@ -219,8 +219,10 @@ impl GracefulBuilder {
             return GracefulOutcome::ShutdownSignaled;
         }
 
+        // Pinned in place, the caller's future would lie in this one twice.
+        #[allow(clippy::unnecessary_box_pin)]
         let mut fut = Box::pin(fut);
-        let mut shutdown_fut = Box::pin(async { shutdown.wait().await });
+        let mut shutdown_fut = std::pin::pin!(shutdown.wait());
 
         match Select::new(fut.as_mut(), shutdown_fut.as_mut()).await {
             Ok(Either::Left(result)) => GracefulOutcome::Completed(result),

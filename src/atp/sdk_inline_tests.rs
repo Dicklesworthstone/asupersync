@@ -351,9 +351,9 @@ fn directory_handle_report_surfaces_sdk_metadata_and_small_files() {
     assert_eq!(report.metadata_paths, vec!["docs/README.md", "model.bin"]);
     assert_eq!(report.small_file_paths, vec!["docs/README.md"]);
     assert_eq!(report.withheld_content_paths, vec!["model.bin"]);
-    assert!(report.safety_caveats.contains(
-        &"final directory commit not complete; expose early entries separately".to_string()
-    ));
+    assert!(report.safety_caveats.iter().any(|item| {
+        item == "final directory commit not complete; expose early entries separately"
+    }));
 }
 
 #[test]
@@ -379,7 +379,8 @@ fn directory_handle_report_keeps_final_commit_state_separate() {
     assert!(
         pending
             .safety_caveats
-            .contains(&"metadata exposure is disabled until final directory commit".to_string())
+            .iter()
+            .any(|item| item == "metadata exposure is disabled until final directory commit")
     );
 
     handle.mark_final_committed();
@@ -422,7 +423,8 @@ fn stream_handle_report_disables_early_use_without_manifest() {
     assert!(
         report
             .safety_caveats
-            .contains(&"stream manifest unavailable; early usability is disabled".to_string())
+            .iter()
+            .any(|item| item == "stream manifest unavailable; early usability is disabled")
     );
 }
 
@@ -494,7 +496,8 @@ fn stream_handle_report_separates_verified_prefix_from_provisional_policy_tail()
     assert!(
         provisional
             .safety_caveats
-            .contains(&"provisional tail is exposed by policy and may be invalidated".to_string())
+            .iter()
+            .any(|item| item == "provisional tail is exposed by policy and may be invalidated")
     );
 }
 
@@ -545,11 +548,9 @@ fn stream_handle_report_withholds_verified_epochs_after_invalidated_gap() {
     );
     assert_eq!(report.verified_prefix_ranges, vec![ByteRange::new(0, 100)]);
     assert_eq!(report.policy_exposed_prefix, Some(ByteRange::new(0, 100)));
-    assert!(
-        report.safety_caveats.contains(
-            &"verified epochs after a gap or non-consumable epoch are withheld".to_string()
-        )
-    );
+    assert!(report.safety_caveats.iter().any(|item| {
+        item == "verified epochs after a gap or non-consumable epoch are withheld"
+    }));
 }
 
 #[test]

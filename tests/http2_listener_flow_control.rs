@@ -1,6 +1,7 @@
 //! Native peer-credit stalls must release response ownership without stopping
 //! sibling traffic. The raw client deliberately never auto-updates its windows.
 
+#![recursion_limit = "256"]
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::future::{Future, poll_fn};

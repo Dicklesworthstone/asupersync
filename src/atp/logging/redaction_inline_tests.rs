@@ -36,7 +36,8 @@ fn test_private_key_redaction() {
     assert!(
         event
             .redacted_fields
-            .contains(&"data.private_key".to_string())
+            .iter()
+            .any(|item| item == "data.private_key")
     );
 }
 

@@ -208,7 +208,7 @@ fn collector_partial_rejection_is_reported_but_does_not_suppress_later_destinati
 }
 
 fn ready<F: Future>(future: F) -> F::Output {
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     match future
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))

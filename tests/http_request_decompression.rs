@@ -337,7 +337,7 @@ mod progressive {
         let (source, state) = probe(vec![data(&super::GZIP_HELLO[..11])], false);
         let mut body = ContentDecodedBody::new(source, ["gzip"], limits(100, 100, 2)).unwrap();
         {
-            let mut pending = Box::pin(std::future::poll_fn(|cx| {
+            let mut pending = std::pin::pin!(std::future::poll_fn(|cx| {
                 Pin::new(&mut body).poll_frame(cx)
             }));
             use std::future::Future;

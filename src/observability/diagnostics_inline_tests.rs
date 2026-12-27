@@ -2184,12 +2184,14 @@ fn compact_tail_emitter_missing_producers_fall_back_to_unknown() {
     assert!(
         event
             .missing_producers
-            .contains(&"tail.service.poll_count".to_string())
+            .iter()
+            .any(|item| item == "tail.service.poll_count")
     );
     assert!(
         event
             .missing_producers
-            .contains(&"tail.io_or_network.events_received".to_string())
+            .iter()
+            .any(|item| item == "tail.io_or_network.events_received")
     );
     assert_eq!(
         event.attribution_states.get("service").map(String::as_str),
@@ -2386,17 +2388,20 @@ fn latency_budget_certificate_rejects_missing_terms_and_hidden_unknown() {
     assert!(
         certificate
             .reason_codes
-            .contains(&"missing_term:service".to_string())
+            .iter()
+            .any(|item| item == "missing_term:service")
     );
     assert!(
         certificate
             .reason_codes
-            .contains(&"missing_required_field:tail.unknown.unmeasured_ns".to_string())
+            .iter()
+            .any(|item| item == "missing_required_field:tail.unknown.unmeasured_ns")
     );
     assert!(
         certificate
             .reason_codes
-            .contains(&"hidden_unknown_bucket".to_string())
+            .iter()
+            .any(|item| item == "hidden_unknown_bucket")
     );
 }
 
@@ -2438,7 +2443,7 @@ fn latency_budget_certificate_rejects_stale_mean_only_and_proxy_only_evidence() 
         "proxy_only_green_row",
     ] {
         assert!(
-            certificate.reason_codes.contains(&reason.to_string()),
+            certificate.reason_codes.iter().any(|item| item == reason),
             "missing reason {reason}: {:?}",
             certificate.reason_codes
         );
@@ -2460,12 +2465,14 @@ fn latency_budget_certificate_returns_no_win_for_budget_or_regression_miss() {
     assert!(
         certificate
             .reason_codes
-            .contains(&"p999_budget_exceeded".to_string())
+            .iter()
+            .any(|item| item == "p999_budget_exceeded")
     );
     assert!(
         certificate
             .reason_codes
-            .contains(&"asymmetric_regression_gate".to_string())
+            .iter()
+            .any(|item| item == "asymmetric_regression_gate")
     );
     assert_eq!(
         certificate.fallback_reason.as_deref(),

@@ -1054,11 +1054,13 @@ fn focused_scenario_fixture_maps_to_remote_only_proof_lane() {
     );
     assert!(
         plan.reason_codes
-            .contains(&"remote_required_policy".to_string())
+            .iter()
+            .any(|item| item == "remote_required_policy")
     );
     assert!(
         plan.source_rows
-            .contains(&"src/lab/swarm_replay.rs".to_string())
+            .iter()
+            .any(|item| item == "src/lab/swarm_replay.rs")
     );
     assert_eq!(plan.features, vec!["test-internals"]);
     assert!(
@@ -1072,12 +1074,14 @@ fn focused_scenario_fixture_maps_to_remote_only_proof_lane() {
     );
     assert!(
         plan.covers
-            .contains(&"scenario_schema_validation".to_string()),
+            .iter()
+            .any(|item| item == "scenario_schema_validation"),
         "lane must declare its positive proof claim"
     );
     assert!(
         plan.does_not_cover
-            .contains(&"workspace_release_health".to_string()),
+            .iter()
+            .any(|item| item == "workspace_release_health"),
         "lane must avoid broad release-health claims"
     );
     assert!(!plan.mutates_external_state);

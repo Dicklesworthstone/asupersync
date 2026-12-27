@@ -32,6 +32,8 @@ artifacts.
     of the `tls` feature, whose own function `rustls` deprecates since 0.23.48. `smallvec` 2,
     `parking_lot` 0.13, `opentelemetry` 0.33 and `nkeys` 0.6 are not taken, because their
     types are part of this crate's public signatures.
+  - **The pinned toolchain is `nightly-2026-12-12` (`asupersync-bi2462.321`)**: `rust-toolchain.toml`, the
+    documented install command and the workflow files name it. The stable subset is unchanged.
     `nkeys` 0.5 came in earlier in this cycle and brings `curve25519-dalek` 5.1.0. Every release up
     to 0.7.0 resolves to 4.1.3, whose AVX-512 code can compute a wrong product when it was built with
     nightly (`RUSTSEC-2026-0620`). `KeyStore::active_key_pair()` therefore returns the `KeyPair` of

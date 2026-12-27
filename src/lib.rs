@@ -98,7 +98,9 @@
 // integration test is its own crate root.
 #![cfg_attr(test, allow(clippy::large_stack_arrays))]
 // Test harness builds a large test table in one frame.
-#![cfg_attr(test, allow(clippy::large_stack_frames))]
+#![cfg_attr(test, allow(clippy::large_unopt_stack_frames))]
+// Unit tests box what they poll by hand, which keeps the frame of the test small.
+#![cfg_attr(test, allow(clippy::unnecessary_box_pin))]
 #![cfg_attr(feature = "simd-intrinsics", feature(portable_simd))]
 
 #[cfg_attr(test, allow(unused_extern_crates))]

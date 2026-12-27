@@ -22,7 +22,7 @@ fn join_does_not_resolve_immediately_when_parent_cx_is_cancelled() {
     let join_fut = handle.join(&cx);
 
     let mut cx_task = std::task::Context::from_waker(std::task::Waker::noop());
-    let mut pinned = Box::pin(join_fut);
+    let mut pinned = std::pin::pin!(join_fut);
     if let std::task::Poll::Ready(res) = pinned.as_mut().poll(&mut cx_task) {
         panic!("JoinFuture returned early on parent cancellation: {res:?}");
     }

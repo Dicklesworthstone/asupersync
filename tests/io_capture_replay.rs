@@ -323,7 +323,7 @@ fn dropping_a_witnessed_pending_read_does_not_capture_fabricated_eof() {
         captured.flush().await.unwrap();
         let mut bytes = [0xa5; 4];
         {
-            let mut waiting = Box::pin(captured.read(&mut bytes));
+            let mut waiting = std::pin::pin!(captured.read(&mut bytes));
             assert!(
                 waiting
                     .as_mut()

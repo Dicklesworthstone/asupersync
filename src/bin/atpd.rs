@@ -2781,13 +2781,11 @@ impl Drop for ListenerAttached {
         let failed = {
             let mut state = self.shutdown.lock();
             state.live = state.live.saturating_sub(1);
-            if !state.requested {
-                if let Some((_, listener)) = &self.exit_notification {
-                    state.failed_listener.get_or_insert(*listener);
-                    true
-                } else {
-                    false
-                }
+            if !state.requested
+                && let Some((_, listener)) = &self.exit_notification
+            {
+                state.failed_listener.get_or_insert(*listener);
+                true
             } else {
                 false
             }

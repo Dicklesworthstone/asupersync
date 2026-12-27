@@ -236,7 +236,8 @@ fn unsupported_overlay_capability_blocks_command_emission() {
     assert!(
         receipt
             .missing_flags
-            .contains(&"--clean-overlay".to_string())
+            .iter()
+            .any(|item| item == "--clean-overlay")
     );
     assert_eq!(
         receipt.rendered_command,
@@ -319,7 +320,10 @@ fn peer_poison_path_fails_closed_and_never_enters_admitted_command() {
     assert_eq!(receipt.decision, ProofTrafficDecision::BlockedByPeer);
     assert!(!receipt.admitted);
     assert!(
-        receipt.included_paths.contains(&SELECTED_DIRTY.to_string()),
+        receipt
+            .included_paths
+            .iter()
+            .any(|item| item == SELECTED_DIRTY),
         "selected reserved path should remain classified as includable"
     );
     assert_eq!(

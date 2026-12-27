@@ -768,7 +768,7 @@ impl InjectionRunner {
 
         let waker = Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
-        let mut pinned = Box::pin(future);
+        let mut pinned = std::pin::pin!(future);
 
         loop {
             match pinned.as_mut().poll(&mut cx) {

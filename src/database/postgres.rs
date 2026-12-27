@@ -6659,6 +6659,7 @@ impl PgConnection {
     /// explicit-opt-in name. This shim is retained for source compatibility
     /// during the migration window (br-asupersync-0fxbp6).
     #[deprecated(
+        since = "0.3.2",
         note = "use query_unchecked for trusted-literal SQL or query_params for parameterized queries (br-asupersync-0fxbp6)"
     )]
     pub async fn query(&mut self, cx: &Cx, sql: &str) -> Outcome<Vec<PgRow>, PgError> {
@@ -6872,6 +6873,7 @@ impl PgConnection {
     /// explicit-opt-in name. This shim is retained for source compatibility
     /// during the migration window (br-asupersync-0fxbp6).
     #[deprecated(
+        since = "0.3.2",
         note = "use execute_unchecked for trusted-literal SQL or execute_params for parameterized commands (br-asupersync-0fxbp6)"
     )]
     pub async fn execute(&mut self, cx: &Cx, sql: &str) -> Outcome<u64, PgError> {
@@ -11036,6 +11038,7 @@ impl PgTransaction<'_> {
     /// Execute a simple query within this transaction (DEPRECATED — see
     /// [`Self::query_unchecked`]).
     #[deprecated(
+        since = "0.3.2",
         note = "use query_unchecked for trusted-literal SQL or query_params for parameterized queries (br-asupersync-0fxbp6)"
     )]
     pub async fn query(&mut self, cx: &Cx, sql: &str) -> Outcome<Vec<PgRow>, PgError> {
@@ -11058,6 +11061,7 @@ impl PgTransaction<'_> {
     /// Execute a simple command within this transaction (DEPRECATED — see
     /// [`Self::execute_unchecked`]).
     #[deprecated(
+        since = "0.3.2",
         note = "use execute_unchecked for trusted-literal SQL or execute_params for parameterized commands (br-asupersync-0fxbp6)"
     )]
     pub async fn execute(&mut self, cx: &Cx, sql: &str) -> Outcome<u64, PgError> {

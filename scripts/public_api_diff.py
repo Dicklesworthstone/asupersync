@@ -23,7 +23,7 @@ compared the public surface below the crate root. This is that comparison.
 The lane (rustdoc JSON needs the pinned nightly; both sides must use the SAME
 toolchain so the JSON format_version matches):
 
-  cargo +nightly-2026-08-31 rustdoc -p asupersync --lib [--features ...] \
+  cargo +nightly-2026-12-12 rustdoc -p asupersync --lib [--features ...] \
       -- -Zunstable-options --output-format json          # -> target/doc/asupersync.json
 
 Build BASE from the crates.io package of the release (curl

@@ -27,7 +27,7 @@ fn test_cx() -> asupersync::cx::Cx {
 fn block_on<F: Future>(f: F) -> F::Output {
     let waker = std::task::Waker::noop().clone();
     let mut cx = Context::from_waker(&waker);
-    let mut pinned = Box::pin(f);
+    let mut pinned = std::pin::pin!(f);
     loop {
         match pinned.as_mut().poll(&mut cx) {
             Poll::Ready(v) => return v,

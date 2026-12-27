@@ -278,11 +278,9 @@ impl ArtifactProfile {
         let _hash_boundary = (hash & base_mask) == 0;
 
         // Structural boundaries for build artifacts
-        let structural_boundary = if position > 0 && position < data.len() - 1 {
-            Self::is_artifact_structural_boundary(data, position)
-        } else {
-            false
-        };
+        let structural_boundary = position > 0
+            && position < data.len() - 1
+            && Self::is_artifact_structural_boundary(data, position);
 
         // Adjust probability based on chunk size (prefer smaller chunks for artifacts)
         let size_factor = if chunk_size > 32 * 1024 {

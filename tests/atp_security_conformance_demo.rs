@@ -444,7 +444,7 @@ fn atp_security_conformance_harness_demo() {
     // Demonstrate MUST requirement enforcement
     let must_tests = tests
         .iter()
-        .filter(|t| t.meta.tags.contains(&"must".to_string()))
+        .filter(|t| t.meta.tags.iter().any(|item: &String| item == "must"))
         .count();
 
     println!("\n🚨 Security Contract Enforcement:");
@@ -475,7 +475,7 @@ fn atp_security_conformance_harness_demo() {
     for section in contract_sections {
         let section_tests = tests
             .iter()
-            .filter(|t| t.meta.tags.contains(&section.to_string()))
+            .filter(|t| t.meta.tags.iter().any(|item: &String| item == section))
             .count();
         println!("  {}: {} tests", section, section_tests);
     }

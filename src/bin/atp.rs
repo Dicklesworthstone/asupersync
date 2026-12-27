@@ -16995,10 +16995,12 @@ YuX2YYZ2gAU6aNU/up/PediXcN5u\n\
         let mut authed = default_args;
         authed.rq_allow_unauthenticated_lab = false;
         let default_donor = bond_pull_donor_argv(&authed, control, false);
-        assert!(!default_donor.contains(&"--symbol-size".to_string()));
-        assert!(!default_donor.contains(&"--bwlimit".to_string()));
+        assert!(!default_donor.iter().any(|item| item == "--symbol-size"));
+        assert!(!default_donor.iter().any(|item| item == "--bwlimit"));
         assert!(
-            !default_donor.contains(&"--rq-allow-unauthenticated-lab".to_string()),
+            !default_donor
+                .iter()
+                .any(|item| item == "--rq-allow-unauthenticated-lab"),
             "authenticated pull must not downgrade its donors"
         );
         assert!(

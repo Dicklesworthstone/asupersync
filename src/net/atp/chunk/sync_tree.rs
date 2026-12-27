@@ -240,19 +240,16 @@ impl SyncTreeProfile {
         let _hash_boundary = (hash & base_mask) == 0;
 
         // Line-based bonus for source code
-        let line_boundary_bonus = if position > 0 && position < data.len() - 1 {
-            match (data[position - 1], data[position]) {
+        let line_boundary_bonus = position > 0
+            && position < data.len() - 1
+            && match (data[position - 1], data[position]) {
                 // End of line followed by newline
                 (b'\n', _) => true,
                 // End of function/class/block
                 (b'}', b'\n' | b' ' | b'\t') => true,
                 // Import/include statements
-                _ if Self::is_at_import_boundary(data, position) => true,
-                _ => false,
-            }
-        } else {
-            false
-        };
+                _ => Self::is_at_import_boundary(data, position),
+            };
 
         // Reducing an all-ones CDC mask increases boundary probability.
         let mut effective_mask = if line_boundary_bonus {

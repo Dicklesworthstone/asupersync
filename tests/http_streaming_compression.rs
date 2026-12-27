@@ -221,7 +221,7 @@ fn abandoning_a_pending_polling_future_preserves_owned_progress_and_fairness() {
         ContentEncodedBody::new(source, ContentCoding::Identity, limits(100, 100, 3)).unwrap();
     let mut observed = Vec::new();
     {
-        let mut waiting = Box::pin(async {
+        let mut waiting = std::pin::pin!(async {
             loop {
                 match poll_fn(|task| Pin::new(&mut body).poll_frame(task)).await {
                     Some(Ok(Frame::Data(bytes))) => observed.extend_from_slice(bytes.chunk()),

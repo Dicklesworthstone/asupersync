@@ -338,7 +338,7 @@ fn fresh_snapshot_has_stable_tier_and_aggregation_order() {
     assert!(
         snapshot
             .stable_report_lines()
-            .contains(&"aggregation=artifact_cache row_count=12 estimated_bytes=134217728 status=fresh source=artifact_cache_pressure".to_string())
+            .iter().any(|item| item == "aggregation=artifact_cache row_count=12 estimated_bytes=134217728 status=fresh source=artifact_cache_pressure")
     );
 }
 

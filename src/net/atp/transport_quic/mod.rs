@@ -10076,7 +10076,7 @@ async fn drain_native_symbol_datagrams_with_blocks(
             break;
         }
         drain_batches = drain_batches.saturating_add(1);
-        datagrams.extend(drain_batch.drain(..));
+        datagrams.append(&mut drain_batch);
     }
     while let Some(bytes) = datagrams.pop_front() {
         let envelope = decode_native_symbol_envelope(bytes, auth_required)?;

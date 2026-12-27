@@ -291,7 +291,8 @@ fn scenario_selected_dirty_file_included() {
     assert!(
         command
             .reservation_evidence()
-            .contains(&SELECTED_DIRTY.to_string()),
+            .iter()
+            .any(|item: &String| item == SELECTED_DIRTY),
         "reservation evidence must justify the inclusion: {:?}",
         command.reservation_evidence()
     );
@@ -327,7 +328,8 @@ fn scenario_unrelated_dirty_file_excluded_and_fails_closed() {
     assert!(
         manifest
             .included_paths
-            .contains(&SELECTED_DIRTY.to_string()),
+            .iter()
+            .any(|item: &String| item == SELECTED_DIRTY),
         "selected path must be classified included even amid peer dirt: {:?}",
         manifest.included_paths
     );

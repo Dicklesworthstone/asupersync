@@ -36,7 +36,7 @@ where
     let mut items = Vec::new();
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);
-    let mut stream = Box::pin(stream);
+    let mut stream = std::pin::pin!(stream);
 
     loop {
         match stream.as_mut().poll_next(&mut cx) {

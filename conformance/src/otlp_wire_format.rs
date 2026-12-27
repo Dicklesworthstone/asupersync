@@ -13482,7 +13482,7 @@ fn model_asupersync_attribute_string_truncation(
         }
         TruncationStrategy::Drop => {
             if scenario.max_length == 0 {
-                truncated_value = String::new();
+                truncated_value.clear();
                 truncation_metadata.push("Dropped attribute due to zero length limit".to_string());
             }
         }
@@ -13625,7 +13625,7 @@ fn model_opentelemetry_attribute_string_truncation(
         }
         TruncationStrategy::Drop => {
             if scenario.max_length == 0 {
-                truncated_value = String::new();
+                truncated_value.clear();
                 truncation_metadata.push("OpenTelemetry dropped attribute".to_string());
             }
         }

@@ -322,7 +322,7 @@ fn observed_pins_are_explicit_and_asupersync_pins_match_the_tree() {
     let toolchain = read_repo_file("rust-toolchain.toml");
     // The observation above records the adapter investigation's original
     // toolchain. Contributor/release builds follow the separately advanced pin.
-    assert!(toolchain.contains("channel = \"nightly-2026-08-31\""));
+    assert!(toolchain.contains("channel = \"nightly-2026-12-12\""));
 
     let fsqlite = repositories
         .iter()

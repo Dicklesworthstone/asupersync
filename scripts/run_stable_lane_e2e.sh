@@ -9,7 +9,7 @@
 #
 # The toolchain is pinned, like rust-toolchain.toml pins nightly, so every
 # worker checks the same compiler: 1.95.0 is the oldest stable that the
-# dependency graph accepts (sysinfo 0.39 requires 1.95). A floating "stable"
+# dependency graph accepts (sysinfo 0.40 requires 1.95). A floating "stable"
 # resolves to whatever each worker last installed.
 
 set -euo pipefail

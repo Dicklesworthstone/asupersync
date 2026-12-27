@@ -742,7 +742,7 @@ impl IoUringCapabilityDecision {
             capability,
             requested,
             supported,
-            active: if valid { active } else { false },
+            active: valid && active,
             fallback_reason: if valid {
                 fallback_reason
             } else {

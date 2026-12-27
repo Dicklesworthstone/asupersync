@@ -12780,8 +12780,8 @@ async fn run_receiver_session_inner(
         config.max_block_size
     ));
     link.flush(cx).await?;
-    let changed_chunks_offered = if options.delta_chunks() {
-        match delta_session {
+    let changed_chunks_offered = options.delta_chunks()
+        && match delta_session {
             Some(session) => super::delta_chunks::offered(
                 &manifest_frame,
                 super::quic_delta_control_auth_context(config).ok_or_else(|| {
@@ -12793,12 +12793,9 @@ async fn run_receiver_session_inner(
                 &manifest,
             )?,
             None => false,
-        }
-    } else {
-        false
-    };
-    let resume_offered = if options.resume() {
-        match delta_session {
+        };
+    let resume_offered = options.resume()
+        && match delta_session {
             Some(session) => super::resume::offered(
                 &manifest_frame,
                 super::quic_delta_control_auth_context(config).ok_or_else(|| {
@@ -12810,10 +12807,7 @@ async fn run_receiver_session_inner(
                 &manifest,
             )?,
             None => false,
-        }
-    } else {
-        false
-    };
+        };
     let mut delta_full_request_frame = None;
     if let Some(session) = delta_session {
         let request = keep_peer_alive_while(cx, link, &mut control, async {

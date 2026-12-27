@@ -41,7 +41,10 @@ impl RealBrokerConfig {
         // Production safety guards
         let reason = if !enabled {
             Some("REAL_KAFKA_TESTS not set to 'true'".to_string())
-        } else if bootstrap_servers.contains(&"prod-kafka.company.com:9092".to_string()) {
+        } else if bootstrap_servers
+            .iter()
+            .any(|item| item == "prod-kafka.company.com:9092")
+        {
             Some("BLOCKED: Production Kafka URL detected".to_string())
         } else if std::env::var("NODE_ENV").unwrap_or_default() == "production" {
             Some("BLOCKED: NODE_ENV=production".to_string())

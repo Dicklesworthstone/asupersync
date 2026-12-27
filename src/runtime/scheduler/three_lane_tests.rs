@@ -5402,17 +5402,20 @@ fn comprehensive_invariant_monitor_integration() {
     assert!(
         task1_tracked
             .queues
-            .contains(&"local_ready_heap".to_string())
+            .iter()
+            .any(|item: &String| item == "local_ready_heap")
     );
     assert!(
         task2_tracked
             .queues
-            .contains(&"local_cancel_queue".to_string())
+            .iter()
+            .any(|item: &String| item == "local_cancel_queue")
     );
     assert!(
         task3_tracked
             .queues
-            .contains(&"local_timed_queue".to_string())
+            .iter()
+            .any(|item: &String| item == "local_timed_queue")
     );
 
     // Test task dispatch tracking

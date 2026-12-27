@@ -24,6 +24,7 @@
 //!     socket stays bound (TCP handshakes succeed, nothing is served) for the
 //!     whole drain window and closes only once the drain is over.
 
+#![recursion_limit = "256"]
 #![cfg(feature = "test-internals")]
 
 use std::future::Future;

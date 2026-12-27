@@ -535,7 +535,7 @@ impl ActiveRequest {
                 #[cfg(feature = "http2-streaming")]
                 if let Some(streaming) = &self.pending.streaming {
                     self.response.record_data(data.len())?;
-                    let done = if end { self.response.finish()? } else { false };
+                    let done = end && self.response.finish()?;
                     streaming.push(&data);
                     return Ok(done);
                 }

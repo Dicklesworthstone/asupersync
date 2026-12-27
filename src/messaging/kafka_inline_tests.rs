@@ -1768,8 +1768,7 @@ fn kafka_client_consumer_creation_redacts_rejected_raw_values() {
         // Exercise the exact native creation boundary used by
         // KafkaClient::consumer, before any broker connection is possible.
         let error = create_kafka_client_consumer(&config)
-            .err()
-            .expect("native consumer creation must reject the raw property");
+            .expect_err("native consumer creation must reject the raw property");
         assert!(matches!(&error, KafkaError::Config(message)
                 if message.starts_with("Failed to create consumer: ")));
         assert!(!error.is_retryable());
@@ -3939,6 +3938,8 @@ fn delivery_receiver_retires_wakers_outside_delivery_lock() {
         state: Arc<Mutex<DeliveryState>>,
         retired: Arc<AtomicBool>,
     }
+    // Its `Drop` is what the test looks at.
+    #[allow(clippy::manual_noop_waker)]
     impl std::task::Wake for ReentrantDropWake {
         fn wake(self: Arc<Self>) {}
     }

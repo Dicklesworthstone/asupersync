@@ -5,6 +5,7 @@ use crate::encode::{EncodeParams, encode_with_limit};
 use crate::matcher::{Match, common_prefix};
 
 /// Prepared encoder for many independent frames that share one dictionary.
+///
 /// Building the index scans the dictionary once. Each frame starts with the
 /// same dictionary state, so frames may be stored or transmitted independently.
 pub struct DictionaryEncoder {
@@ -47,12 +48,12 @@ impl DictionaryEncoder {
         params: &EncodeParams,
         max_window_log: u8,
     ) -> Option<Vec<u8>> {
-        crate::encode::encode_with_window(input, params, max_window_log, Some(self))
+        crate::encode::encode_with_window(input, *params, max_window_log, Some(self))
     }
 
     /// Append one complete dictionary frame to the destination.
     pub fn encode_into(&self, input: &[u8], params: &EncodeParams, out: &mut Vec<u8>) {
-        encode_with_limit(input, params, u8::MAX, Some(self), out);
+        encode_with_limit(input, *params, u8::MAX, Some(self), out);
     }
 
     pub(crate) fn dictionary(&self) -> &Dictionary {

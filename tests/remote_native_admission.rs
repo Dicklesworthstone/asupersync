@@ -583,8 +583,8 @@ fn exercise_priority(workers: usize) {
             assert_eq!(ordinary.usage(), NativeRemoteAdmissionUsage::default());
         }
         let held = ordinary.reserve(&cx, &node, 1, wait).await.unwrap();
-        let mut first = Box::pin(ordinary.reserve(&cx, &alias, 1, wait));
-        let mut second = Box::pin(ordinary.reserve(&cx, &node, 1, wait));
+        let mut first = std::pin::pin!(ordinary.reserve(&cx, &alias, 1, wait));
+        let mut second = std::pin::pin!(ordinary.reserve(&cx, &node, 1, wait));
         assert_admission_pending(first.as_mut()).await;
         assert_admission_pending(second.as_mut()).await;
         assert_eq!(ordinary.usage().waiters, 2);
@@ -614,29 +614,29 @@ fn exercise_priority(workers: usize) {
 
         // Enrollment is witnessed explicitly, in order, across two aliases of
         // the same pinned identity. All classes share the one charged slot.
-        let mut background = Box::pin(admitted.reserve_with_priority(
+        let mut background = std::pin::pin!(admitted.reserve_with_priority(
             &cx,
             &alias,
             1,
             wait,
             RemotePriority::Background,
         ));
-        let mut normal = Box::pin(admitted.reserve(&cx, &node, 1, wait));
-        let mut urgent1 = Box::pin(admitted.reserve_with_priority(
+        let mut normal = std::pin::pin!(admitted.reserve(&cx, &node, 1, wait));
+        let mut urgent1 = std::pin::pin!(admitted.reserve_with_priority(
             &cx,
             &node,
             1,
             wait,
             RemotePriority::Urgent,
         ));
-        let mut urgent2 = Box::pin(admitted.reserve_with_priority(
+        let mut urgent2 = std::pin::pin!(admitted.reserve_with_priority(
             &cx,
             &alias,
             1,
             wait,
             RemotePriority::Urgent,
         ));
-        let mut urgent3 = Box::pin(admitted.reserve_with_priority(
+        let mut urgent3 = std::pin::pin!(admitted.reserve_with_priority(
             &cx,
             &node,
             1,

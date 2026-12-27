@@ -664,8 +664,7 @@ fn split_args(input: &str) -> Vec<String> {
                 current.push(ch);
             }
             ',' => {
-                parts.push(current);
-                current = String::new();
+                parts.push(std::mem::take(&mut current));
             }
             _ => current.push(ch),
         }

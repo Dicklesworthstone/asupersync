@@ -369,7 +369,8 @@ fn swarm_contention_heatmap_incomplete_trace_never_reports_success() {
     assert!(
         ledger
             .missing_required_fields
-            .contains(&"trace_summary.obligation_commits".to_string())
+            .iter()
+            .any(|item| item == "trace_summary.obligation_commits")
     );
 }
 

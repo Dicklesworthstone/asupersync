@@ -1438,15 +1438,15 @@ fn replay_command_cli_mode() {
 
     let cmd = ReplayCommand::from_config_cli(&config, "crashpack.json");
     assert_eq!(cmd.program, "asupersync");
-    assert!(cmd.args.contains(&"trace".to_string()));
-    assert!(cmd.args.contains(&"replay".to_string()));
-    assert!(cmd.args.contains(&"--seed".to_string()));
-    assert!(cmd.args.contains(&"7".to_string()));
-    assert!(cmd.args.contains(&"--workers".to_string()));
-    assert!(cmd.args.contains(&"8".to_string()));
-    assert!(cmd.args.contains(&"--max-steps".to_string()));
-    assert!(cmd.args.contains(&"500".to_string()));
-    assert!(cmd.args.contains(&"crashpack.json".to_string()));
+    assert!(cmd.args.iter().any(|item| item == "trace"));
+    assert!(cmd.args.iter().any(|item| item == "replay"));
+    assert!(cmd.args.iter().any(|item| item == "--seed"));
+    assert!(cmd.args.iter().any(|item| item == "7"));
+    assert!(cmd.args.iter().any(|item| item == "--workers"));
+    assert!(cmd.args.iter().any(|item| item == "8"));
+    assert!(cmd.args.iter().any(|item| item == "--max-steps"));
+    assert!(cmd.args.iter().any(|item| item == "500"));
+    assert!(cmd.args.iter().any(|item| item == "crashpack.json"));
     assert!(cmd.env.is_empty());
     assert_eq!(
         cmd.command_line,

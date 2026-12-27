@@ -284,7 +284,7 @@ fn checked_manifest_and_lockfile_fingerprints_match() {
             .expect("fuzz conformance manifest lines")
     );
     assert_eq!(sha256(TOOLCHAIN_PATH), text(&fuzz["toolchain"], "sha256"));
-    assert_eq!(text(&fuzz["toolchain"], "channel"), "nightly-2026-08-31");
+    assert_eq!(text(&fuzz["toolchain"], "channel"), "nightly-2026-12-12");
     assert_eq!(text(fuzz, "cargo_deny_status"), "pass");
     assert_eq!(text(fuzz, "cargo_audit_status"), "pass");
 }
@@ -370,7 +370,7 @@ fn fuzz_native_edges_and_tokio_quarantine_are_explicit() {
     let conformance_manifest = read(FUZZ_CONFORMANCE_MANIFEST_PATH);
 
     assert!(lock.contains("name = \"libfuzzer-sys\"\nversion = \"0.4.13\""));
-    assert!(lock.contains("name = \"cc\"\nversion = \"1.4.4\""));
+    assert!(lock.contains("name = \"cc\"\nversion = \"1.16.0\""));
     assert_eq!(
         text(
             &fuzz["native_build_edges"]["libfuzzer_sys"],

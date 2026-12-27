@@ -285,7 +285,7 @@
     },
     {
       "path": "fuzz/Cargo.toml",
-      "sha256": "510bed856a88f64b3d3e97ee36a7c783cbd9b4b57642b37ec1e4b92817bb444b",
+      "sha256": "ffaca7723790f22a78f093e8ada57ec43258d28d7f664d39787c139b202de271",
       "line_count": 6233
     },
     {

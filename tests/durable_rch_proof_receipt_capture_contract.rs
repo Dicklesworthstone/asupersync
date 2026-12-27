@@ -196,16 +196,21 @@ fn generated_receipts_match_golden_expectations() {
             "{fixture_name}: refusal reasons"
         );
         assert!(
-            allowed_lifecycle.contains(&string(&receipt, "lifecycle_state").to_string()),
+            allowed_lifecycle
+                .iter()
+                .any(|item| item == string(&receipt, "lifecycle_state")),
             "{fixture_name}: lifecycle must be in contract vocabulary"
         );
         assert!(
             allowed_classifications
-                .contains(&string(&receipt, "terminal_classification").to_string()),
+                .iter()
+                .any(|item| item == string(&receipt, "terminal_classification")),
             "{fixture_name}: classification must be in contract vocabulary"
         );
         assert!(
-            allowed_statuses.contains(&string(&receipt, "proof_evidence_status").to_string()),
+            allowed_statuses
+                .iter()
+                .any(|item| item == string(&receipt, "proof_evidence_status")),
             "{fixture_name}: proof status must be in snapshot catalog"
         );
         assert!(

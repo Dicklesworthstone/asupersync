@@ -796,9 +796,10 @@ fn cancelled_and_masked_owners_never_invoke_a_factory() {
     // admitted native task that cancels its own context before racing.
     native(1, |cx| async move {
         cx.cancel_fast(CancelKind::User);
-        let mut future = Box::pin(cx.race_drained_with(vec![boxed::<(), _, _>(|_child| async {
-            panic!("cancelled owner must not invoke its factory");
-        })]));
+        let mut future =
+            std::pin::pin!(cx.race_drained_with(vec![boxed::<(), _, _>(|_child| async {
+                panic!("cancelled owner must not invoke its factory");
+            })]));
         assert!(
             matches!(future.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())),
             Poll::Ready(Err(JoinError::Cancelled(reason))) if reason.kind == CancelKind::User)

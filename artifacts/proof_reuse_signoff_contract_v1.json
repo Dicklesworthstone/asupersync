@@ -47,8 +47,8 @@
     },
     {
       "path": "artifacts/proof_lane_manifest_v1.json",
-      "sha256": "092bfc66e3afb000734179f7c771fd69f6a22706bf637cb8be3a6c0de2143cc8",
-      "reviewed_prior_sha256": "2fca2058fbb12dd6f366829caed9b691626c0574848aed4d6a89b32a832c3314",
+      "sha256": "d745b3f2422bce7e14058abed931fa5122b640e734646d49583a7372f0cdbf65",
+      "reviewed_prior_sha256": "092bfc66e3afb000734179f7c771fd69f6a22706bf637cb8be3a6c0de2143cc8",
       "covers": "RCH lane command policy and cache-hit claim scopes"
     },
     {

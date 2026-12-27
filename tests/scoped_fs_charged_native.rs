@@ -525,7 +525,7 @@ fn host_root_drain_keeps_charged_io_owned_through_capture_retirement() {
         assert_eq!(returned.load(Ordering::SeqCst), 1);
         assert_eq!(pool.charged_bytes(), 0);
         assert_eq!(pool.quarantined_bytes(), 0);
-        let mut task = Box::pin(task);
+        let mut task = std::pin::pin!(task);
         let mut poll_cx = Context::from_waker(Waker::noop());
         assert!(matches!(
             task.as_mut().poll(&mut poll_cx),

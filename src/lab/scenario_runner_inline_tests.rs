@@ -1067,13 +1067,15 @@ fn oracle_filtering_works() {
         result
             .oracle_report
             .checked
-            .contains(&"task_leak".to_string())
+            .iter()
+            .any(|item| item == "task_leak")
     );
     assert!(
         result
             .oracle_report
             .checked
-            .contains(&"obligation_leak".to_string())
+            .iter()
+            .any(|item| item == "obligation_leak")
     );
     crate::test_complete!("oracle_filtering_works");
 }

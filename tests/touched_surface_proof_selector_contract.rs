@@ -136,7 +136,8 @@ fn fuzz_changes_select_fuzz_manifest_smoke_without_dependency_graph_lane() {
     );
     assert!(
         !lane_ids(&receipt, "selected_lanes")
-            .contains(&"default-production-tokio-tree".to_string())
+            .iter()
+            .any(|item| item == "default-production-tokio-tree")
     );
 }
 

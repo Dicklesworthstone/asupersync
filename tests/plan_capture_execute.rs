@@ -980,7 +980,7 @@ fn dropping_one_shared_branch_keeps_the_pending_producer_for_a_survivor() {
             let race = p.race([shared, winner]);
             p.join([race, shared])
         };
-        let mut execution = Box::pin(async {
+        let mut execution = std::pin::pin!(async {
             if optimized {
                 capture_optimized(&cx, build).await.map(|result| result.value)
             } else {
@@ -1110,7 +1110,7 @@ fn a_surviving_shared_reference_registers_the_latest_execution_waker() {
     let second = Arc::new(SharedWakeCounter::default());
     let first_waker = Waker::from(Arc::clone(&first));
     let second_waker = Waker::from(Arc::clone(&second));
-    let mut execution = Box::pin(plan.execute_all(&cx));
+    let mut execution = std::pin::pin!(plan.execute_all(&cx));
     assert_eq!(
         execution.as_mut().poll(&mut Context::from_waker(&first_waker)),
         Poll::Pending
@@ -1149,7 +1149,7 @@ fn publishing_a_shared_result_wakes_an_earlier_pending_reference() {
     .expect("valid");
     let counter = Arc::new(SharedWakeCounter::default());
     let waker = Waker::from(Arc::clone(&counter));
-    let mut execution = Box::pin(plan.execute_all(&cx));
+    let mut execution = std::pin::pin!(plan.execute_all(&cx));
 
     assert_eq!(
         execution.as_mut().poll(&mut Context::from_waker(&waker)),
@@ -1241,7 +1241,7 @@ fn pending_shared_race_preserves_winner_and_lifecycle_under_every_capture_policy
             let right_join = p.join([shared, right]);
             p.race([left_join, right_join])
         };
-        let mut execution = Box::pin(async {
+        let mut execution = std::pin::pin!(async {
             if mode == 0 {
                 capture(build)?.execute(&cx).await
             } else {
@@ -1321,7 +1321,7 @@ fn pending_nested_races_keep_the_original_winner_under_every_capture_policy() {
             let c = p.leaf(c);
             p.race([inner, c])
         };
-        let mut execution = Box::pin(async {
+        let mut execution = std::pin::pin!(async {
             if mode == 0 {
                 capture(build)?.execute(&cx).await.map(|value| (value, None))
             } else {
@@ -1381,7 +1381,7 @@ fn pending_nested_shared_races_keep_the_original_winner_under_every_capture_poli
             let right_race = p.race([shared, right]);
             p.race([left_race, right_race])
         };
-        let mut execution = Box::pin(async {
+        let mut execution = std::pin::pin!(async {
             if mode == 0 {
                 capture(build)?.execute(&cx).await.map(|value| (value, None))
             } else {

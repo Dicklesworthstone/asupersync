@@ -175,7 +175,7 @@ pub fn decode_append(
     decode_append_with_history(input, out, limits, None)
 }
 
-pub(crate) fn decode_append_with_history(
+pub fn decode_append_with_history(
     input: &[u8],
     out: &mut Vec<u8>,
     limits: &DecodeLimits,

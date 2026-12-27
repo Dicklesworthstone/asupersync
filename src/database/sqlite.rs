@@ -544,8 +544,8 @@ fn rollback_abandoned_begin_mutex_guarded(
     }
 }
 
-// `fetch_update` was renamed to `try_update` in nightly-2026-08-31 (the pinned
-// toolchain), which makes the old name a `-D warnings` error in the
+// `fetch_update` was renamed to `try_update` by nightly-2026-08-31, which
+// makes the old name a `-D warnings` error in the
 // all-features lint gate. The new name does not exist on the stable subset the
 // audited stable lane builds, so keep the stable-compatible call and allow the
 // deprecation until that lane's toolchain carries the rename.

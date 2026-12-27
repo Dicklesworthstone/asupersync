@@ -982,13 +982,13 @@ fn recvmsg_with_raw_ancillary(
                 let header_len = libc::CMSG_LEN(0) as usize;
                 let cmsg_len = header.cmsg_len as usize;
                 if cmsg_len >= header_len {
-                    let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+                    let data = libc::CMSG_DATA(cmsg).cast::<[u8; size_of::<RawFd>()]>();
                     let fd_count = scm_rights_fd_count(
                         cmsg_len - header_len,
                         control_end.saturating_sub(data.addr()),
                     );
                     for index in 0..fd_count {
-                        let received_fd = std::ptr::read_unaligned(data.add(index));
+                        let received_fd = RawFd::from_ne_bytes(data.add(index).read());
                         if received_fd >= 0 {
                             // No MSG_CMSG_CLOEXEC here (macOS): set the flag
                             // on each descriptor instead.

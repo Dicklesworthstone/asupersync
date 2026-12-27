@@ -1388,7 +1388,9 @@ mod tests {
         );
 
         if let Ok(services) = result {
-            let has_test_service = services.contains(&"test.TestService".to_string());
+            let has_test_service = services
+                .iter()
+                .any(|item: &String| item == "test.TestService");
             crate::assert_with_log!(
                 has_test_service,
                 "should list test service",

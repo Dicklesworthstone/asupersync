@@ -112,11 +112,13 @@ pub fn encode_all(input: &[u8], params: &EncodeParams) -> Vec<u8> {
 
 /// Appends one Zstandard frame encoding `input` to `out`.
 pub fn encode_into(input: &[u8], params: &EncodeParams, out: &mut Vec<u8>) {
-    encode_with_limit(input, params, u8::MAX, None, out);
+    encode_with_limit(input, *params, u8::MAX, None, out);
 }
 
 /// Encodes a single frame that a receiver with a `2^max_window_log` window
-/// can decode. The content size is still the size of the entire input.
+/// can decode.
+///
+/// The content size is still the size of the entire input.
 /// Windows smaller than 1 KiB can represent only single-segment frames;
 /// returns `None` if the input cannot fit in such a frame.
 pub fn encode_all_with_window(
@@ -124,12 +126,12 @@ pub fn encode_all_with_window(
     params: &EncodeParams,
     max_window_log: u8,
 ) -> Option<Vec<u8>> {
-    encode_with_window(input, params, max_window_log, None)
+    encode_with_window(input, *params, max_window_log, None)
 }
 
-pub(crate) fn encode_with_window(
+pub fn encode_with_window(
     input: &[u8],
-    params: &EncodeParams,
+    params: EncodeParams,
     max_window_log: u8,
     dictionary: Option<&DictionaryEncoder>,
 ) -> Option<Vec<u8>> {
@@ -141,9 +143,9 @@ pub(crate) fn encode_with_window(
     Some(out)
 }
 
-pub(crate) fn encode_with_limit(
+pub fn encode_with_limit(
     input: &[u8],
-    params: &EncodeParams,
+    params: EncodeParams,
     max_window_log: u8,
     dictionary: Option<&DictionaryEncoder>,
     out: &mut Vec<u8>,
@@ -309,7 +311,7 @@ impl BlockHistory {
 fn compressed_blocks(
     input: &[u8],
     out: &mut Vec<u8>,
-    params: &EncodeParams,
+    params: EncodeParams,
     window: usize,
     dictionary: Option<&DictionaryEncoder>,
     mut find: impl FnMut(usize, usize, usize, &mut Vec<Match>),

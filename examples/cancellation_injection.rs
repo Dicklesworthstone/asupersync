@@ -75,7 +75,7 @@ impl Future for YieldingFuture {
 fn poll_to_completion<F: Future>(future: F) -> F::Output {
     let waker = std::task::Waker::noop().clone();
     let mut cx = Context::from_waker(&waker);
-    let mut pinned = Box::pin(future);
+    let mut pinned = std::pin::pin!(future);
 
     loop {
         match pinned.as_mut().poll(&mut cx) {

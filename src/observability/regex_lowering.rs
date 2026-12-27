@@ -1745,7 +1745,7 @@ fn translate_pending(
             .map_state(target)
             .ok_or_else(|| LowerError::new(LowerErrorKind::MissingFragment, span))
     };
-    let map_optional = |target: Option<StateId>| target.map(&map).transpose();
+    let map_optional = |target: Option<StateId>| target.map(map).transpose();
     match instruction {
         PendingInstruction::Accept => Ok(PendingInstruction::Accept),
         PendingInstruction::Jump { target } => Ok(PendingInstruction::Jump {

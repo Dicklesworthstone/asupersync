@@ -2525,24 +2525,29 @@ fn guided_patch_plan_low_confidence_recipe_flags_risk_guardrails() {
 
     assert!(
         plan.risk_flags
-            .contains(&"human_approval_required".to_string()),
+            .iter()
+            .any(|item| item == "human_approval_required"),
         "low-confidence plan must flag human_approval_required: {:?}",
         plan.risk_flags
     );
     assert!(
-        plan.risk_flags.contains(&"auto_apply_blocked".to_string()),
+        plan.risk_flags
+            .iter()
+            .any(|item| item == "auto_apply_blocked"),
         "low-confidence plan must flag auto_apply_blocked: {:?}",
         plan.risk_flags
     );
     assert!(
         plan.risk_flags
-            .contains(&"confidence_below_auto_apply_threshold".to_string()),
+            .iter()
+            .any(|item| item == "confidence_below_auto_apply_threshold"),
         "score<70 must flag confidence_below_auto_apply_threshold: {:?}",
         plan.risk_flags
     );
     assert!(
         plan.risk_flags
-            .contains(&"operator_override_requested".to_string()),
+            .iter()
+            .any(|item| item == "operator_override_requested"),
         "recipe with override_justification must flag operator_override_requested: {:?}",
         plan.risk_flags
     );
@@ -3842,7 +3847,8 @@ fn doctor_stress_soak_smoke_enforces_sustained_budget_conformance() {
     assert!(
         report
             .failing_scenarios
-            .contains(&"doctor-stress-cancel-recovery-pressure".to_string()),
+            .iter()
+            .any(|item| item == "doctor-stress-cancel-recovery-pressure"),
         "cancel/recovery pressure scenario must emit budget failure"
     );
     assert!(
@@ -4632,7 +4638,12 @@ fn agent_swarm_status_smoke_is_deterministic_and_safe() {
     assert_eq!(first.stale_bead_count, 3);
     assert_eq!(first.reservation_conflict_count, 1);
     assert_eq!(first.proof_frontier_blocker_count, 1);
-    assert!(first.active_agents.contains(&"GreenMountain".to_string()));
+    assert!(
+        first
+            .active_agents
+            .iter()
+            .any(|item| item == "GreenMountain")
+    );
     assert!(
         first
             .recommendations

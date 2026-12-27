@@ -329,7 +329,9 @@ fn freshness_policy_detects_stale_rows_and_requires_fail_closed_refresh() {
         "no_claims",
     ] {
         assert!(
-            strings(policy_value, "required_refresh_fields").contains(&key.to_string()),
+            strings(policy_value, "required_refresh_fields")
+                .iter()
+                .any(|item| item == key),
             "freshness policy must require {key} refresh"
         );
     }

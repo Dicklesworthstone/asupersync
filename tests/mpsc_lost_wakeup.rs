@@ -22,7 +22,7 @@ fn pending_reserve_drop_passes_capacity_wakeup_to_next_waiter() {
     tx.try_send(1).unwrap();
 
     let mut r1 = Box::pin(tx.reserve(&cx));
-    let mut r2 = Box::pin(tx.reserve(&cx));
+    let mut r2 = std::pin::pin!(tx.reserve(&cx));
 
     let flag1 = Arc::new(AtomicBool::new(false));
     let waker1 = Arc::new(FlagWaker(flag1.clone())).into();

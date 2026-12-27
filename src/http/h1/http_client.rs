@@ -2401,7 +2401,7 @@ impl HttpClient {
                         drop(resp);
                         extra_headers = self.redirect_headers(&parsed, &next_parsed, extra_headers);
                         if drops_body {
-                            body = Vec::new();
+                            drop(std::mem::take(&mut body));
                             extra_headers = strip_content_headers(extra_headers);
                             if redirect_client.is_none() {
                                 redirect_client = Some(self.without_default_content_headers());
@@ -2497,7 +2497,7 @@ impl HttpClient {
                 drop(resp);
                 extra_headers = self.redirect_headers(&parsed, &next_parsed, extra_headers);
                 if drops_body {
-                    body = Vec::new();
+                    drop(std::mem::take(&mut body));
                     extra_headers = strip_content_headers(extra_headers);
                     if redirect_client.is_none() {
                         redirect_client = Some(self.without_default_content_headers());
@@ -2585,7 +2585,7 @@ impl HttpClient {
             drop(response);
             extra_headers = self.redirect_headers(&parsed, &next_parsed, extra_headers);
             if drops_body {
-                body = Vec::new();
+                drop(std::mem::take(&mut body));
                 extra_headers = strip_content_headers(extra_headers);
                 if redirect_client.is_none() {
                     redirect_client = Some(self.without_default_content_headers());

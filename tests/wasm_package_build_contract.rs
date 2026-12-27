@@ -518,7 +518,7 @@ fn browser_core_exports_only_reference_published_files() {
                     if let Some(p) = path.as_str() {
                         let bare = p.trim_start_matches("./");
                         assert!(
-                            files.contains(&bare.to_string()),
+                            files.iter().any(|item| item == bare),
                             "exports root condition references {p} not in files array"
                         );
                     }
@@ -527,7 +527,7 @@ fn browser_core_exports_only_reference_published_files() {
         } else if let Some(target) = val.as_str() {
             let bare = target.trim_start_matches("./");
             assert!(
-                files.contains(&bare.to_string()),
+                files.iter().any(|item| item == bare),
                 "exports key {key} -> {target} references file not in files array"
             );
         }

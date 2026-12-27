@@ -3406,7 +3406,7 @@ mod tests {
         assert_eq!(started, vec!["db", "cache", "web"]);
 
         // deferred should not be started
-        assert!(!started.contains(&"deferred".to_string()));
+        assert!(!started.iter().any(|item| item == "deferred"));
 
         // Supervisor handle has 3 started children (not deferred)
         assert_eq!(handle.started.len(), 3);

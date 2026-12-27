@@ -337,7 +337,7 @@ fn sqlite_streaming_transaction_trusted_completion_cannot_silently_restart() {
                     transaction.commit(&cx).await,
                     Outcome::Err(SqliteError::TransactionFinished)
                 ));
-                assert_eq!(count(&connection, &cx).await, if raw_commit { 1 } else { 0 });
+                assert_eq!(count(&connection, &cx).await, i64::from(raw_commit));
                 connection.close_async(&cx).await.unwrap();
             });
         }

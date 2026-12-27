@@ -1133,9 +1133,9 @@ fn test_error_handling() {
 
     let names = extract_test_names(source);
     assert_eq!(names.len(), 3);
-    assert!(names.contains(&"test_basic_functionality".to_string()));
-    assert!(names.contains(&"test_edge_case".to_string()));
-    assert!(names.contains(&"test_error_handling".to_string()));
+    assert!(names.iter().any(|item| item == "test_basic_functionality"));
+    assert!(names.iter().any(|item| item == "test_edge_case"));
+    assert!(names.iter().any(|item| item == "test_error_handling"));
 
     test_complete!("t811_22_extractor_handles_standard_patterns");
 }

@@ -578,7 +578,7 @@ mod context_expiry {
             assert_eq!(queue.len(), 2);
             assert_eq!(queue.remove(&first).into_inner(), "first");
             assert_eq!(queue.remove(&second).into_inner(), "second");
-            let mut empty = Box::pin(queue.next_expired(&cx));
+            let mut empty = std::pin::pin!(queue.next_expired(&cx));
             assert!(matches!(
                 empty.as_mut().poll(&mut task),
                 Poll::Ready(Err(DelayQueueNextError::Cancelled(reason))) if reason.kind == CancelKind::User
@@ -1044,7 +1044,7 @@ mod context_expiry {
             }
             drop(due);
             assert!(queue.is_empty());
-            let mut empty = Box::pin(queue.next_expired(&cx));
+            let mut empty = std::pin::pin!(queue.next_expired(&cx));
             assert!(matches!(
                 empty.as_mut().poll(&mut Context::from_waker(Waker::noop())),
                 Poll::Ready(Ok(None))

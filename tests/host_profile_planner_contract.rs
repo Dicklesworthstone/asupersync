@@ -649,8 +649,16 @@ fn host_profile_manual_overrides_take_precedence() {
         .filter(|entry| entry.source == HostProfileConfigDiffSource::ManualOverride)
         .map(|entry| entry.field_path.clone())
         .collect::<Vec<_>>();
-    assert!(override_sources.contains(&"global_queue_limit".to_string()));
-    assert!(override_sources.contains(&"trace_storage_profile".to_string()));
+    assert!(
+        override_sources
+            .iter()
+            .any(|item: &String| item == "global_queue_limit")
+    );
+    assert!(
+        override_sources
+            .iter()
+            .any(|item: &String| item == "trace_storage_profile")
+    );
 }
 
 #[test]

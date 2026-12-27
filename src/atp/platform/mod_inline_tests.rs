@@ -53,7 +53,8 @@ fn lab_provider_selects_conservative_policy() {
     assert!(
         report
             .suggested_recovery_commands
-            .contains(&"enable IPv6 loopback/networking on this host".to_string())
+            .iter()
+            .any(|item| item == "enable IPv6 loopback/networking on this host")
     );
     crate::test_complete!("lab_provider_selects_conservative_policy");
 }

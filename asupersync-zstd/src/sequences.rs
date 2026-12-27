@@ -634,7 +634,7 @@ impl SymbolTable {
 
 /// Table changes become visible only when their block is committed.
 #[derive(Default)]
-pub(crate) struct EncoderTables([Option<SymbolTable>; 3]);
+pub struct EncoderTables([Option<SymbolTable>; 3]);
 
 impl EncoderTables {
     pub(crate) fn apply(&mut self, updates: Self) {
@@ -732,7 +732,7 @@ fn choose_table<'a>(
 
 /// Appends the sequences section (RFC 8878 §3.1.1.3.2) for `sequences`.
 /// `None` only when a sequence is outside what the format can express.
-pub(crate) fn encode_sequences_with_history(
+pub fn encode_sequences_with_history(
     sequences: &[EncodedSequence],
     previous: &EncoderTables,
     out: &mut Vec<u8>,

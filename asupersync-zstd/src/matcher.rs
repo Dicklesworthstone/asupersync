@@ -29,7 +29,7 @@ pub struct Match {
 
 /// The length of the common prefix of `a` and `b`, compared eight bytes at a
 /// time.
-pub(crate) fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+pub fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     let limit = a.len().min(b.len());
     let word = |bytes: &[u8], at: usize| {
         let mut word = [0_u8; 8];
@@ -174,7 +174,7 @@ impl MatchFinder {
 
 /// Two independent tables keep a short-prefix collision from evicting a
 /// useful long match. Both contain absolute positions in the current frame.
-pub(crate) struct DoubleFastFinder {
+pub struct DoubleFastFinder {
     short: Vec<usize>,
     long: Vec<usize>,
 }

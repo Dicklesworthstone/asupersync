@@ -627,12 +627,14 @@ fn test_manifest_from_logger() {
     assert!(
         manifest
             .invariant_ids
-            .contains(&"inv.quic.handshake_completes".to_string())
+            .iter()
+            .any(|item| item == "inv.quic.handshake_completes")
     );
     assert!(
         manifest
             .invariant_ids
-            .contains(&"inv.quic.rtt_positive".to_string())
+            .iter()
+            .any(|item| item == "inv.quic.rtt_positive")
     );
     assert_eq!(manifest.invariant_verdicts.len(), 2);
     assert_eq!(manifest.invariant_verdicts[0].verdict, "pass");

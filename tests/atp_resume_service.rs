@@ -1167,7 +1167,7 @@ fn stopping_or_cancelling_drains_a_witnessed_commit_before_releasing_admission()
             let probe = store.first().unwrap();
             service.stop_accepting();
             {
-                let mut wait = Box::pin(service.drain_next());
+                let mut wait = std::pin::pin!(service.drain_next());
                 assert!(
                     wait.as_mut()
                         .poll(&mut Context::from_waker(Waker::noop()))

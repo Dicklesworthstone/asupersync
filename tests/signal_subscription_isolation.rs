@@ -331,7 +331,7 @@ fn a_panicking_waker_does_not_end_signal_delivery_for_the_process() {
         {
             let hostile = Arc::new(PanicOnWake(AtomicBool::new(false)));
             let waker = Waker::from(Arc::clone(&hostile));
-            let mut first = Box::pin(stream.recv());
+            let mut first = std::pin::pin!(stream.recv());
             assert!(
                 first
                     .as_mut()

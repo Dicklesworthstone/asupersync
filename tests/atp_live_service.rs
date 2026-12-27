@@ -509,7 +509,7 @@ fn graceful_stop_and_resumed_drain_keep_the_full_peer_receipt() {
         .await;
         service.stop_accepting();
         {
-            let mut wait = Box::pin(service.drain_next());
+            let mut wait = std::pin::pin!(service.drain_next());
             assert!(
                 wait.as_mut()
                     .poll(&mut Context::from_waker(Waker::noop()))
@@ -745,7 +745,7 @@ fn idle_stop_closes_the_listener_after_a_broken_control_wake() {
             let store = Store::new(true);
             let (waker, calls) = broken_service_waker(service.control());
             {
-                let mut next = Box::pin(service.next(&cx, &scope, store.factory()));
+                let mut next = std::pin::pin!(service.next(&cx, &scope, store.factory()));
                 assert!(
                     next.as_mut()
                         .poll(&mut Context::from_waker(&waker))
@@ -800,7 +800,7 @@ fn broken_control_wake_cannot_skip_cancelling_either_parked_worker() {
             assert_eq!(service.in_flight(), 2);
             let (waker, calls) = broken_service_waker(service.control());
             {
-                let mut next = Box::pin(service.next(&cx, &scope, store.factory()));
+                let mut next = std::pin::pin!(service.next(&cx, &scope, store.factory()));
                 assert!(
                     next.as_mut()
                         .poll(&mut Context::from_waker(&waker))
@@ -862,7 +862,7 @@ fn service_drop_during_unwind_keeps_the_primary_failure_and_closes_admission() {
             let store = Store::new(true);
             let (waker, calls) = broken_service_waker(service.control());
             {
-                let mut next = Box::pin(service.next(&cx, &scope, store.factory()));
+                let mut next = std::pin::pin!(service.next(&cx, &scope, store.factory()));
                 assert!(
                     next.as_mut()
                         .poll(&mut Context::from_waker(&waker))

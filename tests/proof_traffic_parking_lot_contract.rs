@@ -164,12 +164,14 @@ fn duplicate_blockers_are_grouped_without_losing_attempt_details() {
     assert!(
         group
             .owned_paths
-            .contains(&"src/audit/attempt-a.rs".to_string())
+            .iter()
+            .any(|item: &String| item == "src/audit/attempt-a.rs")
     );
     assert!(
         group
             .owned_paths
-            .contains(&"src/audit/attempt-b.rs".to_string())
+            .iter()
+            .any(|item: &String| item == "src/audit/attempt-b.rs")
     );
 }
 

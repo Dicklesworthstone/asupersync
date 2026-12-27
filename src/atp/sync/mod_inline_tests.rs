@@ -265,9 +265,9 @@ fn directory_early_report_surfaces_metadata_and_verified_small_files() {
     assert_eq!(report.small_file_paths, vec!["docs/README.md"]);
     assert_eq!(report.withheld_content_paths, vec!["model.bin"]);
     assert_eq!(report.manifest_tree_root, hex::encode(source.tree_root()));
-    assert!(report.safety_caveats.contains(
-        &"final directory commit not complete; expose early entries separately".to_string()
-    ));
+    assert!(report.safety_caveats.iter().any(|item: &String| {
+        item == "final directory commit not complete; expose early entries separately"
+    }));
 
     let large = report
         .entries
@@ -347,9 +347,9 @@ fn directory_early_report_keeps_final_commit_state_separate() {
     );
     assert_eq!(committed.metadata_paths, vec!["done.txt"]);
     assert_eq!(committed.small_file_paths, vec!["done.txt"]);
-    assert!(!committed.safety_caveats.contains(
-        &"final directory commit not complete; expose early entries separately".to_string()
-    ));
+    assert!(!committed.safety_caveats.iter().any(|item: &String| {
+        item == "final directory commit not complete; expose early entries separately"
+    }));
 }
 
 #[test]
