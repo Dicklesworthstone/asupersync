@@ -2840,6 +2840,19 @@ PERIODIC_LANES = (
         expected_targets=NATIVE_SUITES,
         min_passed=75,
     ),
+    # A Kafka configuration that would send credentials or records in plaintext is refused before any connection, for
+    # every client type (bi2462.211). It needs no broker.
+    Periodic(
+        "kafka-refusals",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "-p", "asupersync", "--features", "kafka",
+            "--test", "bi2462_211_kafka_security_bypass", "--", "--nocapture",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=("bi2462_211_kafka_security_bypass",),
+        min_passed=6,
+    ),
 )
 
 BROWSER_PROFILES = ("wasm-browser-dev", "wasm-browser-prod", "wasm-browser-deterministic", "wasm-browser-minimal")

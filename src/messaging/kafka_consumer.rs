@@ -117,6 +117,11 @@ pub enum IsolationLevel {
 #[derive(Clone)]
 pub struct ConsumerConfig {
     /// Bootstrap server addresses (host:port).
+    ///
+    /// Without TLS each address must be a loopback one. This covers what is
+    /// configured here, not what a broker answers: librdkafka also connects to
+    /// the addresses that a broker advertises in its metadata. A loopback broker
+    /// that advertises another host is reached there, in plaintext.
     pub bootstrap_servers: Vec<String>,
     /// Consumer group ID.
     pub group_id: String,
