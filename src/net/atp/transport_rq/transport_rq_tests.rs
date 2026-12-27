@@ -12821,8 +12821,7 @@ fn udp_decoder_admission_propagates_object_parameter_failure() {
         None,
         true,
     )
-    .err()
-    .expect("wire and receiver block layouts differ");
+    .expect_err("wire and receiver block layouts differ");
     assert!(
         matches!(&error, RqError::Coding(reason)
             if reason.contains("entry 7 invalid RaptorQ object parameters")
@@ -12857,8 +12856,7 @@ fn udp_decoder_admission_bounds_geometry_before_planning() {
             None,
             true,
         )
-        .err()
-        .expect("invalid geometry must be refused before allocating decoder state");
+        .expect_err("invalid geometry must be refused before allocating decoder state");
         assert!(
             matches!(&error, RqError::Coding(reason) if reason.contains(expected)),
             "size={size} symbol_size={symbol_size}: {error:?}"

@@ -7624,8 +7624,7 @@ mod tests {
             }
             let error =
                 QuicMultiPeerReceiver::new(&cx, &mut peers, receiver_config, "receiver-peer")
-                    .err()
-                    .expect("invalid admission must fail before consuming control frames");
+                    .expect_err("invalid admission must fail before consuming control frames");
             assert!(
                 matches!(error, QuicTransportError::Config(_)),
                 "{case}: {error}"

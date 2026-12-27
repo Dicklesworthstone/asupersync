@@ -399,7 +399,7 @@ fn assert_request(captured: &Captured, expected: Vec<Vec<u8>>, signal: OtlpSigna
                         families[3] += 1;
                         assert_eq!(value.data_points[0].count, 1);
                     }
-                    _ => panic!("unexpected SDK aggregation"),
+                    MetricData::Summary(_) => panic!("unexpected SDK aggregation"),
                 }
             }
             assert_eq!(families, [1, 1, 1, 1]);

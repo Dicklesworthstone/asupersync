@@ -2405,8 +2405,10 @@ mod tests {
             .map(|(handle, _)| Arc::clone(&handle.control))
             .collect();
         let last = thread::spawn(move || {
-            let wakes = controls.iter().map(|control| owner.wake(control, false));
-            wakes.last()
+            // Every one is woken; the answer of the last one counts.
+            controls
+                .iter()
+                .fold(None, |_, control| Some(owner.wake(control, false)))
         });
         assert_eq!(last.join().unwrap(), Some(PerCoreWakeOutcome::RemoteFull));
         worker.drain_remote_inboxes();

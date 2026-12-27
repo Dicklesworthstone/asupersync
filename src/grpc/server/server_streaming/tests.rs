@@ -1835,27 +1835,17 @@ fn cancellation_during_complete_frame_write_preserves_message_boundary() {
             panic!("no deferred headers in this fixture")
         }
 
-        fn send_chunk<'a>(
-            &'a mut self,
-            cx: &'a Cx,
-            data: &'a [u8],
-        ) -> impl Future<Output = Result<(), HttpError>> + Send + 'a {
-            async move {
-                self.0.extend_from_slice(data);
-                cx.cancel_with(
-                    CancelKind::User,
-                    Some("cancel after a complete message write"),
-                );
-                Ok(())
-            }
+        async fn send_chunk<'a>(&'a mut self, cx: &'a Cx, data: &'a [u8]) -> Result<(), HttpError> {
+            self.0.extend_from_slice(data);
+            cx.cancel_with(
+                CancelKind::User,
+                Some("cancel after a complete message write"),
+            );
+            Ok(())
         }
 
-        fn send_trailers<'a>(
-            &'a mut self,
-            _: &'a Cx,
-            _: HeaderMap,
-        ) -> impl Future<Output = Result<(), HttpError>> + Send + 'a {
-            async { Ok(()) }
+        async fn send_trailers<'a>(&'a mut self, _: &'a Cx, _: HeaderMap) -> Result<(), HttpError> {
+            Ok(())
         }
     }
 

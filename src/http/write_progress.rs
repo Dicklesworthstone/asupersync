@@ -620,15 +620,10 @@ mod tests {
     use crate::time::{TimerDriverHandle, VirtualClock};
     use crate::types::{Budget, RegionId, TaskId};
     use std::sync::Arc;
-    use std::task::{Wake, Waker};
-
-    struct NoopWaker;
-    impl Wake for NoopWaker {
-        fn wake(self: Arc<Self>) {}
-    }
+    use std::task::Waker;
 
     fn noop_waker() -> Waker {
-        Waker::from(Arc::new(NoopWaker))
+        Waker::noop().clone()
     }
 
     fn test_cx_with_timer(driver: TimerDriverHandle) -> Cx {

@@ -53,6 +53,7 @@ impl Drop for CountHeapDrop {
     }
 }
 
+#[allow(clippy::fn_params_excessive_bools)]
 fn run_heap_retirement(sharded: bool, panic_task: bool, panic_heap: bool, cancel: bool) {
     let mut runtime = RuntimeState::new();
     let root = runtime.create_root_region(Budget::INFINITE);

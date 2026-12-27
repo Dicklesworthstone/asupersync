@@ -306,9 +306,7 @@ fn checked_poll_refuses_retirement_after_a_yield_without_a_finishing_poll() {
     let mut events = source_events(1, &[0]);
     events.push(TraceEvent::yield_task(2, Time::ZERO, task, region));
     events.push(TraceEvent::complete(3, Time::ZERO, task, region));
-    let outcomes = [(CompactTaskId::from(task).0, Severity::Ok)]
-        .into_iter()
-        .collect();
+    let outcomes = std::iter::once((CompactTaskId::from(task).0, Severity::Ok)).collect();
     let schedule = ProductionSchedule::from_runtime_trace(&events)
         .unwrap()
         .with_completion_outcomes(&outcomes);

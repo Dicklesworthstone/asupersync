@@ -1492,6 +1492,7 @@ mod host_pump_tests {
     fn initial_native_host_binding_has_one_thread_winner() {
         let fixture = PumpFixture::new();
         let start = Arc::new(std::sync::Barrier::new(3));
+        #[allow(clippy::needless_collect)] // both must run before this thread waits for them
         let contenders: Vec<_> = (0..2)
             .map(|_| {
                 let driver = Arc::clone(&fixture.driver);

@@ -1685,7 +1685,7 @@ fn bi2462_204_2_multipart_paths_distinguish_request_vs_caller_cancel() {
                 BodyKind::ContentLength(64),
                 MultipartLimits::default(),
             );
-            let mut fut = std::pin::pin!(Multipart::from_request_with_cx(&caller_cx, req));
+            let mut fut = Box::pin(Multipart::from_request_with_cx(&caller_cx, req));
             let waker = std::task::Waker::noop().clone();
             let mut task_cx = std::task::Context::from_waker(&waker);
             assert!(std::future::Future::poll(fut.as_mut(), &mut task_cx).is_pending());

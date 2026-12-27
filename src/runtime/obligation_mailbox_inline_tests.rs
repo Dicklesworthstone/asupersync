@@ -3366,9 +3366,10 @@ fn returned_tokens_wake_the_runtime_during_external_unwind() {
                 Arc::new(move || {
                     notifications.fetch_add(1, Ordering::SeqCst);
                     wake_tx.send(()).unwrap();
-                    if std::thread::panicking() {
-                        panic!("secondary external cleanup notification panic");
-                    }
+                    assert!(
+                        !std::thread::panicking(),
+                        "secondary external cleanup notification panic"
+                    );
                 })
             };
             let gateway = Arc::new(ObligationGateway::new(

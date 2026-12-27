@@ -2056,7 +2056,7 @@ fn bi2462_204_2_streaming_raw_json_form_distinguish_request_vs_caller_cancel() {
                 16,
             );
             let body = StreamingRawBody::from_request(req).expect("raw body");
-            let mut fut = std::pin::pin!(body.collect_bounded_with_cx(&req_cx, 16));
+            let mut fut = Box::pin(body.collect_bounded_with_cx(&req_cx, 16));
             let waker = std::task::Waker::noop().clone();
             let mut task_cx = Context::from_waker(&waker);
             assert!(std::future::Future::poll(fut.as_mut(), &mut task_cx).is_pending());
@@ -2091,7 +2091,7 @@ fn bi2462_204_2_streaming_raw_json_form_distinguish_request_vs_caller_cancel() {
                 16,
             );
             let body = StreamingRawBody::from_request(req).expect("raw body");
-            let mut fut = std::pin::pin!(body.collect_bounded_with_cx(&caller_cx, 16));
+            let mut fut = Box::pin(body.collect_bounded_with_cx(&caller_cx, 16));
             let waker = std::task::Waker::noop().clone();
             let mut task_cx = Context::from_waker(&waker);
             assert!(std::future::Future::poll(fut.as_mut(), &mut task_cx).is_pending());

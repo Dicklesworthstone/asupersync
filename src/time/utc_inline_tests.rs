@@ -220,7 +220,7 @@ fn validates_calendar_components_and_gregorian_centuries() {
                 assert_eq!(component, expected_component);
             }
             other => {
-                panic!("expected invalid {expected_component} for {calendar:?}, got {other:?}",)
+                panic!("expected invalid {expected_component} for {calendar:?}, got {other:?}")
             }
         }
     }
@@ -425,7 +425,7 @@ fn utc_clock_is_explicit_and_preserves_provider_errors() {
 fn legacy_formatters_match_independent_chrono_values() {
     let mut unix_nanos = 0_u64;
     for _ in 0..1024 {
-        let seconds = (unix_nanos / 1_000_000_000) as i64;
+        let seconds = (unix_nanos / 1_000_000_000).cast_signed();
         let fraction = (unix_nanos % 1_000_000_000) as u32;
         let reference = chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, fraction).unwrap();
         let mut expected = reference.format("%Y-%m-%dT%H:%M:%S").to_string();
@@ -698,7 +698,7 @@ fn parser_and_canonical_format_roundtrip_across_full_timestamp_range() {
         state = state
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        let seconds = UtcTimestamp::MIN.unix_seconds() + (state % span as u64) as i64;
+        let seconds = UtcTimestamp::MIN.unix_seconds() + (state % span as u64).cast_signed();
         let nanos = (state.rotate_left(29) % 1_000_000_000) as u32;
         let original = UtcTimestamp::from_unix_parts(seconds, nanos).unwrap();
         let text = original.to_rfc3339();

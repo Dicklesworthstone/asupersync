@@ -193,10 +193,7 @@ fn duplicates_and_other_objects_consume_the_same_receive_poll_budget() {
             assert!(waiting.as_mut().poll(&mut task).is_pending());
         }
         assert_eq!(source.0.lock().unwrap().calls, 32);
-        assert_eq!(
-            session.symbols_received(),
-            if other_objects { 0 } else { 1 }
-        );
+        assert_eq!(session.symbols_received(), usize::from(!other_objects));
         assert_eq!(counter.0.load(Ordering::SeqCst), 1);
         let result = finish(session.run(), &mut task).unwrap();
         assert_eq!(result.symbols_received, 2);

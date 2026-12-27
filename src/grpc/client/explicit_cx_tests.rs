@@ -258,7 +258,7 @@ fn peer(listener: &TcpListener, count: usize) -> (Vec<PeerStep>, std::thread::Jo
                     flush(&mut socket, &mut connection);
                 }
                 match reply {
-                    Reply::Headers => continue,
+                    Reply::Headers => {}
                     Reply::AwaitClose => break,
                     Reply::Success => {
                         // A real zero-length message, not a trailers-only success.

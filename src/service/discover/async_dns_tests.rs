@@ -86,10 +86,8 @@ fn immediate<F: Future>(future: F) -> F::Output {
     }
 }
 
-fn forbidden_lookup() -> impl Future<Output = Result<LookupIp, DnsError>> {
-    async {
-        panic!("a cached, denied, or coalesced refresh must not start DNS");
-    }
+async fn forbidden_lookup() -> Result<LookupIp, DnsError> {
+    panic!("a cached, denied, or coalesced refresh must not start DNS");
 }
 
 fn cancel_tokens(cx: &Cx) -> Vec<u64> {

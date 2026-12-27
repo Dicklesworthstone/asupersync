@@ -588,6 +588,7 @@ fn zero_length_read_neither_parks_nor_claims_capacity_was_freed() {
 #[test]
 fn replacing_stream_waiters_retires_the_old_executor_outside_the_buffer_lock() {
     struct CheckRetire(Arc<Mutex<ChannelHalf>>);
+    #[allow(clippy::manual_noop_waker)] // its Drop is what the test looks at
     impl Wake for CheckRetire {
         fn wake(self: Arc<Self>) {}
     }

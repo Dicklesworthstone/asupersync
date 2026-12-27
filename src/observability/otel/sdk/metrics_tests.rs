@@ -154,6 +154,7 @@ fn attribute<'a>(attributes: &'a [KeyValue], key: &str) -> &'a AnyValueValue {
 }
 
 #[test]
+#[allow(clippy::literal_string_with_formatting_args)] // "{request}" is a unit
 fn real_sdk_all_aggregation_families_preserve_typed_metadata_and_measurements() {
     let output = capture(
         OtlpSdkMetricsConfig::new(),
@@ -278,15 +279,15 @@ fn real_sdk_all_aggregation_families_preserve_typed_metadata_and_measurements() 
     assert_eq!(exponential.data_points[0].count, 3);
     assert_eq!(exponential.data_points[0].sum, Some(33.0));
     assert_eq!(exponential.data_points[0].zero_count, 1);
-    assert!(
+    assert_eq!(
         exponential.data_points[0]
             .positive
             .as_ref()
             .unwrap()
             .bucket_counts
             .iter()
-            .sum::<u64>()
-            == 2
+            .sum::<u64>(),
+        2
     );
 }
 

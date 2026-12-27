@@ -1243,7 +1243,7 @@ mod unix_dispatcher_ebadf_tests {
 
         // Real OS UnixStream::pair(): write byte -> Ok(true), drop peer -> Ok(false).
         let (mut real_read, mut real_write) = UnixStream::pair().expect("UnixStream::pair");
-        real_write.write_all(&[b'x']).expect("write wakeup byte");
+        real_write.write_all(b"x").expect("write wakeup byte");
         assert!(wait_for_signal_pipe_bytes(&mut real_read).expect("real byte"));
         drop(real_write);
         assert!(!wait_for_signal_pipe_bytes(&mut real_read).expect("real EOF"));

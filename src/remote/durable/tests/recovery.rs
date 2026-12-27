@@ -72,7 +72,7 @@ fn every_torn_completion_boundary_recovers_only_the_authenticated_prefix() {
 fn recovered_pending_request_requires_explicit_reconciliation_while_new_work_can_run() {
     let (complete, prefix) = completed_and_uncertain_bytes();
     let peer = NodeId::new("peer");
-    let mut log = reopen(complete[..prefix + PREFIX_BYTES + 1].to_vec(), limits()).unwrap();
+    let mut log = reopen(complete[..=prefix + PREFIX_BYTES].to_vec(), limits()).unwrap();
     assert!(matches!(
         log.prepare_reconciliation(&peer, key(2), b"uncertain", 5),
         Err(DurableRemoteError::NotWritable(
@@ -235,7 +235,7 @@ fn recovery_refuses_writable_poisoned_or_live_owned_journals_without_publication
 #[test]
 fn replacement_write_sync_and_panic_failures_preserve_the_read_only_source() {
     let (complete, prefix) = completed_and_uncertain_bytes();
-    let source = complete[..prefix + 1].to_vec();
+    let source = complete[..=prefix].to_vec();
     let mut log = reopen(source.clone(), limits()).unwrap();
     let mut partial = FaultFile::default();
     partial.budget = Some(13);
@@ -265,7 +265,7 @@ fn replacement_write_sync_and_panic_failures_preserve_the_read_only_source() {
 fn recovery_publication_error_or_panic_poison_without_releasing_pending_fences() {
     let (complete, prefix) = completed_and_uncertain_bytes();
     for panic in [false, true] {
-        let source = complete[..prefix + 1].to_vec();
+        let source = complete[..=prefix].to_vec();
         let mut log = reopen(source.clone(), limits()).unwrap();
         let result = catch_unwind(AssertUnwindSafe(|| {
             log.recover_tail(FaultFile::default(), || {
@@ -298,7 +298,7 @@ fn recovery_publication_error_or_panic_poison_without_releasing_pending_fences()
 fn source_reads_and_length_changes_are_fenced_before_publication() {
     let (complete, prefix) = completed_and_uncertain_bytes();
     for change in 0..3 {
-        let mut log = reopen(complete[..prefix + 1].to_vec(), limits()).unwrap();
+        let mut log = reopen(complete[..=prefix].to_vec(), limits()).unwrap();
         match change {
             0 => log.file.bytes.get_mut().push(0),
             1 => log.file.grow_on_read = true,
@@ -318,7 +318,7 @@ fn source_reads_and_length_changes_are_fenced_before_publication() {
 #[test]
 fn recovery_reauthenticates_the_complete_prefix_and_refuses_a_different_valid_head() {
     let (complete, prefix) = completed_and_uncertain_bytes();
-    let source = complete[..prefix + 1].to_vec();
+    let source = complete[..=prefix].to_vec();
     let mut log = reopen(source.clone(), limits()).unwrap();
     log.file.bytes.get_mut()[prefix - 1] ^= 1;
     assert!(matches!(
@@ -380,7 +380,7 @@ fn complete_terminal_records_replay_and_complete_corruption_still_refuses_open()
 fn real_tail_replacement_reopens_after_atomic_publication_even_if_acknowledgement_fails() {
     let (complete, prefix) = completed_and_uncertain_bytes();
     for fail_after_rename in [false, true] {
-        let source = complete[..prefix + PREFIX_BYTES + 1].to_vec();
+        let source = complete[..=prefix + PREFIX_BYTES].to_vec();
         let (path, mut file) = linked_file();
         file.write_all(&source).unwrap();
         file.sync_all().unwrap();

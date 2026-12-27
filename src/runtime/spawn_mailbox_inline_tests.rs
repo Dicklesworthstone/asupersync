@@ -4527,11 +4527,11 @@ mod local_spawn_owner_exit_tests {
         assert_eq!(counts.callback_capture_drops.load(Ordering::SeqCst), 2);
         assert_eq!(
             counts.cancelled.load(Ordering::SeqCst),
-            if cancelled { 1 } else { 0 }
+            usize::from(cancelled)
         );
         assert_eq!(
             counts.failed.load(Ordering::SeqCst),
-            if cancelled { 0 } else { 1 }
+            usize::from(!cancelled)
         );
         assert_eq!(counts.panic_payload_drops.load(Ordering::SeqCst), 0);
         assert!(!counts.released_early.load(Ordering::SeqCst));
@@ -4757,11 +4757,10 @@ mod local_spawn_owner_exit_tests {
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             in_notify_wakes.fetch_add(1, Ordering::SeqCst);
             if weak_mailbox.upgrade().is_some_and(|mailbox| {
-                let unlocked = mailbox
+                mailbox
                     .local_spawn_retirement_publishers
                     .try_lock()
-                    .is_some();
-                unlocked
+                    .is_some()
             }) {
                 in_notify_unlocked.fetch_add(1, Ordering::SeqCst);
             }

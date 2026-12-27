@@ -268,6 +268,7 @@ struct DropWitness {
     drops: Arc<AtomicUsize>,
 }
 
+#[allow(clippy::manual_noop_waker)] // its Drop is what the test looks at
 impl Wake for DropWitness {
     fn wake(self: Arc<Self>) {}
 }

@@ -221,6 +221,7 @@ fn multi_acquire_joins_each_consumed_publication_only() {
 #[test]
 fn owned_acquire_callback_panic_restores_original_receipt_and_wakes_successor() {
     struct PanicOnDrop;
+    #[allow(clippy::manual_noop_waker)] // its Drop is what the test looks at
     impl std::task::Wake for PanicOnDrop {
         fn wake(self: Arc<Self>) {}
     }

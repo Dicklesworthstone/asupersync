@@ -1964,6 +1964,7 @@ mod tests {
             observed: Arc<AtomicBool>,
         }
 
+        #[allow(clippy::manual_noop_waker)] // its Drop is what the test looks at
         impl Wake for CallbackWitness {
             fn wake(self: Arc<Self>) {}
         }
@@ -2055,9 +2056,10 @@ mod tests {
                             let _current = Cx::set_current(Some(exhausted));
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 let registration = registration;
-                                if already_unwinding {
-                                    panic!("unrelated panic while I/O is registered");
-                                }
+                                assert!(
+                                    !already_unwinding,
+                                    "unrelated panic while I/O is registered"
+                                );
                                 drop(registration);
                             }))
                         };

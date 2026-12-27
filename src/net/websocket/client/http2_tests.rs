@@ -756,7 +756,7 @@ fn redirects_ended_success_and_aborted_tunnels_never_become_clean_websockets() {
                     assert!(socket.recv(&owner).await.is_err(), "RST cannot become a successful peer Close");
                     assert!(socket.finish(&owner).await.is_err());
                 } else {
-                    let error = result.err().expect("no socket before a live successful tunnel");
+                    let error = result.expect_err("no socket before a live successful tunnel");
                     if matches!(failure, Failure::Redirect) {
                         assert!(matches!(
                             &error,

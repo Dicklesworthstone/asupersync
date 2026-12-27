@@ -212,7 +212,7 @@ fn scan(dir: &Path, root: &Path, found: &mut BTreeMap<(String, String), usize>) 
             if name != "tests" {
                 scan(&path, root, found);
             }
-        } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
+        } else if path.extension().is_some_and(|it| it == "rs") && !name.ends_with("tests.rs") {
             let source = std::fs::read_to_string(&path).expect("UTF-8 source");
             if source.contains("will_wake") {
                 let file = path.strip_prefix(root).unwrap().to_string_lossy();

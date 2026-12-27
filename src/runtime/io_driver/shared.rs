@@ -1039,8 +1039,7 @@ mod tests {
             let (rejected, _rejected_peer) = UnixStream::pair().unwrap();
             let error = second
                 .register(&rejected, Interest::READABLE, Waker::noop().clone())
-                .err()
-                .expect("injected backend registration failure");
+                .expect_err("injected backend registration failure");
             assert_eq!(error.kind(), io::ErrorKind::Other);
             assert_eq!(first_calls.load(Ordering::SeqCst), 2);
             assert_eq!(second_calls.load(Ordering::SeqCst), 2);

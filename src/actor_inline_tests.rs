@@ -2266,6 +2266,7 @@ fn a_waiting_senders_wake_panic_cannot_skip_the_cancelled_actors_stop_hook() {
 #[test]
 fn dropping_a_parked_actor_contains_its_receive_waker_destructor() {
     struct PanicOnDrop;
+    #[allow(clippy::manual_noop_waker)] // its Drop is what the test looks at
     impl std::task::Wake for PanicOnDrop {
         fn wake(self: Arc<Self>) {}
     }
@@ -3879,6 +3880,7 @@ mod observed_join {
     #[test]
     fn final_actor_state_is_returned_before_foreign_waker_retirement() {
         struct RetireWake(Arc<AtomicUsize>);
+        #[allow(clippy::manual_noop_waker)] // its Drop is what the test looks at
         impl std::task::Wake for RetireWake {
             fn wake(self: Arc<Self>) {}
         }

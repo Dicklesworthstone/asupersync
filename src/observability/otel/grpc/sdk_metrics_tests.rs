@@ -42,6 +42,7 @@ fn attribute<'a>(attributes: &'a [KeyValue], key: &str) -> Option<&'a AnyValueVa
         .as_ref()
 }
 
+#[allow(clippy::literal_string_with_formatting_args)] // "{request}" is a unit
 fn assert_sdk_request(captured: &Captured) {
     assert_eq!(captured.header(":method"), Some("POST"));
     assert_eq!(

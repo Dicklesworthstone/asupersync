@@ -265,13 +265,11 @@ impl Cluster {
                 let chosen = if ready_indices.is_empty() {
                     // Advance virtual delivery step to earliest packet so we
                     // never deadlock on delay alone.
-                    let min_pos = bus
-                        .in_flight
+                    bus.in_flight
                         .iter()
                         .enumerate()
                         .min_by_key(|(_, e)| e.deliver_at_step)
-                        .map_or(0, |(idx, _)| idx);
-                    min_pos
+                        .map_or(0, |(idx, _)| idx)
                 } else {
                     ready_indices[rng.next_usize(ready_indices.len())]
                 };
