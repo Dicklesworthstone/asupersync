@@ -63,6 +63,33 @@ fn runbook_lists_each_guardrail_command_and_fail_closed_case() {
     );
 }
 
+/// The commands once named the fixtures of June 2026, and their reports passed for today's state
+/// (asupersync-bi2462.242). E2E-CLI-08 in tests/cli_journeys_e2e.rs runs them.
+#[test]
+fn runbook_gives_each_guardrail_a_live_snapshot() {
+    let docs = read_repo_file(DOC_PATH);
+    let commands: Vec<&str> = docs
+        .split("```bash\n")
+        .skip(1)
+        .filter_map(|block| block.split("\n```").next())
+        .collect();
+    for (kind, script) in [
+        ("reaper", "stale_in_progress_bead_reaper"),
+        ("graph-drift", "tracker_graph_drift_report"),
+        ("lease", "reservation_lease_watchdog"),
+        ("closeout", "swarm_lane_closeout_receipt"),
+        ("quiet-phase", "rch_quiet_phase_receipt"),
+    ] {
+        let reads = format!("python3 scripts/swarm_live_snapshot.py {kind} ");
+        let judges = format!("|\n  python3 scripts/{script}.py --live - --output markdown");
+        let of_script = commands.iter().filter(|command| command.contains(script));
+        let live = of_script
+            .clone()
+            .filter(|command| command.starts_with(&reads) && command.ends_with(&judges));
+        assert_eq!((of_script.count(), live.count()), (1, 1), "{script}");
+    }
+}
+
 #[test]
 fn runbook_preserves_rch_and_validation_policy() {
     let docs = read_repo_file(DOC_PATH);

@@ -4,8 +4,8 @@ The RCH quiet-phase receipt turns saved RCH transcripts into deterministic
 progress and timeout-forecast evidence. It is for long proof lanes that spend
 minutes without stdout while compiling workspace crates or retrieving artifacts.
 
-The helper is read-only. It consumes explicit fixture data and emits JSON or
-Markdown to stdout. It does not run Cargo, inspect Git, query RCH, mutate beads,
+The helper is read-only. It judges a snapshot of `scripts/swarm_live_snapshot.py
+quiet-phase`, or a fixture, and emits JSON or Markdown to stdout. It does not run Cargo, inspect Git, query RCH, mutate beads,
 or write artifacts.
 
 ## Contract Surface
@@ -19,7 +19,8 @@ or write artifacts.
 
 - `remote-success-with-quiet-progress`: the transcript has remote worker
   evidence, remote command start, remote exit zero, and artifact retrieval
-  completion. The proof is citeable because of exit and retrieval evidence;
+  completion. A run without artifacts, such as `cargo check`, ends with the line
+  `[RCH] remote WORKER (SECONDS)` instead. The proof is citeable because of exit and retrieval evidence;
   quiet progress is not success.
 - `remote-command-failed`: the remote worker ran the command and exited
   nonzero. Use the failure; do not cite quiet progress as green evidence.
@@ -35,7 +36,21 @@ or write artifacts.
 
 ## Usage
 
-Emit deterministic JSON from the checked contract fixture:
+Receipt for a lane that is running, from what `rch exec` has printed so far:
+
+```bash
+python3 scripts/swarm_live_snapshot.py quiet-phase --bead "$BEAD" --log "$LANE_LOG" \
+  --timeout-seconds 14400 --memory-mb 16384 \
+  -- RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_check \
+  cargo check --all-targets --keep-going |
+  python3 scripts/rch_quiet_phase_receipt.py --live - --output markdown
+```
+
+The time since the last line of the log counts as quiet. `rch_job` in the JSON report
+is what RCH says about the job.
+
+Emit deterministic JSON from the checked contract fixture. A fixture run says
+`Source: fixture (2026-06-06)`: it tests the rules and says nothing about today.
 
 ```bash
 python3 scripts/rch_quiet_phase_receipt.py \

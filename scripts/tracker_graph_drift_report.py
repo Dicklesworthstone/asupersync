@@ -11,6 +11,7 @@ query Agent Mail, inspect Git, or rewrite artifacts.
 import argparse
 import datetime as dt
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,9 @@ from typing import Any
 SCHEMA_VERSION = "tracker-graph-drift-report-v1"
 FIXTURE_SCHEMA_VERSION = "tracker-graph-drift-fixture-v1"
 CONTRACT_SCHEMA_VERSION = "tracker-graph-drift-contract-v1"
+LIVE_SCHEMA_VERSION = "swarm-live-snapshot-v1"
+LIVE_KIND = "graph-drift"
+MAX_LIVE_AGE_SECONDS = 3600
 
 REQUIRED_COMMANDS = ["br-ready", "br-list", "bv-robot-next", "bv-robot-triage"]
 
@@ -417,7 +421,7 @@ def classify_scenario(
                 "consistent-actionable",
                 generated_at=generated_at,
                 max_snapshot_age_seconds=max_snapshot_age_seconds,
-                claim_issue_id=matching[0],
+                claim_issue_id=next_id if next_id in matching else matching[0],
             )
         return row_for(
             scenario,
@@ -449,6 +453,63 @@ def classify_scenario(
         max_snapshot_age_seconds=max_snapshot_age_seconds,
         blockers=["no br-ready issue and no bv top pick in this fixture"],
     )
+
+
+def load_live(source: str) -> tuple[dict[str, Any], str]:
+    """Read a snapshot of scripts/swarm_live_snapshot.py from a file, or from stdin for `-`.
+
+    Returns it with the moment of its arrival. A pipe starts both programs at once, and the
+    snapshot can take many minutes, so a clock read before it would be that much too early.
+    """
+    try:
+        value = json.load(sys.stdin) if source == "-" else load_json(Path(source))
+    except (OSError, ValueError) as err:
+        raise SystemExit(f"--live {source}: no snapshot: {err}") from err
+    fixture = value.get("fixture") if isinstance(value, dict) else None
+    if (
+        not isinstance(fixture, dict)
+        or value.get("schema_version") != LIVE_SCHEMA_VERSION
+        or value.get("kind") != LIVE_KIND
+        or fixture.get("schema_version") != FIXTURE_SCHEMA_VERSION
+    ):
+        raise SystemExit(f"--live {source}: not a `swarm_live_snapshot.py {LIVE_KIND}` snapshot")
+    now = utc_now()
+    age = seconds_old(string(value.get("generated_at")), now)
+    if age is None or not -60 <= age <= MAX_LIVE_AGE_SECONDS:
+        raise SystemExit(
+            f"--live {source}: read at {value.get('generated_at')}; a snapshot older than "
+            "one hour, or from the future, does not count as today's state"
+        )
+    return value, now
+
+
+def seconds_old(value: str, now: str) -> int | None:
+    then, current = parse_timestamp(value), parse_timestamp(now)
+    return int((current - then).total_seconds()) if then and current else None
+
+
+def load_input(args: argparse.Namespace) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    """The state to judge, the moment at which to judge it, and where the state comes from."""
+    if args.fixture:
+        fixture = load_fixture(args.fixture)
+        dates = re.findall(r"\d{4}-\d\d-\d\d(?=T\d)", json.dumps(fixture))
+        origin = {
+            "data_source": "fixture",
+            "source": f"fixture ({max(dates, default='undated')})",
+            "sources": [],
+        }
+        return fixture, args.generated_at or utc_now(), origin
+    snapshot, now = load_live(args.live)
+    read_at = snapshot["generated_at"]
+    origin = {
+        "data_source": "live",
+        "source": f"live ({read_at}, {seconds_old(read_at, now)} s old)",
+        "sources": [
+            {**row, "age_seconds": seconds_old(string(row.get("dated")), now)}
+            for row in dict_list(snapshot.get("sources"))
+        ],
+    }
+    return snapshot["fixture"], now, origin
 
 
 def build_report(fixture: dict[str, Any], generated_at: str) -> dict[str, Any]:
@@ -496,12 +557,23 @@ def comma_or_dash(values: list[str]) -> str:
     return ", ".join(values) if values else "-"
 
 
+def source_lines(report: dict[str, Any]) -> list[str]:
+    name = "Snapshot" if report["data_source"] == "live" else "Fixture"
+    lines = [f"- {name}: `{report['fixture_id']}`", f"- Source: `{report['source']}`"]
+    for row in report["sources"]:
+        lines.append(
+            f"- Read: {row['name']}, {row['rows']} rows, {row['age_seconds']} s old, "
+            f"from `{row['from']}`"
+        )
+    return lines
+
+
 def markdown_report(report: dict[str, Any]) -> str:
     summary = report["summary"]
     lines = [
         "# Tracker Graph Drift Report",
         "",
-        f"- Fixture: `{report['fixture_id']}`",
+        *source_lines(report),
         f"- Generated at: `{report['generated_at']}`",
         f"- Scenarios: {summary['scenario_count']}",
         f"- Safe to claim: {summary['safe_to_claim']}",
@@ -538,16 +610,20 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Emit a read-only br/bv tracker graph drift report."
     )
-    parser.add_argument(
+    state = parser.add_mutually_exclusive_group(required=True)
+    state.add_argument(
+        "--live",
+        metavar="FILE",
+        help=f"snapshot of `scripts/swarm_live_snapshot.py {LIVE_KIND}`, or - for stdin",
+    )
+    state.add_argument(
         "--fixture",
-        required=True,
         type=Path,
         help="fixture JSON or contract artifact containing a fixture object",
     )
     parser.add_argument(
         "--generated-at",
-        default=utc_now(),
-        help="deterministic timestamp for contract tests",
+        help="moment of the report for a fixture run (default: now)",
     )
     parser.add_argument(
         "--output",
@@ -555,13 +631,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default="json",
         help="output format",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.live and args.generated_at:
+        parser.error("--generated-at belongs to --fixture; a live report is judged at this moment")
+    return args
 
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    fixture = load_fixture(args.fixture)
-    report = build_report(fixture, args.generated_at)
+    fixture, generated_at, origin = load_input(args)
+    report = {**build_report(fixture, generated_at), **origin}
     if args.output == "json":
         json.dump(report, sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")

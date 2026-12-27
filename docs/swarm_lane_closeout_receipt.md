@@ -7,7 +7,7 @@ transcript.
 
 The helper is read-only. It does not run `br`, RCH, Cargo, Git, or Agent Mail,
 and it does not mutate `.beads/issues.jsonl` or write artifacts. It evaluates a
-fixture that already contains bead state, Agent Mail coordination, reservation
+snapshot of `scripts/swarm_live_snapshot.py closeout`, or a fixture, with bead state, Agent Mail coordination, reservation
 leases, proof command results, pushed-ref evidence, and remaining dirty-tree
 classification.
 
@@ -39,7 +39,22 @@ classification.
 
 ## Usage
 
-Emit deterministic JSON from the checked contract fixture:
+Receipt for a lane that is pushed and still holds its reservations:
+
+```bash
+python3 scripts/swarm_live_snapshot.py closeout --bead "$BEAD" --agent "$AGENT" --path "$LANE_PATH" \
+  --log "$LANE_LOG" --starting-commit "$LANE_START" |
+  python3 scripts/swarm_lane_closeout_receipt.py --live - --output markdown
+```
+
+Repeat `--log` for each run that you cite. Worker, exit code, commit, target folder
+and test count come from the log, never from you. A `cargo test` log without one run
+test counts as an exact filter that found nothing. The commit is in the log only when
+the run was `rch exec --base COMMIT --clean-overlay --no-overlay`; without it the source
+of the run is unknown, and the receipt is refused.
+
+Emit deterministic JSON from the checked contract fixture. A fixture run says
+`Source: fixture (2026-06-06)`: it tests the rules and says nothing about today.
 
 ```bash
 python3 scripts/swarm_lane_closeout_receipt.py \

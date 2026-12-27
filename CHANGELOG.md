@@ -121,6 +121,17 @@ artifacts.
   - The documentation of `io::IoCap`, `Cx::io` and `Cx::has_io` said that a task does its
     I/O through an `IoCap`. No native runtime attaches one. It now says what decides, and
     which operations can outlive a task (`asupersync-bi2462.250.1`).
+  - **The five swarm guardrails judge today's state (`asupersync-bi2462.242`)**: the
+    commands in `docs/third_wave_swarm_operator_runbook.md` evaluated checked-in examples
+    from June 2026 and printed the result like a report on the tracker. The new
+    `scripts/swarm_live_snapshot.py` reads the tracker, Git, `br`, `bv`, Agent Mail, RCH and
+    the logs of a lane, and writes to none of them. Each of the five scripts takes its output
+    with `--live`, names the sources and their age, and refuses input that is older than an
+    hour. A report on a `--fixture` now says so.
+  - The receipt for a quiet RCH run called every finished run without artifacts, a
+    `cargo check` for example, a timeout risk, and did not count the silence of a run that
+    still goes on. The graph report names the first pick of `bv` for the claim, and no longer
+    the first in the alphabet (`asupersync-bi2462.242`).
   - **Capability tokens can be revoked (`asupersync-bi2462.241`)**: the contract of
     the token model promised revocation that cascades to descendants, and there was
     no code for it. A leaked token was good until it expired, or for ever, and the

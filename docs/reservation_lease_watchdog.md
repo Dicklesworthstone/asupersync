@@ -7,7 +7,8 @@ during long all-target proof lanes when a lease may expire before validation
 finishes.
 
 The helper is read-only. It does not query Agent Mail, run Cargo, inspect Git,
-mutate `.beads/issues.jsonl`, or write artifacts. Renewal is represented as an
+mutate `.beads/issues.jsonl`, or write artifacts. `scripts/swarm_live_snapshot.py
+lease` reads the reservations for it. Renewal is represented as an
 explicit plan and result evidence in the report; a plan by itself is not a
 renewal receipt.
 
@@ -38,7 +39,21 @@ renewal receipt.
 
 ## Usage
 
-Emit deterministic dry-run JSON from the checked contract fixture:
+Report on today's reservations for one lane:
+
+```bash
+python3 scripts/swarm_live_snapshot.py lease --bead "$BEAD" --agent "$AGENT" --path "$LANE_PATH" \
+  --timeout-seconds 14400 --memory-mb 16384 --remaining-seconds 7200 \
+  -- RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_check \
+  cargo check --all-targets --keep-going |
+  python3 scripts/reservation_lease_watchdog.py --live - --output markdown
+```
+
+Repeat `--path` for each path of the lane. A lease is measured at the moment of the
+report, not of the snapshot.
+
+Emit deterministic dry-run JSON from the checked contract fixture. A fixture run says
+`Source: fixture (2026-06-06)`: it tests the rules and says nothing about today.
 
 ```bash
 python3 scripts/reservation_lease_watchdog.py \

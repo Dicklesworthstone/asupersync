@@ -7,8 +7,9 @@ but `br` still exposes ready work, or when a parent feature is ready but needs a
 concrete child bead before source edits.
 
 The helper is read-only. It does not run commands, mutate beads, inspect Git,
-query Agent Mail, or rewrite artifacts. Fixture snapshots do not override live
-state; they only explain the state they were given.
+query Agent Mail, or rewrite artifacts. `scripts/swarm_live_snapshot.py graph-drift`
+runs the four commands for it. Fixture snapshots do not override live state; they
+only explain the state they were given.
 
 ## Contract Surface
 
@@ -38,7 +39,17 @@ state; they only explain the state they were given.
 
 ## Usage
 
-Emit deterministic JSON from the checked contract fixture:
+Report on today's answers of `br` and `bv`:
+
+```bash
+python3 scripts/swarm_live_snapshot.py graph-drift |
+  python3 scripts/tracker_graph_drift_report.py --live - --output markdown
+```
+
+When several beads agree, the report names the first pick of `bv` for the claim.
+
+Emit deterministic JSON from the checked contract fixture. A fixture run says
+`Source: fixture (2026-06-06)`: it tests the rules and says nothing about today.
 
 ```bash
 python3 scripts/tracker_graph_drift_report.py \

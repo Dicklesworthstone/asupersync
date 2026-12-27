@@ -3,7 +3,8 @@
 The stale in-progress bead reaper turns explicit bead rows and Agent Mail
 active-agent snapshots into a deterministic operator receipt. Use it when a
 shared-main session contains beads marked `in_progress` by agents that appear
-inactive, but only after checking live Agent Mail state.
+inactive. `scripts/swarm_live_snapshot.py reaper` reads today's tracker, commits
+and Agent Mail for it.
 
 Report mode is the default. It does not run `br`, mutate `.beads/issues.jsonl`,
 inspect Git, query Agent Mail, or reserve files. Apply mode must be requested
@@ -19,22 +20,35 @@ it does not rewrite the tracker file in place.
 
 ## Classifications
 
-- `stale-reopen-candidate`: an `in_progress` bead is assigned to a known inactive
-  agent and exceeds the inactivity threshold.
-- `live-agent-excluded`: the assignee appears active; coordinate instead of
-  reopening.
-- `recent-update-excluded`: the assignee is inactive, but the bead was updated
-  too recently.
+- `stale-reopen-candidate`: an `in_progress` bead has an inactive owner, or none,
+  and its newest sign of work is older than the threshold. A sign of work is an
+  update, a commit or a message that names the bead, or a comment on it.
+- `live-agent-excluded`: the assignee appears active, or an agent holds a
+  reservation for the bead; coordinate instead of reopening.
+- `recent-update-excluded`: the assignee is inactive, but the newest sign of work
+  is too recent.
 - `missing-timestamp-refused`: stale age cannot be proven from the row.
 - `malformed-row-refused`: required tracker fields are missing.
 - `ambiguous-ownership-refused`: the assignee is absent from the active-agent
-  snapshot.
+  snapshot. A live snapshot lists every owner, with the last time that the tracker
+  or Agent Mail saw the name, so this happens only in fixtures.
 - `non-in-progress-ignored`: the bead is not in progress and should not be
   touched by this helper.
 
 ## Usage
 
-Dry-run JSON report from the checked contract fixture:
+Report on today's tracker:
+
+```bash
+python3 scripts/swarm_live_snapshot.py reaper |
+  python3 scripts/stale_in_progress_bead_reaper.py --live - --output markdown
+```
+
+The live report ends with the evidence for each candidate. `--mode apply` is refused
+with `--live`.
+
+Dry-run JSON report from the checked contract fixture. A fixture run says
+`Source: fixture (2026-06-06)`: it tests the rules and says nothing about today.
 
 ```bash
 python3 scripts/stale_in_progress_bead_reaper.py \
@@ -64,9 +78,8 @@ RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_targe
 If a future operator chooses to reopen real beads from a report, stage only the
 intended tracker rows; in other words, stage only the intended tracker rows and
 do not absorb unrelated `.beads/issues.jsonl` dirt from peer lanes. Do not cite
-stale fixture snapshots as live authority. Recheck `br --no-auto-import ready
---json`, `bv --robot-triage`, active Agent Mail agents, and file reservations
-before applying any tracker mutation.
+stale fixture snapshots as live authority. Take a new live report before applying
+any tracker mutation.
 
 ## Non-Claims
 

@@ -2908,7 +2908,7 @@ PERIODIC_LANES = (
         dt.timedelta(days=7),
         "test",
         expected_targets=CLI_JOURNEY_SUITES,
-        min_passed=47,
+        min_passed=49,
     ),
     # The ATP services between processes, against somebody who sees and alters every byte, callers who want more than
     # they may have, and connections that only take up room (bi2462.231). The relay's own suite runs in atp-proof.

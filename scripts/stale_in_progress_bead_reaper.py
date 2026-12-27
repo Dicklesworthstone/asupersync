@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Emit deterministic stale in-progress bead reaper reports.
 
-The helper consumes explicit fixture snapshots of bead rows and Agent Mail
-active-agent state. Report mode is the default and only produces dry-run
+The helper judges the bead rows and the Agent Mail state that it is given: a
+snapshot of today's state that scripts/swarm_live_snapshot.py has read (--live),
+or a checked fixture (--fixture). Report mode is the default and only produces dry-run
 evidence. Apply mode must be requested explicitly and still only emits
 deterministic post-mutation objects to stdout; it does not rewrite
 `.beads/issues.jsonl`, run br/bv, inspect Git, or contact Agent Mail.
@@ -11,6 +12,7 @@ deterministic post-mutation objects to stdout; it does not rewrite
 import argparse
 import datetime as dt
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,9 @@ from typing import Any
 SCHEMA_VERSION = "stale-in-progress-bead-reaper-report-v1"
 FIXTURE_SCHEMA_VERSION = "stale-in-progress-bead-reaper-fixture-v1"
 CONTRACT_SCHEMA_VERSION = "stale-in-progress-bead-reaper-contract-v1"
+LIVE_SCHEMA_VERSION = "swarm-live-snapshot-v1"
+LIVE_KIND = "reaper"
+MAX_LIVE_AGE_SECONDS = 3600
 
 GLOBAL_FORBIDDEN_ACTIONS = [
     "do-not-create-branches",
@@ -175,6 +180,18 @@ def issue_updated_at(issue: dict[str, Any]) -> str:
     return string(issue.get("updated_at") or issue.get("last_activity_at"))
 
 
+def last_sign_of_work(issue: dict[str, Any]) -> dict[str, str]:
+    """The newest dated sign that the bead is worked on. A fixture row has only its update."""
+    signs = [{"kind": "update", "at": issue_updated_at(issue), "ref": ""}]
+    evidence = issue.get("evidence")
+    for kind, seen in (evidence if isinstance(evidence, dict) else {}).items():
+        if isinstance(seen, dict) and parse_timestamp(string(seen.get("at"))):
+            signs.append({"kind": kind, "at": seen["at"], "ref": string(seen.get("ref"))})
+    if parse_timestamp(signs[0]["at"]) is None:
+        return signs[0]
+    return max(signs, key=lambda sign: parse_timestamp(sign["at"]))
+
+
 def planned_reopen_mutation(
     issue: dict[str, Any],
     generated_at: str,
@@ -236,6 +253,10 @@ def classify_issue(
     candidate = False
     explicit_apply_required = True
     mutation: dict[str, Any] | None = None
+    last_sign = last_sign_of_work(issue)
+    age = age_seconds(generated_at, last_sign["at"])
+    evidence = issue.get("evidence") if isinstance(issue.get("evidence"), dict) else {}
+    held = evidence.get("reservation")
 
     if malformed:
         classification = "malformed-row-refused"
@@ -245,16 +266,17 @@ def classify_issue(
         explicit_apply_required = False
         blockers = [f"status={string(issue.get('status'))}"]
     else:
-        updated_at = issue_updated_at(issue)
-        age = age_seconds(generated_at, updated_at)
         assignee = string(issue.get("assignee"))
         if age is None:
             classification = "missing-timestamp-refused"
             blockers = ["missing-or-unparseable-updated-at"]
-        elif assignee not in agents:
+        elif held:
+            classification = "live-agent-excluded"
+            blockers = [f"reservation-held:{held['agent']}:{held['path']}"]
+        elif assignee not in agents and (assignee or not evidence):
             classification = "ambiguous-ownership-refused"
             blockers = [f"assignee-not-in-active-agent-snapshot:{assignee or '<empty>'}"]
-        elif bool_value(agents[assignee].get("active"), False):
+        elif bool_value(agents.get(assignee, {}).get("active"), False):
             classification = "live-agent-excluded"
             blockers = [f"assignee-active:{assignee}"]
         elif age < threshold:
@@ -264,7 +286,7 @@ def classify_issue(
             classification = "stale-reopen-candidate"
             candidate = True
             blockers = []
-            reason = f"assignee={assignee}; age={age}s; threshold={threshold}s"
+            reason = f"assignee={assignee or '<none>'}; age={age}s; threshold={threshold}s"
             mutation = planned_reopen_mutation(issue, generated_at, reason)
 
     catalog = CLASSIFICATION_CATALOG[classification]
@@ -278,7 +300,10 @@ def classify_issue(
         "status": string(issue.get("status")),
         "assignee": string(issue.get("assignee")),
         "updated_at": issue_updated_at(issue),
-        "age_seconds": age_seconds(generated_at, issue_updated_at(issue)),
+        "age_seconds": age,
+        "last_sign_of_work": last_sign,
+        "evidence": evidence,
+        "owner": agents.get(string(issue.get("assignee")), {}),
         "threshold_seconds": threshold,
         "candidate": candidate,
         "apply_allowed": candidate,
@@ -292,6 +317,63 @@ def classify_issue(
         "evidence_does_not_prove": list(GLOBAL_NON_CLAIMS),
     }
     return row
+
+
+def load_live(source: str) -> tuple[dict[str, Any], str]:
+    """Read a snapshot of scripts/swarm_live_snapshot.py from a file, or from stdin for `-`.
+
+    Returns it with the moment of its arrival. A pipe starts both programs at once, and the
+    snapshot can take many minutes, so a clock read before it would be that much too early.
+    """
+    try:
+        value = json.load(sys.stdin) if source == "-" else load_json(Path(source))
+    except (OSError, ValueError) as err:
+        raise SystemExit(f"--live {source}: no snapshot: {err}") from err
+    fixture = value.get("fixture") if isinstance(value, dict) else None
+    if (
+        not isinstance(fixture, dict)
+        or value.get("schema_version") != LIVE_SCHEMA_VERSION
+        or value.get("kind") != LIVE_KIND
+        or fixture.get("schema_version") != FIXTURE_SCHEMA_VERSION
+    ):
+        raise SystemExit(f"--live {source}: not a `swarm_live_snapshot.py {LIVE_KIND}` snapshot")
+    now = utc_now()
+    age = seconds_old(string(value.get("generated_at")), now)
+    if age is None or not -60 <= age <= MAX_LIVE_AGE_SECONDS:
+        raise SystemExit(
+            f"--live {source}: read at {value.get('generated_at')}; a snapshot older than "
+            "one hour, or from the future, does not count as today's state"
+        )
+    return value, now
+
+
+def seconds_old(value: str, now: str) -> int | None:
+    then, current = parse_timestamp(value), parse_timestamp(now)
+    return int((current - then).total_seconds()) if then and current else None
+
+
+def load_input(args: argparse.Namespace) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    """The state to judge, the moment at which to judge it, and where the state comes from."""
+    if args.fixture:
+        fixture = load_fixture(args.fixture)
+        dates = re.findall(r"\d{4}-\d\d-\d\d(?=T\d)", json.dumps(fixture))
+        origin = {
+            "data_source": "fixture",
+            "source": f"fixture ({max(dates, default='undated')})",
+            "sources": [],
+        }
+        return fixture, args.generated_at or utc_now(), origin
+    snapshot, now = load_live(args.live)
+    read_at = snapshot["generated_at"]
+    origin = {
+        "data_source": "live",
+        "source": f"live ({read_at}, {seconds_old(read_at, now)} s old)",
+        "sources": [
+            {**row, "age_seconds": seconds_old(string(row.get("dated")), now)}
+            for row in dict_list(snapshot.get("sources"))
+        ],
+    }
+    return snapshot["fixture"], now, origin
 
 
 def build_report(fixture: dict[str, Any], generated_at: str, mode: str) -> dict[str, Any]:
@@ -357,12 +439,37 @@ def comma_or_dash(values: list[str]) -> str:
     return ", ".join(values) if values else "-"
 
 
+def source_lines(report: dict[str, Any]) -> list[str]:
+    name = "Snapshot" if report["data_source"] == "live" else "Fixture"
+    lines = [f"- {name}: `{report['fixture_id']}`", f"- Source: `{report['source']}`"]
+    for row in report["sources"]:
+        lines.append(
+            f"- Read: {row['name']}, {row['rows']} rows, {row['age_seconds']} s old, "
+            f"from `{row['from']}`"
+        )
+    return lines
+
+
+def evidence_line(row: dict[str, Any]) -> str:
+    sign, owner = row["last_sign_of_work"], row["owner"]
+    seen = {key: value for key, value in row["evidence"].items() if value}
+    missing = sorted({"commit", "comment", "message", "reservation"} - set(seen))
+    line = f"- {row['issue_id']}: last {sign['kind']} {sign['at']}"
+    line += f" ({sign['ref']})" if sign["ref"] else ""
+    line += f"; no {', '.join(missing)}" if missing else ""
+    if not row["assignee"]:
+        return f"{line}; no owner"
+    if not string(owner.get("last_active_at")):
+        return f"{line}; owner {row['assignee']} never seen"
+    return f"{line}; owner {row['assignee']} last seen {owner['last_active_at']} ({owner['seen_in']})"
+
+
 def markdown_report(report: dict[str, Any]) -> str:
     summary = report["summary"]
     lines = [
         "# Stale In-Progress Bead Reaper Report",
         "",
-        f"- Fixture: `{report['fixture_id']}`",
+        *source_lines(report),
         f"- Generated at: `{report['generated_at']}`",
         f"- Mode: `{report['mode']}`",
         f"- Inactivity threshold: {report['inactivity_threshold_seconds']} seconds",
@@ -389,6 +496,9 @@ def markdown_report(report: dict[str, Any]) -> str:
                 blockers=comma_or_dash(row["blockers"]),
             )
         )
+    if report["data_source"] == "live":
+        lines.extend(["", "## Evidence for the Candidates", ""])
+        lines.extend(evidence_line(row) for row in report["rows"] if row["candidate"])
     lines.extend(["", "## Forbidden Actions", ""])
     for action in report["policy"]["forbidden_actions"]:
         lines.append(f"- `{action}`")
@@ -403,16 +513,20 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Emit a stale in-progress bead reaper report."
     )
-    parser.add_argument(
+    state = parser.add_mutually_exclusive_group(required=True)
+    state.add_argument(
+        "--live",
+        metavar="FILE",
+        help=f"snapshot of `scripts/swarm_live_snapshot.py {LIVE_KIND}`, or - for stdin",
+    )
+    state.add_argument(
         "--fixture",
-        required=True,
         type=Path,
         help="fixture JSON or contract artifact containing a fixture object",
     )
     parser.add_argument(
         "--generated-at",
-        default=utc_now(),
-        help="deterministic timestamp for contract tests",
+        help="moment of the report for a fixture run (default: now)",
     )
     parser.add_argument(
         "--mode",
@@ -426,13 +540,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default="json",
         help="output format",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.live and args.generated_at:
+        parser.error("--generated-at belongs to --fixture; a live report is judged at this moment")
+    if args.live and args.mode == "apply":
+        parser.error("--mode apply is for fixtures; reopen a live bead with br after a review")
+    return args
 
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    fixture = load_fixture(args.fixture)
-    report = build_report(fixture, args.generated_at, args.mode)
+    fixture, generated_at, origin = load_input(args)
+    report = {**build_report(fixture, generated_at, args.mode), **origin}
     if args.output == "json":
         json.dump(report, sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -101,12 +101,15 @@ fn run_cargo(arguments: &[&str], limit: Duration) -> Run {
     run(Command::new(env!("CARGO")).args(arguments), limit)
 }
 
-/// Runs a program as a process group of its own, so that no child escapes the check.
+/// Runs a program as a process group of its own, so that no child escapes the check, and in this
+/// checkout unless it has a folder already.
 fn run(program: &mut Command, limit: Duration) -> Run {
     let folder = tempfile::tempdir().expect("a folder for the output");
     let path = |name: &str| folder.path().join(name);
+    if program.get_current_dir().is_none() {
+        program.current_dir(env!("CARGO_MANIFEST_DIR"));
+    }
     let mut child = program
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .stdin(Stdio::null())
         .stdout(File::create(path("stdout")).expect("stdout"))
         .stderr(File::create(path("stderr")).expect("stderr"))
@@ -554,4 +557,352 @@ fn e2e_gate_09_trace_commands_do_not_pass_over_what_they_lack() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+const RUNBOOK: &str = "docs/third_wave_swarm_operator_runbook.md";
+/// The five swarm guardrails, and what each has to say about a [`GuardedRepository`].
+const GUARDRAILS: [(&str, &[&str]); 5] = [
+    (
+        "stale_in_progress_bead_reaper",
+        &[
+            "demo-committed: recent-update-excluded",
+            "demo-held: live-agent-excluded",
+            "demo-stale: stale-reopen-candidate",
+        ],
+    ),
+    (
+        "tracker_graph_drift_report",
+        &["live-tracker: consistent-actionable"],
+    ),
+    (
+        "reservation_lease_watchdog",
+        &["demo-closed: sufficient-ttl"],
+    ),
+    (
+        "swarm_lane_closeout_receipt",
+        &["demo-closed: admissible-closeout"],
+    ),
+    (
+        "rch_quiet_phase_receipt",
+        &["lane: remote-success-with-quiet-progress"],
+    ),
+];
+
+/// The only step that is `not_run` when it gets the answer that it wants.
+const WITHOUT_PROGRAMS: &str = "tracker_graph_drift_report without br and bv";
+
+fn is_installed(program: &str) -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).any(|folder| folder.join(program).is_file())
+}
+
+/// The command of the runbook that runs a script.
+fn runbook_command<'a>(runbook: &'a str, script: &str) -> &'a str {
+    runbook
+        .split("```bash\n")
+        .skip(1)
+        .filter_map(|block| block.split("\n```").next())
+        .find(|command| command.contains(script))
+        .unwrap_or_else(|| panic!("{RUNBOOK} runs {script}"))
+}
+
+/// The first two columns of the table in a report: a bead or a scenario, and its verdict.
+fn verdicts(report: &str) -> Vec<String> {
+    let mut verdicts: Vec<String> = report
+        .lines()
+        .filter_map(|line| {
+            let mut cells = line.strip_prefix("| ")?.split(" | ");
+            let (about, verdict) = (cells.next()?, cells.next()?);
+            let verdict = verdict.strip_prefix('`')?.strip_suffix('`')?;
+            Some(format!("{about}: {verdict}"))
+        })
+        .collect();
+    verdicts.sort_unstable();
+    verdicts
+}
+
+/// A repository with a stale, a reserved, a recently committed, a closed and an open bead. The
+/// closed one is the lane of `GreenLake`: pushed, tested, announced and still reserved.
+struct GuardedRepository {
+    folder: tempfile::TempDir,
+    lane_start: String,
+}
+
+impl GuardedRepository {
+    fn new(commands: &[&str]) -> Self {
+        let mut repository = Self {
+            folder: tempfile::tempdir().expect("a folder for the repository"),
+            lane_start: String::new(),
+        };
+        for name in ["repo/.beads", "repo/scripts", "repo/artifacts", "home"] {
+            std::fs::create_dir_all(repository.path(name)).expect(name);
+        }
+        let words = commands
+            .iter()
+            .flat_map(|command| command.split_whitespace());
+        for file in
+            words.filter(|word| word.starts_with("scripts/") || word.starts_with("artifacts/"))
+        {
+            repository.write(&format!("repo/{file}"), &read(file));
+        }
+
+        repository.git(&["init", "--quiet", "--initial-branch=main"]);
+        if Self::has_tracker_programs() {
+            repository.tool("br", &["init", "--prefix", "demo"]);
+        }
+        repository.write("repo/lane.rs", "// before\n");
+        repository.write_tracker("in_progress");
+        repository.git(&["add", "."]);
+        repository.git(&["commit", "--quiet", "--message=start"]);
+        repository.lane_start = repository.git(&["rev-parse", "HEAD"]);
+        let step = "--message=demo-committed: a step";
+        repository.git(&["commit", "--quiet", "--allow-empty", step]);
+        repository.write("repo/lane.rs", "// after\n");
+        repository.write_tracker("closed");
+        repository.git(&["commit", "--quiet", "--all", "--message=demo-closed: done"]);
+        if Self::has_tracker_programs() {
+            repository.tool("br", &["sync", "--import-only"]);
+        }
+
+        let origin = repository.shown("origin.git");
+        repository.git(&["init", "--quiet", "--bare", &origin]);
+        repository.git(&["remote", "add", "origin", &origin]);
+        repository.git(&["push", "--quiet", "origin", "main", "main:master"]);
+        repository.write_log();
+        repository.write_agent_mail(0);
+        repository
+    }
+
+    /// `br` and `bv` are where the agents work, not on the build workers.
+    fn has_tracker_programs() -> bool {
+        is_installed("br") && is_installed("bv")
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.folder.path().join(name)
+    }
+
+    fn shown(&self, name: &str) -> String {
+        self.path(name).display().to_string()
+    }
+
+    fn write(&self, name: &str, content: &str) {
+        std::fs::write(self.path(name), content).expect(name);
+    }
+
+    fn write_tracker(&self, lane: &str) {
+        let bead = |id: &str, status: &str, assignee: &str| {
+            json!({
+                "id": id, "title": id, "status": status, "assignee": assignee, "priority": 2,
+                "issue_type": "task", "created_by": assignee, "created_at": hours_ago(24 * 40),
+                "updated_at": hours_ago(24 * 30), "close_reason": "done",
+            })
+        };
+        let beads = [
+            bead("demo-stale", "in_progress", "BlueLake"),
+            bead("demo-held", "in_progress", "RedHill"),
+            bead("demo-committed", "in_progress", "BlueLake"),
+            bead("demo-closed", lane, "GreenLake"),
+            bead("demo-open", "open", ""),
+        ];
+        let lines = beads.map(|bead| bead.to_string());
+        self.write("repo/.beads/issues.jsonl", &(lines.join("\n") + "\n"));
+    }
+
+    /// What RCH prints around a `cargo check`, without the number of the job: nobody here can
+    /// be asked about it.
+    fn write_log(&self) {
+        let head = self.git(&["rev-parse", "HEAD"]);
+        let command = "env 'CARGO_TARGET_DIR=/data/t/lane' cargo check --all-targets";
+        self.write(
+            "lane.log",
+            &format!(
+                "  {start}  INFO rch::hook: Selected worker: w1 at u@h (1 slots remaining)\n  \
+                 {start}  INFO rch::hook::transfer: Executing command remotely: {command}\n    \
+                 Checking demo v0.1.0 (/data/demo)\n  \
+                 {end}  INFO rch::hook: Remote command finished: exit=0 in 3600000ms\n\
+                 [RCH] remote w1 (3601.0s)\n\
+                 [RCH] clean-overlay receipt: base={head} overlay-fingerprint=0 tree=0\n",
+                start = hours_ago(2),
+                end = hours_ago(1),
+            ),
+        );
+    }
+
+    /// An export of `swarm_live_snapshot.py agent-mail --agent GreenLake`, made some hours ago.
+    fn write_agent_mail(&self, age: i64) {
+        let reservation = |agent: &str, path: &str, bead: &str| {
+            json!({
+                "id": 1, "agent": agent, "path": path, "exclusive": true, "reason": bead,
+                "granted_at": hours_ago(3), "expires_at": hours_ago(-4),
+            })
+        };
+        let export = json!({
+            "schema_version": "swarm-agent-mail-export-v1",
+            "generated_at": hours_ago(age),
+            "agents": [{"name": "GreenLake", "last_active_at": hours_ago(0)}],
+            "reservations": [
+                reservation("GreenLake", "lane.rs", "demo-closed"),
+                reservation("RedHill", "held.rs", "demo-held"),
+            ],
+            "messages": [{
+                "id": "7", "from": "GreenLake", "created_at": hours_ago(0),
+                "subject": "[br-demo-closed] Completed", "thread_id": "br-demo-closed",
+            }],
+            "pending_acks": {"GreenLake": []},
+        });
+        self.write("agent_mail.json", &export.to_string());
+    }
+
+    fn in_repository(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command
+            .current_dir(self.path("repo"))
+            .env("HOME", self.path("home"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .env("BEAD", "demo-closed")
+            .env("AGENT", "GreenLake")
+            .env("LANE_PATH", "lane.rs")
+            .env("LANE_LOG", self.path("lane.log"))
+            .env("LANE_START", &self.lane_start);
+        command
+    }
+
+    fn tool(&self, program: &str, arguments: &[&str]) -> String {
+        let ran = run(self.in_repository(program).args(arguments), RUN_LIMIT);
+        let succeeded = ran.status.is_some_and(|status| status.success());
+        assert!(succeeded, "{program} {arguments:?}: {}", ran.stderr);
+        ran.stdout.trim().to_owned()
+    }
+
+    fn git(&self, arguments: &[&str]) -> String {
+        self.tool("git", arguments)
+    }
+}
+
+fn hours_ago(hours: i64) -> String {
+    let then = chrono::Utc::now() - chrono::TimeDelta::hours(hours);
+    then.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Runs `command` with the shell `bash`, prints its row, and says what was wrong with the answer.
+fn guardrail_step(
+    step: &str,
+    bash: &mut Command,
+    command: &str,
+    accept: impl Fn(&Run) -> bool,
+) -> Option<String> {
+    let started = Instant::now();
+    let ran = run(bash.args(["-c", command]), TESTS_LIMIT);
+    let passed = accept(&ran) && ran.children_left == 0;
+    let source = |line: &&str| line.starts_with("- Read: ") || line.starts_with("- Source: ");
+    println!(
+        "E2E_ROW {}",
+        json!({
+            "schema_version": 1,
+            "bead_id": "asupersync-bi2462.242",
+            "scenario_id": "E2E-CLI-08",
+            "step": step,
+            "commit": std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned()),
+            "command": command,
+            "data_source": ran.stdout.lines().filter(source).collect::<Vec<_>>(),
+            "verdicts": verdicts(&ran.stdout),
+            "expected_outcome": "passed",
+            "observed_outcome": match (passed, step) {
+                (false, _) => "failed",
+                (true, WITHOUT_PROGRAMS) => "not_run",
+                (true, _) => "passed",
+            },
+            "exit_code": ran.status.and_then(|status| status.code()),
+            "duration_ms": u64::try_from(started.elapsed().as_millis()).ok(),
+            "children_left": ran.children_left,
+        })
+    );
+    (!passed).then(|| {
+        format!(
+            "{step}: `{command}` ended with {:?}, {} processes left, stdout:\n{}\nstderr:\n{}",
+            ran.status, ran.children_left, ran.stdout, ran.stderr
+        )
+    })
+}
+
+#[test]
+fn e2e_cli_08_the_guardrails_of_the_runbook_judge_the_repository_at_hand() {
+    let runbook = read(RUNBOOK);
+    let commands = GUARDRAILS
+        .map(|(script, _)| runbook_command(&runbook, &format!("python3 scripts/{script}.py")));
+    let repository = GuardedRepository::new(&commands);
+    // Where there is no Agent Mail, the runbook has the reader pass an export of it.
+    let mail = repository.shown("agent_mail.json");
+    let commands = commands.map(|command| {
+        let reader = "scripts/swarm_live_snapshot.py";
+        command.replace(reader, &format!("{reader} --agent-mail '{mail}'"))
+    });
+    let bash = || repository.in_repository("bash");
+
+    let mut failures = Vec::new();
+    for ((script, expected), command) in GUARDRAILS.iter().zip(&commands) {
+        let without_programs =
+            *script == "tracker_graph_drift_report" && !GuardedRepository::has_tracker_programs();
+        failures.extend(if without_programs {
+            // Then no answer may look like a good answer.
+            guardrail_step(WITHOUT_PROGRAMS, &mut bash(), command, |ran| {
+                refused(ran) && ran.stderr.contains("is not installed here")
+            })
+        } else {
+            guardrail_step(script, &mut bash(), command, |ran| {
+                let live = ran.stdout.contains("- Source: `live (");
+                succeeded(ran) && live && verdicts(&ran.stdout) == *expected
+            })
+        });
+    }
+    repository.write_agent_mail(2);
+    let old = "an export of Agent Mail that is two hours old";
+    failures.extend(guardrail_step(old, &mut bash(), &commands[0], |ran| {
+        refused(ran) && ran.stderr.contains("older than one hour")
+    }));
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    assert_eq!(repository.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn e2e_cli_08_a_guardrail_without_a_live_source_says_so() {
+    let mut failures = Vec::new();
+    for (script, _) in GUARDRAILS {
+        let alone = format!("python3 scripts/{script}.py");
+        let step = format!("{script} without a source");
+        failures.extend(guardrail_step(
+            &step,
+            &mut Command::new("bash"),
+            &alone,
+            refused,
+        ));
+
+        let fixture = format!("artifacts/{script}_contract_v1.json");
+        let command = format!("{alone} --fixture {fixture} --output markdown");
+        let step = format!("{script} with a fixture");
+        failures.extend(guardrail_step(
+            &step,
+            &mut Command::new("bash"),
+            &command,
+            |ran| {
+                let labelled = ran.stdout.contains("- Source: `fixture (2026-06-06)`");
+                succeeded(ran) && labelled && !ran.stdout.contains("`live (")
+            },
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+fn succeeded(ran: &Run) -> bool {
+    ran.status.is_some_and(|status| status.success())
+}
+
+/// Ended by itself, not well, and without a report.
+fn refused(ran: &Run) -> bool {
+    ran.status.is_some_and(|status| !status.success()) && ran.stdout.is_empty()
 }

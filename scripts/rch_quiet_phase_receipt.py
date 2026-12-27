@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Emit deterministic RCH quiet-phase progress receipts.
 
-The helper consumes explicit RCH log fixtures, proof-lane envelopes, and command
-provenance. It does not run Cargo, inspect Git, mutate beads, query Agent Mail,
+The helper judges the RCH log, proof-lane envelope, and command provenance that it
+is given: a snapshot that scripts/swarm_live_snapshot.py has read (--live), or a
+checked fixture (--fixture). It does not run Cargo, inspect Git, mutate beads, query Agent Mail,
 or rewrite artifacts.
 """
 
@@ -19,6 +20,9 @@ from typing import Any
 SCHEMA_VERSION = "rch-quiet-phase-receipt-v1"
 FIXTURE_SCHEMA_VERSION = "rch-quiet-phase-fixture-v1"
 CONTRACT_SCHEMA_VERSION = "rch-quiet-phase-contract-v1"
+LIVE_SCHEMA_VERSION = "swarm-live-snapshot-v1"
+LIVE_KIND = "quiet-phase"
+MAX_LIVE_AGE_SECONDS = 3600
 
 GLOBAL_FORBIDDEN_ACTIONS = [
     "do-not-treat-quiet-progress-as-success",
@@ -436,6 +440,10 @@ def lane_blockers(lane: dict[str, Any], parsed: dict[str, Any]) -> list[str]:
 def classify_scenario(scenario: dict[str, Any]) -> dict[str, Any]:
     lane = scenario.get("lane") if isinstance(scenario.get("lane"), dict) else {}
     parsed = parse_milestones(string(scenario.get("log_excerpt")))
+    observed_at = string(scenario.get("observed_at"))
+    if observed_at and parsed["remote_exit_code"] is None:
+        # The run still goes on, so the silence since its last line counts as well.
+        add_milestone(parsed["milestones"], 0, observed_at, "observed-now")
     phases = quiet_phases(parsed["milestones"])
     longest = longest_quiet_phase(phases)
     env = envelope(lane)
@@ -444,6 +452,13 @@ def classify_scenario(scenario: dict[str, Any]) -> dict[str, Any]:
     retrieval_timeout = int_value(env.get("artifact_retrieval_timeout_seconds"), 120)
     blockers: list[str] = []
     warnings: list[str] = []
+    retrieval_started = any(
+        row["kind"] == "artifact-retrieval-start" for row in parsed["milestones"]
+    )
+    # A run without artifacts, such as a mere check, ends with RCH's own summary line.
+    completed = parsed["retrieval_completed"] or (
+        parsed["final_remote_seconds"] is not None and not retrieval_started
+    )
 
     if parsed["local_fallback_lines"]:
         classification = "local-fallback-refused"
@@ -462,7 +477,7 @@ def classify_scenario(scenario: dict[str, Any]) -> dict[str, Any]:
         elif (
             parsed["remote_exit_code"] == 0
             and not bool_value(parsed.get("retrieval_completed"), False)
-            and any(row["kind"] == "artifact-retrieval-start" for row in parsed["milestones"])
+            and retrieval_started
         ):
             classification = "artifact-retrieval-stall"
             blockers = ["artifact-retrieval:started-not-completed"]
@@ -470,12 +485,12 @@ def classify_scenario(scenario: dict[str, Any]) -> dict[str, Any]:
             classification = "envelope-timeout-risk"
             blockers = [f"quiet-phase-seconds={int_value(longest.get('seconds'))}"]
         elif int_value(longest.get("seconds")) >= quiet_warning:
-            if parsed["remote_exit_code"] == 0 and parsed["retrieval_completed"]:
+            if parsed["remote_exit_code"] == 0 and completed:
                 classification = "remote-success-with-quiet-progress"
             else:
                 classification = "envelope-timeout-risk"
                 blockers = [f"quiet-phase-seconds={int_value(longest.get('seconds'))}"]
-        elif parsed["remote_exit_code"] == 0 and parsed["retrieval_completed"]:
+        elif parsed["remote_exit_code"] == 0 and completed:
             classification = "remote-success-with-quiet-progress"
         else:
             classification = "envelope-timeout-risk"
@@ -519,6 +534,7 @@ def classify_scenario(scenario: dict[str, Any]) -> dict[str, Any]:
             "artifact_bytes": parsed["artifact_bytes"],
             "final_remote_seconds": parsed["final_remote_seconds"],
         },
+        "rch_job": scenario.get("job_status") or {},
         "quiet_phase_summary": {
             "phase_count": len(phases),
             "quiet_warning_seconds": quiet_warning,
@@ -532,6 +548,63 @@ def classify_scenario(scenario: dict[str, Any]) -> dict[str, Any]:
         "forbidden_actions": list(GLOBAL_FORBIDDEN_ACTIONS),
         "evidence_does_not_prove": list(GLOBAL_NON_CLAIMS),
     }
+
+
+def load_live(source: str) -> tuple[dict[str, Any], str]:
+    """Read a snapshot of scripts/swarm_live_snapshot.py from a file, or from stdin for `-`.
+
+    Returns it with the moment of its arrival. A pipe starts both programs at once, and the
+    snapshot can take many minutes, so a clock read before it would be that much too early.
+    """
+    try:
+        value = json.load(sys.stdin) if source == "-" else load_json(Path(source))
+    except (OSError, ValueError) as err:
+        raise SystemExit(f"--live {source}: no snapshot: {err}") from err
+    fixture = value.get("fixture") if isinstance(value, dict) else None
+    if (
+        not isinstance(fixture, dict)
+        or value.get("schema_version") != LIVE_SCHEMA_VERSION
+        or value.get("kind") != LIVE_KIND
+        or fixture.get("schema_version") != FIXTURE_SCHEMA_VERSION
+    ):
+        raise SystemExit(f"--live {source}: not a `swarm_live_snapshot.py {LIVE_KIND}` snapshot")
+    now = utc_now()
+    age = seconds_old(string(value.get("generated_at")), now)
+    if age is None or not -60 <= age <= MAX_LIVE_AGE_SECONDS:
+        raise SystemExit(
+            f"--live {source}: read at {value.get('generated_at')}; a snapshot older than "
+            "one hour, or from the future, does not count as today's state"
+        )
+    return value, now
+
+
+def seconds_old(value: str, now: str) -> int | None:
+    then, current = parse_timestamp(value), parse_timestamp(now)
+    return int((current - then).total_seconds()) if then and current else None
+
+
+def load_input(args: argparse.Namespace) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    """The state to judge, the moment at which to judge it, and where the state comes from."""
+    if args.fixture:
+        fixture = load_fixture(args.fixture)
+        dates = re.findall(r"\d{4}-\d\d-\d\d(?=T\d)", json.dumps(fixture))
+        origin = {
+            "data_source": "fixture",
+            "source": f"fixture ({max(dates, default='undated')})",
+            "sources": [],
+        }
+        return fixture, args.generated_at or utc_now(), origin
+    snapshot, now = load_live(args.live)
+    read_at = snapshot["generated_at"]
+    origin = {
+        "data_source": "live",
+        "source": f"live ({read_at}, {seconds_old(read_at, now)} s old)",
+        "sources": [
+            {**row, "age_seconds": seconds_old(string(row.get("dated")), now)}
+            for row in dict_list(snapshot.get("sources"))
+        ],
+    }
+    return snapshot["fixture"], now, origin
 
 
 def build_report(fixture: dict[str, Any], generated_at: str) -> dict[str, Any]:
@@ -571,12 +644,23 @@ def comma_or_dash(values: list[str]) -> str:
     return ", ".join(values) if values else "-"
 
 
+def source_lines(report: dict[str, Any]) -> list[str]:
+    name = "Snapshot" if report["data_source"] == "live" else "Fixture"
+    lines = [f"- {name}: `{report['fixture_id']}`", f"- Source: `{report['source']}`"]
+    for row in report["sources"]:
+        lines.append(
+            f"- Read: {row['name']}, {row['rows']} rows, {row['age_seconds']} s old, "
+            f"from `{row['from']}`"
+        )
+    return lines
+
+
 def markdown_report(report: dict[str, Any]) -> str:
     summary = report["summary"]
     lines = [
         "# RCH Quiet-Phase Receipt",
         "",
-        f"- Fixture: `{report['fixture_id']}`",
+        *source_lines(report),
         f"- Generated at: `{report['generated_at']}`",
         f"- Scenarios: {summary['scenario_count']}",
         f"- Citeable proofs: {summary['proof_success_citable_count']}",
@@ -614,16 +698,20 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Emit read-only RCH quiet-phase progress receipts."
     )
-    parser.add_argument(
+    state = parser.add_mutually_exclusive_group(required=True)
+    state.add_argument(
+        "--live",
+        metavar="FILE",
+        help=f"snapshot of `scripts/swarm_live_snapshot.py {LIVE_KIND}`, or - for stdin",
+    )
+    state.add_argument(
         "--fixture",
-        required=True,
         type=Path,
         help="fixture JSON or contract artifact containing a fixture object",
     )
     parser.add_argument(
         "--generated-at",
-        default=utc_now(),
-        help="UTC timestamp to embed in the report",
+        help="moment of the report for a fixture run (default: now)",
     )
     parser.add_argument(
         "--output",
@@ -631,13 +719,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default="json",
         help="output format",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.live and args.generated_at:
+        parser.error("--generated-at belongs to --fixture; a live report is judged at this moment")
+    return args
 
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    fixture = load_fixture(args.fixture)
-    report = build_report(fixture, args.generated_at)
+    fixture, generated_at, origin = load_input(args)
+    report = {**build_report(fixture, generated_at), **origin}
     if args.output == "json":
         json.dump(report, sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")
