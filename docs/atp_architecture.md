@@ -336,9 +336,9 @@ sparse TCP round-trip, including trailing zeros, byte equality, and reduced
 allocation; `tests/atp_cross_platform_capability.rs` probes host sparse-file
 support. A Linux pass does not establish APFS acceptance.
 
-`src/runtime/scheduler/autotuner.rs` is a pressure-feedback surface. ATP should
-feed transfer hot-path observations into scheduler tuning through explicit
-metrics rather than adding transfer-local scheduling heuristics.
+`src/runtime/scheduler/autotuner.rs` is experimental and only recommends: no
+scheduler applies its settings, so ATP gains nothing by feeding observations into
+it. ATP should not add transfer-local scheduling heuristics in its place.
 
 ## User-Facing Examples
 

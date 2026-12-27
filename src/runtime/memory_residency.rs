@@ -1,8 +1,10 @@
-//! Pure opt-in memory-residency recommendation policy.
+//! Experimental: not used by the runtime. A policy that recommends how resident
+//! memory should be kept.
 //!
-//! This module does not mutate runtime state, allocator state, live tasks, or
-//! artifact-cache entries. It folds already-collected evidence into a stable
-//! recommendation for the later integration layer.
+//! It folds evidence that the caller has collected into a stable recommendation.
+//! Nothing applies the recommendation: no setting of the runtime switches this
+//! policy on, and memory is allocated on the unified path whatever it says
+//! (br-asupersync-bi2462.287).
 
 use crate::runtime::cache::ArtifactMemoryPressureSnapshot;
 use crate::runtime::config::{
@@ -38,7 +40,8 @@ pub enum MemoryResidencyProfile {
     /// Default profile. It emits a no-effect fallback recommendation.
     #[default]
     Disabled,
-    /// Experimental opt-in profile for deterministic policy evaluation.
+    /// Experimental opt-in profile for deterministic policy evaluation. It
+    /// changes the recommendation, not the runtime.
     ExperimentalOptIn,
 }
 
@@ -221,6 +224,8 @@ impl ProofPackWarmthTelemetry {
 }
 
 /// Pure memory-residency policy knobs.
+///
+/// Experimental: not used by the runtime. [`Self::decide`] only recommends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryResidencyPolicy {
     /// Enabled/disabled profile.
@@ -254,7 +259,8 @@ impl MemoryResidencyPolicy {
         }
     }
 
-    /// Experimental opt-in profile. Callers must still integrate decisions explicitly.
+    /// Experimental opt-in profile: [`Self::decide`] recommends more than the
+    /// fallback. Nothing in this crate acts on it.
     #[must_use]
     pub const fn experimental_opt_in() -> Self {
         Self {

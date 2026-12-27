@@ -6,6 +6,12 @@ This runbook is the scoped M5 operator packet for
 and the focused verifier is
 [`tests/memory_residency_operator_safety_contract.rs`](../../tests/memory_residency_operator_safety_contract.rs).
 
+**Recommendation only, nothing applies it.** `MemoryResidencyPolicy` is a function
+that a program can call. The runtime does not call it, and there is no setting that
+switches memory residency on or off: memory is allocated on the unified path under
+every policy. What follows is for a program that calls the policy itself and acts on
+the answer (`asupersync-bi2462.287`).
+
 ## Proof Command
 
 ```bash
@@ -16,8 +22,9 @@ Local Cargo output is not acceptable evidence for this lane.
 
 ## Enablement Prerequisites
 
-The memory-residency profile is default-off. Operators must keep the runtime on
-`MemoryResidencyPolicy::default()` unless all of these prerequisites are true:
+`MemoryResidencyPolicy::default()` recommends the fallback, which is what the
+runtime does in any case. A caller must keep to it unless all of these prerequisites
+are true:
 
 - M1 inventory evidence exists at
   `artifacts/memory_residency_inventory_v1.json`.
@@ -33,7 +40,7 @@ The memory-residency profile is default-off. Operators must keep the runtime on
 - The focused M5 proof command above is run through `RCH_REQUIRE_REMOTE=1`
   with an isolated `CARGO_TARGET_DIR`.
 
-The operator-visible knobs are the trace storage profile, arena temperature
+The inputs of the policy are the trace storage profile, arena temperature
 policy, locality report age, artifact-cache pressure, runtime pressure snapshot,
 proof-pack warmth, and record-pool counters. Missing, stale, contradictory, or
 locally-proven evidence fails closed to the disabled default.
@@ -50,17 +57,18 @@ locally-proven evidence fails closed to the disabled default.
 
 ## Rollback
 
-Rollback is non-destructive:
+The runtime has nothing to roll back. For the calling program, rollback is
+non-destructive:
 
-1. Remove the explicit experimental opt-in from the caller or operator profile.
-2. Return to `MemoryResidencyPolicy::default()` and the existing unified
-   allocation behavior.
+1. Remove `MemoryResidencyPolicy::experimental_opt_in()` from the caller.
+2. Return to `MemoryResidencyPolicy::default()`, and undo what the caller did on a
+   recommendation.
 3. Treat stale topology, unknown accounting, and missing proof-pack warmth as
    fallback evidence.
 4. Keep runtime records and trace artifacts intact. This runbook grants no
    destructive authority: no permission to delete files, clean worktrees, create
    branches, or create worktrees.
-5. Rerun the focused M5 proof lane through RCH before re-enabling.
+5. Rerun the focused M5 proof lane through RCH before the caller opts in again.
 
 ## Incident Checklist
 

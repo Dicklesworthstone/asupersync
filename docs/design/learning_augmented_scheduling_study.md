@@ -63,9 +63,10 @@ public API to study.
    could change the bounded idle threshold, but must not replace enqueue-driven
    wakeup or deadline-derived park bounds.
 
-The existing `scheduler_autotuner_bench` is excluded as win evidence: its
-"performance impact" is explicitly simulated from hand-coded parameter ranges
-([`scheduler_autotuner_bench.rs:118`](../../benches/scheduler_autotuner_bench.rs)).
+The existing [`scheduler_autotuner_bench`](../../benches/scheduler_autotuner_bench.rs)
+is excluded as win evidence: when this study was written, its "performance impact"
+was explicitly simulated from hand-coded parameter ranges. Since
+`asupersync-bi2462.287` it measures only what the autotuner's decisions cost.
 The deterministic [`PoolSizingEstimator`](../../src/runtime/pool_sizing.rs)
 does maintain aggregate EWMA arrival rate and service-time moments for a pool.
 That is useful prior art, but it has no per-task identity or remaining-work

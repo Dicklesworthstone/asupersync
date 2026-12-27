@@ -18,6 +18,13 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **The memory-residency policy, `SchedulerAutotuner` and the agent swarm control
+    plane are labelled experimental and not used by the runtime
+    (`asupersync-bi2462.287`)**: they answer a caller, and nothing in the runtime
+    applies the answer. The documentation had described how to switch the first two
+    on. `MEMORY_TIER_SLAB_POOL_CERTIFICATIONS` now lists the two arena policies as
+    `ContractGuarded` instead of `ImplementedVerified`, because the runtime reports
+    them and allocates the same way under each.
   - **A symbol dispatcher can insist on its sinks (`asupersync-bi2462.212`)**: a
     symbol for an endpoint without a registered sink goes nowhere, and
     `DispatchResult::sent_to` lists the endpoint all the same. That is still the

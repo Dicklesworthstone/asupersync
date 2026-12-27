@@ -1,13 +1,13 @@
-//! Scheduler hot-path autotuner for performance optimization.
+//! Experimental: not used by the runtime. Recommends settings for the scheduler.
 //!
-//! Provides observe-first autotuning for scheduler hot paths including:
-//! - Lane selection priority tuning
-//! - Local/global queue handoff optimization
-//! - Batch sizing for ready/steal/handoff operations
-//! - Cancellation promotion threshold adjustment
+//! From observations that the caller collects, [`SchedulerAutotuner`] recommends a
+//! steal batch size, a profile for adaptive ready batches and, if asked to, a
+//! browser handoff limit. [`recommend_scheduler_feedback`] does the same for the
+//! settings of [`SchedulerFeedbackKnob`].
 //!
-//! The autotuner operates in configuration-driven mode with deterministic
-//! behavior under LabRuntime testing.
+//! No scheduler applies a recommendation, and no setting of the runtime switches
+//! this on (br-asupersync-bi2462.287). The batch sizing that the scheduler does
+//! apply is `RuntimeConfig::adaptive_ready_batch`.
 
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
@@ -652,7 +652,9 @@ pub fn recommend_scheduler_feedback(
     }
 }
 
-/// Observe-first autotuner for scheduler hot-path optimization.
+/// Recommends settings for the hot paths of the scheduler.
+///
+/// Experimental: not used by the runtime. Nothing applies the recommendations.
 pub struct SchedulerAutotuner {
     config: AutotunerConfig,
     last_observation: Option<HotPathObservation>,
@@ -760,7 +762,7 @@ impl SchedulerAutotuner {
         Some(recommendation)
     }
 
-    /// Mark that autotuner recommendations were applied.
+    /// Mark that the caller has applied the recommendations.
     pub fn mark_adjustment_applied(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {

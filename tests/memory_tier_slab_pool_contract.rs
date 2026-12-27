@@ -3,8 +3,8 @@
 use asupersync::record::{ObligationRecord, RegionRecord, TaskRecord};
 use asupersync::runtime::config::{
     ArenaLocalityAccessModel, ArenaLocalityPolicy, ArenaTemperatureFallbackReason,
-    ArenaTemperaturePolicy, MEMORY_TIER_SLAB_POOL_CERTIFICATIONS, RuntimeCapacityHints,
-    RuntimeConfig, TraceStorageProfile, WorkerCohortMapping,
+    ArenaTemperaturePolicy, MEMORY_TIER_SLAB_POOL_CERTIFICATIONS, MemoryTierCertificationStatus,
+    RuntimeCapacityHints, RuntimeConfig, TraceStorageProfile, WorkerCohortMapping,
 };
 use asupersync::util::Arena;
 use serde_json::Value;
@@ -528,6 +528,26 @@ fn source_declarations_match_contract_rows() {
     assert!(source.contains("MemoryTierSlabPoolCertification"));
 }
 
+/// br-asupersync-bi2462.287: the rows of the two arena policies were `ImplementedVerified`,
+/// although the runtime allocates the same way under every arena policy.
+#[test]
+fn a_policy_that_is_not_applied_is_not_certified_as_implemented() {
+    for row_id in ["warm_numa_arena_locality", "cold_trace_evidence_tiers"] {
+        let declared = MEMORY_TIER_SLAB_POOL_CERTIFICATIONS
+            .iter()
+            .find(|row| row.row_id == row_id)
+            .expect(row_id);
+        assert_eq!(
+            (declared.operator_verdict, declared.status),
+            (
+                MemoryTierCertificationStatus::ContractGuarded,
+                MemoryTierCertificationStatus::ContractGuarded
+            ),
+            "{row_id}"
+        );
+    }
+}
+
 #[test]
 fn warm_numa_locality_row_is_backed_by_live_accounting_contract() {
     let contract = load_contract();
@@ -535,11 +555,9 @@ fn warm_numa_locality_row_is_backed_by_live_accounting_contract() {
     let row = rows
         .get("warm_numa_arena_locality")
         .expect("warm NUMA locality row must exist");
-    assert_eq!(
-        string_field(row, "operator_verdict"),
-        "implemented_verified"
-    );
-    assert_eq!(string_field(row, "status"), "implemented_verified");
+    // The runtime reports what the policy selects and does not apply it.
+    assert_eq!(string_field(row, "operator_verdict"), "contract_guarded");
+    assert_eq!(string_field(row, "status"), "contract_guarded");
     assert!(
         string_vec(row, "existing_contracts")
             .iter()
@@ -668,11 +686,9 @@ fn cold_trace_evidence_tiers_row_is_backed_by_hot_cold_arena_contract() {
     let row = rows
         .get("cold_trace_evidence_tiers")
         .expect("cold trace evidence row must exist");
-    assert_eq!(
-        string_field(row, "operator_verdict"),
-        "implemented_verified"
-    );
-    assert_eq!(string_field(row, "status"), "implemented_verified");
+    // The runtime reports what the policy selects and does not apply it.
+    assert_eq!(string_field(row, "operator_verdict"), "contract_guarded");
+    assert_eq!(string_field(row, "status"), "contract_guarded");
     assert!(
         string_vec(row, "existing_contracts")
             .iter()

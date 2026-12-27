@@ -1,7 +1,8 @@
 //! Criterion benchmark for scheduler hot-path autotuner.
 //!
-//! Demonstrates measurable performance wins through autotuning of scheduler parameters.
-//! Focuses on autotuner decision-making performance and parameter optimization.
+//! The `autotuner_*` groups measure what its decisions cost, on made-up observations. No scheduler
+//! applies them (br-asupersync-bi2462.287), so they show no gain. The last group sets the knobs
+//! that `recommend_scheduler_feedback` selects on a scheduler that dispatches a replayed scenario.
 
 #![cfg(feature = "test-internals")]
 
@@ -74,8 +75,8 @@ impl WorkloadPattern {
     }
 }
 
-/// Simulate scheduler workload with parameter adjustments.
-fn simulate_scheduler_performance(
+/// Runs a loop of made-up work, which the autotuner watches or not. The difference is its cost.
+fn run_watched_loop(
     workload: WorkloadPattern,
     iterations: usize,
     enable_autotuner: bool,
@@ -115,27 +116,8 @@ fn simulate_scheduler_performance(
             }
         }
 
-        // Simulate performance impact based on parameters
-        let performance_factor = if enable_autotuner {
-            // Better parameters improve performance
-            let batch_efficiency = if (4..=16).contains(&current_batch_size) {
-                1.0
-            } else {
-                0.8
-            };
-            let handoff_efficiency = if (2..=8).contains(&current_handoff_limit) {
-                1.0
-            } else {
-                0.9
-            };
-            batch_efficiency * handoff_efficiency
-        } else {
-            1.0 // Baseline performance
-        };
-
-        // Simulate work with performance scaling
-        let work_cycles = ((i % 1000) as f64 / performance_factor) as usize;
-        for _ in 0..work_cycles {
+        // The same work in both cases: a recommendation changes nothing here.
+        for _ in 0..i % 1000 {
             std::hint::black_box(i);
         }
     }
@@ -179,9 +161,9 @@ fn bench_autotuner_decisions(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark autotuner overhead vs benefits.
-fn bench_autotuner_vs_baseline(c: &mut Criterion) {
-    let mut group = c.benchmark_group("autotuner_performance");
+/// The same loop without and with the autotuner.
+fn bench_autotuner_overhead(c: &mut Criterion) {
+    let mut group = c.benchmark_group("autotuner_overhead");
     group.throughput(Throughput::Elements(10000));
     group.sample_size(20);
     group.measurement_time(Duration::from_secs(15));
@@ -193,13 +175,13 @@ fn bench_autotuner_vs_baseline(c: &mut Criterion) {
     ];
 
     for workload in workloads {
-        // Baseline performance without autotuner
+        // Without autotuner
         group.bench_with_input(
             BenchmarkId::new("baseline", format!("{:?}", workload)),
             &workload,
             |b, workload| {
                 b.iter_custom(|iters| {
-                    let (duration, _) = simulate_scheduler_performance(
+                    let (duration, _) = run_watched_loop(
                         workload.clone(),
                         (iters * 1000) as usize,
                         false, // No autotuner
@@ -209,13 +191,13 @@ fn bench_autotuner_vs_baseline(c: &mut Criterion) {
             },
         );
 
-        // Performance with autotuner
+        // With autotuner
         group.bench_with_input(
             BenchmarkId::new("autotuned", format!("{:?}", workload)),
             &workload,
             |b, workload| {
                 b.iter_custom(|iters| {
-                    let (duration, adjustments) = simulate_scheduler_performance(
+                    let (duration, adjustments) = run_watched_loop(
                         workload.clone(),
                         (iters * 1000) as usize,
                         true, // With autotuner
@@ -478,7 +460,7 @@ fn bench_scheduler_feedback_high_contention(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_autotuner_decisions,
-    bench_autotuner_vs_baseline,
+    bench_autotuner_overhead,
     bench_autotuner_exploration,
     bench_scheduler_feedback_high_contention
 );
