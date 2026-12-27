@@ -7550,7 +7550,14 @@ impl RemoteComputationClient {
                     remote_client_attempt_timeout(
                         cx,
                         self.config.attempt_timeout,
-                        self.start_session_once(endpoint, cx, request, origin, before_dispatch),
+                        // As in `call`.
+                        Box::pin(self.start_session_once(
+                            endpoint,
+                            cx,
+                            request,
+                            origin,
+                            before_dispatch,
+                        )),
                     ),
                 ),
             )
@@ -7625,7 +7632,10 @@ impl RemoteComputationClient {
                 remote_client_attempt_timeout(
                     cx,
                     self.config.attempt_timeout,
-                    self.call_once(endpoint, cx, request),
+                    // Dial, TLS handshake and exchange are a large future, and an unoptimized
+                    // build keeps a copy of it in every layer above. One allocation for each
+                    // new connection keeps it off the caller's stack.
+                    Box::pin(self.call_once(endpoint, cx, request)),
                 ),
             )
             .await
