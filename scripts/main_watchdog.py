@@ -2768,6 +2768,8 @@ NATIVE_SUITES = (
 
 NATS_SUITES = ("jetstream_real_server", "nats_real_server")
 
+CLI_JOURNEY_SUITES = ("atp_cli_journey", "cli_journeys_e2e")
+
 PERIODIC_LANES = (
     Periodic("suite[gate-controls]", ("scripts/run_all_e2e.sh", "--suite", "gate-controls"), dt.timedelta(days=1)),
     # The suites of scripts/ci/lanes/run_lane.sh that test ATP itself: real processes with kills, resumes and
@@ -2882,6 +2884,19 @@ PERIODIC_LANES = (
         "test",
         expected_targets=("bi2462_223_compat_safety",),
         min_passed=90,
+    ),
+    # What a user of the `asupersync` program meets: a daemon and its clients, local trees, stored traces, and the
+    # programs behind the README's links (bi2462.233, bi2462.282). No other lane runs these suites.
+    Periodic(
+        "cli-journeys",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "-p", "asupersync", "--no-fail-fast", "--features", "cli",
+            *(part for suite in CLI_JOURNEY_SUITES for part in ("--test", suite)), "--", "--nocapture",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=CLI_JOURNEY_SUITES,
+        min_passed=44,
     ),
 )
 

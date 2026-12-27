@@ -1497,11 +1497,11 @@ enum AtpTraceCommand {
         #[arg(value_name = "TRACE_FILE")]
         trace_file: PathBuf,
 
-        /// Output format: ascii, svg, html
+        /// Output format: ascii, text, json, svg
         #[arg(long = "format", default_value = "ascii")]
         format: String,
 
-        /// Time window to visualize (start:end in seconds)
+        /// Time window to visualize (start:end in seconds); its first 100 events are shown
         #[arg(long = "window")]
         time_window: Option<String>,
     },
@@ -8588,17 +8588,40 @@ fn parse_timeline_window_nanos(window: Option<&str>) -> Result<Option<(u64, u64)
     Ok(Some((start_nanos, end_nanos)))
 }
 
-fn filter_timeline_rows(
-    rows: Vec<TraceEventRow>,
+/// The most events that one timeline shows.
+const TIMELINE_EVENTS: usize = 100;
+
+/// The events of a trace inside `window`: the first [`TIMELINE_EVENTS`] of them, and how many there are.
+///
+/// Only some kinds of event state a time. Any other happened at the last time that was stated before it;
+/// the virtual time of a trace starts at zero.
+fn timeline_rows(
+    path: &Path,
     window: Option<(u64, u64)>,
-) -> Vec<TraceEventRow> {
-    rows.into_iter()
-        .filter(|row| match (window, row.time_nanos) {
-            (Some((start, end)), Some(time)) => time >= start && time <= end,
-            (Some(_), None) => false,
-            (None, _) => true,
-        })
-        .collect()
+) -> Result<(Vec<TraceEventRow>, u64), CliError> {
+    let mut reader = TraceReader::open(path).map_err(|err| trace_file_error(path, err))?;
+    let mut rows = Vec::new();
+    let (mut inside, mut index, mut now) = (0u64, 0u64, 0u64);
+    while let Some(event) = reader
+        .read_event()
+        .map_err(|err| trace_file_error(path, err))?
+    {
+        let time_nanos = replay_event_time_nanos(&event);
+        now = time_nanos.unwrap_or(now);
+        if window.is_none_or(|(start, end)| (start..=end).contains(&now)) {
+            inside += 1;
+            if rows.len() < TIMELINE_EVENTS {
+                rows.push(TraceEventRow {
+                    index,
+                    kind: replay_event_kind(&event).to_string(),
+                    time_nanos,
+                    event,
+                });
+            }
+        }
+        index += 1;
+    }
+    Ok((rows, inside))
 }
 
 fn csv_escape_field(field: &str) -> String {
@@ -8822,13 +8845,14 @@ fn atp_trace(args: &AtpTraceArgs, output: &mut Output) -> Result<(), CliError> {
             }
 
             let window = parse_timeline_window_nanos(time_window.as_deref())?;
-            let rows = filter_timeline_rows(trace_events(trace_file, 0, Some(100), &[])?, window);
+            let (rows, inside) = timeline_rows(trace_file, window)?;
             match format.as_str() {
                 "json" => {
                     let timeline = serde_json::json!({
                         "timeline": {
                             "trace_file": trace_file.display().to_string(),
                             "time_window": time_window.as_deref().unwrap_or("full"),
+                            "events_in_window": inside,
                             "events": rows.iter().map(|row| serde_json::json!({
                                 "index": row.index,
                                 "time_nanos": row.time_nanos,
@@ -8843,6 +8867,7 @@ fn atp_trace(args: &AtpTraceArgs, output: &mut Output) -> Result<(), CliError> {
                     println!("=================");
                     println!("Source: {}", trace_file.display());
                     println!("Window: {}", time_window.as_deref().unwrap_or("full"));
+                    println!("Events: {} of {inside}", rows.len());
                     println!();
                     for row in &rows {
                         println!(
@@ -8860,7 +8885,8 @@ fn atp_trace(args: &AtpTraceArgs, output: &mut Output) -> Result<(), CliError> {
                         "<svg width=\"800\" height=\"200\" xmlns=\"http://www.w3.org/2000/svg\">"
                     );
                     println!(
-                        "  <text x=\"10\" y=\"30\" font-family=\"monospace\" font-size=\"14\">ATP Trace Timeline</text>"
+                        "  <text x=\"10\" y=\"30\" font-family=\"monospace\" font-size=\"14\">ATP Trace Timeline: {} of {inside} events</text>",
+                        rows.len()
                     );
                     println!(
                         "  <line x1=\"50\" y1=\"50\" x2=\"750\" y2=\"50\" stroke=\"black\" stroke-width=\"2\"/>"

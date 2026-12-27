@@ -203,3 +203,106 @@ fn a_section_without_a_link_is_not_found() {
         assert_eq!(found.len() + 1, all.len(), "{anchor}");
     }
 }
+
+/// `atp trace` answers from the whole trace, or says what is missing (scenario of bi2462.294.4).
+#[test]
+fn e2e_gate_09_trace_commands_do_not_pass_over_what_they_lack() {
+    use asupersync::trace::file::write_trace;
+    use asupersync::trace::replay::{CompactTaskId, ReplayEvent, TraceMetadata};
+
+    let folder = tempfile::tempdir().expect("a folder for the traces");
+    let trace = |name: &str, events: &[ReplayEvent]| {
+        let path = folder.path().join(name);
+        write_trace(&path, &TraceMetadata::new(7), events).expect("write the trace");
+        path.into_os_string().into_string().expect("UTF-8")
+    };
+    let advance = |from: u64, to: u64| ReplayEvent::TimeAdvanced {
+        from_nanos: from * 1_000_000,
+        to_nanos: to * 1_000_000,
+    };
+    // 150 steps of a millisecond, a task at 5 s, the end at 9 s.
+    let mut events: Vec<ReplayEvent> = (0..150).map(|ms| advance(ms, ms + 1)).collect();
+    events.extend([
+        advance(150, 5_000),
+        ReplayEvent::TaskScheduled {
+            task: CompactTaskId(7),
+            at_tick: 1,
+        },
+        advance(5_000, 9_000),
+    ]);
+    let long = trace("long", &events);
+
+    let timeline = |window: &'static [&'static str]| {
+        let mut arguments = vec!["timeline", &long, "--format", "json"];
+        arguments.extend(window);
+        arguments
+    };
+    // Each step with the places in its answer that decide it.
+    let steps = [
+        (
+            "a late window",
+            timeline(&["--window", "4:6"]),
+            vec![
+                ("/timeline/events/0/index", json!(150)),
+                ("/timeline/events/1/event", json!("TaskScheduled")),
+                ("/timeline/events/2", json!(null)),
+            ],
+        ),
+        (
+            "control: the first window",
+            timeline(&["--window", "0:0.01"]),
+            vec![
+                ("/timeline/events/0/index", json!(0)),
+                ("/timeline/events/9/index", json!(9)),
+                ("/timeline/events/10", json!(null)),
+            ],
+        ),
+        (
+            "a trace with more events than one timeline shows",
+            timeline(&[]),
+            vec![
+                ("/timeline/events/99/index", json!(99)),
+                ("/timeline/events/100", json!(null)),
+                ("/timeline/events_in_window", json!(153)),
+            ],
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (step, arguments, expected) in steps {
+        let output = Command::new(env!("CARGO_BIN_EXE_asupersync"))
+            .args(["atp", "trace"])
+            .args(&arguments)
+            .stdin(Stdio::null())
+            .output()
+            .expect("asupersync starts");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let answer: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_default();
+        let found = |place| answer.pointer(place).cloned().unwrap_or_default();
+        let passed = output.status.success()
+            && answer.is_object()
+            && expected.iter().all(|(place, value)| found(place) == *value);
+        println!(
+            "E2E_ROW {}",
+            json!({
+                "schema_version": 1,
+                "bead_id": "asupersync-bi2462.233",
+                "scenario_id": "E2E-GATE-09",
+                "step": step,
+                "commit": std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned()),
+                "command": format!("asupersync atp trace {}", arguments.join(" ")),
+                "expected_outcome": "passed",
+                "observed_outcome": if passed { "passed" } else { "failed" },
+                "exit_code": output.status.code(),
+            })
+        );
+        if !passed {
+            failures.push(format!(
+                "{step}: {}, expected {expected:?}, stdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}

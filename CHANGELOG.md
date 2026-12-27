@@ -18,6 +18,13 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **`asupersync atp trace timeline --window` finds late events
+    (`asupersync-bi2462.233`)**: only the first 100 events of a trace were
+    searched, so a later window came out empty, with exit code 0. The command
+    now shows the first 100 events of the window and says how many there are
+    (`events_in_window` in the JSON output). Events without a time of their own
+    were left out of every window; they now count with the last time stated
+    before them. Affected: v0.4.3 to v0.7.0.
   - **`StructuredCancellationAnalyzer` drops old traces
     (`asupersync-bi2462.233`)**: its alert said "cleaned up old traces", and
     nothing was cleaned up. A completion now drops, at most every five minutes,
