@@ -129,6 +129,19 @@ E2E-RT-09; they say nothing about the Windows half.
 `asupersync-bi2462.281` gave `tests/native_runtime_e2e.rs` a waker made by hand,
 because no other one reports when it is cloned. Its row is new, with 2 operations.
 
+On December 25, 2026 (`asupersync-bi2462.194`) every locator was matched again,
+by exact statement text and order: 416 positions were stale. 121 operations had
+moved unchanged with test modules that were split into 14 files; those files
+have rows now. The 150 operations without a row were read one by one: 26 files
+with the hand-written pin projections that `7ea11dd6a` put in place of
+`pin-project`, the CPU affinity calls of `src/runtime/per_core.rs`, two test
+wakers and one benchmark allocator. The projections have their own category,
+`pin-projection`. Reading them showed that `pin-project` had also generated the
+`Unpin` impls: 21 public types had lost `Unpin` for callers whose closures,
+items or state are not `Unpin` (`asupersync-bi2462.300`). They have explicit
+impls again, each bounded by exactly the pinned fields. The inventory now has
+149 rows and 1,099 operations.
+
 ## Row Schema
 
 Each `sites[]` row must include:
@@ -179,6 +192,7 @@ the migration in the child bead closeout.
 | `stream-test-boundary` | stream fixture pinning or state access | Pin/ownership assertion in the fixture test. |
 | `observability-test-boundary` | invalid telemetry/resource data construction | Sanitization/rejection tests only. |
 | `atp-platform-boundary` | ATP platform capability or journal probes | Platform-gated RCH command or explicit no-host boundary. |
+| `pin-projection` | hand-written structural pin projections of futures and streams | Tests that poll to completion and drop early; for public types, a compile-time test that `Unpin` depends on the pinned parts only. |
 
 The Darwin UDP receive-interface boundary installs packet-info reporting on a
 borrowed socket. It reads one nonblocking datagram and accepts only the exact
