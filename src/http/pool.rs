@@ -533,6 +533,19 @@ impl Pool {
         false
     }
 
+    /// Marks a connection as successfully established and in use by the request
+    /// that opened it. Changes nothing unless the connection is connecting.
+    pub(crate) fn mark_established(&mut self, key: &PoolKey, id: u64) {
+        if let Some(conn) = self
+            .hosts
+            .get_mut(key)
+            .and_then(|host_pool| host_pool.connections.get_mut(&id))
+            && conn.state == PooledConnectionState::Connecting
+        {
+            conn.mark_in_use();
+        }
+    }
+
     /// Returns a connection to the pool (makes it idle).
     ///
     /// Returns true when the transition was applied.

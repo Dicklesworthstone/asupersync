@@ -3770,6 +3770,7 @@ impl HttpClient {
         };
 
         guard.id = None; // defuse the guard upon success
+        self.pool.lock().mark_established(&key, fresh_id);
 
         Ok(AcquiredConnection {
             pool_id: Some(fresh_id),
@@ -3782,11 +3783,8 @@ impl HttpClient {
         if let Some(id) = pool_id {
             let now = self.pool_now();
             let mut pool = self.pool.lock();
-            let returned_to_pool = if fresh {
-                pool.mark_connected(key, id, now)
-            } else {
-                pool.release(key, id, now)
-            };
+            let returned_to_pool =
+                pool.release(key, id, now) || (fresh && pool.mark_connected(key, id, now));
 
             if returned_to_pool {
                 let mut idle = self.idle_connections.lock();

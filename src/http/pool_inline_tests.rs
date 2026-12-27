@@ -304,6 +304,39 @@ fn mark_connected_nonexistent_is_noop() {
 }
 
 #[test]
+fn a_new_connection_is_in_use_from_its_first_request_on() {
+    let counts = |pool: &Pool| {
+        let stats = pool.stats();
+        (
+            stats.connecting,
+            stats.in_use_connections,
+            stats.idle_connections,
+        )
+    };
+    let mut pool = Pool::new();
+    let key = PoolKey::https("example.com", None);
+    let id = pool.register_connecting(key.clone(), make_time(0), 1);
+    assert_eq!(counts(&pool), (1, 0, 0));
+
+    pool.mark_established(&key, id);
+    assert_eq!(counts(&pool), (0, 1, 0));
+    // The first request counts, and no other one gets its connection.
+    let served = pool
+        .get_connection_meta(&key, id)
+        .expect("the connection")
+        .requests_served;
+    assert_eq!(served, 1);
+    assert_eq!(pool.try_acquire(&key, make_time(10)), None);
+
+    assert!(pool.release(&key, id, make_time(20)));
+    assert_eq!(counts(&pool), (0, 0, 1));
+    // Only a connecting one can become established.
+    pool.mark_established(&key, id);
+    pool.mark_established(&key, id + 1);
+    assert_eq!(counts(&pool), (0, 0, 1));
+}
+
+#[test]
 fn release_connecting_connection_is_noop() {
     let mut pool = Pool::new();
     let key = PoolKey::https("example.com", None);

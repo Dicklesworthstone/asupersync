@@ -18,6 +18,12 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **The HTTP client's pool counts a new connection as in use
+    (`asupersync-bi2462.316`)**: `PoolStats` listed a connection under
+    `connecting` until its first response had been read, and the connection's
+    `requests_served` missed that request. It is now one of the
+    `in_use_connections` as soon as it is established. Affected: v0.4.3 to
+    v0.7.0.
   - **Small chunks of a streamed HTTP/1.1 upload leave in one write
     (`asupersync-bi2462.305`)**: `HttpClient` sent the size, the bytes and the
     end of each chunk with a write of its own. A chunk of up to 4 KiB is now
