@@ -3612,46 +3612,64 @@ fn real_udp_quic_tree_commit_slower_than_the_sender_idle_budget_keeps_the_sender
 
 /// br-asupersync-bi2462.308: a transfer outlasts a disk that stands still under its receiver.
 ///
-/// While the receiver wrote a chunk of the source stream, or flushed the staging files behind the
-/// last byte, it neither read its socket nor answered. A sender whose idle timeout was shorter
+/// While the receiver created its staging directory, wrote a chunk of the source stream, or flushed
+/// the staging files behind the last byte, it neither read its socket nor answered. A sender whose
+/// idle timeout was shorter
 /// reported a failure, and the receiver could still commit the file. A sender that waited for
 /// credit gave up after its idle timeout even while the receiver answered, so the file is three
-/// times the first receive window of 2 MiB. The hook holds one write, or one flush, for 9 s
-/// against an idle timeout of 6 s.
+/// times the first receive window of 2 MiB. The hook holds one of the three steps for 9 s against
+/// an idle timeout of 6 s.
 #[test]
 fn real_udp_quic_transfer_outlasts_a_disk_that_stands_still() {
     const IDLE: Duration = Duration::from_secs(6);
     const STALL: Duration = Duration::from_secs(9);
+    const PREPARE: [Duration; 3] = [STALL, Duration::ZERO, Duration::ZERO];
+    const WRITE: [Duration; 3] = [Duration::ZERO, STALL, Duration::ZERO];
+    const FLUSH: [Duration; 3] = [Duration::ZERO, Duration::ZERO, STALL];
     let stream = |options| {
         (
             transport_authenticated_configs(),
             options,
             6 * 1024 * 1024_u32,
+            false,
         )
+    };
+    // The destination has the file already, with one other byte in its first chunk.
+    let changed = || {
+        let options = QuicSendOptions::new().with_delta_chunks(true);
+        (changed_chunk_configs(), options, 6 * 1024 * 1024_u32, true)
     };
     let symbols = || {
         (
             authenticated_configs(0x5714),
             QuicSendOptions::new(),
             4096_u32,
+            false,
         )
     };
     let cases = [
-        ("raw stream, write", stream(QuicSendOptions::new()), true),
-        ("raw stream, flush", stream(QuicSendOptions::new()), false),
+        (
+            "raw stream, preparation",
+            stream(QuicSendOptions::new()),
+            PREPARE,
+        ),
+        ("raw stream, write", stream(QuicSendOptions::new()), WRITE),
+        ("raw stream, flush", stream(QuicSendOptions::new()), FLUSH),
         #[cfg(feature = "zstd")]
         (
             "zstd stream, write",
             stream(QuicSendOptions::new().with_compression(CompressionMode::Zstd)),
-            true,
+            WRITE,
         ),
         #[cfg(feature = "zstd")]
         (
             "zstd stream, flush",
             stream(QuicSendOptions::new().with_compression(CompressionMode::Zstd)),
-            false,
+            FLUSH,
         ),
-        ("RaptorQ symbols, flush", symbols(), false),
+        ("RaptorQ symbols, preparation", symbols(), PREPARE),
+        ("RaptorQ symbols, flush", symbols(), FLUSH),
+        ("changed chunks, preparation", changed(), PREPARE),
     ];
 
     // The hook belongs to the thread that polls the receive, so each case has its own and all of
@@ -3659,7 +3677,7 @@ fn real_udp_quic_transfer_outlasts_a_disk_that_stands_still() {
     let failures: Vec<String> = thread::scope(|scope| {
         let runs: Vec<_> = cases
             .into_iter()
-            .map(|(label, (mut cfg, options, bytes), hold_write)| {
+            .map(|(label, (mut cfg, options, bytes, changed), stalls)| {
                 scope.spawn(move || {
                     let src = tempfile::tempdir().expect("src dir");
                     let dst = tempfile::tempdir().expect("dst dir");
@@ -3668,25 +3686,26 @@ fn real_udp_quic_transfer_outlasts_a_disk_that_stands_still() {
                         .map(|i| (i.wrapping_mul(31).wrapping_add(i / 509) % 251) as u8)
                         .collect();
                     std::fs::write(&source, &payload).expect("write source");
+                    if changed {
+                        let mut older = payload.clone();
+                        older[0] ^= 1;
+                        std::fs::write(dst.path().join("stalled.bin"), older).expect("write older");
+                    }
                     cfg.send.idle_timeout = IDLE;
                     cfg.send.round0_loss_target = 0.001;
                     cfg.recv.round0_loss_target = 0.001;
                     cfg.recv.accept_timeout = Duration::from_secs(120);
 
-                    let (write, flush) = if hold_write {
-                        (STALL, Duration::ZERO)
-                    } else {
-                        (Duration::ZERO, STALL)
-                    };
-                    set_receiver_staging_stalls_for_testing(write, flush);
+                    let [prepare, write, flush] = stalls;
+                    set_receiver_staging_stalls_for_testing(prepare, write, flush);
                     let started = Instant::now();
-                    let (send, recv, _) = run_counted_transfer_with_options(
+                    let (send, recv, sent) = run_counted_transfer_with_options(
                         cfg.send,
                         cfg.recv,
                         &source,
                         dst.path(),
                         options,
-                        QuicReceiveOptions::new(),
+                        QuicReceiveOptions::new().with_delta_chunks(changed),
                     );
                     let took = started.elapsed();
 
@@ -3705,6 +3724,9 @@ fn real_udp_quic_transfer_outlasts_a_disk_that_stands_still() {
                         "{label}: the disk never stood still ({took:?})"
                     );
                     assert_eq!(send.symbols_sent == 0, bytes > 4096, "{label}: wrong path");
+                    if changed {
+                        assert!(sent < u64::from(bytes) / 2, "{label}: sent {sent} bytes");
+                    }
                     assert!(
                         send.receipt.committed && send.receipt.sha_ok && send.receipt.merkle_ok,
                         "{label}"

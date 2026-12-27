@@ -356,7 +356,7 @@ async fn prepare_native_receiver_staging(
     dest_dir: &Path,
     transfer_id: &str,
 ) -> Result<QuicStagingDirGuard, QuicTransportError> {
-    let result = async {
+    let result = keep_peer_alive_while(cx, link, control, async {
         for _ in 0..32 {
             cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
             let staging_seq = QUIC_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -379,7 +379,7 @@ async fn prepare_native_receiver_staging(
             "unable to create a unique owned QUIC staging directory under {}",
             dest_dir.display()
         )))
-    }
+    })
     .await;
     if let Err(error) = &result {
         if !matches!(error, QuicTransportError::Cancelled) && cx.checkpoint().is_ok() {
@@ -977,6 +977,8 @@ async fn receiver_member_path_delay_for_testing(_cx: &Cx) {}
 /// Which access to the staging files a test holds up.
 #[derive(Clone, Copy)]
 enum StagingStep {
+    /// The destination and the staging directory, before the first byte.
+    Prepare,
     /// A chunk of the source stream.
     Write,
     /// The flush behind the last byte.
@@ -985,18 +987,23 @@ enum StagingStep {
 
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-internals")))]
 std::thread_local! {
-    static RECEIVER_STAGING_STALLS: [std::cell::Cell<Duration>; 2] =
-        const { [std::cell::Cell::new(Duration::ZERO), std::cell::Cell::new(Duration::ZERO)] };
+    static RECEIVER_STAGING_STALLS: [std::cell::Cell<Duration>; 3] =
+        const { [const { std::cell::Cell::new(Duration::ZERO) }; 3] };
 }
 
 /// Test hook (br-asupersync-bi2462.308): the disk stands still once under a receive on this thread.
 ///
-/// The next write of a source stream's chunk to its staging file takes `write` longer, and the next
-/// flush of the staging files `flush`. Each applies once. Drive the receive on the calling thread,
-/// as `block_on` does; other threads are unaffected.
+/// The next preparation of a destination takes `prepare` longer, the next write of a source stream's
+/// chunk to its staging file `write`, and the next flush of the staging files `flush`. Each applies
+/// once. Drive the receive on the calling thread, as `block_on` does; other threads are unaffected.
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-internals")))]
-pub fn set_receiver_staging_stalls_for_testing(write: Duration, flush: Duration) {
+pub fn set_receiver_staging_stalls_for_testing(
+    prepare: Duration,
+    write: Duration,
+    flush: Duration,
+) {
     RECEIVER_STAGING_STALLS.with(|stalls| {
+        stalls[StagingStep::Prepare as usize].set(prepare);
         stalls[StagingStep::Write as usize].set(write);
         stalls[StagingStep::Flush as usize].set(flush);
     });
@@ -13067,7 +13074,17 @@ async fn run_receiver_session_inner(
             return Err(error);
         }
     };
-    if let Err(error) = super::prepare_quic_destination_root(dest_dir).await {
+    // A loaded disk can hold up the first directory entries and their fsyncs for
+    // as long as any later write (br-asupersync-bi2462.308).
+    let prepared = keep_peer_alive_while(cx, link, &mut control, async {
+        receiver_staging_stall_for_testing(cx, StagingStep::Prepare).await;
+        super::prepare_quic_destination_root(dest_dir).await
+    })
+    .await;
+    if let Err(error) = prepared {
+        if cx.checkpoint().is_err() {
+            return Err(QuicTransportError::Cancelled);
+        }
         // The error names receiver-side paths; the sender only learns that the
         // destination was unusable.
         let reason = "receiver could not prepare its destination".to_string();

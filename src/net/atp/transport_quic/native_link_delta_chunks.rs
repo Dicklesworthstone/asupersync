@@ -9,11 +9,11 @@ use super::{
     AsyncReadExt, BTreeSet, Cx, Duration, Frame, FrameType, Instant, NativeQuicFrameTransport,
     Ordering, PROOF_WAIT_LIVENESS_MULTIPLIER, Path, QUIC_STAGING_SEQ, QuicConfig, QuicLink,
     QuicPreparedSource, QuicReceiveOptions, QuicReceiveOutcome, QuicStagedEntryReceive,
-    QuicStagingDirGuard, QuicTransportError, ReceiveReport, SendReport, StreamId,
+    QuicStagingDirGuard, QuicTransportError, ReceiveReport, SendReport, StagingStep, StreamId,
     TerminalProofRecovery, TransferManifest, check_source_stream_control, close_after_sender_proof,
     commit_staged_entries, create_quic_staging_dir_guard, drive_native_source_stream_flush,
     erase_send, keep_peer_alive_while, queue_source_stream_frame, quic_staging_nonce_hex,
-    refuse_transfer_in_band, wait_source_stream_send_admission,
+    receiver_staging_stall_for_testing, refuse_transfer_in_band, wait_source_stream_send_admission,
 };
 
 /// Cuts the send credit of the control stream to one window for changed chunks
@@ -616,7 +616,11 @@ pub(super) async fn receive(
     }
     #[cfg(test)]
     link.leave_unread(cx, control.stream).await?;
-    let mut guard = match staging_guard(dest_dir, manifest).await {
+    let staging = async {
+        receiver_staging_stall_for_testing(cx, StagingStep::Prepare).await;
+        staging_guard(dest_dir, manifest).await
+    };
+    let mut guard = match keep_peer_alive_while(cx, link, control, staging).await {
         Ok(guard) => guard,
         Err(error) => {
             if cx.checkpoint().is_err() {
