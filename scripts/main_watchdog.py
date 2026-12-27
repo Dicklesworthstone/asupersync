@@ -2770,6 +2770,8 @@ NATS_SUITES = ("jetstream_real_server", "nats_real_server")
 
 CLI_JOURNEY_SUITES = ("atp_cli_journey", "cli_journeys_e2e")
 
+ATP_NETWORK_SUITES = ("atp_network_e2e", "audit107_atp_cli_durable_state", "audit109_atp_peer_discovery_share_pair_seed")
+
 PERIODIC_LANES = (
     Periodic("suite[gate-controls]", ("scripts/run_all_e2e.sh", "--suite", "gate-controls"), dt.timedelta(days=1)),
     # The suites of scripts/ci/lanes/run_lane.sh that test ATP itself: real processes with kills, resumes and
@@ -2897,6 +2899,20 @@ PERIODIC_LANES = (
         "test",
         expected_targets=CLI_JOURNEY_SUITES,
         min_passed=44,
+    ),
+    # The ATP services between processes, against somebody who sees and alters every byte, callers who want more than
+    # they may have, and connections that only take up room (bi2462.231). The relay's own suite runs in atp-proof.
+    Periodic(
+        "atp-network",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "-p", "asupersync", "--no-fail-fast", "--features", "cli",
+            *(part for suite in ATP_NETWORK_SUITES for part in ("--test", suite)),
+            "--", "--nocapture", "--test-threads=1",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=ATP_NETWORK_SUITES,
+        min_passed=11,
     ),
 )
 

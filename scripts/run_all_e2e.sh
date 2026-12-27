@@ -389,6 +389,7 @@ declare -A SUITES=(
     [agent-dx]="run_agent_dx_e2e.sh"
     [api-v2-journey]="run_api_v2_e2e.sh"
     [gate-controls]="test_gate_controls_e2e.sh"
+    [atp-network]="test_atp_network_e2e.sh"
     # sched-perf is registered but deliberately absent from SUITE_ORDER
     # (same posture as server-stack/agent-dx, br-asupersync-1do8g1): its
     # S1 regression stage is the full Phase-6 methodology_baselines bench
@@ -434,6 +435,7 @@ declare -A SUITE_ARTIFACT_ROOTS=(
     [agent-dx]="target/e2e-results/agent_dx"
     [api-v2-journey]="target/e2e-results/api_v2"
     [gate-controls]="target/e2e-results/gate_controls/gate-controls"
+    [atp-network]="target/e2e-results/atp_network"
     [sched-perf]="target/e2e-results/sched_perf"
 )
 
@@ -480,6 +482,7 @@ declare -A SUITE_TIMEOUTS=(
     [api-v2-journey]=3660
     [sched-perf]=3600
     [gate-controls]=900
+    [atp-network]=3600
 )
 
 # Summary file patterns used to discover suite artifacts deterministically.
@@ -517,6 +520,7 @@ declare -A SUITE_SUMMARY_GLOBS=(
     [agent-dx]="summary.json"
     [api-v2-journey]="summary.json"
     [gate-controls]="summary.json"
+    [atp-network]="summary.json"
     [sched-perf]="summary.json"
 )
 
@@ -555,6 +559,7 @@ declare -A SUITE_ARTIFACT_DIR_GLOBS=(
     [agent-dx]="20*"
     [api-v2-journey]="run_*"
     [gate-controls]="20*"
+    [atp-network]="artifacts_*"
     [sched-perf]="20*"
 )
 
@@ -593,6 +598,7 @@ declare -A SUITE_CANONICAL_SCENARIO_ID=(
     [agent-dx]="E2E-SUITE-AGENT-DX-AFFORDANCE"
     [api-v2-journey]="E2E-SUITE-API-V2-USER-JOURNEY"
     [gate-controls]="E2E-SUITE-GATE-CONTROLS"
+    [atp-network]="E2E-SUITE-ATP-NETWORK"
     [sched-perf]="E2E-SUITE-SCHED-PERF-INVARIANT-FLOOR"
 )
 
@@ -618,6 +624,7 @@ SUITE_ORDER=(
     phase6
     api-v2-journey
     gate-controls
+    atp-network
 )
 
 # Registered suites that a run without --suite leaves out, with the reason.

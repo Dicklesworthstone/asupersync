@@ -1076,7 +1076,7 @@ name = "atpd_sender_journal"
 path = "tests/atpd_sender_journal.rs"
 required-features = ["atp-cli", "tls"]
 
-# audit106 to audit109 start the `asupersync` binary, which only `cli` builds.
+# audit106 to audit109 and atp_network_e2e start the `asupersync` binary, which only `cli` builds.
 [[test]]
 name = "audit106_atp_relay_mailbox_swarm"
 path = "tests/audit106_atp_relay_mailbox_swarm.rs"
@@ -1095,6 +1095,11 @@ required-features = ["cli"]
 [[test]]
 name = "audit109_atp_peer_discovery_share_pair_seed"
 path = "tests/audit109_atp_peer_discovery_share_pair_seed.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "atp_network_e2e"
+path = "tests/atp_network_e2e.rs"
 required-features = ["cli"]
 
 [[test]]
