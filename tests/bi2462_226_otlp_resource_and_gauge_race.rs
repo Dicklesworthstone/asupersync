@@ -7,8 +7,12 @@
 //!    `OtelMetrics::with_provider_builder_and_resource_detection` attach OTLP-merged
 //!    resource attributes (`programmatic > OTEL_SERVICE_NAME >
 //!    OTEL_RESOURCE_ATTRIBUTES > defaults`) to exported OTLP protobuf requests.
-//! 3. 1,000,000 empty tasks across 8 worker threads end with active gauge == 0,
-//!    `rejected_updates() == 0`, and a live `OwnedOtlpMetrics::collect()`.
+//! 3. 1,000,000 empty tasks across 8 worker threads, while another thread exports,
+//!    end with active gauge == 0, `rejected_updates() == 0`, and a live export, for
+//!    `OwnedOtlpMetrics` and for `OtelMetrics` on an SDK provider (`E2E-OBS-02`).
+//!
+//! `E2E-OBS-01`, the same resource at the official collector, is in
+//! `tests/otlp_metrics_request_golden.rs`.
 
 #![cfg(feature = "metrics")]
 #![recursion_limit = "256"]
@@ -499,65 +503,163 @@ fn sdk_with_exporter_and_resource_detection_exports_priority_ordered_protobuf_ov
     let _ = provider2.shutdown();
 }
 
-#[test]
-fn one_million_empty_tasks_on_eight_workers_leaves_active_gauge_zero_and_export_alive() {
-    const TOTAL_TASKS: usize = 1_000_000;
-    const BATCH_SIZE: usize = 1_000;
+const TOTAL_TASKS: u32 = 1_000_000;
 
-    let owned = Arc::new(
-        OwnedOtlpMetrics::try_new(OwnedOtlpMetricsConfig::new(1_000))
-            .expect("valid owned otlp config"),
+/// One line for the companion suite of `asupersync-bi2462.294.8`.
+fn row(step: &str, expected: &str, observed: &str, fields: &str, started: std::time::Instant) {
+    let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
+    println!(
+        "E2E_ROW {{\"schema_version\":1,\"bead_id\":\"asupersync-bi2462.226\",\
+         \"scenario_id\":\"E2E-OBS-02\",\"step\":\"{step}\",\"commit\":\"{commit}\",{fields}\
+         \"expected_outcome\":\"{expected}\",\"observed_outcome\":\"{observed}\",\
+         \"duration_ms\":{}}}",
+        started.elapsed().as_millis()
     );
+}
+
+/// Runs a million empty tasks on eight workers. Another thread exports as long as they run.
+/// Returns how often it did.
+fn run_a_million_tasks<P: MetricsProvider>(metrics: Arc<P>, export: impl Fn() + Sync) -> u64 {
+    const BATCH_SIZE: u32 = 1_000;
+
+    /// Ends the export thread, after a panic too.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
 
     let rt = RuntimeBuilder::multi_thread()
         .worker_threads(8)
         .metrics(ReversingMetricsProvider::new(
-            Arc::clone(&owned),
+            metrics,
             Arc::new(AtomicBool::new(false)),
         ))
         .build()
         .expect("build 8-worker runtime");
     let handle = rt.handle();
+    let stopped = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let stop = Stop(&stopped);
+        let exporting = scope.spawn(|| {
+            let mut exports = 0;
+            while !stopped.load(Ordering::Acquire) {
+                export();
+                exports += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            exports
+        });
+        rt.block_on(async {
+            let mut batch = Vec::new();
+            for _ in 0..(TOTAL_TASKS / BATCH_SIZE) {
+                for _ in 0..BATCH_SIZE {
+                    batch.push(handle.spawn(async {}));
+                }
+                for h in batch.drain(..) {
+                    h.await;
+                }
+            }
+        });
+        drop(stop);
+        exporting.join().expect("the export stays alive")
+    })
+}
 
+#[test]
+fn one_million_empty_tasks_on_eight_workers_leaves_active_gauge_zero_and_export_alive() {
     let started = std::time::Instant::now();
-    rt.block_on(async {
-        let mut batch = Vec::with_capacity(BATCH_SIZE);
-        for _ in 0..(TOTAL_TASKS / BATCH_SIZE) {
-            batch.clear();
-            for _ in 0..BATCH_SIZE {
-                batch.push(handle.spawn(async {}));
-            }
-            for h in batch.drain(..) {
-                h.await;
-            }
-        }
+    let owned = Arc::new(
+        OwnedOtlpMetrics::try_new(OwnedOtlpMetricsConfig::new(1_000))
+            .expect("valid owned otlp config"),
+    );
+    let exports = run_a_million_tasks(Arc::clone(&owned), || {
+        owned
+            .collect(2_000, &[])
+            .expect("OwnedOtlpMetrics::collect stays alive under load");
     });
 
     let encoded = owned
-        .collect(2_000, &[])
+        .collect(3_000, &[])
         .expect("1,000,000 empty tasks on 8 workers must keep OwnedOtlpMetrics::collect alive");
     let active = find_owned_gauge(&encoded, "asupersync.tasks.active");
     let spawned = find_owned_counter_sum(&encoded, "asupersync.tasks.spawned");
     let completed = find_owned_counter_sum(&encoded, "asupersync.tasks.completed");
-    eprintln!(
-        "bi2462_226_1m_stress workers=8 tasks={TOTAL_TASKS} elapsed_ms={} active={active:?} spawned={spawned} completed={completed} negative_dips={} rejected={}",
-        started.elapsed().as_millis(),
-        owned.negative_gauge_observations(),
-        owned.rejected_updates(),
+    let rejected = owned.rejected_updates();
+    row(
+        "OwnedOtlpMetrics: a million tasks on eight workers while it exports",
+        "active Some(0), 0 rejected",
+        &format!("active {active:?}, {rejected} rejected"),
+        &format!(
+            "\"spawned\":{spawned},\"completed\":{completed},\"exports\":{exports},\
+             \"negative_seen\":{},",
+            owned.negative_gauge_observations()
+        ),
+        started,
     );
 
     assert_eq!(active, Some(0), "active tasks gauge must settle to 0");
-    assert_eq!(
-        owned.rejected_updates(),
-        0,
-        "must have zero rejected updates"
-    );
+    assert_eq!(rejected, 0, "must have zero rejected updates");
+    assert!(exports >= 10, "only {exports} exports during the run");
     assert!(
-        spawned >= TOTAL_TASKS as i64,
+        spawned >= i64::from(TOTAL_TASKS),
         "expected >= {TOTAL_TASKS} spawned tasks, got {spawned}"
     );
     assert!(
-        completed >= TOTAL_TASKS as i64,
+        completed >= i64::from(TOTAL_TASKS),
         "expected >= {TOTAL_TASKS} completed tasks, got {completed}"
     );
+}
+
+#[test]
+fn one_million_empty_tasks_on_eight_workers_leaves_the_sdk_gauge_zero_and_export_alive() {
+    let started = std::time::Instant::now();
+    let exporter = InMemoryMetricExporter::default();
+    let reader = PeriodicReader::builder(exporter.clone()).build();
+    let provider = SdkMeterProvider::builder().with_reader(reader).build();
+    let otel = Arc::new(OtelMetrics::new(provider.meter("asupersync")));
+    let exports = run_a_million_tasks(Arc::clone(&otel), || {
+        provider
+            .force_flush()
+            .expect("the SDK export stays alive under load");
+        exporter.reset();
+    });
+
+    provider.force_flush().expect("flush sdk provider");
+    let finished = exporter.get_finished_metrics().expect("get finished");
+    let (mut active, mut spawned) = (None, 0);
+    for metric in finished
+        .iter()
+        .flat_map(|export| export.scope_metrics())
+        .flat_map(|scope| scope.metrics())
+    {
+        match (metric.name(), metric.data()) {
+            ("asupersync.tasks.active", AggregatedMetrics::U64(SdkMetricData::Gauge(gauge))) => {
+                active = gauge.data_points().next().map(|point| point.value());
+            }
+            ("asupersync.tasks.spawned", AggregatedMetrics::U64(SdkMetricData::Sum(sum))) => {
+                spawned = sum.data_points().map(|point| point.value()).sum();
+            }
+            _ => {}
+        }
+    }
+    row(
+        "OtelMetrics on an SDK provider: a million tasks on eight workers while it exports",
+        "active Some(0)",
+        &format!("active {active:?}"),
+        &format!(
+            "\"spawned\":{spawned},\"exports\":{exports},\"negative_seen\":{},",
+            otel.negative_gauge_observations()
+        ),
+        started,
+    );
+
+    assert_eq!(active, Some(0), "active tasks gauge must settle to 0");
+    assert!(exports >= 10, "only {exports} exports during the run");
+    assert!(
+        spawned >= u64::from(TOTAL_TASKS),
+        "expected >= {TOTAL_TASKS} spawned tasks, got {spawned}"
+    );
+    let _ = provider.shutdown();
 }

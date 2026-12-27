@@ -2759,6 +2759,8 @@ ATP_PROOF_SUITES = (
 
 PROCESS_TREE_SUITES = ("bi2462_251_owned_process_tree_cleanup", "tokio_process_lifecycle_parity")
 
+TELEMETRY_SUITES = ("bi2462_226_otlp_resource_and_gauge_race", "otlp_metrics_request_golden")
+
 PERIODIC_LANES = (
     Periodic("suite[gate-controls]", ("scripts/run_all_e2e.sh", "--suite", "gate-controls"), dt.timedelta(days=1)),
     # The suites of scripts/ci/lanes/run_lane.sh that test ATP itself: real processes with kills, resumes and
@@ -2803,6 +2805,20 @@ PERIODIC_LANES = (
         "test",
         expected_targets=PROCESS_TREE_SUITES,
         min_passed=60,
+    ),
+    # What a collector gets from the exporters, the official one among them; the worker downloads it once and checks its
+    # digest. And the counts of a million tasks while they are exported (bi2462.226).
+    Periodic(
+        "telemetry",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "-p", "asupersync", "--no-fail-fast", "--features",
+            "metrics,test-internals", *(part for suite in TELEMETRY_SUITES for part in ("--test", suite)),
+            "--", "--include-ignored", "--nocapture", "--test-threads=1",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=TELEMETRY_SUITES,
+        min_passed=25,
     ),
 )
 

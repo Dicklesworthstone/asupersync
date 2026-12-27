@@ -80,7 +80,7 @@
     },
     {
       "path": "docs/adr/dep_plan_adr_003_otlp_ecosystem.md",
-      "sha256": "08825bc11dc00d68c96416c231449ce19b6e5c26a12511caa14c0c92bc694cce",
+      "sha256": "962b40ede41e35df64128e706d3dd48771777707a2a82e1baab1541c318cefa6",
       "line_count": 202
     },
     {
@@ -888,7 +888,7 @@
     },
     {
       "gap_id": "OTLP-GAP-03",
-      "summary": "new_with_resource_detection constructs and discards resource attributes.",
+      "summary": "new_with_resource_detection receives a finished Meter and attaches no resource attributes. with_exporter_and_resource_detection and with_provider_builder_and_resource_detection do.",
       "upstream_owner": "asupersync-5z2scg.2",
       "program_child_owner": "asupersync-5z2scg.2.8",
       "evidence_state": "BLOCKED_GAP"

@@ -164,6 +164,14 @@ artifacts.
     `global_runtime_mutex_acquisitions` are gone: they were the constant 0, not
     a measurement. The configuration and report structs are
     `#[non_exhaustive]`. None of this was in a release.
+  - **Resource attributes reach the collector (`asupersync-bi2462.226`)**:
+    `OtelMetrics::with_exporter_and_resource_detection` and
+    `with_provider_builder_and_resource_detection` build the SDK provider with
+    the attributes from code, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`
+    and the defaults, in this order. `new_with_resource_detection` receives a
+    finished `Meter` and attaches nothing; it warns when it is given some. A
+    task that ends before its start was reported no longer stops the export of
+    `OwnedOtlpMetrics`.
   - **Small writes leave at once (`asupersync-bi2462.305`)**: `TCP_NODELAY` is
     now set on the connections of the HTTP/1 and HTTP/2 listeners, and so of
     the WebSocket and gRPC servers on them, and on those of the HTTP, gRPC,

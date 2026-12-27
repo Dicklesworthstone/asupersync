@@ -1311,37 +1311,21 @@ fn owned_metrics_loopback_http_wire_smoke_decodes_request() {
     target_os = "linux",
     target_arch = "x86_64"
 ))]
-#[test]
-#[ignore = "real-service E2E downloads the pinned official OpenTelemetry Collector distribution"]
-fn owned_metrics_external_otel_collector_accepts_and_exports_request() {
-    use asupersync::cx::Cx;
-    use asupersync::observability::otel::PrivacyConfig;
-    use asupersync::observability::{
-        LogEntry, MetricsProvider, OtlpHttpExporter, OtlpLogRecord, OtlpLogRecordInput,
-        OtlpTraceEventInput, OtlpTraceSpanInput, OtlpTraceStatus, OutcomeKind, OwnedOtlpLogs,
-        OwnedOtlpMetrics, OwnedOtlpMetricsConfig, OwnedOtlpStatusCode, OwnedOtlpTraces,
-    };
-    use asupersync::types::{RegionId, TaskId, Time};
+mod real_collector {
+    use serde_json::Value;
     use sha2::{Digest, Sha256};
     use std::fs;
     use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
 
     const COLLECTOR_VERSION: &str = "0.157.0";
     const COLLECTOR_URL: &str = "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.157.0/otelcol-contrib_0.157.0_linux_amd64.tar.gz";
     const COLLECTOR_SHA256: &str =
         "d33177515a244a2393f03ffd66ab3e68a8fc11a56bc145ec4d0ca2644ee95504";
-
-    struct CollectorGuard(Child);
-
-    impl Drop for CollectorGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
+    const USER_AGENT: &str = "asupersync-agent (+https://github.com/Dicklesworthstone/asupersync)";
 
     fn sha256_hex(path: &Path) -> String {
         let bytes = fs::read(path).expect("read pinned collector archive");
@@ -1354,79 +1338,352 @@ fn owned_metrics_external_otel_collector_accepts_and_exports_request() {
         hex
     }
 
-    fn wait_for_collector(address: SocketAddr, collector: &mut Child) {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
-                return;
+    /// The collector's binary, downloaded once, checked and shared by the tests of this process.
+    fn binary() -> &'static Path {
+        static BINARY: OnceLock<PathBuf> = OnceLock::new();
+        BINARY.get_or_init(|| {
+            let fixture_root = std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let work_dir =
+                fixture_root.join(format!("external-fixtures/otelcol-{COLLECTOR_VERSION}"));
+            fs::create_dir_all(&work_dir).expect("create collector work directory");
+            let archive = work_dir.join("otelcol-contrib.tar.gz");
+            if !archive.is_file() || sha256_hex(&archive) != COLLECTOR_SHA256 {
+                let status = Command::new("curl")
+                    .args(["--fail", "--location", "--silent", "--show-error"])
+                    .args(["--user-agent", USER_AGENT])
+                    .arg("--output")
+                    .arg(&archive)
+                    .arg(COLLECTOR_URL)
+                    .status()
+                    .expect("launch curl for pinned collector archive");
+                assert!(status.success(), "collector download failed: {status}");
             }
-            if let Some(status) = collector.try_wait().expect("poll collector process") {
-                panic!("OpenTelemetry Collector exited before readiness: {status}");
-            }
-            assert!(
-                Instant::now() < deadline,
-                "OpenTelemetry Collector did not become ready within 15 seconds"
+            assert_eq!(
+                sha256_hex(&archive),
+                COLLECTOR_SHA256,
+                "pinned collector archive digest drifted"
             );
-            std::thread::sleep(Duration::from_millis(50));
+            let status = Command::new("tar")
+                .args(["-xzf"])
+                .arg(&archive)
+                .arg("-C")
+                .arg(&work_dir)
+                .status()
+                .expect("extract pinned collector archive");
+            assert!(status.success(), "collector extraction failed: {status}");
+            work_dir.join("otelcol-contrib")
+        })
+    }
+
+    /// The official collector as a process of its own. It writes what it receives to a file.
+    pub struct Collector {
+        pub address: SocketAddr,
+        process: Child,
+        output: PathBuf,
+        _directory: tempfile::TempDir,
+    }
+
+    impl Drop for Collector {
+        fn drop(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
         }
     }
 
-    let fixture_root = std::env::var_os("CARGO_TARGET_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let work_dir = fixture_root.join(format!("external-fixtures/otelcol-{COLLECTOR_VERSION}"));
-    fs::create_dir_all(&work_dir).expect("create collector work directory");
-    let archive = work_dir.join("otelcol-contrib.tar.gz");
-    let collector_binary = work_dir.join("otelcol-contrib");
-    if !archive.is_file() || sha256_hex(&archive) != COLLECTOR_SHA256 {
-        let status = Command::new("curl")
-            .args(["--fail", "--location", "--silent", "--show-error"])
-            .arg("--output")
-            .arg(&archive)
-            .arg(COLLECTOR_URL)
-            .status()
-            .expect("launch curl for pinned collector archive");
-        assert!(status.success(), "collector download failed: {status}");
-    }
-    assert_eq!(
-        sha256_hex(&archive),
-        COLLECTOR_SHA256,
-        "pinned collector archive digest drifted"
-    );
-    let status = Command::new("tar")
-        .args(["-xzf"])
-        .arg(&archive)
-        .arg("-C")
-        .arg(&work_dir)
-        .status()
-        .expect("extract pinned collector archive");
-    assert!(status.success(), "collector extraction failed: {status}");
+    impl Collector {
+        /// The port is free when it is chosen. Another process can take it before the collector does.
+        pub fn start() -> Self {
+            for attempt in 1..=3 {
+                match Self::start_once() {
+                    Ok(collector) => return collector,
+                    Err(report) => eprintln!("collector start {attempt} of 3: {report}"),
+                }
+            }
+            panic!("the collector did not start");
+        }
 
-    let port_probe = TcpListener::bind("127.0.0.1:0").expect("reserve collector port");
-    let collector_address = port_probe.local_addr().expect("collector port");
-    drop(port_probe);
-    let run_nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock after Unix epoch")
-        .as_nanos();
-    let run_id = format!("{}-{run_nonce}", std::process::id());
-    let output_path = work_dir.join(format!("signals-{run_id}.jsonl"));
-    let config_path = work_dir.join(format!("collector-{run_id}.yaml"));
-    let config = format!(
-        "receivers:\n  otlp:\n    protocols:\n      http:\n        endpoint: {collector_address}\nexporters:\n  file:\n    path: {}\n    flush_interval: 100ms\nservice:\n  telemetry:\n    logs:\n      level: warn\n  pipelines:\n    metrics:\n      receivers: [otlp]\n      exporters: [file]\n    traces:\n      receivers: [otlp]\n      exporters: [file]\n    logs:\n      receivers: [otlp]\n      exporters: [file]\n",
-        output_path.display()
-    );
-    fs::write(&config_path, config).expect("write collector config");
-    let child = Command::new(&collector_binary)
-        .arg("--config")
-        .arg(&config_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn pinned OpenTelemetry Collector");
-    let mut collector = CollectorGuard(child);
-    wait_for_collector(collector_address, &mut collector.0);
+        fn start_once() -> Result<Self, String> {
+            let directory = tempfile::tempdir().expect("collector directory");
+            let output = directory.path().join("signals.jsonl");
+            let config = directory.path().join("collector.yaml");
+            let log = directory.path().join("collector.log");
+            let address = TcpListener::bind("127.0.0.1:0")
+                .and_then(|probe| probe.local_addr())
+                .expect("collector port");
+            let settings = format!(
+                "receivers:\n  otlp:\n    protocols:\n      http:\n        endpoint: {address}\nexporters:\n  file:\n    path: {}\n    flush_interval: 100ms\nservice:\n  telemetry:\n    logs:\n      level: warn\n  pipelines:\n    metrics:\n      receivers: [otlp]\n      exporters: [file]\n    traces:\n      receivers: [otlp]\n      exporters: [file]\n    logs:\n      receivers: [otlp]\n      exporters: [file]\n",
+                output.display()
+            );
+            fs::write(&config, settings).expect("write collector config");
+            let process = Command::new(binary())
+                .arg("--config")
+                .arg(&config)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(&log).expect("collector log"))
+                .spawn()
+                .expect("spawn pinned OpenTelemetry Collector");
+            let mut collector = Self {
+                address,
+                process,
+                output,
+                _directory: directory,
+            };
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let listens =
+                    TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok();
+                if let Some(status) = collector.process.try_wait().expect("poll the collector") {
+                    let log = fs::read_to_string(&log).unwrap_or_default();
+                    return Err(format!("{status}: {log}"));
+                }
+                if listens {
+                    return Ok(collector);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "OpenTelemetry Collector did not become ready within 15 seconds"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        /// What the collector has written, as soon as `complete` accepts the text.
+        pub fn records(&self, complete: impl Fn(&str) -> bool) -> Vec<Value> {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let text = fs::read_to_string(&self.output).unwrap_or_default();
+                // The last line can be half written.
+                let whole = &text[..text.rfind('\n').map_or(0, |end| end + 1)];
+                if complete(whole) {
+                    return whole
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
+                        .map(|line| {
+                            serde_json::from_str(line).expect("collector output must be JSON")
+                        })
+                        .collect();
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "official collector did not export the accepted signals within 15 seconds: {whole}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// A runtime under load exports to the official collector (`E2E-OBS-01`, `asupersync-bi2462.226`).
+#[cfg(all(
+    feature = "metrics",
+    feature = "test-internals",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod collector_gets_a_runtime {
+    use super::real_collector::Collector;
+    use asupersync::Cx;
+    use asupersync::observability::otel::{
+        OtlpHttpConfigBuilder, OtlpSdkHttpMetricExporter, QueuedOtlpHttpExporter,
+    };
+    use asupersync::observability::{MetricsConfig, OtelMetrics};
+    use asupersync::runtime::{RootDrainOutcome, RuntimeBuilder};
+    use serde_json::Value;
+    use std::collections::HashMap;
+    use std::process::{Command, Output};
+    use std::time::{Duration, Instant};
+
+    const SCENARIO: &str = "E2E-OBS-01";
+    const ENDPOINT: &str = "E2E_OBS01_ENDPOINT";
+    const TASKS: usize = 100;
+
+    fn row(step: &str, expected: &str, observed: &str, started: Instant) {
+        let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
+        println!(
+            "E2E_ROW {{\"schema_version\":1,\"bead_id\":\"asupersync-bi2462.226\",\
+             \"scenario_id\":\"{SCENARIO}\",\"step\":\"{step}\",\"commit\":\"{commit}\",\
+             \"expected_outcome\":\"{expected}\",\"observed_outcome\":\"{observed}\",\
+             \"duration_ms\":{}}}",
+            started.elapsed().as_millis()
+        );
+    }
+
+    /// The program: its runtime runs the tasks, and the SDK sends what `OtelMetrics` counted. It
+    /// sets `service.name` in code, its environment sets it too, and the library has a default.
+    fn program(endpoint: &str) {
+        let config = OtlpHttpConfigBuilder::new(endpoint)
+            .with_timeout(Duration::from_secs(5))
+            .with_retry_config(1, Duration::from_millis(10), Duration::from_millis(10))
+            .build()
+            .expect("valid OTLP HTTP config");
+        let queue = QueuedOtlpHttpExporter::new(config.clone(), config.clone(), config);
+        let sender = RuntimeBuilder::multi_thread()
+            .worker_threads(2)
+            .build()
+            .expect("the runtime that sends");
+        sender.block_on(async {
+            let cx = Cx::current().expect("runtime root Cx");
+            let mut service = queue
+                .spawn_queued(&cx)
+                .await
+                .expect("spawn queued exporter");
+            let exporter = OtlpSdkHttpMetricExporter::new(queue.clone());
+            // The calls of the SDK block, so they get a thread.
+            let measured = std::thread::spawn(move || {
+                let attributes = HashMap::from([
+                    ("service.name".to_owned(), "from-code".to_owned()),
+                    ("service.instance.id".to_owned(), "one".to_owned()),
+                ]);
+                let (metrics, provider) = OtelMetrics::with_exporter_and_resource_detection(
+                    exporter,
+                    Some(attributes),
+                    MetricsConfig::default(),
+                );
+                let runtime = RuntimeBuilder::multi_thread()
+                    .worker_threads(2)
+                    .metrics(metrics)
+                    .build()
+                    .expect("the runtime that is measured");
+                // `block_on` would register its future as one more task.
+                let (done, finished) = std::sync::mpsc::channel();
+                for _ in 0..TASKS {
+                    let done = done.clone();
+                    drop(runtime.handle().spawn(async move { done.send(()) }));
+                }
+                for _ in 0..TASKS {
+                    finished
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("every task runs");
+                }
+                let drained = runtime.shutdown_drained(Duration::from_secs(10));
+                assert_eq!(drained.outcome, RootDrainOutcome::Quiescent, "{drained:?}");
+                provider
+                    .force_flush()
+                    .expect("the collector takes the metrics");
+                provider.shutdown().expect("shut the SDK provider down");
+            });
+            measured
+                .join()
+                .expect("the measured runtime and its export");
+            service.begin_drain();
+            let _ = service.join(&cx).await;
+        });
+    }
+
+    /// Runs `program` in a process of its own, because it reads the environment.
+    fn run_program(endpoint: &str) -> Output {
+        Command::new(std::env::current_exe().expect("current test executable"))
+            .args(["--include-ignored", "--nocapture", "--exact"])
+            .arg("collector_gets_a_runtime::e2e_obs01_the_official_collector_gets_one_merged_resource_and_exact_counts")
+            .env(ENDPOINT, endpoint)
+            .env(
+                "OTEL_RESOURCE_ATTRIBUTES",
+                "service.name=from-environment,deployment.environment.name=e2e",
+            )
+            .env_remove("OTEL_SERVICE_NAME")
+            .output()
+            .expect("run the program")
+    }
+
+    /// The value of the only data point of a metric.
+    fn number(metrics: &[Value], name: &str, kind: &str) -> String {
+        let metric = metrics
+            .iter()
+            .find(|metric| metric["name"] == name)
+            .unwrap_or_else(|| panic!("no metric {name} in {metrics:?}"));
+        let points = metric[kind]["dataPoints"].as_array().expect("data points");
+        assert_eq!(points.len(), 1, "{metric}");
+        points[0]["asInt"].as_str().expect("an integer").to_owned()
+    }
+
+    #[test]
+    #[ignore = "real-service E2E downloads the pinned official OpenTelemetry Collector distribution"]
+    fn e2e_obs01_the_official_collector_gets_one_merged_resource_and_exact_counts() {
+        if let Ok(endpoint) = std::env::var(ENDPOINT) {
+            return program(&endpoint);
+        }
+        let started = Instant::now();
+        let collector = Collector::start();
+        let run = run_program(&format!("http://{}/v1/metrics", collector.address));
+        assert!(run.status.success(), "the program failed: {run:?}");
+        let records = collector.records(|text| text.contains("asupersync.tasks.spawned"));
+        // Later exports are cumulative and say the same.
+        let export = &records.last().expect("a record")["resourceMetrics"][0];
+        let mut attributes = export["resource"]["attributes"]
+            .as_array()
+            .expect("resource attributes")
+            .iter()
+            .map(|attribute| {
+                let value = attribute["value"]["stringValue"].as_str().unwrap_or("?");
+                format!("{}={value}", attribute["key"].as_str().expect("a key"))
+            })
+            .filter(|attribute| !attribute.starts_with("telemetry.sdk.version="))
+            .collect::<Vec<_>>();
+        attributes.sort();
+        let metrics = export["scopeMetrics"][0]["metrics"]
+            .as_array()
+            .expect("metrics");
+        let observed = format!(
+            "{}; {} spawned, {} active",
+            attributes.join(" "),
+            number(metrics, "asupersync.tasks.spawned", "sum"),
+            number(metrics, "asupersync.tasks.active", "gauge"),
+        );
+        // Code wins over the environment and this over the default, and each layer's own key stays.
+        let expected = "deployment.environment.name=e2e service.instance.id=one \
+                        service.name=from-code telemetry.sdk.name=asupersync; \
+                        100 spawned, 0 active";
+        let step = "the official collector writes the merged resource and the counts of a runtime";
+        row(step, expected, &observed, started);
+        assert_eq!(observed, expected);
+    }
+
+    /// The control: without a collector the same program must not succeed.
+    #[test]
+    fn e2e_obs01_without_a_collector_the_program_fails() {
+        let started = Instant::now();
+        let nobody = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|probe| probe.local_addr())
+            .expect("a free port");
+        let run = run_program(&format!("http://{nobody}/v1/metrics"));
+        let output = String::from_utf8_lossy(&run.stderr).into_owned();
+        let observed = if run.status.success() {
+            "success"
+        } else if output.contains("the collector takes the metrics") {
+            "the export fails"
+        } else {
+            "another failure"
+        };
+        let step = "control: without a collector the program fails at its export";
+        row(step, "the export fails", observed, started);
+        assert_eq!(observed, "the export fails", "{output}");
+    }
+}
+
+#[cfg(all(
+    feature = "metrics",
+    feature = "test-internals",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[test]
+#[ignore = "real-service E2E downloads the pinned official OpenTelemetry Collector distribution"]
+fn owned_metrics_external_otel_collector_accepts_and_exports_request() {
+    use asupersync::cx::Cx;
+    use asupersync::observability::otel::PrivacyConfig;
+    use asupersync::observability::{
+        LogEntry, MetricsProvider, OtlpHttpExporter, OtlpLogRecord, OtlpLogRecordInput,
+        OtlpTraceEventInput, OtlpTraceSpanInput, OtlpTraceStatus, OutcomeKind, OwnedOtlpLogs,
+        OwnedOtlpMetrics, OwnedOtlpMetricsConfig, OwnedOtlpStatusCode, OwnedOtlpTraces,
+    };
+    use asupersync::types::{RegionId, TaskId, Time};
+    use std::time::Duration;
+
+    let collector = real_collector::Collector::start();
+    let collector_address = collector.address;
 
     let metrics = OwnedOtlpMetrics::try_new(
         OwnedOtlpMetricsConfig::new(1_000).with_max_cardinality_per_metric(1),
@@ -1493,26 +1750,11 @@ fn owned_metrics_external_otel_collector_accepts_and_exports_request() {
             .expect("official collector accepts owned logs");
     });
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let exported = loop {
-        if let Ok(text) = fs::read_to_string(&output_path)
-            && text.matches("asupersync.tasks.spawned").count() >= 2
+    let records = collector.records(|text| {
+        text.matches("asupersync.tasks.spawned").count() >= 2
             && text.contains("task.cancelled")
             && text.contains("request failed")
-        {
-            break text;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "official collector did not export the accepted signals within 15 seconds"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let records = exported
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str::<Value>(line).expect("collector output must be JSON"))
-        .collect::<Vec<_>>();
+    });
     assert!(
         !records.is_empty(),
         "collector must emit at least one record"

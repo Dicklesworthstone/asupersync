@@ -904,7 +904,7 @@
     },
     {
       "path": "artifacts/otlp_capability_inventory_v1.json",
-      "sha256": "29ebbf5264b3c718daabba19402e51c84b6d04c226e313b7ec4e53d7fc2123de",
+      "sha256": "d5af59858e2698421952fe448187811e584c747119392a51d9c82f4267eb57ea",
       "line_count": 1046,
       "anchors": ["SHIPPED_VIA_DEPENDENCY", "OTLP-GAP-01", "asupersync-5z2scg.2.3"]
     },
@@ -916,13 +916,13 @@
     },
     {
       "path": "docs/otlp_capability_inventory.md",
-      "sha256": "994b243c48e8642bd329adcabc19b18a3db07d84b15979a269fb562ad3604187",
+      "sha256": "62f73232c9bfbd4d06498c99091bc9064f5f07fce85075b644405154f6c51c24",
       "line_count": 234,
       "anchors": ["Metrics | `SHIPPED_VIA_DEPENDENCY`", "no owned production metrics/traces encoder"]
     },
     {
       "path": "docs/adr/dep_plan_adr_003_otlp_ecosystem.md",
-      "sha256": "08825bc11dc00d68c96416c231449ce19b6e5c26a12511caa14c0c92bc694cce",
+      "sha256": "962b40ede41e35df64128e706d3dd48771777707a2a82e1baab1541c318cefa6",
       "line_count": 202,
       "anchors": ["DEP-ADR-003", "only the logs signal has a complete owned production"]
     }

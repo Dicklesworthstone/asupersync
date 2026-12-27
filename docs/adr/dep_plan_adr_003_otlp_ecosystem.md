@@ -133,8 +133,8 @@ each names an owning bead and may only ever improve.
 |---|---|---|
 | OTLP-GAP-01 | No owned production wire encoder for metrics or traces; the builders are test/fuzz-gated behind the tokio-carrying proto crate. | `asupersync-5z2scg.2` |
 | OTLP-GAP-02 | The synchronous exporter-trait methods on the HTTP exporters return an error directing callers to the async path, because the real send needs an explicit `&Cx`. | `asupersync-5z2scg.2` |
-| OTLP-GAP-03 | `OtelMetrics::new_with_resource_detection` builds the resource attribute set and then discards it. | `asupersync-5z2scg.2` |
-| OTLP-GAP-04 | Only `OTEL_RESOURCE_ATTRIBUTES` is honored; the `OTEL_EXPORTER_OTLP_*` family is unsupported, as is scheduled collection. | `asupersync-5z2scg.2` |
+| OTLP-GAP-03 | `OtelMetrics::new_with_resource_detection` attaches no resource attributes, because it receives a finished `Meter`; its signature is frozen, and it warns when a caller passes some. Closed for new code by `with_exporter_and_resource_detection` and `with_provider_builder_and_resource_detection` (`asupersync-bi2462.226`). | `asupersync-5z2scg.2` |
+| OTLP-GAP-04 | Only `OTEL_RESOURCE_ATTRIBUTES` and `OTEL_SERVICE_NAME` are honored; the `OTEL_EXPORTER_OTLP_*` family is unsupported, as is scheduled collection. | `asupersync-5z2scg.2` |
 | OTLP-GAP-05 | The owned log body encoder supports only the string variant of the OTLP `AnyValue` union. | `asupersync-5z2scg.2` |
 | OTLP-GAP-06 | Roughly 39 OTLP audit test files under `src/observability/` are tracked but not declared in `mod.rs`, so they never compile. The quarantine is deliberate and documented in `artifacts/otlp_audit_cluster_inventory_v1.json`. | `asupersync-lf1a77` |
 | OTLP-GAP-07 | Tail-based sampling is explicitly unsupported via a pinned support-class contract. Recorded so the explicit declaration is not mistaken for an accidental omission. | `asupersync-5z2scg.2` |

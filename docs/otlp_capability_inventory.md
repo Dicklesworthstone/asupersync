@@ -207,7 +207,7 @@ scripts/run_all_e2e.sh --suite dependency-sovereignty --scenario otlp_multisigna
 | --- | --- | --- |
 | `OTLP-GAP-01` | no owned production metrics/traces encoder | A6 |
 | `OTLP-GAP-02` | sync HTTP exporter trait methods cannot perform explicit-Cx sends | A7 |
-| `OTLP-GAP-03` | resource-detection constructor discards built attributes | A8 |
+| `OTLP-GAP-03` | the constructor that receives a `Meter` attaches no resource attributes; the two that build the provider do | A8 |
 | `OTLP-GAP-04` | no `OTEL_EXPORTER_OTLP_*` or scheduled collection | A2 |
 | `OTLP-GAP-05` | owned log body supports string `AnyValue` only | A5 |
 | `OTLP-GAP-06` | quarantined OTLP audit files cannot count as evidence | A9 |
