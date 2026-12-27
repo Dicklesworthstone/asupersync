@@ -59,6 +59,10 @@ const RT_04: Scenario = Scenario {
     id: "E2E-RT-04",
     bead: "asupersync-bi2462.270",
 };
+const RT_05: Scenario = Scenario {
+    id: "E2E-RT-05",
+    bead: "asupersync-bi2462.269",
+};
 const RT_06: Scenario = Scenario {
     id: "E2E-RT-06",
     bead: "asupersync-bi2462.178",
@@ -255,7 +259,10 @@ fn accept(listener: &TcpListener, child: &mut Child, deadline: Instant) -> std::
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 let ended = child.try_wait().unwrap();
                 assert!(ended.is_none(), "the child ended early: {ended:?}");
-                assert!(Instant::now() < deadline, "the child never connected");
+                assert!(
+                    Instant::now() < deadline,
+                    "no further connection of the child in time"
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(error) => panic!("accept: {error}"),
@@ -562,6 +569,313 @@ fn batch_of_children_starts_while_the_first_holds_its_worker() {
         assert_eq!(observed, expected);
         let report = runtime.shutdown_drained(Duration::from_secs(5));
         assert_eq!(report.outcome, RootDrainOutcome::Quiescent, "{report:?}");
+    }
+}
+
+/// E2E-RT-05. `Http2Session::close()` from another OS thread ends the driver of a
+/// session that has nothing to do. The parent plays the server, byte by byte.
+mod rt05_http2_close_e2e {
+    use super::{CHILD_LIMIT, CHILD_PORT, Owned, RT_05, WORKERS, accept};
+    use asupersync::Cx;
+    use asupersync::http::h2::{
+        Http2Client, Http2ClientError, Http2ClientIo, Http2Session, Http2SessionConfig,
+        Http2SessionDriver,
+    };
+    use asupersync::runtime::{RuntimeBuilder, TaskHandle};
+    use std::future::Future;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+    use std::time::{Duration, Instant};
+
+    /// Sessions for each number of workers.
+    const ROUNDS: usize = 500;
+    /// The time a driver may take to end after the close.
+    const LIMIT: Duration = Duration::from_secs(1);
+    /// The client's drain time. A driver that sleeps through the close ends then
+    /// at the latest, which is far beyond `LIMIT`.
+    const DRAIN: Duration = Duration::from_secs(5);
+    const IN_TIME: &str = "ended in time";
+    /// What the server sees of an orderly session: its requests and the error
+    /// codes of all GOAWAY frames.
+    const ORDERLY: (usize, &[u32]) = (1, &[0]);
+
+    /// Plays the server until the connection ends: confirms the settings and
+    /// answers each request with an empty 200. A failed read or write counts as
+    /// the end, because the child tells better what went wrong.
+    fn serve(peer: &mut TcpStream) -> (usize, Vec<u32>) {
+        const HEADERS: u8 = 1;
+        const SETTINGS: u8 = 4;
+        const GOAWAY: u8 = 7;
+        const ACK: u8 = 1;
+        const END_STREAM_AND_HEADERS: u8 = 5;
+        /// The entry `:status: 200` of the static HPACK table.
+        const STATUS_200: u8 = 0x88;
+
+        // Otherwise an answer waits up to 40 ms for the client's delayed ACK of the
+        // frame before it, which makes 20 s of 500 rounds.
+        peer.set_nodelay(true).unwrap();
+        let mut requests = 0;
+        let mut goaways = Vec::new();
+        let mut preface = [0_u8; 24];
+        if peer.read_exact(&mut preface).is_err() {
+            return (requests, goaways);
+        }
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        let _ = peer.write_all(&[0, 0, 0, SETTINGS, 0, 0, 0, 0, 0]);
+        let mut head = [0_u8; 9];
+        while peer.read_exact(&mut head).is_ok() {
+            let [high, middle, low, kind, flags, stream @ ..] = head;
+            let mut payload = vec![0; u32::from_be_bytes([0, high, middle, low]) as usize];
+            if peer.read_exact(&mut payload).is_err() {
+                break;
+            }
+            match kind {
+                SETTINGS if flags & ACK == 0 => {
+                    let _ = peer.write_all(&[0, 0, 0, SETTINGS, ACK, 0, 0, 0, 0]);
+                }
+                HEADERS => {
+                    requests += 1;
+                    let mut answer = vec![0, 0, 1, HEADERS, END_STREAM_AND_HEADERS];
+                    answer.extend(stream);
+                    answer.push(STATUS_200);
+                    let _ = peer.write_all(&answer);
+                }
+                GOAWAY => goaways.push(u32::from_be_bytes(payload[4..8].try_into().unwrap())),
+                _ => {}
+            }
+        }
+        (requests, goaways)
+    }
+
+    /// The driver in a task, and whether its last poll has left it waiting.
+    struct Watched {
+        driver: Http2SessionDriver<Http2ClientIo>,
+        waiting: Arc<AtomicBool>,
+    }
+
+    /// When and how a driver ended.
+    type End = (Instant, Result<(), Http2ClientError>);
+
+    impl Future for Watched {
+        type Output = End;
+
+        fn poll(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<End> {
+            self.waiting.store(false, Ordering::Release);
+            let ended = Pin::new(&mut self.driver).poll(task);
+            self.waiting.store(ended.is_pending(), Ordering::Release);
+            ended.map(|ended| (Instant::now(), ended))
+        }
+    }
+
+    async fn connect(cx: &Cx, origin: &str) -> (Http2Session, Http2SessionDriver<Http2ClientIo>) {
+        Http2Client::new()
+            .timeout(DRAIN)
+            .connect_session(cx, origin, Http2SessionConfig::default())
+            .await
+            .unwrap()
+    }
+
+    /// Starts the driver and has one request answered, which proves that both
+    /// sides have finished their setup.
+    async fn first_request(
+        cx: &Cx,
+        origin: &str,
+        session: &Http2Session,
+        driver: Http2SessionDriver<Http2ClientIo>,
+    ) -> (TaskHandle<End>, Arc<AtomicBool>) {
+        let waiting = Arc::new(AtomicBool::new(false));
+        let watched = Watched {
+            driver,
+            waiting: Arc::clone(&waiting),
+        };
+        let driving = cx.spawn(move |_cx| watched).unwrap();
+        let response = session.get(origin).send(cx).await.unwrap();
+        assert_eq!(response.status, 200);
+        (driving, waiting)
+    }
+
+    fn verdict(closed: Instant, (ended, result): &End) -> (Duration, String) {
+        let took = ended.duration_since(closed);
+        let verdict = if result.is_ok() && took < LIMIT {
+            IN_TIME.to_owned()
+        } else {
+            format!("ended after {} ms: {result:?}", took.as_millis()).replace('"', "'")
+        };
+        (took, verdict)
+    }
+
+    fn report(step: &str, workers: usize, slowest: Duration, observed: &str, started: Instant) {
+        let measured = format!("slowest end {} us after the close", slowest.as_micros());
+        RT_05.row(
+            "time to the end",
+            workers,
+            "a measurement",
+            &measured,
+            started,
+        );
+        RT_05.row(step, workers, IN_TIME, observed, started);
+        assert_eq!(observed, IN_TIME);
+    }
+
+    /// Closes sessions whose driver waits on its socket. Returns the slowest end.
+    async fn close_waiting_drivers(origin: String) -> (Duration, String) {
+        let cx = Cx::current().unwrap();
+        let mut slowest = Duration::ZERO;
+        for _ in 0..ROUNDS {
+            let (session, driver) = connect(&cx, &origin).await;
+            let (mut driving, waiting) = first_request(&cx, &origin, &session, driver).await;
+            // `session` lives until the driver has ended: dropping the last handle
+            // would wake the driver too and hide a close that does not.
+            let closing = session.clone();
+            let closer = std::thread::spawn(move || {
+                while !waiting.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                let closed = Instant::now();
+                closing.close();
+                closed
+            });
+            let end = driving.join(&cx).await.unwrap();
+            let (took, verdict) = verdict(closer.join().unwrap(), &end);
+            slowest = slowest.max(took);
+            if verdict != IN_TIME {
+                return (slowest, verdict);
+            }
+            drop(session);
+        }
+        (slowest, IN_TIME.to_owned())
+    }
+
+    /// A race: where the close meets the driver differs from round to round, so a
+    /// pass is no proof against a gap. The scenario below holds the close in it.
+    #[test]
+    fn e2e_rt05_close_from_another_thread_ends_the_waiting_driver() {
+        if let Ok(value) = std::env::var(CHILD_PORT) {
+            let started = Instant::now();
+            let (workers, port) = value.split_once(' ').unwrap();
+            let workers = workers.parse().unwrap();
+            let runtime = RuntimeBuilder::multi_thread()
+                .worker_threads(workers)
+                .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+                .build()
+                .unwrap();
+            let sessions = close_waiting_drivers(format!("http://127.0.0.1:{port}/"));
+            let (slowest, observed) = runtime.block_on(runtime.handle().spawn(sessions));
+            report(
+                "close of a waiting driver",
+                workers,
+                slowest,
+                &observed,
+                started,
+            );
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for workers in WORKERS {
+            let started = Instant::now();
+            let mut child = Owned::start(
+                "rt05_http2_close_e2e::e2e_rt05_close_from_another_thread_ends_the_waiting_driver",
+                CHILD_PORT,
+                &format!("{workers} {port}"),
+            );
+            let orderly = (0..ROUNDS)
+                .take_while(|_| {
+                    let mut peer = accept(&listener, &mut child.0, started + CHILD_LIMIT);
+                    let (requests, goaways) = serve(&mut peer);
+                    (requests, goaways.as_slice()) == ORDERLY
+                })
+                .count();
+            child.succeeds(&RT_05, started);
+            let expected = format!("{ROUNDS} orderly ends");
+            let observed = format!("{orderly} orderly ends");
+            RT_05.row("the server's view", workers, &expected, &observed, started);
+            assert_eq!(observed, expected);
+        }
+    }
+
+    /// Closes a session while its driver is between its look at the session and
+    /// its look at the queue. In the pass before, the driver threw away a request
+    /// whose caller was gone, so no stream and no frame will wake it again.
+    #[cfg(feature = "test-internals")]
+    async fn close_in_the_gap(origin: String) -> (Duration, String) {
+        use std::sync::OnceLock;
+
+        let cx = Cx::current().unwrap();
+        let (session, mut driver) = connect(&cx, &origin).await;
+        let armed = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(OnceLock::new());
+        driver.set_between_seal_and_poll_recv_hook({
+            let armed = Arc::clone(&armed);
+            let closed = Arc::clone(&closed);
+            let session = session.clone();
+            let mut passes = 0;
+            move || {
+                passes += usize::from(armed.load(Ordering::Acquire));
+                // The first pass takes the request, the second finds the queue empty.
+                if passes == 2 {
+                    let session = session.clone();
+                    closed.set(Instant::now()).unwrap();
+                    std::thread::spawn(move || session.close()).join().unwrap();
+                }
+            }
+        });
+        let (mut driving, waiting) = first_request(&cx, &origin, &session, driver).await;
+        while !waiting.load(Ordering::Acquire) {
+            asupersync::runtime::yield_now().await;
+        }
+        {
+            // This task holds the only worker, so the driver finds the request
+            // after its future is gone.
+            let mut sending = std::pin::pin!(session.get(origin.as_str()).send(&cx));
+            std::future::poll_fn(|task| {
+                assert!(sending.as_mut().poll(task).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        armed.store(true, Ordering::Release);
+        let end = driving.join(&cx).await.unwrap();
+        let closed = closed.get().expect("no second pass after the request");
+        verdict(*closed, &end)
+    }
+
+    /// Before the repair, the driver missed this close. Half a repair started the
+    /// drain but went to sleep before it queued the GOAWAY.
+    #[cfg(feature = "test-internals")]
+    #[test]
+    fn e2e_rt05_close_in_the_gap_before_the_receive_ends_the_driver() {
+        let started = Instant::now();
+        if let Ok(port) = std::env::var(CHILD_PORT) {
+            let runtime = RuntimeBuilder::current_thread()
+                .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+                .build()
+                .unwrap();
+            let session = close_in_the_gap(format!("http://127.0.0.1:{port}/"));
+            let (took, observed) = runtime.block_on(runtime.handle().spawn(session));
+            report("close in the gap", 1, took, &observed, started);
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut child = Owned::start(
+            "rt05_http2_close_e2e::e2e_rt05_close_in_the_gap_before_the_receive_ends_the_driver",
+            CHILD_PORT,
+            &listener.local_addr().unwrap().port().to_string(),
+        );
+        let mut peer = accept(&listener, &mut child.0, started + CHILD_LIMIT);
+        let (requests, goaways) = serve(&mut peer);
+        child.succeeds(&RT_05, started);
+        // One request: the abandoned one never opened a stream.
+        let expected = format!("{ORDERLY:?}");
+        let observed = format!("{:?}", (requests, goaways.as_slice()));
+        RT_05.row("the server's view", 1, &expected, &observed, started);
+        assert_eq!(observed, expected);
     }
 }
 
@@ -1840,7 +2154,7 @@ mod rt13_callbacks_e2e {
         ground.touches(move || {
             let later = driver.now().saturating_add_nanos(60_000_000_000);
             let timer = driver.register(later, Waker::noop().clone());
-            driver.cancel(&timer);
+            let _ = driver.cancel(&timer);
         });
         let cx = &ground.cx;
         abandoned(&ground, sleep(cx.now(), Duration::from_mins(1)));
