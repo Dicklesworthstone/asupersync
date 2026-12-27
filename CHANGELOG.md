@@ -18,6 +18,11 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Stack use of native gRPC streaming calls in debug builds
+    (`asupersync-8w3v3t`)**: opening a server-streaming, client-streaming or
+    bidirectional call kept the whole connection setup inside the caller's
+    future, once per wrapper around it. It is now on the heap for as long as the
+    setup lasts, as it was for unary calls already.
   - **Stack use of `block_on` in debug builds (`asupersync-am6j93`)**:
     `Runtime::block_on` and `block_on_with_budget` took their future by value
     through several layers, and an unoptimized build kept a copy of it on the

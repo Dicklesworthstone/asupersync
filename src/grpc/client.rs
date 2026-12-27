@@ -1404,20 +1404,20 @@ impl<C: Codec> GrpcClient<C> {
         let setup = self.prepare_native_stream_admitted(cx, path, &request, admitted)?;
         let connector = self.channel.tls_connector().cloned();
         let request = Request::with_metadata(request.into_inner(), setup.metadata);
-        let stream = setup
-            .endpoint
-            .connect_with_dial(
-                cx,
-                path,
-                request,
-                self.codec.into_inner().into_owned()?,
-                setup.config,
-                setup.windows,
-                Some(setup.deadline),
-                |remaining| setup.target.connect(remaining),
-                |dialed| native_h2_transport(dialed, &setup.target, connector),
-            )
-            .await?;
+        // Boxed like the unary setup in native_h2_unary: without optimization every
+        // wrapper of the caller keeps a copy of this large future on the stack.
+        let stream = Box::pin(setup.endpoint.connect_with_dial(
+            cx,
+            path,
+            request,
+            self.codec.into_inner().into_owned()?,
+            setup.config,
+            setup.windows,
+            Some(setup.deadline),
+            |remaining| setup.target.connect(remaining),
+            |dialed| native_h2_transport(dialed, &setup.target, connector),
+        ))
+        .await?;
         match setup.keepalive {
             Some(keepalive) => stream.with_keepalive(keepalive),
             None => Ok(stream),
@@ -1500,20 +1500,19 @@ impl<C: Codec> GrpcClient<C> {
         let setup = self.prepare_native_stream_admitted(cx, path, &request, admitted)?;
         let connector = self.channel.tls_connector().cloned();
         let request = Request::with_metadata((), setup.metadata);
-        let stream = setup
-            .endpoint
-            .connect_duplex_with_dial(
-                cx,
-                path,
-                request,
-                self.codec.into_inner().into_owned()?,
-                setup.config,
-                setup.windows,
-                Some(setup.deadline),
-                |remaining| setup.target.connect(remaining),
-                |dialed| native_h2_transport(dialed, &setup.target, connector),
-            )
-            .await?;
+        // Boxed for the reason given in native_server_streaming_admitted.
+        let stream = Box::pin(setup.endpoint.connect_duplex_with_dial(
+            cx,
+            path,
+            request,
+            self.codec.into_inner().into_owned()?,
+            setup.config,
+            setup.windows,
+            Some(setup.deadline),
+            |remaining| setup.target.connect(remaining),
+            |dialed| native_h2_transport(dialed, &setup.target, connector),
+        ))
+        .await?;
         match setup.keepalive {
             Some(keepalive) => stream.with_keepalive(keepalive),
             None => Ok(stream),
@@ -2089,20 +2088,19 @@ impl<C: Codec> GrpcClient<C> {
         let setup = self.prepare_native_stream(&cx, path, &request)?;
         let connector = self.channel.tls_connector().cloned();
         let request = Request::with_metadata(request.into_inner(), setup.metadata);
-        let mut stream = setup
-            .endpoint
-            .connect_with_dial(
-                &cx,
-                path,
-                request,
-                self.codec.inner().share(),
-                setup.config,
-                setup.windows,
-                Some(setup.deadline),
-                |remaining| setup.target.connect(remaining),
-                |dialed| native_h2_transport(dialed, &setup.target, connector),
-            )
-            .await?;
+        // Boxed for the reason given in native_server_streaming_admitted.
+        let mut stream = Box::pin(setup.endpoint.connect_with_dial(
+            &cx,
+            path,
+            request,
+            self.codec.inner().share(),
+            setup.config,
+            setup.windows,
+            Some(setup.deadline),
+            |remaining| setup.target.connect(remaining),
+            |dialed| native_h2_transport(dialed, &setup.target, connector),
+        ))
+        .await?;
         if let Some(keepalive) = setup.keepalive {
             stream = stream.with_keepalive(keepalive)?;
         }
@@ -2124,20 +2122,19 @@ impl<C: Codec> GrpcClient<C> {
         let cx = legacy_native_cx()?;
         let setup = self.prepare_native_stream(&cx, path, &Request::new(()))?;
         let connector = self.channel.tls_connector().cloned();
-        let mut stream = setup
-            .endpoint
-            .connect_duplex_with_dial(
-                &cx,
-                path,
-                Request::with_metadata((), setup.metadata),
-                self.codec.inner().share(),
-                setup.config,
-                setup.windows,
-                Some(setup.deadline),
-                |remaining| setup.target.connect(remaining),
-                |dialed| native_h2_transport(dialed, &setup.target, connector),
-            )
-            .await?;
+        // Boxed for the reason given in native_server_streaming_admitted.
+        let mut stream = Box::pin(setup.endpoint.connect_duplex_with_dial(
+            &cx,
+            path,
+            Request::with_metadata((), setup.metadata),
+            self.codec.inner().share(),
+            setup.config,
+            setup.windows,
+            Some(setup.deadline),
+            |remaining| setup.target.connect(remaining),
+            |dialed| native_h2_transport(dialed, &setup.target, connector),
+        ))
+        .await?;
         if let Some(keepalive) = setup.keepalive {
             stream = stream.with_keepalive(keepalive)?;
         }
