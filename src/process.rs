@@ -1018,23 +1018,23 @@ impl ExactImagePlatformChild {
         self.pid.as_raw().cast_unsigned()
     }
 
+    /// Observes the exit without reaping the child (asupersync-7tg3di).
+    ///
+    /// The child leads the group that `wait`, `kill_process_tree` and drop
+    /// still have to kill. While it is a zombie, the kernel gives its number
+    /// to no other group. Reaping it here would free the number for as long
+    /// as the caller keeps the handle, and the kill would then hit whatever
+    /// group has got the number since. The status is kept for later calls and
+    /// for `kill_process_tree`.
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         if let Some(status) = self.status.observed() {
             return Ok(Some(status));
         }
-        loop {
-            match exact_image_peek_exit(self.pid) {
-                Ok(nix::sys::wait::WaitStatus::StillAlive) => return Ok(None),
-                Ok(status) => {
-                    if let Some(status) = exact_image_exit_status(status) {
-                        self.status = ExactImageExit::peeked(status);
-                        return Ok(Some(status));
-                    }
-                }
-                Err(nix::errno::Errno::EINTR) => {}
-                Err(error) => return Err(nix_errno_to_io(error)),
-            }
+        let status = peek_child_exit(self.pid.as_raw(), false)?;
+        if let Some(status) = status {
+            self.status = ExactImageExit::Unreaped(status);
         }
+        Ok(status)
     }
 
     fn wait(&mut self) -> io::Result<ExitStatus> {
@@ -1076,8 +1076,8 @@ impl ExactImagePlatformChild {
             // capability spawned unprivileged, every live descendant is
             // signalable, so `EPERM` means the group has decayed to unreaped
             // zombies (an exited leader whose status the caller has not
-            // collected yet). Confirm by reaping the leader non-blockingly —
-            // `try_wait` caches the status for the caller — and only then
+            // collected yet). Confirm with `try_wait`, which caches the status
+            // for the caller and leaves the leader unreaped, and only then
             // report the group gone; a still-live leader keeps `EPERM` a real
             // error. Linux signals zombies successfully and never takes this
             // path.
@@ -2697,7 +2697,7 @@ impl Child {
             while polls < GRACEFUL_KILL_POLLS {
                 polls += 1;
                 // Exited, or the child is gone or already reaped.
-                if !matches!(self.try_wait(), Ok(None)) {
+                if self.drain_sees_exit() {
                     break 'drain;
                 }
                 cancel_drain_delay(std::time::Duration::from_millis(backoff_ms)).await;
@@ -2711,7 +2711,7 @@ impl Child {
             let mut reap_polls = 0u32;
             while reap_polls < REAP_AFTER_KILL_POLLS {
                 reap_polls += 1;
-                if !matches!(self.try_wait(), Ok(None)) {
+                if self.drain_sees_exit() {
                     break 'drain;
                 }
                 cancel_drain_delay(std::time::Duration::from_millis(2)).await;
@@ -2719,11 +2719,11 @@ impl Child {
         }
         // A process group is the cancellation scope: members that ignored
         // SIGTERM or outlived the leader go too. The group id is not reused
-        // while a member lives; ESRCH just means none is left.
+        // while a member lives or the leader is unreaped, so the leader is
+        // reaped last. If the caller has reaped it before, only living members
+        // keep the id. ESRCH just means that nobody is left.
         #[cfg(unix)]
-        if matches!(self.signal_target, ChildSignalTarget::ProcessGroup(_)) {
-            let _ = self.signal_target.send(libc::SIGKILL);
-        }
+        self.kill_group_then_reap();
     }
 
     /// Waits for the child and collects all output.
@@ -5808,7 +5808,11 @@ mod tests {
     }
 
     /// Whether `pid` is an exited child that has not been reaped yet.
-    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    #[cfg(all(
+        feature = "full-platform",
+        target_os = "linux",
+        not(target_env = "uclibc")
+    ))]
     fn is_unreaped_zombie(pid: nix::unistd::Pid) -> nix::Result<bool> {
         use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
         let status = waitid(
@@ -5818,19 +5822,54 @@ mod tests {
         Ok(!matches!(status, WaitStatus::StillAlive))
     }
 
+    /// nix has no `waitid` here. The kernel answers `ECHILD` for a child that
+    /// has been reaped, whoever asks.
+    #[cfg(all(feature = "full-platform", target_os = "macos"))]
+    fn is_unreaped_zombie(pid: nix::unistd::Pid) -> nix::Result<bool> {
+        match peek_child_exit(pid.as_raw(), false) {
+            Ok(exit) => Ok(exit.is_some()),
+            Err(ProcessError::Io(error)) => Err(nix::errno::Errno::from_raw(
+                error.raw_os_error().expect("an OS error"),
+            )),
+            Err(error) => panic!("not an answer of the kernel: {error}"),
+        }
+    }
+
+    /// macOS keeps `true` and `false` in `/usr/bin`.
+    #[cfg(all(
+        feature = "full-platform",
+        any(
+            all(target_os = "linux", not(target_env = "uclibc")),
+            target_os = "macos"
+        )
+    ))]
+    fn system_program(name: &str) -> std::path::PathBuf {
+        ["/bin", "/usr/bin"]
+            .map(|directory| std::path::Path::new(directory).join(name))
+            .into_iter()
+            .find(|program| program.exists())
+            .expect("a system program")
+    }
+
     /// asupersync-7tg3di finding 1: `try_wait` reaped the group leader, so
     /// the process-group number was free for an unrelated group while the
     /// handle lived, and drop, `wait` or `kill_process_tree` then sent that
     /// group SIGKILL. The leader now stays an unreaped zombie, which keeps the
     /// number reserved, until the group has been killed.
-    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    #[cfg(all(
+        feature = "full-platform",
+        any(
+            all(target_os = "linux", not(target_env = "uclibc")),
+            target_os = "macos"
+        )
+    ))]
     #[test]
     fn exact_image_try_wait_keeps_the_group_number_until_the_group_is_killed() {
         init_test("exact_image_try_wait_keeps_the_group_number_until_the_group_is_killed");
         for finish in ["wait", "drop"] {
-            let mut child = ExactImageCommand::new("/bin/true")
+            let mut child = ExactImageCommand::new(system_program("true"))
                 .spawn()
-                .expect("spawn /bin/true");
+                .expect("spawn true");
             let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("pid fits i32"));
             let status = loop {
                 if let Some(status) = child.try_wait().expect("try_wait") {
@@ -5866,13 +5905,19 @@ mod tests {
 
     /// `ExactImageChild::wait` kills the group before it reaps the leader, so
     /// the leader is reaped exactly once, by `wait`, and its status survives.
-    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    #[cfg(all(
+        feature = "full-platform",
+        any(
+            all(target_os = "linux", not(target_env = "uclibc")),
+            target_os = "macos"
+        )
+    ))]
     #[test]
     fn exact_image_wait_reaps_after_the_group_kill() {
         init_test("exact_image_wait_reaps_after_the_group_kill");
-        let mut child = ExactImageCommand::new("/bin/false")
+        let mut child = ExactImageCommand::new(system_program("false"))
             .spawn()
-            .expect("spawn /bin/false");
+            .expect("spawn false");
         let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("pid fits i32"));
         let status = child.wait().expect("wait");
         assert_eq!(status.code(), Some(1));
@@ -5883,6 +5928,78 @@ mod tests {
         );
         assert_eq!(child.wait().expect("second wait"), status);
         crate::test_complete!("exact_image_wait_reaps_after_the_group_kill");
+    }
+
+    #[cfg(unix)]
+    std::thread_local! {
+        /// For each group that a cancel drain of this thread killed: whether
+        /// its leader was still an unreaped zombie at that moment.
+        static LEADER_KEPT: std::cell::RefCell<Vec<bool>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[cfg(unix)]
+    pub(super) fn note_group_kill(target: ChildSignalTarget) {
+        let ChildSignalTarget::ProcessGroup(group) = target else {
+            return;
+        };
+        let kept = matches!(peek_child_exit(group, false), Ok(Some(_)));
+        LEADER_KEPT.with_borrow_mut(|seen| seen.push(kept));
+    }
+
+    /// The rest of asupersync-7tg3di finding 1: both cancel drains reaped the
+    /// leader and killed the group after that, by a number that was free.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_drain_kills_the_group_before_it_reaps_the_leader() {
+        init_test("a_cancel_drain_kills_the_group_before_it_reaps_the_leader");
+        let spawn = |script: &str| {
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .stdout(Stdio::Pipe)
+                .process_group_mode(ProcessGroupMode::NewProcessGroup)
+                .signal_target(ProcessSignalTarget::ProcessGroup)
+                .spawn()
+                .expect("spawn a group leader")
+        };
+        let reaped = |pid: u32| {
+            let pid = libc::pid_t::try_from(pid).expect("pid fits");
+            matches!(
+                peek_child_exit(pid, false),
+                Err(ProcessError::Io(ref error)) if error.raw_os_error() == Some(libc::ECHILD)
+            )
+        };
+        let cx = Cx::for_testing();
+        cx.cancel_with(crate::types::CancelKind::User, Some("cancel the group"));
+
+        // The first leader ends on SIGTERM. The second ignores it, says so,
+        // and is killed after the grace time.
+        for script in ["exec sleep 30", "trap '' TERM; echo ready; sleep 30"] {
+            let mut child = spawn(script);
+            let pid = child.id().expect("a running child");
+            if script.contains("ready") {
+                let mut stdout = child.stdout().expect("piped stdout");
+                let mut ready = [0u8; 6];
+                futures_lite::future::block_on(crate::io::AsyncReadExt::read_exact(
+                    &mut stdout,
+                    &mut ready,
+                ))
+                .expect("the leader is ready");
+            }
+            let result = futures_lite::future::block_on(child.wait_async(&cx));
+            assert!(result.is_err(), "{script}: a cancelled wait");
+            assert_eq!(LEADER_KEPT.take(), [true], "{script}: async drain");
+            assert!(reaped(pid), "{script}: the async drain reaps the leader");
+        }
+
+        let child = spawn("exec sleep 30");
+        let pid = child.id().expect("a running child");
+        let _current = Cx::set_current(Some(cx));
+        assert!(child.wait_with_output().is_err(), "a cancelled wait");
+        assert_eq!(LEADER_KEPT.take(), [true], "blocking drain");
+        assert!(reaped(pid), "the blocking drain reaps the leader");
+        crate::test_complete!("a_cancel_drain_kills_the_group_before_it_reaps_the_leader");
     }
 
     /// br-asupersync-7tg3di 5: after `shutdown` closed the pipe,
@@ -6070,7 +6187,7 @@ impl Child {
             let mut backoff_ms = 1u64;
             for _ in 0..GRACEFUL_KILL_POLLS {
                 // Exited, or the child is gone or already reaped.
-                if !matches!(self.try_wait(), Ok(None)) {
+                if self.drain_sees_exit() {
                     break 'drain;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
@@ -6078,15 +6195,40 @@ impl Child {
             }
             let _ = self.kill();
             for _ in 0..REAP_AFTER_KILL_POLLS {
-                if !matches!(self.try_wait(), Ok(None)) {
+                if self.drain_sees_exit() {
                     break 'drain;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
         #[cfg(unix)]
+        self.kill_group_then_reap();
+    }
+
+    /// Whether a cancel drain can stop waiting: the child has exited, or it
+    /// was reaped before. The leader of a group that is still to be killed
+    /// stays unreaped until [`Self::kill_group_then_reap`].
+    fn drain_sees_exit(&mut self) -> bool {
+        #[cfg(unix)]
+        if let (Some(leader), ChildSignalTarget::ProcessGroup(_)) =
+            (self.inner.as_ref(), self.signal_target)
+        {
+            let exit = child_pid_t(leader).and_then(|pid| peek_child_exit(pid, false));
+            return !matches!(exit, Ok(None));
+        }
+        !matches!(self.try_wait(), Ok(None))
+    }
+
+    /// Kills what is left of a group that is the cancellation scope, then
+    /// reaps its leader. Until then the zombie keeps the group's number from
+    /// going to a group of somebody else.
+    #[cfg(unix)]
+    fn kill_group_then_reap(&mut self) {
         if matches!(self.signal_target, ChildSignalTarget::ProcessGroup(_)) {
+            #[cfg(test)]
+            tests::note_group_kill(self.signal_target);
             let _ = self.signal_target.send(libc::SIGKILL);
+            let _ = self.try_wait();
         }
     }
 }
@@ -6097,10 +6239,9 @@ impl Child {
 /// The direct child leads the process group it was spawned into, and the
 /// group number is its pid. Once the child is reaped and no other member is
 /// left, the kernel may hand that number to an unrelated new group, and a
-/// later `killpg` would kill that group instead. So where the platform can
-/// observe an exit without reaping (Linux `waitid` with `WNOWAIT`), the child
-/// stays an unreaped zombie, which keeps the number reserved, until the group
-/// has been killed.
+/// later `killpg` would kill that group instead. So the exit is observed
+/// without reaping ([`peek_child_exit`]), and the child stays an unreaped
+/// zombie, which keeps the number reserved, until the group has been killed.
 #[cfg(all(
     feature = "full-platform",
     any(target_os = "linux", target_os = "macos")
@@ -6115,14 +6256,6 @@ enum ExactImageExit {
     Reaped(ExitStatus),
 }
 
-/// Whether [`exact_image_peek_exit`] leaves an exited child unreaped.
-#[cfg(all(
-    feature = "full-platform",
-    any(target_os = "linux", target_os = "macos")
-))]
-const EXACT_IMAGE_PEEK_KEEPS_ZOMBIE: bool =
-    cfg!(all(target_os = "linux", not(target_env = "uclibc")));
-
 #[cfg(all(
     feature = "full-platform",
     any(target_os = "linux", target_os = "macos")
@@ -6134,38 +6267,6 @@ impl ExactImageExit {
             Self::Unreaped(status) | Self::Reaped(status) => Some(status),
         }
     }
-
-    /// The state after [`exact_image_peek_exit`] reported `status`.
-    fn peeked(status: ExitStatus) -> Self {
-        if EXACT_IMAGE_PEEK_KEEPS_ZOMBIE {
-            Self::Unreaped(status)
-        } else {
-            Self::Reaped(status)
-        }
-    }
-}
-
-/// Reports, without blocking, whether `pid` has exited. On Linux the child is
-/// left unreaped; elsewhere (no `waitid` in nix) it is reaped, as before.
-#[cfg(all(
-    feature = "full-platform",
-    target_os = "linux",
-    not(target_env = "uclibc")
-))]
-fn exact_image_peek_exit(pid: nix::unistd::Pid) -> nix::Result<nix::sys::wait::WaitStatus> {
-    use nix::sys::wait::{Id, WaitPidFlag};
-    nix::sys::wait::waitid(
-        Id::Pid(pid),
-        WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
-    )
-}
-
-#[cfg(all(
-    feature = "full-platform",
-    any(target_os = "macos", all(target_os = "linux", target_env = "uclibc"))
-))]
-fn exact_image_peek_exit(pid: nix::unistd::Pid) -> nix::Result<nix::sys::wait::WaitStatus> {
-    nix::sys::wait::waitpid(pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG))
 }
 
 #[cfg(all(
@@ -6173,34 +6274,18 @@ fn exact_image_peek_exit(pid: nix::unistd::Pid) -> nix::Result<nix::sys::wait::W
     any(target_os = "linux", target_os = "macos")
 ))]
 impl ExactImagePlatformChild {
-    /// Blocks until the direct child exits. On Linux the child is left
-    /// unreaped, so [`ExactImageChild::wait`] kills the group while the zombie
-    /// still reserves its number, and reaps after that.
+    /// Blocks until the direct child exits and leaves it unreaped, so
+    /// [`ExactImageChild::wait`] kills the group while the zombie still
+    /// reserves its number, and reaps after that.
     fn wait_for_exit(&mut self) -> io::Result<ExitStatus> {
-        #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-        {
-            if let Some(status) = self.status.observed() {
+        if let Some(status) = self.status.observed() {
+            return Ok(status);
+        }
+        loop {
+            if let Some(status) = peek_child_exit(self.pid.as_raw(), true)? {
+                self.status = ExactImageExit::Unreaped(status);
                 return Ok(status);
             }
-            loop {
-                match nix::sys::wait::waitid(
-                    nix::sys::wait::Id::Pid(self.pid),
-                    nix::sys::wait::WaitPidFlag::WEXITED | nix::sys::wait::WaitPidFlag::WNOWAIT,
-                ) {
-                    Ok(status) => {
-                        if let Some(status) = exact_image_exit_status(status) {
-                            self.status = ExactImageExit::Unreaped(status);
-                            return Ok(status);
-                        }
-                    }
-                    Err(nix::errno::Errno::EINTR) => {}
-                    Err(error) => return Err(nix_errno_to_io(error)),
-                }
-            }
-        }
-        #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
-        {
-            self.wait()
         }
     }
 
@@ -6276,21 +6361,26 @@ mod windows_pipe;
 // Region-owned process lifetimes preserve the legacy Child drop contract above.
 // Append-only helpers for `src/process/owned.rs` (`asupersync-bi2462.251`):
 // placed here so all existing unsafe-ledger line locators above stay put.
+#[cfg(unix)]
+fn peek_child_exit_nowait(pid: libc::pid_t) -> Result<Option<ExitStatus>, ProcessError> {
+    peek_child_exit(pid, false)
+}
+
+/// Reports whether our direct child `pid` has exited, and leaves it unreaped.
+/// With `block`, waits for the exit first.
 #[cfg(all(
     feature = "full-platform",
     target_os = "linux",
     not(target_env = "uclibc")
 ))]
-fn peek_child_exit_nowait(pid: libc::pid_t) -> Result<Option<ExitStatus>, ProcessError> {
+fn peek_child_exit(pid: libc::pid_t, block: bool) -> Result<Option<ExitStatus>, ProcessError> {
+    use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+    let mut options = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT;
+    options.set(WaitPidFlag::WNOHANG, !block);
     loop {
-        match exact_image_peek_exit(nix::unistd::Pid::from_raw(pid)) {
-            Ok(nix::sys::wait::WaitStatus::StillAlive) => return Ok(None),
-            Ok(status) => {
-                if let Some(exit_status) = exact_image_exit_status(status) {
-                    return Ok(Some(exit_status));
-                }
-                return Ok(None);
-            }
+        match waitid(Id::Pid(nix::unistd::Pid::from_raw(pid)), options) {
+            Ok(WaitStatus::StillAlive) => return Ok(None),
+            Ok(status) => return Ok(exact_image_exit_status(status)),
             Err(nix::errno::Errno::EINTR) => {}
             Err(error) => return Err(ProcessError::Io(nix_errno_to_io(error))),
         }
@@ -6305,11 +6395,12 @@ fn peek_child_exit_nowait(pid: libc::pid_t) -> Result<Option<ExitStatus>, Proces
         not(target_env = "uclibc")
     ))
 ))]
-fn peek_child_exit_nowait(pid: libc::pid_t) -> Result<Option<ExitStatus>, ProcessError> {
+fn peek_child_exit(pid: libc::pid_t, block: bool) -> Result<Option<ExitStatus>, ProcessError> {
     let id = libc::id_t::try_from(pid)
         .map_err(|_| ProcessError::Io(io::Error::from_raw_os_error(libc::EINVAL)))?;
+    let hang = if block { 0 } else { libc::WNOHANG };
     loop {
-        // SAFETY: `info` is zero-initialized before `waitid(P_PID, ..., WEXITED | WNOHANG | WNOWAIT)`
+        // SAFETY: `info` is zero-initialized before `waitid(P_PID, ..., WEXITED | WNOWAIT)`
         // writes kernel exit status for our direct child `pid` without reaping it.
         let (ret, si_pid, si_code, si_status) = unsafe {
             let mut info: libc::siginfo_t = std::mem::zeroed();
@@ -6317,7 +6408,7 @@ fn peek_child_exit_nowait(pid: libc::pid_t) -> Result<Option<ExitStatus>, Proces
                 libc::P_PID,
                 id,
                 &raw mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                libc::WEXITED | libc::WNOWAIT | hang,
             );
             (ret, info.si_pid(), info.si_code, info.si_status())
         };

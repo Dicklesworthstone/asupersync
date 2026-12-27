@@ -18,6 +18,14 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **On macOS, dropping an `ExactImageChild` could kill a process group of
+    somebody else (`asupersync-7tg3di`)**: `try_wait` collected the exited child
+    and so gave its number back to the system. A later `wait`,
+    `kill_process_tree` or drop still sent SIGKILL to the group of that number,
+    whoever had it by then. The child is now collected only after its group has
+    been killed, as on Linux since v0.6.0. A cancelled `Child::wait_async` or
+    `wait_with_output` with a process group as signal target keeps the same
+    order, on every Unix.
   - **A QUIC delta sender keeps to the window that the receiver granted
     (`asupersync-bi2462.296`)**: since the change for #105, `atp send` with
     `--quic-delta-chunks` or another QUIC delta mode sent up to 2 MiB of changed

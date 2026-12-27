@@ -44,7 +44,8 @@
       "asupersync-bi2462.177 (2026-12-22) registers src/runtime/reactor/completion.rs (12 locators: io_uring_completion module allow_unsafe_code plus eventfd creation/read/write, F_DUPFD_CLOEXEC descriptor duplication, io_uring SQ push, and unlocked poll waits for CQE/wake/stop eventfds). Categories, invariants, evidence, and explicit no-claim boundaries are documented in this ledger and docs/unsafe_boundary_ledger.md.",
       "asupersync-bi2462.251 (2026-12-22) appends two narrow Unix process-group cleanup locators to unsafe-src-process-rs (src/process.rs:6295 non-full-platform/macOS libc::waitid(WEXITED|WNOHANG|WNOWAIT) and src/process.rs:6382 macOS libc::proc_listpids(PROC_PGRP_ONLY=2)) at the end of src/process.rs so existing locators keep their line numbers. Linux with full-platform uses safe nix waitid and /proc enumeration; macOS paths are cross-compiled and explicitly disclosed as unexecuted natively on macOS until a Mac host run completes.",
       "asupersync-bi2462.251 (2026-12-23) adds no unsafe site: a child enters its cgroup in the pre-exec hook that exists. It puts the 40 locators of src/process.rs, most of which had moved, back on their lines.",
-      "asupersync-bi2462.177 (2026-12-23) removes two poll locators from src/runtime/reactor/completion.rs (three polls become one helper), re-locates the other ten, and corrects the safety invariant: teardown closes the duplicated descriptors, and a descriptor that cannot be duplicated refuses the operation."
+      "asupersync-bi2462.177 (2026-12-23) removes two poll locators from src/runtime/reactor/completion.rs (three polls become one helper), re-locates the other ten, and corrects the safety invariant: teardown closes the duplicated descriptors, and a descriptor that cannot be duplicated refuses the operation.",
+      "asupersync-7tg3di (2026-12-25) adds no unsafe site. The libc::waitid site of src/process.rs can now also wait for the exit (without WNOHANG), and on macOS the exact-image child uses it too, so that its group is killed while the unreaped leader still reserves the number. Both locators at the end of the file move with the code."
     ]
   },
   "required_row_fields": [
@@ -2830,12 +2831,12 @@
         },
         {
           "kind": "unsafe_block",
-          "line": 6314,
+          "line": 6405,
           "pattern": "let (ret, si_pid, si_code, si_status) = unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 6401,
+          "line": 6492,
           "pattern": "let pids = unsafe {"
         }
       ]

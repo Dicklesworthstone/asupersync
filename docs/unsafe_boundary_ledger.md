@@ -316,13 +316,18 @@ Owned process-group cleanup note for `src/process.rs` (`asupersync-bi2462.251`):
 the `unsafe-src-process-rs` row also covers two append-only Unix FFI calls at
 the end of `src/process.rs`: `libc::waitid(P_PID, pid, &mut info, WEXITED |
 WNOHANG | WNOWAIT)` (used on macOS, BSD, and non-`full-platform` Linux builds;
-`full-platform` Linux uses safe `nix::sys::wait::waitid`) and macOS
+`full-platform` Linux uses safe `nix::sys::wait::waitid`; without `WNOHANG` when
+the caller waits for the exit) and macOS
 `libc::proc_listpids(PROC_PGRP_ONLY = 2, pgid, ...)` to enumerate live members
 of an owned process group while the exited leader remains an unreaped zombie
 reserving its PGID. Both calls operate only on stack-zeroed `siginfo_t` or
 length-checked `Vec<libc::pid_t>` buffers for direct owned children; Linux tests
 and macOS cross-target checks do not execute the macOS `proc_listpids` path
 natively.
+
+`ExactImageChild` and the cancel drain of `Child` use the same `waitid` call
+(`asupersync-7tg3di`): each kills its process group while the exited leader is
+still unreaped, and reaps it after that.
 
 breakage rehearsal for unsafe review changes:
 
