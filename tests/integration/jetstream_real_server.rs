@@ -10,6 +10,7 @@
 //!   safety checks.
 //! - Otherwise, if `nats-server` is available on `PATH` (or via
 //!   `NATS_SERVER_BIN`), auto-start a local `nats-server -js` fixture.
+//! - `NATS_SERVER_BIN=pinned` downloads the pinned release and checks its digest.
 //! - If neither is available, the tests skip cleanly.
 //!
 //! Production safety guards block:
@@ -38,6 +39,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[path = "nats_server_binary.rs"]
+mod nats_server_binary;
 
 static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -203,6 +207,9 @@ impl Drop for LocalJetStreamServer {
 
 fn resolve_nats_server_bin() -> Option<String> {
     if let Ok(bin) = std::env::var("NATS_SERVER_BIN") {
+        if bin == "pinned" {
+            return Some(nats_server_binary::pinned().to_string());
+        }
         if command_reports_version(&bin) {
             return Some(bin);
         }

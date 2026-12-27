@@ -2766,6 +2766,8 @@ NATIVE_SUITES = (
     "quic_h3_wire_e2e", "websocket_heartbeat_native",
 )
 
+NATS_SUITES = ("jetstream_real_server", "nats_real_server")
+
 PERIODIC_LANES = (
     Periodic("suite[gate-controls]", ("scripts/run_all_e2e.sh", "--suite", "gate-controls"), dt.timedelta(days=1)),
     # The suites of scripts/ci/lanes/run_lane.sh that test ATP itself: real processes with kills, resumes and
@@ -2853,6 +2855,20 @@ PERIODIC_LANES = (
         "test",
         expected_targets=("bi2462_211_kafka_security_bypass",),
         min_passed=6,
+    ),
+    # The NATS and JetStream clients against a real nats-server; the worker downloads the pinned release once and checks
+    # its digest. Without REAL_NATS_TESTS nine of these tests pass without a server (bi2462.204.1).
+    Periodic(
+        "nats-server",
+        (
+            *LEAN_TEST_ENV, "REAL_NATS_TESTS=true", "NATS_SERVER_BIN=pinned", "cargo", "test", "-j", "4", "-p",
+            "asupersync", "--no-fail-fast", *(part for suite in NATS_SUITES for part in ("--test", suite)),
+            "--", "--include-ignored", "--nocapture", "--test-threads=1",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=NATS_SUITES,
+        min_passed=11,
     ),
     # The bridge to hyper, tower and Tokio's I/O traits with all its features, among others against hyper on both ends
     # of a socket (bi2462.223). No other lane runs its tests with a feature on.
