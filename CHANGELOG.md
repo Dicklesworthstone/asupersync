@@ -164,6 +164,14 @@ artifacts.
     `global_runtime_mutex_acquisitions` are gone: they were the constant 0, not
     a measurement. The configuration and report structs are
     `#[non_exhaustive]`. None of this was in a release.
+  - **Small writes leave at once (`asupersync-bi2462.305`)**: `TCP_NODELAY` is
+    now set on the connections of the HTTP/1 and HTTP/2 listeners, and so of
+    the WebSocket and gRPC servers on them, and on those of the HTTP, gRPC,
+    PostgreSQL, MySQL, NATS and Redis clients. Before, the second small piece
+    of a response, an upload or a stream could wait until the peer had
+    acknowledged the first, which Linux may delay by 40 ms. A NATS publish is
+    one write now; it was three, or four with headers. The option stays off on
+    a `TcpStream` that you open yourself.
   - **Database error classification & retry semantics (`asupersync-bi2462.225`)**:
     PostgreSQL operator-intervention shutdown codes `57P01` (`admin_shutdown`),
     `57P02` (`crash_shutdown`), and `57P03` (`cannot_connect_now`) — explicitly

@@ -237,7 +237,7 @@ impl NativeStreamEndpoint {
         match &self.destination {
             Destination::Address(address) => TcpStream::connect_timeout(*address, remaining)
                 .await
-                .map(DialedStream::Tcp),
+                .map(|stream| DialedStream::Tcp(stream.without_nagle())),
             Destination::Host(host, port) => {
                 let stream = if let Some(resolver) = &self.dns_resolver {
                     self.connect_policy
@@ -248,7 +248,7 @@ impl NativeStreamEndpoint {
                         .connect_host(host.clone(), *port, remaining)
                         .await
                 };
-                stream.map(DialedStream::Tcp)
+                stream.map(|stream| DialedStream::Tcp(stream.without_nagle()))
             }
             #[cfg(unix)]
             Destination::Unix(path) => crate::net::unix::UnixStream::connect(path)

@@ -3514,7 +3514,8 @@ impl HttpClient {
             parsed_numeric_socket_addr(parsed),
             self.config.dns_resolver.as_ref(),
         )
-        .await?;
+        .await?
+        .without_nagle();
 
         // Check cancellation after TCP connect, before TLS.
         check_cx(cx)?;
@@ -4470,7 +4471,9 @@ async fn connect_via_socks5(
     dns_resolver: Option<&crate::net::dns::Resolver>,
 ) -> Result<TcpStream, ClientError> {
     check_cx(cx)?;
-    let mut stream = dial_tcp_with_resolver(&proxy.host, proxy.port, None, dns_resolver).await?;
+    let mut stream = dial_tcp_with_resolver(&proxy.host, proxy.port, None, dns_resolver)
+        .await?
+        .without_nagle();
 
     check_cx(cx)?;
     socks5_negotiate_auth(&mut stream, proxy.socks5_credentials()).await?;

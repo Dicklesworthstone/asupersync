@@ -1288,3 +1288,19 @@ fn native_dial_refuses_missing_or_masked_authority_before_opening_a_socket() {
         });
     }
 }
+
+#[test]
+fn a_dialed_connection_sends_without_nagle() {
+    runtime_case(false, |_cx| async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let limit = Duration::from_secs(5);
+        for endpoint in [
+            NativeStreamEndpoint::new(address, "localhost", limit),
+            NativeStreamEndpoint::from_host("127.0.0.1", address.port(), "localhost", limit),
+        ] {
+            let dialed = endpoint.unwrap().dial(limit).await.unwrap();
+            assert!(matches!(&dialed, DialedStream::Tcp(stream) if stream.sends_at_once()));
+        }
+    });
+}

@@ -617,6 +617,21 @@ impl TcpStream {
         self.inner.set_nodelay(nodelay)
     }
 
+    /// Turns Nagle's algorithm off for a connection that a protocol of this crate opened or accepted.
+    ///
+    /// With the algorithm on, a small write waits until the peer has acknowledged the one before, and a
+    /// peer may delay that by 40 ms. A socket that refuses the option still works, so the error is dropped.
+    pub(crate) fn without_nagle(self) -> Self {
+        let _ = self.set_nodelay(true);
+        self
+    }
+
+    /// Whether the option is on, for the tests of the places that call [`Self::without_nagle`].
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn sends_at_once(&self) -> bool {
+        matches!(self.inner.nodelay(), Ok(true))
+    }
+
     /// Set keepalive.
     ///
     /// Uses `socket2` to configure `SO_KEEPALIVE` and platform-specific

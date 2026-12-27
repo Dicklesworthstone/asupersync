@@ -5564,6 +5564,7 @@ impl PgConnection {
             }
         })
         .await
+        .map(TcpStream::without_nagle)
     }
 
     /// Connect to a PostgreSQL database.

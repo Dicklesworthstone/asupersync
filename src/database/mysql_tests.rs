@@ -4955,6 +4955,27 @@ mod tests {
         write_response_packet(peer, 1, ok_packet_payload(0, 2));
     }
 
+    #[test]
+    fn a_connection_sends_without_nagle() {
+        let peer = PoolResetPeer::start(|peer| {
+            pool_reset_peer_auth(peer, false);
+            pool_reset_peer_command(peer, command::COM_QUIT, &[]);
+            pool_reset_peer_eof(peer);
+        });
+        let options = peer.options(None);
+        let runtime = pool_reset_runtime(1);
+        runtime.block_on(runtime.handle().spawn(async move {
+            let cx = Cx::current().expect("native connection owner");
+            let mut connection = MySqlConnection::connect_with_options(&cx, options)
+                .await
+                .unwrap();
+            assert!(matches!(&connection.inner.stream, MySqlStream::Plain(stream) if stream.sends_at_once()));
+            connection.close().await.unwrap();
+        }));
+        peer.finish();
+        assert_pool_reset_drained(&runtime);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     mod long_data_uploads {
         use super::*;

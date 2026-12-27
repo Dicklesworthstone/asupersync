@@ -418,7 +418,7 @@ impl H2AcceptSource {
             Self::Tcp(listener) => listener
                 .accept()
                 .await
-                .map(|(stream, addr)| (H2Accepted::Tcp(stream), Some(addr))),
+                .map(|(stream, addr)| (H2Accepted::Tcp(stream.without_nagle()), Some(addr))),
             #[cfg(unix)]
             Self::Unix(listener) => listener
                 .accept()
@@ -5828,6 +5828,8 @@ fn h2_shutdown_signal_for_time_getter(time_getter: fn() -> Time) -> ShutdownSign
 /// HTTP/2 server listener: accepts connections and serves each through the
 /// frame-pump driver with request-aware graceful drain
 /// (br-asupersync-eprpk6 increment 3; mirrors [`Http1Listener`] semantics).
+///
+/// Accepted TCP connections have `TCP_NODELAY` set, so small frames leave at once.
 ///
 /// [`Http1Listener`]: crate::http::h1::listener::Http1Listener
 pub struct Http2Listener<F> {

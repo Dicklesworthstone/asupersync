@@ -1944,3 +1944,12 @@ fn a_registered_pending_connect_arms_no_fallback_timer() {
         "a connect parked on the reactor must not arm the 1 ms fallback timer"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn without_nagle_sets_the_option() {
+    let (native, _peer) = native_linger_pair();
+    let stream = TcpStream::from_std(native).expect("adopt the socket");
+    assert!(!stream.sends_at_once());
+    assert!(stream.without_nagle().sends_at_once());
+}

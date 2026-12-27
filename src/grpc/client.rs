@@ -2333,7 +2333,7 @@ impl NativeH2Target {
         match &self.destination {
             NativeH2Destination::Address(address) => TcpStream::connect_timeout(*address, timeout)
                 .await
-                .map(DialedStream::Tcp),
+                .map(|stream| DialedStream::Tcp(stream.without_nagle())),
             NativeH2Destination::Host(host, port) => {
                 let stream = if let Some(resolver) = &self.dns_resolver {
                     self.connect_policy
@@ -2344,7 +2344,7 @@ impl NativeH2Target {
                         .connect_host(host.clone(), *port, timeout)
                         .await
                 };
-                stream.map(DialedStream::Tcp)
+                stream.map(|stream| DialedStream::Tcp(stream.without_nagle()))
             }
             #[cfg(unix)]
             NativeH2Destination::Unix(path) => crate::net::unix::UnixStream::connect(path)

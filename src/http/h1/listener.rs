@@ -403,6 +403,8 @@ impl Http1ListenerConfig {
 /// answers for with [`Http1Config::host_policy`] and
 /// [`Http1Listener::bind_with_config`], as below.
 ///
+/// Accepted TCP connections have `TCP_NODELAY` set, so small pieces of a response leave at once.
+///
 /// # Example
 ///
 /// ```ignore
@@ -1932,7 +1934,7 @@ impl H1AcceptSource {
             Self::Tcp(listener) => listener
                 .accept()
                 .await
-                .map(|(stream, addr)| (H1Stream::Tcp(stream), Some(addr))),
+                .map(|(stream, addr)| (H1Stream::Tcp(stream.without_nagle()), Some(addr))),
             #[cfg(unix)]
             Self::Unix(listener) => listener
                 .accept()

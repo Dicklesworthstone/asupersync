@@ -1091,3 +1091,270 @@ mod bi2462_181_response_write_progress_e2e {
         }
     }
 }
+
+/// The small pieces of a message leave at once (`E2E-HTTP-10`).
+///
+/// Each connection carries one exchange after another. Its receiver then delays
+/// acknowledgements, on Linux by 40 ms, and with Nagle's algorithm on, the
+/// second of two small writes waits for one. No other row here notices that:
+/// every byte arrives in the end.
+mod bi2462_305_small_pieces_e2e {
+    use asupersync::Cx;
+    use asupersync::http::h1::listener::{Http1Listener, Http1ListenerConfig};
+    use asupersync::http::h1::server::{HostPolicy, Http1Config};
+    use asupersync::http::h1::stream::Http1ProducedResponse;
+    use asupersync::http::h1::types::{Request, Response};
+    use asupersync::http::h2::Http2SessionConfig;
+    use asupersync::http::h2::client::Http2Client;
+    use asupersync::http::h2::listener::{
+        Http2Listener, Http2ListenerConfig, Http2ProducedResponse,
+    };
+    use asupersync::runtime::RuntimeBuilder;
+    use asupersync::time::{sleep, wall_now};
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const EXCHANGES: usize = 50;
+    const PIECES: usize = 4;
+    const PIECE: &[u8] = b"a small piece\n";
+    const PAUSE: Duration = Duration::from_millis(2);
+    /// More than the pauses of an exchange, less than one delayed acknowledgement.
+    const LIMIT: Duration = Duration::from_millis(25);
+
+    fn row(step: &str, port: u16, expected: &str, observed: &str, started: Instant) {
+        let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
+        println!(
+            "E2E_ROW {{\"schema_version\":1,\"bead_id\":\"asupersync-bi2462.305\",\
+             \"scenario_id\":\"E2E-HTTP-10\",\"step\":\"{step}\",\"commit\":\"{commit}\",\
+             \"port\":{port},\"expected_outcome\":\"{expected}\",\
+             \"observed_outcome\":\"{observed}\",\"duration_ms\":{}}}",
+            started.elapsed().as_millis()
+        );
+    }
+
+    fn judge(step: &str, port: u16, mut times: Vec<Duration>, started: Instant) {
+        assert_eq!(times.len(), EXCHANGES);
+        times.sort_unstable();
+        let (median, slowest) = (times[EXCHANGES / 2], times[EXCHANGES - 1]);
+        let measured = format!("median {median:?}, slowest {slowest:?} of {EXCHANGES} exchanges");
+        row(
+            &format!("{step}, time"),
+            port,
+            "a measurement",
+            &measured,
+            started,
+        );
+        let observed = if median < LIMIT {
+            "at once"
+        } else {
+            "held back"
+        };
+        row(step, port, "at once", observed, started);
+        assert!(
+            median < LIMIT,
+            "{step}: {PIECES} pieces, {PAUSE:?} apart: {measured}"
+        );
+    }
+
+    fn hosts() -> HostPolicy {
+        HostPolicy::allow_list(vec!["127.0.0.1".to_owned()])
+    }
+
+    /// One connection of a plain peer that never holds its own bytes back.
+    fn read_responses(server: SocketAddr) -> Vec<Duration> {
+        let mut stream = TcpStream::connect(server).expect("connect");
+        stream.set_nodelay(true).expect("set the option");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set the read limit");
+        let (mut times, mut response, mut buffer) = (Vec::new(), Vec::new(), [0; 4096]);
+        for _ in 0..EXCHANGES {
+            response.clear();
+            let sent = Instant::now();
+            stream
+                .write_all(b"GET /pieces HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .expect("send the request");
+            while !response.ends_with(b"\r\n0\r\n\r\n") {
+                let read = stream.read(&mut buffer).expect("read the response");
+                assert_ne!(read, 0, "ended in {:?}", String::from_utf8_lossy(&response));
+                response.extend_from_slice(&buffer[..read]);
+            }
+            times.push(sent.elapsed());
+            let pieces = response
+                .windows(PIECE.len())
+                .filter(|part| *part == PIECE)
+                .count();
+            assert_eq!(pieces, PIECES);
+        }
+        times
+    }
+
+    #[test]
+    fn e2e_http10_an_http1_response_in_pieces_is_not_held_back() {
+        let started = Instant::now();
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(2)
+            .build()
+            .expect("build runtime");
+        let handle = runtime.handle();
+        let (port, times) = runtime.block_on(async move {
+            let config = Http1ListenerConfig::default().http_config(Http1Config {
+                allowed_hosts: hosts(),
+                ..Http1Config::default()
+            });
+            let listener = Http1Listener::bind_produced_with_config(
+                "127.0.0.1:0",
+                |_cx, _request| async move {
+                    Http1ProducedResponse::chunked(
+                        NonZeroUsize::MIN,
+                        200,
+                        "OK",
+                        |cx, mut sender| async move {
+                            for piece in 0..PIECES {
+                                if piece > 0 {
+                                    sleep(wall_now(), PAUSE).await;
+                                }
+                                sender.send_chunk(&cx, PIECE).await?;
+                            }
+                            sender.finish(&cx)?;
+                            Ok(sender)
+                        },
+                    )
+                },
+                config,
+            )
+            .await
+            .expect("bind the listener");
+            let server = listener.local_addr().expect("the bound address");
+            let shutdown = listener.shutdown_signal();
+            let serving = handle
+                .clone()
+                .try_spawn(async move { listener.run_produced(&handle).await })
+                .expect("spawn the listener");
+            let reader = std::thread::spawn(move || read_responses(server));
+            while !reader.is_finished() {
+                sleep(wall_now(), Duration::from_millis(20)).await;
+            }
+            let _ = shutdown.begin_drain(Duration::from_secs(1));
+            let _ = serving.await;
+            (server.port(), reader.join().expect("the reader"))
+        });
+        judge("HTTP/1.1 response", port, times, started);
+    }
+
+    /// The library on both sides, over one HTTP/2 session.
+    ///
+    /// With `together`, an exchange is several requests, sent one shortly after the other, and the
+    /// server answers none of them before it has them all.
+    fn over_http2(together: bool) -> (u16, Vec<Duration>) {
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(2)
+            .build()
+            .expect("build runtime");
+        let handle = runtime.handle();
+        let arrived = Arc::new(AtomicUsize::new(0));
+        runtime.block_on(async move {
+            let listener = Http2Listener::bind_produced_with_config(
+                "127.0.0.1:0",
+                move |request: Request| {
+                    let arrived = Arc::clone(&arrived);
+                    async move {
+                        if request.uri == "/together" {
+                            let earlier = arrived.fetch_add(1, Ordering::SeqCst);
+                            let all = (earlier / PIECES + 1) * PIECES;
+                            while arrived.load(Ordering::SeqCst) < all {
+                                sleep(wall_now(), Duration::from_millis(1)).await;
+                            }
+                            let answer = Response::new(200, "OK", PIECE);
+                            return Http2ProducedResponse::buffered(answer);
+                        }
+                        Http2ProducedResponse::streaming(
+                            Response::new(200, "OK", Vec::new()),
+                            NonZeroUsize::MIN,
+                            NonZeroUsize::new(1024).expect("not zero"),
+                            |cx, mut sender| async move {
+                                for piece in 0..PIECES {
+                                    if piece > 0 {
+                                        sleep(wall_now(), PAUSE).await;
+                                    }
+                                    sender.send_chunk(&cx, PIECE).await?;
+                                }
+                                sender.finish(&cx)?;
+                                Ok(sender)
+                            },
+                        )
+                    }
+                },
+                Http2ListenerConfig::default().host_policy(hosts()),
+            )
+            .await
+            .expect("bind the listener");
+            let port = listener.local_addr().expect("the bound address").port();
+            let manager = listener.connection_manager().clone();
+            let server_handle = handle.clone();
+            let serving = handle
+                .try_spawn(async move { listener.run_produced(&server_handle).await })
+                .expect("spawn the listener");
+
+            let cx = Cx::current().expect("the context of the runtime");
+            let origin = format!("http://127.0.0.1:{port}");
+            let (session, driver) = Http2Client::new()
+                .timeout(Duration::from_secs(10))
+                .connect_session(&cx, format!("{origin}/"), Http2SessionConfig::default())
+                .await
+                .expect("open the session");
+            let driver = handle.try_spawn(driver).expect("spawn the driver");
+            let mut times = Vec::new();
+            for _ in 0..EXCHANGES {
+                let sent = Instant::now();
+                if together {
+                    let mut requests = Vec::new();
+                    for _ in 0..PIECES {
+                        let request = session.get(format!("{origin}/together"));
+                        let request = handle.try_spawn(async move {
+                            let cx = Cx::current().expect("the context of a request");
+                            request.send(&cx).await.expect("the response").status
+                        });
+                        requests.push(request.expect("spawn a request"));
+                        sleep(wall_now(), PAUSE).await;
+                    }
+                    for request in requests {
+                        assert_eq!(request.await, 200);
+                    }
+                } else {
+                    let response = session
+                        .get(format!("{origin}/pieces"))
+                        .send(&cx)
+                        .await
+                        .expect("the response in pieces");
+                    assert_eq!(response.status, 200);
+                    assert_eq!(response.body.as_ref(), PIECE.repeat(PIECES).as_slice());
+                }
+                times.push(sent.elapsed());
+            }
+            session.close();
+            let _ = driver.await;
+            assert!(manager.begin_drain(Duration::from_secs(1)));
+            let _ = serving.await;
+            (port, times)
+        })
+    }
+
+    #[test]
+    fn e2e_http10_an_http2_response_in_pieces_is_not_held_back() {
+        let started = Instant::now();
+        let (port, times) = over_http2(false);
+        judge("HTTP/2 response", port, times, started);
+    }
+
+    #[test]
+    fn e2e_http10_http2_requests_in_a_row_are_not_held_back() {
+        let started = Instant::now();
+        let (port, times) = over_http2(true);
+        judge("HTTP/2 requests", port, times, started);
+    }
+}

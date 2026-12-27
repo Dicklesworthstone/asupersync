@@ -499,7 +499,8 @@ impl Http2Client {
             connect_with_dns_resolver(cx, resolver, host, url.port).await?
         } else {
             crate::net::happy_eyeballs::connect_resolved((host.to_owned(), url.port), None).await?
-        };
+        }
+        .without_nagle();
         #[cfg(feature = "tls")]
         if url.scheme == Scheme::Https {
             let connector = self

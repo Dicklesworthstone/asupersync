@@ -3611,3 +3611,23 @@ fn response_cancel_after_finish_still_discards_buffered_values() {
         Poll::Ready(None)
     ));
 }
+
+#[test]
+fn a_channel_connection_sends_without_nagle() {
+    crate::test_utils::run_test(|| async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        for host in ["127.0.0.1", "localhost"] {
+            let target = NativeH2Target::parse(&format!("http://{host}:{port}"), false, None, None)
+                .expect("channel target");
+            let dialed = target
+                .connect(Duration::from_secs(5))
+                .await
+                .expect("connect");
+            assert!(
+                matches!(&dialed, NativeChannelDial::Direct(DialedStream::Tcp(stream)) if stream.sends_at_once()),
+                "{host}"
+            );
+        }
+    });
+}

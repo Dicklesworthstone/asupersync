@@ -7396,3 +7396,17 @@ mod response_decompression {
         assert_eq!(response.body, plain);
     }
 }
+
+#[test]
+fn a_connection_sends_without_nagle() {
+    crate::test_utils::run_test_with_cx(|cx| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("local_addr");
+        let target = ParsedUrl::parse(&format!("http://{address}/")).expect("URL");
+        let io = HttpClient::new()
+            .connect_io(&cx, &target)
+            .await
+            .expect("connect");
+        assert!(matches!(&io, ClientIo::Plain(stream) if stream.sends_at_once()));
+    });
+}

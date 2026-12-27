@@ -2104,7 +2104,7 @@ impl NatsConnection {
         ));
 
         let addr = format!("{}:{}", config.host, config.port);
-        let stream = nats_io(cx, TcpStream::connect(addr)).await?;
+        let stream = nats_io(cx, TcpStream::connect(addr)).await?.without_nagle();
 
         let read_buf_limit = config.max_read_buffer;
         let mut client = Self {
@@ -2482,7 +2482,7 @@ impl NatsConnection {
             let addr = format!("{}:{}", self.config.host, self.config.port);
             let timeout = self.connect_policy.timeout;
             let result = nats_connect_attempt(cx, timeout, async {
-                let new_stream = nats_io(cx, TcpStream::connect(addr)).await?;
+                let new_stream = nats_io(cx, TcpStream::connect(addr)).await?.without_nagle();
                 cx.trace(&format!(
                     "nats: TCP reconnected to {}:{} (attempt {})",
                     self.config.host, self.config.port, attempt
@@ -3151,22 +3151,39 @@ impl NatsConnection {
         self.handle_pending_messages(cx).await?;
         self.flush_dropped_subscriptions(cx).await?;
 
-        // Mark disconnected before the multi-part write so that if this
+        // Mark disconnected before the write so that if this
         // future is dropped mid-write, the connection is not reused in a
         // desynchronized state (partial PUB command on the wire).
         self.connected = false;
 
-        let cmd = format!("PUB {subject} {}\r\n", payload.len());
-        nats_io(cx, self.stream.write_all(cmd.as_bytes())).await?;
-        nats_io(cx, self.stream.write_all(payload)).await?;
-        nats_io(cx, self.stream.write_all(b"\r\n")).await?;
-        nats_io(cx, self.stream.flush()).await?;
+        let command = format!("PUB {subject} {}\r\n", payload.len());
+        self.write_message(cx, command, &[payload]).await?;
 
         // PUB is now definitively on the wire. Commit to Ok — any post-flush
         // wire-read error must NOT roll the publish back via Err, or callers
         // will retry and the broker will see the message twice.
         self.connected = true;
         Ok(())
+    }
+
+    /// Sends a command with its parts and the closing line break in one write.
+    ///
+    /// The connection has no Nagle delay that would put separate writes together, so each would be a
+    /// packet of its own.
+    async fn write_message(
+        &mut self,
+        cx: &Cx,
+        command: String,
+        parts: &[&[u8]],
+    ) -> Result<(), NatsError> {
+        let mut message = command.into_bytes();
+        message.reserve_exact(parts.iter().map(|part| part.len()).sum::<usize>() + 2);
+        for part in parts {
+            message.extend_from_slice(part);
+        }
+        message.extend_from_slice(b"\r\n");
+        nats_io(cx, self.stream.write_all(&message)).await?;
+        nats_io(cx, self.stream.flush()).await
     }
 
     /// Publish a message with a reply-to subject.
@@ -3195,16 +3212,13 @@ impl NatsConnection {
 
         self.flush_dropped_subscriptions(cx).await?;
 
-        // Mark disconnected before the multi-part write so that if this
+        // Mark disconnected before the write so that if this
         // future is dropped mid-write, the connection is not reused in a
         // desynchronized state (partial PUB command on the wire).
         self.connected = false;
 
-        let cmd = format!("PUB {subject} {reply_to} {}\r\n", payload.len());
-        nats_io(cx, self.stream.write_all(cmd.as_bytes())).await?;
-        nats_io(cx, self.stream.write_all(payload)).await?;
-        nats_io(cx, self.stream.write_all(b"\r\n")).await?;
-        nats_io(cx, self.stream.flush()).await?;
+        let command = format!("PUB {subject} {reply_to} {}\r\n", payload.len());
+        self.write_message(cx, command, &[payload]).await?;
 
         self.connected = true;
         Ok(())
@@ -3270,17 +3284,14 @@ impl NatsConnection {
 
         self.flush_dropped_subscriptions(cx).await?;
 
-        // Mark disconnected before the multi-part write so that if this
+        // Mark disconnected before the write so that if this
         // future is dropped mid-write, the connection is not reused in a
         // desynchronized state (partial HPUB command on the wire).
         self.connected = false;
 
-        let cmd = format!("HPUB {subject} {reply_to} {header_len} {total_len}\r\n");
-        nats_io(cx, self.stream.write_all(cmd.as_bytes())).await?;
-        nats_io(cx, self.stream.write_all(&header_block)).await?;
-        nats_io(cx, self.stream.write_all(payload)).await?;
-        nats_io(cx, self.stream.write_all(b"\r\n")).await?;
-        nats_io(cx, self.stream.flush()).await?;
+        let command = format!("HPUB {subject} {reply_to} {header_len} {total_len}\r\n");
+        self.write_message(cx, command, &[&header_block, payload])
+            .await?;
 
         self.connected = true;
         Ok(())

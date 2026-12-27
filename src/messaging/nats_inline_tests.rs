@@ -1245,6 +1245,97 @@ fn spawn_connect_recorder(
     (addr, server)
 }
 
+#[test]
+fn the_first_connection_and_a_reconnect_send_without_nagle() {
+    const INFO: &str = r#"{"server_id":"id","max_payload":1048576}"#;
+    let (first, first_server) = spawn_connect_recorder(INFO, None);
+    let (second, second_server) = spawn_connect_recorder(INFO, None);
+    run_test_with_cx(|cx| async move {
+        let config = NatsConfig {
+            host: first.ip().to_string(),
+            port: first.port(),
+            auto_reconnect: true,
+            reconnect_delay: Duration::from_millis(1),
+            ..Default::default()
+        };
+        let policy = NatsConnectPolicy::default();
+        let mut connection = NatsConnection::connect_with_policy(&cx, config, policy, &mut false)
+            .await
+            .expect("connect");
+        assert!(matches!(&connection.stream, NatsStream::Plain(stream) if stream.sends_at_once()));
+
+        connection.config.port = second.port();
+        connection.stream = NatsStream::Closed;
+        connection
+            .try_reconnect(&cx, &mut ReconnectStreak::default(), false)
+            .await
+            .expect("reconnect");
+        assert!(matches!(&connection.stream, NatsStream::Plain(stream) if stream.sends_at_once()));
+    });
+    for server in [first_server, second_server] {
+        assert!(server.join().expect("join server").starts_with("CONNECT "));
+    }
+}
+
+#[test]
+fn a_publish_leaves_in_one_write() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind publish listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let (seen, reads) = std_mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept publisher");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        stream
+            .write_all(b"INFO {\"server_id\":\"id\",\"max_payload\":1048576,\"headers\":true}\r\n")
+            .expect("write INFO");
+        let mut buffer = [0; 1024];
+        for _ in 0..4 {
+            let read = stream.read(&mut buffer).expect("read from the publisher");
+            let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+            seen.send(text).expect("report the read");
+        }
+    });
+    run_test_with_cx(|cx| async move {
+        let next = || {
+            reads
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a read of the server")
+        };
+        let config = NatsConfig {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            ..Default::default()
+        };
+        let policy = NatsConnectPolicy::default();
+        let mut connection = NatsConnection::connect_with_policy(&cx, config, policy, &mut false)
+            .await
+            .expect("connect");
+        assert!(next().starts_with("CONNECT "));
+
+        connection
+            .publish(&cx, "a", b"hello")
+            .await
+            .expect("publish");
+        assert_eq!(next(), "PUB a 5\r\nhello\r\n");
+        connection
+            .publish_request(&cx, "a", "b", b"hello")
+            .await
+            .expect("publish with a reply subject");
+        assert_eq!(next(), "PUB a b 5\r\nhello\r\n");
+        connection
+            .publish_request_with_headers(&cx, "a", "b", &[("K", b"v")], b"hello")
+            .await
+            .expect("publish with headers");
+        assert_eq!(
+            next(),
+            "HPUB a b 18 23\r\nNATS/1.0\r\nK: v\r\n\r\nhello\r\n"
+        );
+    });
+    server.join().expect("join server");
+}
+
 /// Messages the burst server sends ahead of its PONG.
 const BURST: usize = 300;
 

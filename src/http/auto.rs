@@ -226,7 +226,8 @@ fn validate_owned_http1_context(cx: &Cx) -> io::Result<()> {
 /// can be set with this listener's `http2_*` builders, for both cleartext and
 /// TLS connections. Other per-protocol settings live in
 /// [`HttpAutoListenerConfig`]. [`Self::max_buffered_request_bytes`] adds one
-/// shared body admission limit across both protocols.
+/// shared body admission limit across both protocols. Accepted connections have
+/// `TCP_NODELAY` set.
 pub struct HttpAutoListener<F> {
     listener: TcpListener,
     handler: Arc<F>,
@@ -733,9 +734,9 @@ impl AutoCoordinator {
                 return Ok(());
             };
             let (stream, peer) = match accepted {
-                Ok(connection) => {
+                Ok((stream, peer)) => {
                     transient_streak = 0;
-                    connection
+                    (stream.without_nagle(), peer)
                 }
                 Err(error) if is_transient_accept_error(&error) => {
                     transient_streak = transient_streak.saturating_add(1);

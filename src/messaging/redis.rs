@@ -2793,7 +2793,7 @@ impl RedisConnection {
             |_| format!("{}:{}", config.host, config.port),
             |ip| std::net::SocketAddr::new(ip, config.port).to_string(),
         );
-        let tcp_stream = TcpStream::connect(addr).await?;
+        let tcp_stream = TcpStream::connect(addr).await?.without_nagle();
 
         let stream = if config.use_tls {
             #[cfg(feature = "tls")]

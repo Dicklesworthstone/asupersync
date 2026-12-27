@@ -2314,3 +2314,17 @@ mod streaming_authority {
         assert!(owner.inner.read().cancel_waker_registrations.is_empty());
     }
 }
+
+#[test]
+fn a_connection_sends_without_nagle() {
+    crate::test_utils::run_test_with_cx(|cx| async move {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("local_addr");
+        let target = ParsedUrl::parse(&format!("http://{address}/")).expect("URL");
+        let io = Http2Client::new()
+            .connect_transport(&cx, &target)
+            .await
+            .expect("connect");
+        assert!(matches!(&io, Http2ClientIo::Plain(stream) if stream.sends_at_once()));
+    });
+}

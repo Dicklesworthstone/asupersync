@@ -4012,3 +4012,14 @@ fn streaming_h2_capacity_survives_abandoned_coordinator_until_subtree_retirement
         finish_owned_h2_lab(&mut lab, root);
     }
 }
+
+#[test]
+fn an_accepted_connection_sends_without_nagle() {
+    crate::test_utils::run_test(|| async {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp");
+        let address = tcp.local_addr().expect("local_addr");
+        let _peer = std::net::TcpStream::connect(address).expect("connect");
+        let (stream, _) = H2AcceptSource::Tcp(tcp).accept().await.expect("accept");
+        assert!(matches!(&stream, H2Accepted::Tcp(stream) if stream.sends_at_once()));
+    });
+}

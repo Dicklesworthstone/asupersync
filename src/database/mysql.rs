@@ -3652,7 +3652,7 @@ impl MySqlConnection {
         } else {
             let addr = format!("{}:{}", options.host, options.port);
             match TcpStream::connect(addr).await {
-                Ok(s) => MySqlStream::Plain(s),
+                Ok(s) => MySqlStream::Plain(s.without_nagle()),
                 Err(e) => return Outcome::Err(MySqlError::Io(e)),
             }
         };

@@ -1649,6 +1649,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_connection_sends_without_nagle() {
+        crate::test_utils::run_test(|| async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().expect("local_addr").port();
+            let options = PgConnectOptions::parse(&format!("postgres://user@127.0.0.1:{port}/db"))
+                .expect("options");
+            let stream = PgConnection::connect_tcp(&options).await.expect("connect");
+            assert!(stream.sends_at_once());
+        });
+    }
+
     /// Create a PgConnection backed by a loopback socket pair for unit-testing
     /// parse methods that only inspect a byte slice.
     fn make_test_connection() -> PgConnection {

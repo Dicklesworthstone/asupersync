@@ -810,6 +810,24 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_sends_without_nagle() {
+        let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let config = RedisConfig {
+            host: "127.0.0.1".to_string(),
+            port: listener.local_addr().expect("listener addr").port(),
+            ..RedisConfig::default()
+        };
+        crate::test_utils::run_test(|| async {
+            let connection = RedisConnection::connect(config, None)
+                .await
+                .expect("connect");
+            assert!(
+                matches!(&connection.stream, RedisStream::Plain(stream) if stream.sends_at_once())
+            );
+        });
+    }
+
+    #[test]
     fn shutdown_transport_closes_plain_socket_without_waiting_for_drop() {
         let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind test listener");
         let addr = listener.local_addr().expect("listener addr");
