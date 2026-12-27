@@ -262,7 +262,7 @@ fn client_timer_now(cx: &Cx) -> Time {
     cx.timer_driver().map_or_else(
         || {
             let _owner = Cx::set_current(Some(cx.clone()));
-            crate::time::wall_now()
+            cx.now_for_observability()
         },
         |timer| timer.now(),
     )
@@ -305,7 +305,7 @@ async fn timeout_on_owner_clock<F: Future>(
     at: Time,
     future: F,
 ) -> Result<F::Output, ()> {
-    let mut timer = clock.timer(at);
+    let mut timer = clock.timer(cx, at);
     let mut future = std::pin::pin!(future);
     poll_fn(|task| {
         if clock.now(cx) > at && clock.poll_timer(cx, &mut timer, task).is_ready() {
@@ -3721,7 +3721,7 @@ impl HttpClient {
             let wake = if let Some(clock) = clock {
                 // The additive pooled-streaming lane retains its explicit
                 // owner's clock even if a different task polls admission.
-                let mut timer = clock.timer(until);
+                let mut timer = clock.timer(cx, until);
                 let mut woken = std::pin::pin!(woken);
                 poll_fn(|task| {
                     if let Poll::Ready(released) = woken.as_mut().poll(task) {
@@ -3919,6 +3919,8 @@ impl PooledStreamRoute {
 /// happens to poll the body later.
 struct PooledStreamDeadline {
     at: Option<Time>,
+    /// `None` for an owner without a timer driver, and for one that hides it because TIME is
+    /// restricted. Such an owner is asked for its time and its timers instead.
     clock: Option<crate::time::TimerDriverHandle>,
 }
 
@@ -3930,7 +3932,7 @@ impl PooledStreamDeadline {
                 // `wall_now` reads the ambient task's clock; measure a
                 // driverless owner's timeout on its own wall clock.
                 let _owner = Cx::set_current(Some(cx.clone()));
-                crate::time::wall_now()
+                cx.now_for_observability()
             },
             |clock| clock.now(),
         );
@@ -3950,16 +3952,16 @@ impl PooledStreamDeadline {
                 // its timer. A driverless owner still has its own wall clock;
                 // a foreign polling task must not lend it a virtual instant.
                 let _owner = Cx::set_current(Some(owner.clone()));
-                crate::time::wall_now()
+                owner.now_for_observability()
             },
             |clock| clock.now(),
         )
     }
 
-    fn timer(&self, at: Time) -> crate::time::Sleep {
+    fn timer(&self, owner: &Cx, at: Time) -> crate::time::Sleep {
         match &self.clock {
             Some(clock) => crate::time::Sleep::with_timer_driver(at, clock.clone()),
-            None => crate::time::Sleep::new(at),
+            None => owner.sleep_until_on_clock(at),
         }
     }
 
@@ -3986,7 +3988,7 @@ struct PooledStreamOwner {
 
 impl PooledStreamOwner {
     fn new(cx: Cx, deadline: &PooledStreamDeadline) -> Self {
-        let timer = deadline.at.map(|at| deadline.timer(at));
+        let timer = deadline.at.map(|at| deadline.timer(&cx, at));
         Self {
             cx,
             cancel_waker: None,
@@ -4744,7 +4746,7 @@ async fn sleep_before_retry(cx: &Cx, delay: std::time::Duration) -> Result<(), C
     }
     check_cx(cx)?;
     let clock = PooledStreamDeadline::capture(cx, None);
-    let mut timer = clock.timer(clock.now(cx) + delay);
+    let mut timer = clock.timer(cx, clock.now(cx) + delay);
     let mut cancellation = ClientCancelGuard { cx, token: None };
     poll_fn(|task| {
         if let Err(error) = cancellation.poll_cancel(task) {

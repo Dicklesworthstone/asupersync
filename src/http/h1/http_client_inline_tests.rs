@@ -6943,6 +6943,43 @@ mod budget_deadline {
             assert!(owner.inner.read().cancel_waker_registrations.is_empty());
         }
 
+        /// The timeout of an owner that may not use TIME ran on the process clock instead of
+        /// the owner's.
+        #[test]
+        fn an_owner_without_time_measures_the_timeout_on_its_own_clock() {
+            let (owner, clock, timer) = virtual_owner(Time::from_nanos(100), Budget::INFINITE, 99);
+            let restricted = {
+                let _restriction = owner
+                    .restrict::<crate::cx::cap::CapSet<true, false, true, true, true>>()
+                    .set_current_restricted();
+                Cx::current().unwrap()
+            };
+            assert!(restricted.timer_driver().is_none());
+            let (foreign, _, foreign_timer) =
+                virtual_owner(Time::from_secs(1_000_000), Budget::INFINITE, 98);
+            let _ambient = Cx::set_current(Some(foreign));
+            let mut request = Box::pin(drive_with_budget_deadline(
+                &restricted,
+                Some(Duration::from_nanos(10)),
+                None,
+                std::future::pending::<Result<(), ClientError>>(),
+            ));
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(request.as_mut().poll(&mut task).is_pending());
+            assert_eq!(timer.pending_count(), 1);
+            assert_eq!(foreign_timer.pending_count(), 0);
+            clock.advance(9);
+            assert_eq!(timer.process_timers(), 0);
+            assert!(request.as_mut().poll(&mut task).is_pending());
+            clock.advance(1);
+            assert!(timer.process_timers() > 0);
+            assert!(matches!(
+                request.as_mut().poll(&mut task),
+                Poll::Ready(Err(ClientError::DeadlineExceeded))
+            ));
+            assert_eq!(timer.pending_count(), 0);
+        }
+
         #[test]
         fn buffered_pool_wait_uses_owner_time_and_keeps_its_original_deadline() {
             let client = HttpClient::builder()
