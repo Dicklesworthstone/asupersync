@@ -1908,6 +1908,9 @@ pub struct Command {
     process_group_mode: ProcessGroupMode,
     signal_target: ProcessSignalTarget,
     parent_death_signal: Option<i32>,
+    /// `cgroup.procs` of the cgroup that the child enters before it executes the program.
+    #[cfg(unix)]
+    cgroup_entry: Option<std::sync::Arc<std::fs::File>>,
 }
 
 impl Command {
@@ -1988,6 +1991,8 @@ impl Command {
             process_group_mode: ProcessGroupMode::default(),
             signal_target: ProcessSignalTarget::default(),
             parent_death_signal: None,
+            #[cfg(unix)]
+            cgroup_entry: None,
         }
     }
 
@@ -2319,10 +2324,16 @@ impl Command {
             };
             #[cfg(not(target_os = "linux"))]
             let parent_death: Option<(i32, libc::pid_t)> = None;
-            if mode != ProcessGroupMode::Inherit || parent_death.is_some() {
+            let cgroup_entry = self.cgroup_entry.clone();
+            if mode != ProcessGroupMode::Inherit || parent_death.is_some() || cgroup_entry.is_some()
+            {
                 unsafe {
                     cmd.pre_exec(move || {
                         configure_unix_process_group(mode)?;
+                        if let Some(cgroup) = &cgroup_entry {
+                            // Zero names the writing process. One write(2), no allocation.
+                            (&**cgroup).write_all(b"0\n")?;
+                        }
                         #[cfg(target_os = "linux")]
                         if let Some((signal, parent)) = parent_death {
                             configure_linux_parent_death_signal(signal, parent)?;
@@ -2336,6 +2347,14 @@ impl Command {
         let mut child = cmd.spawn().map_err(|e| match e.kind() {
             io::ErrorKind::NotFound if !self.current_dir_is_missing() => {
                 ProcessError::NotFound(self.program.to_string_lossy().into_owned())
+            }
+            // The kernel refuses a move between cgroups with the same error.
+            #[cfg(unix)]
+            io::ErrorKind::PermissionDenied if self.cgroup_entry.is_some() => {
+                ProcessError::PermissionDenied(format!(
+                    "{}, or its entry into the cgroup",
+                    self.program.to_string_lossy()
+                ))
             }
             io::ErrorKind::PermissionDenied => {
                 ProcessError::PermissionDenied(self.program.to_string_lossy().into_owned())
@@ -6444,35 +6463,21 @@ fn probe_process_group_exists(pgid: libc::pid_t) -> Result<bool, ProcessError> {
 }
 
 #[cfg(target_os = "linux")]
-fn validate_linux_cgroup_dir(path: &Path) -> Result<(), ProcessError> {
+fn open_linux_cgroup(path: &Path) -> Result<std::fs::File, ProcessError> {
     if !path.is_dir() {
         return Err(ProcessError::Io(io::Error::new(
             io::ErrorKind::NotFound,
             format!("linux cgroup directory does not exist: {}", path.display()),
         )));
     }
-    let procs = path.join("cgroup.procs");
     std::fs::OpenOptions::new()
         .write(true)
-        .open(&procs)
-        .map(|_| ())
+        .open(path.join("cgroup.procs"))
         .map_err(ProcessError::Io)
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn validate_linux_cgroup_dir(_path: &Path) -> Result<(), ProcessError> {
-    Err(ProcessError::Unsupported(
-        "linux cgroup containment is only supported on Linux".to_owned(),
-    ))
-}
-
-#[cfg(target_os = "linux")]
-fn attach_linux_cgroup_pid(path: &Path, pid: libc::pid_t) -> Result<(), ProcessError> {
-    std::fs::write(path.join("cgroup.procs"), format!("{pid}\n")).map_err(ProcessError::Io)
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn attach_linux_cgroup_pid(_path: &Path, _pid: libc::pid_t) -> Result<(), ProcessError> {
+fn open_linux_cgroup(_path: &Path) -> Result<std::fs::File, ProcessError> {
     Err(ProcessError::Unsupported(
         "linux cgroup containment is only supported on Linux".to_owned(),
     ))
@@ -6514,9 +6519,9 @@ fn list_linux_cgroup_members(_path: &Path, _exclude_pid: Option<libc::pid_t>) ->
 }
 
 #[cfg(target_os = "linux")]
-fn kill_linux_cgroup(path: &Path) -> Result<bool, ProcessError> {
+fn kill_linux_cgroup(path: &Path) -> Result<(), ProcessError> {
     match std::fs::write(path.join("cgroup.kill"), "1\n") {
-        Ok(()) => Ok(true),
+        Ok(()) => Ok(()),
         Err(error)
             if matches!(
                 error.kind(),
@@ -6528,15 +6533,15 @@ fn kill_linux_cgroup(path: &Path) -> Result<bool, ProcessError> {
                     let _ = signal_pid_raw(raw, libc::SIGKILL);
                 }
             }
-            Ok(false)
+            Ok(())
         }
         Err(error) => Err(ProcessError::Io(error)),
     }
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn kill_linux_cgroup(_path: &Path) -> Result<bool, ProcessError> {
-    Ok(false)
+fn kill_linux_cgroup(_path: &Path) -> Result<(), ProcessError> {
+    Ok(())
 }
 
 #[cfg(unix)]

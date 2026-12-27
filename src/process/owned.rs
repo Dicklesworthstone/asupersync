@@ -3,9 +3,9 @@
 
 use super::{
     Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, ProcessError,
-    ProcessSignalTarget, attach_linux_cgroup_pid, kill_linux_cgroup, list_linux_cgroup_members,
-    list_process_group_members, peek_child_exit_nowait, probe_process_group_exists, signal_pid_raw,
-    signal_process_group_raw, validate_linux_cgroup_dir,
+    ProcessSignalTarget, kill_linux_cgroup, list_linux_cgroup_members, list_process_group_members,
+    open_linux_cgroup, peek_child_exit_nowait, probe_process_group_exists, signal_pid_raw,
+    signal_process_group_raw,
 };
 use crate::channel::oneshot;
 use crate::cx::{
@@ -84,9 +84,13 @@ impl OwnedProcessConfig {
         self
     }
 
-    /// Attaches the spawned process to a caller-supplied writable Linux
-    /// cgroup v2 directory (`cgroup.procs` / `cgroup.kill`) so descendants
-    /// that call `setsid()` cannot escape cleanup.
+    /// Runs the process in a caller-supplied writable Linux cgroup v2
+    /// directory (`cgroup.procs` / `cgroup.kill`) so descendants that call
+    /// `setsid()` cannot escape cleanup.
+    ///
+    /// The process enters the cgroup before its program starts, so every
+    /// descendant starts there. Spawning fails if the kernel refuses the entry.
+    /// A program that may write to another cgroup can still move itself there.
     #[must_use]
     pub fn with_linux_cgroup(mut self, path: impl Into<PathBuf>) -> Self {
         self.linux_cgroup_path = Some(path.into());
@@ -191,8 +195,9 @@ pub struct OwnedProcessReport {
     pub surviving_group_members: Vec<u32>,
     /// Whether a descendant could have escaped containment (for example by
     /// calling `setsid()` when only a POSIX process group or direct-child
-    /// target is configured). Set to `false` only when Linux cgroup v2
-    /// `cgroup.kill` containment was active and emptied `cgroup.procs`.
+    /// target is configured). `false` when the process ran in a Linux cgroup
+    /// ([`OwnedProcessConfig::with_linux_cgroup`]): what is left there is in
+    /// [`Self::surviving_group_members`].
     pub descendant_escape_possible: bool,
 }
 
@@ -763,9 +768,8 @@ impl Command {
         let timer = preflight(cx)?;
         self.validate_process_group_configuration()?;
         self.validate_parent_death_signal()?;
-        if let Some(cgroup_path) = config.linux_cgroup_path.as_deref() {
-            validate_linux_cgroup_dir(cgroup_path)?;
-        }
+        let cgroup_path = config.linux_cgroup_path.as_deref();
+        let cgroup_entry = cgroup_path.map(open_linux_cgroup).transpose()?;
         if cx.checkpoint().is_err() {
             return Err(OwnedProcessError::Cancelled(
                 cx.cancel_reason().unwrap_or_else(CancelReason::shutdown),
@@ -807,6 +811,7 @@ impl Command {
 
         let mut command = self.clone();
         command.kill_on_drop = true;
+        command.cgroup_entry = cgroup_entry.map(Arc::new);
         let process = Arc::clone(&shared);
         let caller = cx.clone();
         let process_timer = timer.clone();
@@ -940,15 +945,9 @@ async fn monitor_process(
         let managed_pgid = (child.configured_signal_target() == ProcessSignalTarget::ProcessGroup)
             .then(|| child.process_group_id())
             .flatten();
-        if let (Some(path), Some(pid)) = (state.linux_cgroup_path.clone(), leader_pid) {
-            match attach_linux_cgroup_pid(&path, pid) {
-                Ok(()) => state.cgroup_attached = true,
-                Err(error) => {
-                    state.remember_error(error);
-                    state.termination_requested = true;
-                }
-            }
-        }
+        // The child entered the cgroup itself, or the spawn would have failed.
+        state.cgroup_attached = state.linux_cgroup_path.is_some();
+        state.descendant_escape_possible = !state.cgroup_attached;
         state.leader_pid = leader_pid;
         state.managed_pgid = managed_pgid;
         state.child = Some(child);
@@ -960,10 +959,6 @@ async fn monitor_process(
             stderr: child.stderr(),
         }
     };
-    if shared.lock().error.is_some() {
-        drop(receipt);
-        return;
-    }
     if started.send_blocking(receipt).is_err() {
         shared.lock().termination_requested = true;
         return;
@@ -1026,7 +1021,6 @@ async fn drain_process(
                 // Observe survivors while the zombie leader still reserves the
                 // process-group ID, leaving intentional helpers running.
                 state.surviving_group_members = state.live_non_leader_members();
-                state.descendant_escape_possible = !state.cgroup_attached;
                 true
             } else {
                 if !normal_exit {
@@ -1084,7 +1078,6 @@ async fn drain_process(
 
     // Phase 2: SIGKILL escalation while the leader is still alive or held as
     // an unreaped zombie so its process-group ID cannot be reused.
-    let mut cgroup_kill_used = false;
     if needs_sigkill {
         let (has_group_scope, cgroup_path) = {
             let mut state = shared.lock();
@@ -1116,9 +1109,8 @@ async fn drain_process(
         };
 
         if let Some(path) = cgroup_path.as_deref() {
-            match kill_linux_cgroup(path) {
-                Ok(used_cgroup_kill) => cgroup_kill_used = used_cgroup_kill,
-                Err(error) => shared.lock().remember_error(error),
+            if let Err(error) = kill_linux_cgroup(path) {
+                shared.lock().remember_error(error);
             }
         }
 
@@ -1154,11 +1146,8 @@ async fn drain_process(
     reap_leader_until_done(&shared, &timer, needs_sigkill).await;
 
     // Phase 4: Poll `kill(-pgid, 0)` for `ESRCH` with a bounded cap and record
-    // any still-live survivors and whether escape remained possible.
-    let (managed_pgid, cgroup_attached) = {
-        let state = shared.lock();
-        (state.managed_pgid, state.cgroup_attached)
-    };
+    // any still-live survivors.
+    let managed_pgid = shared.lock().managed_pgid;
     if let Some(pgid) = managed_pgid {
         let esrch_deadline = timer.now() + GROUP_ESRCH_CAP;
         let mut live_empty_since = None;
@@ -1190,8 +1179,6 @@ async fn drain_process(
 
     let mut state = shared.lock();
     state.surviving_group_members = state.live_members_after_reap();
-    state.descendant_escape_possible =
-        !(cgroup_attached && cgroup_kill_used && state.surviving_group_members.is_empty());
 }
 
 async fn reap_leader_until_done(

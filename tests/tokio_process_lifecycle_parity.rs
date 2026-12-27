@@ -740,7 +740,10 @@ mod owned_os_processes {
     use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant};
 
+    // Without the first trap, a shell that reports the signalled `sleep` on a pipe whose
+    // reader is gone would die of SIGPIPE before it reaches its handler.
     const GRACEFUL: &str = r#"
+trap '' PIPE
 set -eu
 trap ': > "$1/terminating"; while [ ! -e "$1/release" ]; do sleep 0.01; done; : > "$1/finalized"; exit 23' TERM
 : > "$1/ready"
@@ -1120,7 +1123,8 @@ exit 17
         );
         let mut cancelled_owner = cx
             .spawn(move |cancelled| async move {
-                cancelled.set_cancel_requested(true);
+                // A cancellation without a reason would replace this task's result at the join.
+                cancelled.cancel_with_reason(CancelReason::user("before the spawn"));
                 assert!(
                     command
                         .spawn_owned(&cancelled, OwnedProcessConfig::default())

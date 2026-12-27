@@ -427,6 +427,9 @@ artifacts.
   Handle drop, caller cancellation, and ancestor close drive TERM/grace/KILL
   and actual reap without retaining a blocking-pool worker. Reports preserve
   OS status and runtime/region outcomes; legacy `Child` semantics remain intact.
+  With `OwnedProcessConfig::with_linux_cgroup` the process enters the given
+  cgroup before its program starts, so descendants that call `setsid()` end
+  with the region too.
 
 - **PostgreSQL transaction streaming and bulk COPY.** Transaction handles now
   expose incremental simple/parameterized row queries, COPY FROM/TO handles,

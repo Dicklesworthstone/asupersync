@@ -43,6 +43,7 @@
       "asupersync-8ynh18 (2026-11-14) refreshes the 14 existing locators moved by safe-only source-error delivery: two src/net/unix/stream.rs sites move from actual parent lines 830/850 to 884/904, and twelve src/process.rs sites after the child-pipe poll methods move by +16 lines. These 14 entries also had pre-existing locator drift, resolved against parent 75f280b62c16c5148efc79603ee9ca1d0924e796 and the reviewed working sources. Unrelated baseline drift is unchanged. No unsafe operation is added, removed, or modified; categories, invariants, evidence, and no-claim boundaries are unchanged. This locator refresh is not an executed contract or platform safety receipt.",
       "asupersync-bi2462.177 (2026-12-22) registers src/runtime/reactor/completion.rs (12 locators: io_uring_completion module allow_unsafe_code plus eventfd creation/read/write, F_DUPFD_CLOEXEC descriptor duplication, io_uring SQ push, and unlocked poll waits for CQE/wake/stop eventfds). Categories, invariants, evidence, and explicit no-claim boundaries are documented in this ledger and docs/unsafe_boundary_ledger.md.",
       "asupersync-bi2462.251 (2026-12-22) appends two narrow Unix process-group cleanup locators to unsafe-src-process-rs (src/process.rs:6295 non-full-platform/macOS libc::waitid(WEXITED|WNOHANG|WNOWAIT) and src/process.rs:6382 macOS libc::proc_listpids(PROC_PGRP_ONLY=2)) at the end of src/process.rs so existing locators keep their line numbers. Linux with full-platform uses safe nix waitid and /proc enumeration; macOS paths are cross-compiled and explicitly disclosed as unexecuted natively on macOS until a Mac host run completes.",
+      "asupersync-bi2462.251 (2026-12-23) adds no unsafe site: a child enters its cgroup in the pre-exec hook that exists. It puts the 40 locators of src/process.rs, most of which had moved, back on their lines.",
       "asupersync-bi2462.177 (2026-12-23) removes two poll locators from src/runtime/reactor/completion.rs (three polls become one helper), re-locates the other ten, and corrects the safety invariant: teardown closes the duplicated descriptors, and a descriptor that cannot be duplicated refuses the operation."
     ]
   },
@@ -2629,7 +2630,7 @@
       "scope": "file-or-item-boundary",
       "feature_or_platform_gate": "Unix process lifecycle operations plus cfg(windows) exact-image CreateProcessW, inherited-pipe, attribute-list, and Job Object operations",
       "why_safe_rust_is_insufficient": "Safe std does not expose every Unix process/signal operation used by the general process wrapper and cannot atomically create a Windows process inside a kill-on-close Job Object with an explicit inherited-handle allowlist. The exact-image Windows path therefore owns narrow raw Win32 calls and immediately transfers returned handles into OwnedHandle.",
-      "safety_invariant": "PIDs and process groups must identify owned children at each signal/wait boundary. Every successful Win32 handle creation must acquire exactly one OwnedHandle owner, parent pipe handles must be non-inheritable, child inheritance must be restricted to the three stdio handles, attribute storage must outlive CreateProcessW, and Job membership must be atomic with creation before the child can execute. The Linux parent-death setup runs in the forked child before exec and makes only async-signal-safe calls: prctl(PR_SET_PDEATHSIG), getppid against the parent pid captured before fork, and _exit(127) when the parent already died.",
+      "safety_invariant": "PIDs and process groups must identify owned children at each signal/wait boundary. Every successful Win32 handle creation must acquire exactly one OwnedHandle owner, parent pipe handles must be non-inheritable, child inheritance must be restricted to the three stdio handles, attribute storage must outlive CreateProcessW, and Job membership must be atomic with creation before the child can execute. The Linux parent-death setup runs in the forked child before exec and makes only async-signal-safe calls: prctl(PR_SET_PDEATHSIG), getppid against the parent pid captured before fork, and _exit(127) when the parent already died. A child that enters a cgroup does so in the same hook with one write(2) of a static byte string to a descriptor that was opened before the fork.",
       "expected_evidence": "Category-specific evidence is defined in docs/unsafe_boundary_ledger.md: process lifecycle tests for exact argv/environment/stdio, no-interpreter fallback, process-group isolation, tree kill, and cleanup; Windows cross-target check plus a native Windows exact-image lifecycle lane before claiming the Win32 path executed. Parent-death signal: src/process/parent_death_tests.rs (guarded child dies after its parent is SIGKILLed; unguarded control survives).",
       "explicit_no_claims": [
         "Linux or macOS process tests do not execute the Windows handle, attribute-list, CreateProcessW, or Job Object path.",
@@ -2644,197 +2645,197 @@
         },
         {
           "kind": "unsafe_block",
-          "line": 75,
+          "line": 78,
           "pattern": "let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 79,
+          "line": 82,
           "pattern": "let ret = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 264,
+          "line": 289,
           "pattern": "if unsafe { libc::setpgid(0, 0) } == 0 {"
         },
         {
           "kind": "unsafe_block",
-          "line": 271,
+          "line": 296,
           "pattern": "if unsafe { libc::setsid() } >= 0 {"
         },
         {
           "kind": "unsafe_block",
-          "line": 286,
+          "line": 311,
           "pattern": "if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, signal) } != 0 {"
         },
         {
           "kind": "unsafe_block",
-          "line": 291,
+          "line": 316,
           "pattern": "if unsafe { libc::getppid() } != parent {"
         },
         {
           "kind": "unsafe_block",
-          "line": 292,
+          "line": 317,
           "pattern": "unsafe { libc::_exit(127) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 347,
+          "line": 372,
           "pattern": "let ret = unsafe { libc::kill(target, sig) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 508,
+          "line": 533,
           "pattern": "let result = unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 1243,
+          "line": 1417,
           "pattern": "if unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) } == 0 {"
         },
         {
           "kind": "unsafe_block",
-          "line": 1264,
+          "line": 1438,
           "pattern": "let wait = unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 1275,
+          "line": 1449,
           "pattern": "let wait = unsafe { WaitForSingleObject(self.process.as_raw_handle(), INFINITE) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 1288,
+          "line": 1462,
           "pattern": "if unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) } == 0 {"
         },
         {
           "kind": "unsafe_block",
-          "line": 1311,
+          "line": 1485,
           "pattern": "let _ = unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 1323,
+          "line": 1497,
           "pattern": "if unsafe { InitializeProcThreadAttributeList(pointer, attribute_count, 0, &mut bytes) }"
         },
         {
           "kind": "unsafe_block",
-          "line": 1344,
+          "line": 1518,
           "pattern": "if unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 1371,
+          "line": 1545,
           "pattern": "unsafe { DeleteProcThreadAttributeList(self.pointer) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 1382,
+          "line": 1556,
           "pattern": "let _ = unsafe { CloseHandle(handle) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 1400,
+          "line": 1574,
           "pattern": "Ok(unsafe { OwnedHandle::from_raw_handle(handle) })"
         },
         {
           "kind": "unsafe_block",
-          "line": 1419,
+          "line": 1593,
           "pattern": "if unsafe { CreatePipe(&mut read, &mut write, &mut security, 0) } == 0 {"
         },
         {
           "kind": "unsafe_block",
-          "line": 1435,
+          "line": 1609,
           "pattern": "if unsafe { SetHandleInformation(handle.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {"
         },
         {
           "kind": "unsafe_block",
-          "line": 1454,
+          "line": 1628,
           "pattern": "let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 1458,
+          "line": 1632,
           "pattern": "if unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 1658,
+          "line": 1832,
           "pattern": "if unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 2149,
+          "line": 2330,
           "pattern": "unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 4353,
+          "line": 4514,
           "pattern": "let _ = unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 4393,
+          "line": 4554,
           "pattern": "let _ = unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 4580,
+          "line": 4741,
           "pattern": "let waited = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 4623,
+          "line": 4784,
           "pattern": "let waited = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 5070,
+          "line": 5231,
           "pattern": "let sigterm_result = unsafe { libc::kill(pid.cast_signed(), libc::SIGTERM) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 5082,
+          "line": 5243,
           "pattern": "let still_alive = unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 5093,
+          "line": 5254,
           "pattern": "let sigkill_result = unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 5163,
+          "line": 5324,
           "pattern": "let process_gone = unsafe { libc::kill(pid.cast_signed(), 0) == -1 }"
         },
         {
           "kind": "unsafe_block",
-          "line": 5239,
+          "line": 5400,
           "pattern": "let our_pgid = unsafe { libc::getpgid(0) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 5244,
+          "line": 5405,
           "pattern": "let read_isolated_pgid = || -> libc::pid_t { unsafe { libc::getpgid(isolated_pid) } };"
         },
         {
           "kind": "unsafe_block",
-          "line": 5298,
+          "line": 5459,
           "pattern": "let read_target_pgid = || -> libc::pid_t { unsafe { libc::getpgid(target_pid) } };"
         },
         {
           "kind": "unsafe_block",
-          "line": 5362,
+          "line": 5523,
           "pattern": "let child_alive = unsafe { libc::kill(isolated_pid, 0) == 0 };"
         },
         {
           "kind": "unsafe_block",
-          "line": 6295,
+          "line": 6314,
           "pattern": "let (ret, si_pid, si_code, si_status) = unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 6382,
+          "line": 6401,
           "pattern": "let pids = unsafe {"
         }
       ]

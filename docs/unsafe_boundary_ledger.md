@@ -295,6 +295,10 @@ explicitly rather than resolved or interpreted. Native Unix lifecycle tests
 and a Windows cross-target check do not execute these Win32 calls; a native
 Windows lifecycle lane is required before claiming runtime coverage.
 
+A child with `OwnedProcessConfig::with_linux_cgroup` enters its cgroup in the
+same pre-exec hook as the process group: one `write(2)` of a static byte string
+to a descriptor opened before the fork, with no allocation and no lock.
+
 Owned process-group cleanup note for `src/process.rs` (`asupersync-bi2462.251`):
 the `unsafe-src-process-rs` row also covers two append-only Unix FFI calls at
 the end of `src/process.rs`: `libc::waitid(P_PID, pid, &mut info, WEXITED |

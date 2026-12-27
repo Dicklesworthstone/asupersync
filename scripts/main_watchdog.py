@@ -2757,6 +2757,8 @@ ATP_PROOF_SUITES = (
     "atpd_sender_checkpoint", "atpd_sender_journal", "audit106_atp_relay_mailbox_swarm", "quic_frame_decode_robustness",
 )
 
+PROCESS_TREE_SUITES = ("bi2462_251_owned_process_tree_cleanup", "tokio_process_lifecycle_parity")
+
 PERIODIC_LANES = (
     Periodic("suite[gate-controls]", ("scripts/run_all_e2e.sh", "--suite", "gate-controls"), dt.timedelta(days=1)),
     # The suites of scripts/ci/lanes/run_lane.sh that test ATP itself: real processes with kills, resumes and
@@ -2788,6 +2790,19 @@ PERIODIC_LANES = (
         "test",
         expected_targets=("build_matrix_e2e",),
         min_passed=4,
+    ),
+    # A process tree ends with its region: stubborn and escaping descendants, 200 cancellations, exact exit reports
+    # (bi2462.251). No other lane runs these two suites, and two tests of the second stayed red.
+    Periodic(
+        "process-trees",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "-p", "asupersync", "--no-fail-fast",
+            *(part for suite in PROCESS_TREE_SUITES for part in ("--test", suite)), "--", "--nocapture",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=PROCESS_TREE_SUITES,
+        min_passed=60,
     ),
 )
 

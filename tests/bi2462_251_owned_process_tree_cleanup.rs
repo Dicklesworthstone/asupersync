@@ -215,6 +215,19 @@ async fn wait_for_non_leader_members(cx: &Cx, pgid: u32) -> Vec<u32> {
     }
 }
 
+/// One line for the companion suite of `asupersync-bi2462.294.7`. `fields` is more JSON, each field
+/// with its comma.
+fn row(scenario: &str, step: &str, expected: &str, observed: &str, fields: &str, started: Instant) {
+    let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
+    println!(
+        "E2E_ROW {{\"schema_version\":1,\"bead_id\":\"asupersync-bi2462.251\",\
+         \"scenario_id\":\"{scenario}\",\"step\":\"{step}\",\"commit\":\"{commit}\",{fields}\
+         \"expected_outcome\":\"{expected}\",\"observed_outcome\":\"{observed}\",\
+         \"duration_ms\":{}}}",
+        started.elapsed().as_millis()
+    );
+}
+
 #[test]
 fn cancelled_owned_process_kills_stubborn_grandchild_before_region_closes() {
     let runtime = RuntimeBuilder::new().worker_threads(2).build().unwrap();
@@ -338,6 +351,7 @@ fn cancelled_owned_process_polite_tree_exits_on_sigterm_without_sigkill() {
 
 #[test]
 fn normal_exit_reports_survivor_by_default_and_kills_when_terminate_group_on_exit_is_enabled() {
+    let started = Instant::now();
     let runtime = RuntimeBuilder::new().worker_threads(2).build().unwrap();
     let mut guard = CleanupGuard(Vec::new());
 
@@ -450,6 +464,8 @@ fn normal_exit_reports_survivor_by_default_and_kills_when_terminate_group_on_exi
             "helper {helper_pid_term} must be dead when terminate_group_on_exit is true"
         );
     });
+    let step = "the leader ends: its helper lives and is named, or the option ends it";
+    row("E2E-PROC-02", step, "both", "both", "", started);
 
     let drained = runtime.shutdown_drained(Duration::from_secs(5));
     assert_eq!(drained.outcome, RootDrainOutcome::Quiescent, "{drained:?}");
@@ -659,6 +675,9 @@ fn stubborn_grandchild_dead_in_200_of_200_cancellations() {
             started.elapsed().as_millis()
         );
         assert_eq!(completed, TOTAL_RUNS);
+        let step = "a grandchild that ignores SIGTERM is gone when the region is closed";
+        let observed = format!("{completed} of 200");
+        row("E2E-PROC-01", step, "200 of 200", &observed, "", started);
     });
 
     let drained = runtime.shutdown_drained(Duration::from_secs(5));
@@ -685,4 +704,193 @@ fn linux_cgroup_validation_refuses_missing_directory_before_spawning() {
     });
     let drained = runtime.shutdown_drained(Duration::from_secs(5));
     assert_eq!(drained.outcome, RootDrainOutcome::Quiescent, "{drained:?}");
+}
+
+/// `setsid()` leaves a process group. It does not leave a cgroup (`E2E-PROC-03`).
+#[cfg(target_os = "linux")]
+mod linux_containment {
+    use super::{
+        CleanupGuard, group_shell_command, is_pid_alive, live_pgrp_members, read_until_marker, row,
+    };
+    use asupersync::Cx;
+    use asupersync::process::{OwnedChild, OwnedProcessConfig};
+    use asupersync::runtime::{RootDrainOutcome, RuntimeBuilder};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    const SCENARIO: &str = "E2E-PROC-03";
+    const ROUNDS: usize = 50;
+    /// The shell forks at once. The descendant takes a session of its own, says who it is and in
+    /// which cgroup it was born, ignores SIGTERM and stays.
+    const ESCAPE: &str = r#"setsid sh -c 'trap "" TERM; echo "PID=$$ $(grep ^0:: /proc/self/cgroup)"; exec sleep 600' & wait"#;
+
+    /// A cgroup below the one of this process, removed at the end. It limits nothing.
+    struct OwnCgroup(PathBuf);
+
+    impl OwnCgroup {
+        /// The error says why this machine or this user has none to give.
+        fn new() -> Result<Self, String> {
+            let read = |path: &str| {
+                std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))
+            };
+            let mounts = read("/proc/self/mountinfo")?;
+            let mount = mounts
+                .lines()
+                .filter_map(|line| line.split_once(" - "))
+                .find(|(_, kind)| kind.starts_with("cgroup2 "))
+                .and_then(|(place, _)| place.split(' ').nth(4))
+                .ok_or("no cgroup v2 is mounted")?;
+            let cgroups = read("/proc/self/cgroup")?;
+            let own = cgroups
+                .lines()
+                .find_map(|line| line.strip_prefix("0::/"))
+                .ok_or("this process is in no cgroup v2")?;
+            let name = format!("asupersync-bi2462-251-{}", std::process::id());
+            let path = Path::new(mount).join(own).join(name);
+            std::fs::create_dir(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for OwnCgroup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    fn native(scenario: impl AsyncFnOnce(Cx)) {
+        let runtime = RuntimeBuilder::new().worker_threads(2).build().unwrap();
+        runtime.block_on(async { scenario(Cx::current().expect("runtime root Cx")).await });
+        let drained = runtime.shutdown_drained(Duration::from_secs(5));
+        assert_eq!(drained.outcome, RootDrainOutcome::Quiescent, "{drained:?}");
+    }
+
+    /// Starts the tree. Returns its owner, the pid of the descendant and the cgroup of its birth.
+    async fn escaping(cx: &Cx, config: OwnedProcessConfig) -> (OwnedChild, u32, String) {
+        let mut child = group_shell_command(ESCAPE)
+            .spawn_owned(cx, config)
+            .await
+            .expect("spawn the tree");
+        let mut stdout = child.take_stdout().expect("stdout pipe");
+        let line = read_until_marker(cx, &mut stdout, b"\n").await;
+        let text = String::from_utf8_lossy(&line).into_owned();
+        let (pid, cgroup) = text
+            .trim_end()
+            .strip_prefix("PID=")
+            .and_then(|rest| rest.split_once(' '))
+            .unwrap_or_else(|| panic!("no pid and cgroup in {text:?}"));
+        let pid = pid.parse().expect("a pid");
+        (child, pid, cgroup.to_owned())
+    }
+
+    #[test]
+    fn e2e_proc03_a_descendant_with_its_own_session_outlives_a_process_group() {
+        let started = Instant::now();
+        let mut guard = CleanupGuard(Vec::new());
+        native(async |cx| {
+            let config = OwnedProcessConfig::new(Duration::from_millis(100));
+            let (mut child, pid, _) = escaping(&cx, config).await;
+            guard.0.push(pid);
+            let pgid = child.id();
+            assert!(
+                !live_pgrp_members(pgid, None).contains(&pid),
+                "the descendant never left the group"
+            );
+            child.cancel().expect("cancel the tree");
+            let report = child.join(&cx).await.expect("join the tree");
+            let alive = is_pid_alive(pid);
+            row(
+                SCENARIO,
+                "process group only: the report says that a descendant could escape",
+                "alive, escape possible: true",
+                &format!(
+                    "{}, escape possible: {}",
+                    if alive { "alive" } else { "gone" },
+                    report.descendant_escape_possible
+                ),
+                &format!("\"pid\":{pid},\"pgid\":{pgid},"),
+                started,
+            );
+            assert!(alive, "nothing should have reached {pid}");
+            assert!(report.descendant_escape_possible);
+            assert!(report.surviving_group_members.is_empty(), "{report:?}");
+        });
+    }
+
+    #[test]
+    fn e2e_proc03_a_cgroup_holds_descendants_from_their_birth() {
+        let started = Instant::now();
+        let step = "cgroup: every descendant is born inside and gone after the cancellation";
+        let expected = format!("{ROUNDS} inside, 0 alive, 0 reported as escapable");
+        let cgroup = match OwnCgroup::new() {
+            Ok(cgroup) => cgroup,
+            Err(reason) => {
+                let fields = format!(
+                    "\"reason\":{reason:?},\"waits_for\":\"a worker whose user may create a cgroup\","
+                );
+                row(SCENARIO, step, &expected, "not_run", &fields, started);
+                return;
+            }
+        };
+        let mut guard = CleanupGuard(Vec::new());
+        native(async |cx| {
+            let (mut inside, mut alive, mut escapable) = (0, 0, 0);
+            for _ in 0..ROUNDS {
+                let config = OwnedProcessConfig::new(Duration::from_millis(20))
+                    .with_linux_cgroup(cgroup.0.as_path());
+                let (mut child, pid, born) = escaping(&cx, config).await;
+                guard.0.push(pid);
+                inside += usize::from(Path::new(&born).file_name() == cgroup.0.file_name());
+                child.cancel().expect("cancel the tree");
+                let report = child.join(&cx).await.expect("join the tree");
+                alive += usize::from(is_pid_alive(pid));
+                escapable += usize::from(report.descendant_escape_possible);
+            }
+            let observed =
+                format!("{inside} inside, {alive} alive, {escapable} reported as escapable");
+            row(SCENARIO, step, &expected, &observed, "", started);
+            assert_eq!(observed, expected);
+        });
+    }
+
+    /// The order, without a kernel cgroup: the program reads the file that the child has to write
+    /// before it is executed. Written after the spawn, it would hold a pid or still be empty.
+    #[test]
+    fn a_child_enters_its_cgroup_before_its_program_runs() {
+        let directory = tempfile::tempdir().unwrap();
+        let entries = directory.path().join("cgroup.procs");
+        std::fs::write(&entries, "").unwrap();
+        native(async |cx| {
+            let mut command = group_shell_command(r#"cat "$0""#);
+            let config = OwnedProcessConfig::default().with_linux_cgroup(directory.path());
+            let mut child = command
+                .arg(&entries)
+                .spawn_owned(&cx, config)
+                .await
+                .expect("spawn the reader");
+            let mut stdout = child.take_stdout().expect("stdout pipe");
+            let line = read_until_marker(&cx, &mut stdout, b"\n").await;
+            assert_eq!(String::from_utf8_lossy(&line), "0\n");
+            let report = child.join(&cx).await.expect("join the reader");
+            assert!(report.status.success());
+            assert!(!report.descendant_escape_possible);
+        });
+    }
+
+    #[test]
+    fn a_refused_cgroup_entry_fails_the_spawn_before_the_program_runs() {
+        let directory = tempfile::tempdir().unwrap();
+        let ran = directory.path().join("ran");
+        // It opens like the kernel's file and refuses every write.
+        std::os::unix::fs::symlink("/dev/full", directory.path().join("cgroup.procs")).unwrap();
+        native(async |cx| {
+            let config = OwnedProcessConfig::default().with_linux_cgroup(directory.path());
+            let refused = group_shell_command(r#": > "$0""#)
+                .arg(&ran)
+                .spawn_owned(&cx, config)
+                .await;
+            assert!(refused.is_err(), "the child runs outside its cgroup");
+            assert!(!ran.exists(), "the program ran");
+        });
+    }
 }
