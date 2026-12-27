@@ -18,6 +18,17 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **An ATP transfer over QUIC outlasts a disk that stands still under its
+    receiver (`asupersync-bi2462.308`)**: while the receiver wrote the file data
+    to its staging files, it neither read its socket nor answered. When that took
+    longer than the sender's idle timeout (360 seconds by default), the sender
+    reported a failure, and the receiver could still commit the file. The receiver
+    now sends keep-alives meanwhile, as it does during its commit. A sender that
+    waits until the receiver takes more data counts silence from the last packet
+    it received, and gives up on a receiver that answers but takes nothing after
+    eight idle timeouts. An older sender profits once it has sent everything. A
+    receiver cancelled during a slow disk step no longer uses a whole core until
+    the step ends.
   - **`atpd` receives from many senders at once, within one limit
     (`asupersync-bi2462.268`, `asupersync-bi2462.232`)**: its QUIC listener
     served one client at a time and closed the port after each, so a client that

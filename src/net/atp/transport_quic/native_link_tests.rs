@@ -47,20 +47,15 @@ mod tests {
         packets
     }
 
-    // The split writes deliberately create two flush flights. The eight-packet
-    // control-priority allowance is not a hard flush cap, so payload size alone
-    // would not witness the old one-flush snapshot missing later offsets.
-    #[allow(clippy::too_many_lines)]
-    async fn exercise_terminal_proof_flight_recovery(dropped_acknowledgements: usize) {
+    /// The links of a sender and a receiver that are connected over real UDP.
+    async fn connected_test_links(cx: &Cx, config: &QuicConfig) -> (QuicLink, QuicLink) {
         use crate::net::quic_native::handshake_driver::tests::{
             CA_CERT_PEM, LEAF_CERT_PEM, leaf_key, parse_one_cert,
         };
         use crate::net::quic_native::handshake_driver::{client_config, server_config};
         use futures_lite::future::zip;
 
-        let cx = Cx::for_testing();
-        let config = QuicConfig::default();
-        let endpoint = bind_endpoint(&cx, "127.0.0.1:0".parse().unwrap())
+        let endpoint = bind_endpoint(cx, "127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
         let address = endpoint.local_addr();
@@ -81,13 +76,22 @@ mod tests {
             .unwrap(),
         };
         let (client, server) = zip(
-            connect(&cx, address, &client_tls, &config),
-            accept(&cx, endpoint, &server_tls, &config),
+            connect(cx, address, &client_tls, config),
+            accept(cx, endpoint, &server_tls, config),
         )
         .await;
-        let mut client = client.unwrap();
         let (mut server, early) = server.unwrap();
-        server.ingest_packets(&cx, early).unwrap();
+        server.ingest_packets(cx, early).unwrap();
+        (client.unwrap(), server)
+    }
+
+    // The split writes deliberately create two flush flights. The eight-packet
+    // control-priority allowance is not a hard flush cap, so payload size alone
+    // would not witness the old one-flush snapshot missing later offsets.
+    #[allow(clippy::too_many_lines)]
+    async fn exercise_terminal_proof_flight_recovery(dropped_acknowledgements: usize) {
+        let cx = Cx::for_testing();
+        let (mut client, mut server) = connected_test_links(&cx, &QuicConfig::default()).await;
         let mut control = NativeQuicFrameTransport::open(&cx, &mut client.conn).unwrap();
         let stream = control.stream;
         server.conn.accept_remote_stream(&cx, stream).unwrap();
@@ -3300,6 +3304,78 @@ mod tests {
             recovery.expired(Duration::from_secs(45)),
             Some("idle_timeout")
         );
+    }
+
+    /// br-asupersync-bi2462.308: every sleep of a cancelled task ends at once, so the keep-alives
+    /// around a disk step followed each other without a pause until the disk had finished.
+    #[test]
+    fn a_cancelled_receiver_waits_for_the_disk_without_spinning() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Poll;
+
+        futures_lite::future::block_on(async {
+            let cx = Cx::for_testing();
+            let (_client, mut server) = connected_test_links(&cx, &QuicConfig::default()).await;
+            let mut control = NativeQuicFrameTransport::open(&cx, &mut server.conn).unwrap();
+            // As in a runtime, the context of the task is the current one.
+            let _current = Cx::set_current(Some(cx.clone()));
+            cx.cancel_with(crate::types::CancelKind::User, None);
+
+            let written = Arc::new(AtomicBool::new(false));
+            let mut disk = None;
+            let mut polls = 0_u32;
+            let step = std::future::poll_fn(|task| {
+                polls += 1;
+                if written.load(Ordering::Acquire) {
+                    return Poll::Ready(Ok(()));
+                }
+                disk.get_or_insert_with(|| {
+                    let (written, waker) = (Arc::clone(&written), task.waker().clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(300));
+                        written.store(true, Ordering::Release);
+                        waker.wake();
+                    })
+                });
+                Poll::Pending
+            });
+            let result = keep_peer_alive_while(&cx, &mut server, &mut control, step).await;
+
+            assert!(result.is_err(), "the cancellation is reported");
+            assert!(
+                written.load(Ordering::Acquire),
+                "the disk step ran to its end"
+            );
+            assert!(polls < 10, "the step was polled {polls} times in 300 ms");
+        });
+    }
+
+    #[test]
+    fn a_held_stream_bounds_silence_and_a_receiver_that_only_answers() {
+        let idle = Duration::from_secs(10);
+
+        // Nothing from the receiver: over after the idle timeout.
+        let mut silent = HeldStreamPatience::new(idle, 7);
+        assert_eq!(silent.exhausted(Duration::from_secs(9), 7), None);
+        assert_eq!(silent.exhausted(idle, 7), Some(idle));
+
+        // Every packet starts the silence anew, but not beyond eight idle timeouts.
+        let mut busy = HeldStreamPatience::new(idle, 7);
+        for second in 1..80 {
+            assert_eq!(
+                busy.exhausted(Duration::from_secs(second), 7 + second),
+                None,
+                "second {second}"
+            );
+        }
+        let cap = Duration::from_secs(80);
+        assert_eq!(busy.exhausted(cap, 87), Some(cap));
+
+        // It answers once and then falls silent.
+        let mut fading = HeldStreamPatience::new(idle, 0);
+        assert_eq!(fading.exhausted(Duration::from_secs(6), 1), None);
+        assert_eq!(fading.exhausted(Duration::from_secs(15), 1), None);
+        assert_eq!(fading.exhausted(Duration::from_secs(16), 1), Some(idle));
     }
 
     #[test]

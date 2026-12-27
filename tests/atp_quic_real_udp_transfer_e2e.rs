@@ -37,6 +37,7 @@ use asupersync::net::atp::transport_quic::native_link::set_receiver_ignores_code
 use asupersync::net::atp::transport_quic::native_link::{
     QuicClientTls, QuicServerTls, bind_server_endpoint, receive_on_endpoint,
     receive_on_endpoint_with_options, set_receiver_member_path_delay_for_testing,
+    set_receiver_staging_stalls_for_testing,
 };
 use asupersync::net::atp::transport_quic::{
     DEFAULT_MAX_BLOCK_SIZE, DEFAULT_SYMBOL_SIZE, QuicConfig, QuicReceiveOptions, QuicSendOptions,
@@ -3607,6 +3608,123 @@ fn real_udp_quic_tree_commit_slower_than_the_sender_idle_budget_keeps_the_sender
     assert_eq!(send.files as usize, expected.len());
     assert!(send.receipt.committed && send.receipt.sha_ok && send.receipt.merkle_ok);
     assert_no_staging_residue(dst.path());
+}
+
+/// br-asupersync-bi2462.308: a transfer outlasts a disk that stands still under its receiver.
+///
+/// While the receiver wrote a chunk of the source stream, or flushed the staging files behind the
+/// last byte, it neither read its socket nor answered. A sender whose idle timeout was shorter
+/// reported a failure, and the receiver could still commit the file. A sender that waited for
+/// credit gave up after its idle timeout even while the receiver answered, so the file is three
+/// times the first receive window of 2 MiB. The hook holds one write, or one flush, for 9 s
+/// against an idle timeout of 6 s.
+#[test]
+fn real_udp_quic_transfer_outlasts_a_disk_that_stands_still() {
+    const IDLE: Duration = Duration::from_secs(6);
+    const STALL: Duration = Duration::from_secs(9);
+    let stream = |options| {
+        (
+            transport_authenticated_configs(),
+            options,
+            6 * 1024 * 1024_u32,
+        )
+    };
+    let symbols = || {
+        (
+            authenticated_configs(0x5714),
+            QuicSendOptions::new(),
+            4096_u32,
+        )
+    };
+    let cases = [
+        ("raw stream, write", stream(QuicSendOptions::new()), true),
+        ("raw stream, flush", stream(QuicSendOptions::new()), false),
+        #[cfg(feature = "zstd")]
+        (
+            "zstd stream, write",
+            stream(QuicSendOptions::new().with_compression(CompressionMode::Zstd)),
+            true,
+        ),
+        #[cfg(feature = "zstd")]
+        (
+            "zstd stream, flush",
+            stream(QuicSendOptions::new().with_compression(CompressionMode::Zstd)),
+            false,
+        ),
+        ("RaptorQ symbols, flush", symbols(), false),
+    ];
+
+    // The hook belongs to the thread that polls the receive, so each case has its own and all of
+    // them wait at the same time.
+    let failures: Vec<String> = thread::scope(|scope| {
+        let runs: Vec<_> = cases
+            .into_iter()
+            .map(|(label, (mut cfg, options, bytes), hold_write)| {
+                scope.spawn(move || {
+                    let src = tempfile::tempdir().expect("src dir");
+                    let dst = tempfile::tempdir().expect("dst dir");
+                    let source = src.path().join("stalled.bin");
+                    let payload: Vec<u8> = (0..bytes)
+                        .map(|i| (i.wrapping_mul(31).wrapping_add(i / 509) % 251) as u8)
+                        .collect();
+                    std::fs::write(&source, &payload).expect("write source");
+                    cfg.send.idle_timeout = IDLE;
+                    cfg.send.round0_loss_target = 0.001;
+                    cfg.recv.round0_loss_target = 0.001;
+                    cfg.recv.accept_timeout = Duration::from_secs(120);
+
+                    let (write, flush) = if hold_write {
+                        (STALL, Duration::ZERO)
+                    } else {
+                        (Duration::ZERO, STALL)
+                    };
+                    set_receiver_staging_stalls_for_testing(write, flush);
+                    let started = Instant::now();
+                    let (send, recv, _) = run_counted_transfer_with_options(
+                        cfg.send,
+                        cfg.recv,
+                        &source,
+                        dst.path(),
+                        options,
+                        QuicReceiveOptions::new(),
+                    );
+                    let took = started.elapsed();
+
+                    let send = match send {
+                        Ok(report) => report,
+                        Err(error) => {
+                            let committed = recv.map(|report| report.committed);
+                            return Some(format!(
+                                "{label}: the sender gave up after {took:?}: {error}; \
+                                 receiver committed: {committed:?}"
+                            ));
+                        }
+                    };
+                    assert!(
+                        took >= STALL,
+                        "{label}: the disk never stood still ({took:?})"
+                    );
+                    assert_eq!(send.symbols_sent == 0, bytes > 4096, "{label}: wrong path");
+                    assert!(
+                        send.receipt.committed && send.receipt.sha_ok && send.receipt.merkle_ok,
+                        "{label}"
+                    );
+                    assert!(recv.expect("the receiver commits").committed, "{label}");
+                    assert!(
+                        std::fs::read(dst.path().join("stalled.bin")).expect("read committed")
+                            == payload,
+                        "{label}: committed bytes must match the source"
+                    );
+                    assert_no_staging_residue(dst.path());
+                    None
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .filter_map(|run| run.join().expect("transfer thread"))
+            .collect()
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Regression for br-asupersync-u6m3dy: an undecryptable UDP packet arriving

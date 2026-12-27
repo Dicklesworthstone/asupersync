@@ -260,7 +260,8 @@ enum KeepAliveTurn<T> {
 /// runs to completion, and `work` is always driven to completion even after
 /// a keep-alive fails, because the blocking step is not cancel-safe (a
 /// detached write would keep running while the staging directory is torn
-/// down). A keep-alive error is reported after `work` finishes.
+/// down). A keep-alive error is reported after `work` finishes. A cancelled
+/// receiver sends no more of them and only waits for `work`.
 async fn keep_peer_alive_while<T>(
     cx: &Cx,
     link: &mut QuicLink,
@@ -295,6 +296,12 @@ async fn keep_peer_alive_while<T>(
                 // (br-asupersync-c2unfu).
                 if let Err(failure) = erase_send(emit_keep_alive(cx, link, control)).await {
                     quic_rqtrace!("receiver: keep_alive_failed error={failure:?}");
+                    if cx.is_cancel_requested() {
+                        // Every further sleep would end at once and every
+                        // keep-alive fail, for as long as the step takes.
+                        let _ = work.await;
+                        return Err(failure);
+                    }
                     keep_alive_failure = Some(failure);
                 }
             }
@@ -966,6 +973,46 @@ async fn receiver_member_path_delay_for_testing(cx: &Cx) {
 #[allow(clippy::unused_async)]
 async fn receiver_member_path_delay_for_testing(_cx: &Cx) {}
 
+/// Which access to the staging files a test holds up.
+#[derive(Clone, Copy)]
+enum StagingStep {
+    /// A chunk of the source stream.
+    Write,
+    /// The flush behind the last byte.
+    Flush,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-internals")))]
+std::thread_local! {
+    static RECEIVER_STAGING_STALLS: [std::cell::Cell<Duration>; 2] =
+        const { [std::cell::Cell::new(Duration::ZERO), std::cell::Cell::new(Duration::ZERO)] };
+}
+
+/// Test hook (br-asupersync-bi2462.308): the disk stands still once under a receive on this thread.
+///
+/// The next write of a source stream's chunk to its staging file takes `write` longer, and the next
+/// flush of the staging files `flush`. Each applies once. Drive the receive on the calling thread,
+/// as `block_on` does; other threads are unaffected.
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-internals")))]
+pub fn set_receiver_staging_stalls_for_testing(write: Duration, flush: Duration) {
+    RECEIVER_STAGING_STALLS.with(|stalls| {
+        stalls[StagingStep::Write as usize].set(write);
+        stalls[StagingStep::Flush as usize].set(flush);
+    });
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-internals")))]
+async fn receiver_staging_stall_for_testing(cx: &Cx, step: StagingStep) {
+    let stall = RECEIVER_STAGING_STALLS.with(|stalls| stalls[step as usize].take());
+    if !stall.is_zero() {
+        crate::time::sleep(cx.now(), stall).await;
+    }
+}
+
+#[cfg(not(all(not(target_arch = "wasm32"), any(test, feature = "test-internals"))))]
+#[allow(clippy::unused_async)]
+async fn receiver_staging_stall_for_testing(_cx: &Cx, _step: StagingStep) {}
+
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-internals")))]
 std::thread_local! {
     static RECEIVER_IGNORES_CODEC_OFFERS: std::cell::Cell<bool> =
@@ -1592,6 +1639,44 @@ impl TerminalProofRecovery {
             .saturating_sub(elapsed.saturating_sub(self.last_retransmit))
             .min(self.idle_timeout.saturating_sub(self.silent_for(elapsed)))
             .min(self.liveness_cap.saturating_sub(elapsed))
+    }
+}
+
+/// How long the sender stays with a receiver that holds up the source stream, because it grants no
+/// credit or acknowledges nothing (br-asupersync-bi2462.308).
+///
+/// The bounds are those of the proof wait: silence lasts at most the idle timeout, and a receiver
+/// that answers without ever letting the stream go on is given up after
+/// [`PROOF_WAIT_LIVENESS_MULTIPLIER`] times that. Times count from the start of the wait.
+struct HeldStreamPatience {
+    idle_timeout: Duration,
+    /// Packets of the peer so far, and when the last one was seen.
+    packets: u64,
+    heard: Duration,
+}
+
+impl HeldStreamPatience {
+    fn new(idle_timeout: Duration, packets: u64) -> Self {
+        Self {
+            idle_timeout,
+            packets,
+            heard: Duration::ZERO,
+        }
+    }
+
+    /// The bound that has run out, given the peer's packets so far.
+    fn exhausted(&mut self, elapsed: Duration, packets: u64) -> Option<Duration> {
+        if packets != self.packets {
+            self.packets = packets;
+            self.heard = elapsed;
+        }
+        if elapsed.saturating_sub(self.heard) >= self.idle_timeout {
+            return Some(self.idle_timeout);
+        }
+        let cap = self
+            .idle_timeout
+            .saturating_mul(PROOF_WAIT_LIVENESS_MULTIPLIER);
+        (elapsed >= cap).then_some(cap)
     }
 }
 
@@ -8514,6 +8599,7 @@ async fn drive_native_source_stream_flush(
     drain_all: bool,
 ) -> Result<(), QuicTransportError> {
     let started = Instant::now();
+    let mut patience = HeldStreamPatience::new(idle_timeout, link.one_rtt_packets_ingested);
     let mut last_progress = Instant::now();
     let mut made_progress = false;
     let mut recent_stream_frames = Vec::new();
@@ -8629,10 +8715,11 @@ async fn drive_native_source_stream_flush(
             }
             last_progress = Instant::now();
         }
-        if started.elapsed() >= idle_timeout {
+        if let Some(timeout) = patience.exhausted(started.elapsed(), link.one_rtt_packets_ingested)
+        {
             return Err(QuicTransportError::Timeout {
                 operation: "flush QUIC source stream",
-                timeout: idle_timeout,
+                timeout,
             });
         }
     }
@@ -8772,6 +8859,7 @@ async fn wait_source_stream_send_admission(
     delta: Option<(super::QuicDeltaSessionContext, &TransferManifest)>,
 ) -> Result<(), QuicTransportError> {
     let gate_started = Instant::now();
+    let mut patience = HeldStreamPatience::new(config.idle_timeout, link.one_rtt_packets_ingested);
     let mut last_progress = Instant::now();
     let mut progress_marker = (u64::MAX, u64::MAX);
     let mut stall_slices = QuicStallSliceAccounting::default();
@@ -8784,10 +8872,10 @@ async fn wait_source_stream_send_admission(
         if let Some(reason) = pending_stall.take() {
             link.note_limiter_stall(reason, held);
         }
-        if gate_elapsed >= config.idle_timeout {
+        if let Some(timeout) = patience.exhausted(gate_elapsed, link.one_rtt_packets_ingested) {
             return Err(QuicTransportError::Timeout {
                 operation: "source stream send admission",
-                timeout: config.idle_timeout,
+                timeout,
             });
         }
         if link.conn.pending_stream_data_bytes() > QUIC_SOURCE_STREAM_SEND_QUEUE_MAX_BYTES {
@@ -10451,6 +10539,38 @@ async fn flush_cached_quic_staging_files(
     Ok(())
 }
 
+/// Writes a chunk of the source stream to its staging file. However long the disk takes, the
+/// sender hears from this receiver (br-asupersync-bi2462.308).
+async fn stage_source_chunk(
+    cx: &Cx,
+    link: &mut QuicLink,
+    control: &mut NativeQuicFrameTransport,
+    staged: &mut QuicStagedEntryReceive,
+    entry: &super::ManifestEntry,
+    offset: u64,
+    chunk: &[u8],
+) -> Result<(), QuicTransportError> {
+    keep_peer_alive_while(cx, link, control, async {
+        receiver_staging_stall_for_testing(cx, StagingStep::Write).await;
+        staged.write_range(entry, offset, chunk).await
+    })
+    .await
+}
+
+/// [`flush_cached_quic_staging_files`], while the sender hears from this receiver.
+async fn flush_staging_files_and_keep_peer_alive(
+    cx: &Cx,
+    link: &mut QuicLink,
+    control: &mut NativeQuicFrameTransport,
+    staged: &mut [QuicStagedEntryReceive],
+) -> Result<(), QuicTransportError> {
+    keep_peer_alive_while(cx, link, control, async {
+        receiver_staging_stall_for_testing(cx, StagingStep::Flush).await;
+        flush_cached_quic_staging_files(staged).await
+    })
+    .await
+}
+
 fn quic_staging_nonce_hex() -> Result<String, QuicTransportError> {
     let mut nonce = [0u8; 8];
     getrandom::fill(&mut nonce)
@@ -11780,7 +11900,14 @@ async fn receive_native_source_stream_before_commit(
             )));
         }
         erase_send(receive_native_source_stream_entries_pumped(
-            cx, link, stream, manifest, staged, config, chunk_codec,
+            cx,
+            link,
+            control,
+            stream,
+            manifest,
+            staged,
+            config,
+            chunk_codec,
         ))
         .await
     }
@@ -11803,6 +11930,7 @@ async fn receive_native_source_stream_before_commit(
 async fn receive_native_source_stream_entries_pumped(
     cx: &Cx,
     link: &mut QuicLink,
+    control: &mut NativeQuicFrameTransport,
     stream: StreamId,
     manifest: &TransferManifest,
     staged: &mut [QuicStagedEntryReceive],
@@ -11812,7 +11940,7 @@ async fn receive_native_source_stream_entries_pumped(
     if let Some(accept) = chunk_codec {
         // Boxed, as its caller is (br-asupersync-c2unfu).
         return erase_send(receive_compressed_source_stream_entries(
-            cx, link, stream, manifest, staged, config, accept,
+            cx, link, control, stream, manifest, staged, config, accept,
         ))
         .await;
     }
@@ -11856,9 +11984,16 @@ async fn receive_native_source_stream_entries_pumped(
                 )));
             }
             let write_at = recv_profile.then(Instant::now);
-            staged_entry
-                .write_range(entry, entry_offset, chunk.as_ref())
-                .await?;
+            stage_source_chunk(
+                cx,
+                link,
+                control,
+                staged_entry,
+                entry,
+                entry_offset,
+                chunk.as_ref(),
+            )
+            .await?;
             if let Some(t) = write_at {
                 write_us = write_us.saturating_add(t.elapsed().as_micros() as u64);
             }
@@ -11907,7 +12042,7 @@ async fn receive_native_source_stream_entries_pumped(
             stream.0
         );
     }
-    flush_cached_quic_staging_files(staged).await?;
+    flush_staging_files_and_keep_peer_alive(cx, link, control, staged).await?;
     Ok((received, 0, super::QuicDecodeStats::default()))
 }
 
@@ -11921,6 +12056,7 @@ async fn receive_native_source_stream_entries_pumped(
 async fn receive_compressed_source_stream_entries(
     cx: &Cx,
     link: &mut QuicLink,
+    control: &mut NativeQuicFrameTransport,
     stream: StreamId,
     manifest: &TransferManifest,
     staged: &mut [QuicStagedEntryReceive],
@@ -11999,7 +12135,7 @@ async fn receive_compressed_source_stream_entries(
                     &mut scratch,
                 )
                 .await?;
-            staged_entry.write_range(entry, entry_offset, chunk).await?;
+            stage_source_chunk(cx, link, control, staged_entry, entry, entry_offset, chunk).await?;
             let n = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
             entry_offset = entry_offset.saturating_add(n);
             received = received.saturating_add(n);
@@ -12031,7 +12167,7 @@ async fn receive_compressed_source_stream_entries(
             stream.0
         );
     }
-    flush_cached_quic_staging_files(staged).await?;
+    flush_staging_files_and_keep_peer_alive(cx, link, control, staged).await?;
     Ok((received, 0, super::QuicDecodeStats::default()))
 }
 
@@ -12946,7 +13082,8 @@ async fn run_receiver_session_inner(
                 if super::pending_entries(&decoders).is_empty() {
                     // Once all entries decode, Proof can complete the transfer even
                     // if the best-effort ObjectComplete control packet was dropped.
-                    flush_cached_quic_staging_files(&mut staged).await?;
+                    flush_staging_files_and_keep_peer_alive(cx, link, &mut control, &mut staged)
+                        .await?;
                     emit_receiver_round_block_symbols(
                         manifest.transfer_id.as_str(),
                         expected_round_complete,
@@ -13151,7 +13288,7 @@ async fn run_receiver_session_inner(
                 expected_round_complete,
                 &round_block_symbols,
             );
-            flush_cached_quic_staging_files(&mut staged).await?;
+            flush_staging_files_and_keep_peer_alive(cx, link, &mut control, &mut staged).await?;
             if round_complete.round_symbols_sent == 0 && round_symbols_observed > 0 {
                 let inferred_symbols = infer_missing_round_complete_symbols(
                     expected_round_complete,
