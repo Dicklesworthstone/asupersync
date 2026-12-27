@@ -18,6 +18,11 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Small chunks of a streamed HTTP/1.1 upload leave in one write
+    (`asupersync-bi2462.305`)**: `HttpClient` sent the size, the bytes and the
+    end of each chunk with a write of its own. A chunk of up to 4 KiB is now
+    copied next to its size and leaves in one write. Larger ones are still sent
+    from the caller's buffer. Affected: v0.6.0 to v0.7.0.
   - **A Brotli response that is a little too large is no longer cut off
     (`asupersync-bi2462.315`)**: when only the last bytes of a compressed body
     went above the limit (`max_compressed_size` of the compression middleware,

@@ -719,8 +719,9 @@ impl Http1Client {
     ///
     /// `Expect: 100-continue` delays producer polling until a `100` response
     /// or the one-second expectation wait expires. Headers and trailers are
-    /// each limited to 64 KiB and 128 fields. Data frames are not copied or
-    /// prefetched; their allocation size remains the producer's responsibility.
+    /// each limited to 64 KiB and 128 fields. Data frames are not prefetched,
+    /// and only a chunk of up to 4 KiB is copied, to leave in one write with
+    /// its framing; their allocation size remains the producer's responsibility.
     /// The explicit context observes cancellation even for a producer that
     /// never wakes. After the head is returned, response-body polling follows
     /// the ordinary [`ClientIncomingBody`] contract.
@@ -1338,8 +1339,14 @@ enum UploadPhase {
     Complete,
 }
 
-/// The only retained producer data is the current frame. Control bytes have
-/// their own bounded buffer, and every cursor advances only after a write.
+/// Chunks of up to this size leave in one write with their framing. Copying
+/// them costs less than two more writes, and connections without Nagle's
+/// algorithm would send each write as a packet of its own.
+const JOINED_CHUNK_BYTES: usize = 4 * 1024;
+
+/// The only retained producer data is the current frame. Control bytes,
+/// together with a small chunk, have their own bounded buffer, and every cursor
+/// advances only after a write.
 struct RequestBodyUpload<D> {
     phase: UploadPhase,
     framing: UploadFraming,
@@ -1446,7 +1453,7 @@ impl<D: Buf> RequestBodyUpload<D> {
                             format!("request body producer failed: {error}"),
                         ))));
                     }
-                    Some(Ok(Frame::Data(data))) => {
+                    Some(Ok(Frame::Data(mut data))) => {
                         if self.trailers.is_some() {
                             return Poll::Ready(Err(HttpError::TrailersNotAllowed));
                         }
@@ -1459,11 +1466,23 @@ impl<D: Buf> RequestBodyUpload<D> {
                             *remaining -= bytes;
                         }
                         if length != 0 {
-                            self.data = Some(data);
                             self.phase = if matches!(self.framing, UploadFraming::Chunked) {
                                 append_chunk_size_line(&mut self.wire, length);
-                                UploadPhase::ChunkPrefix
+                                if length <= JOINED_CHUNK_BYTES {
+                                    while data.has_remaining() {
+                                        let chunk = upload_bytes(&data)?;
+                                        let copied = chunk.len();
+                                        self.wire.extend_from_slice(chunk);
+                                        data.advance(copied);
+                                    }
+                                    self.wire.extend_from_slice(b"\r\n");
+                                    UploadPhase::ChunkSuffix
+                                } else {
+                                    self.data = Some(data);
+                                    UploadPhase::ChunkPrefix
+                                }
                             } else {
+                                self.data = Some(data);
                                 UploadPhase::Data
                             };
                         }
@@ -1497,13 +1516,7 @@ impl<D: Buf> RequestBodyUpload<D> {
             }
             UploadPhase::Data => {
                 let data = self.data.as_mut().expect("upload data phase owns a frame");
-                let chunk = data.chunk();
-                if chunk.is_empty() {
-                    return Poll::Ready(Err(HttpError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "request body Buf has remaining bytes but an empty chunk",
-                    ))));
-                }
+                let chunk = upload_bytes(data)?;
                 let length = chunk.len().min(16 * 1024);
                 let written =
                     std::task::ready!(Pin::new(&mut *io).poll_write(task, &chunk[..length]))?;
@@ -1533,6 +1546,18 @@ impl<D: Buf> RequestBodyUpload<D> {
         }
         Poll::Ready(Ok(true))
     }
+}
+
+/// The next contiguous bytes of a frame that has some left.
+fn upload_bytes<D: Buf>(data: &D) -> Result<&[u8], HttpError> {
+    let chunk = data.chunk();
+    if chunk.is_empty() {
+        return Err(HttpError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request body Buf has remaining bytes but an empty chunk",
+        )));
+    }
+    Ok(chunk)
 }
 
 fn validate_upload_write(written: usize, offered: usize) -> Result<(), HttpError> {

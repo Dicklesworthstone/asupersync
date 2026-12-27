@@ -1292,25 +1292,31 @@ mod bi2462_181_response_write_progress_e2e {
 /// Each connection carries one exchange after another. Its receiver then delays
 /// acknowledgements, on Linux by 40 ms, and with Nagle's algorithm on, the
 /// second of two small writes waits for one. No other row here notices that:
-/// every byte arrives in the end.
+/// every byte arrives in the end. A streamed HTTP/1.1 response has no row, since
+/// its server closes the connection after it, and the first acknowledgements of
+/// a connection are not delayed.
 mod bi2462_305_small_pieces_e2e {
     use asupersync::Cx;
-    use asupersync::http::h1::listener::{Http1Listener, Http1ListenerConfig};
-    use asupersync::http::h1::server::{HostPolicy, Http1Config};
-    use asupersync::http::h1::stream::Http1ProducedResponse;
+    use asupersync::bytes::{Bytes, BytesCursor};
+    use asupersync::http::h1::server::HostPolicy;
     use asupersync::http::h1::types::{Request, Response};
     use asupersync::http::h2::Http2SessionConfig;
     use asupersync::http::h2::client::Http2Client;
     use asupersync::http::h2::listener::{
         Http2Listener, Http2ListenerConfig, Http2ProducedResponse,
     };
+    use asupersync::http::{Body, Frame, HttpClient};
     use asupersync::runtime::RuntimeBuilder;
-    use asupersync::time::{sleep, wall_now};
+    use asupersync::time::{Sleep, sleep, wall_now};
+    use std::convert::Infallible;
+    use std::future::{Future, poll_fn};
     use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpStream};
+    use std::net::TcpListener;
     use std::num::NonZeroUsize;
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
 
     const EXCHANGES: usize = 50;
@@ -1359,86 +1365,104 @@ mod bi2462_305_small_pieces_e2e {
         HostPolicy::allow_list(vec!["127.0.0.1".to_owned()])
     }
 
-    /// One connection of a plain peer that never holds its own bytes back.
-    fn read_responses(server: SocketAddr) -> Vec<Duration> {
-        let mut stream = TcpStream::connect(server).expect("connect");
+    /// An upload of `PIECES` pieces, `PAUSE` apart.
+    struct Pieces {
+        sent: usize,
+        pause: Pin<Box<Sleep>>,
+    }
+
+    impl Pieces {
+        fn new() -> Self {
+            Self {
+                sent: 0,
+                pause: Box::pin(sleep(wall_now(), Duration::ZERO)),
+            }
+        }
+    }
+
+    impl Body for Pieces {
+        type Data = BytesCursor;
+        type Error = Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            task: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<BytesCursor>, Infallible>>> {
+            let this = self.get_mut();
+            if this.sent == PIECES {
+                return Poll::Ready(None);
+            }
+            if this.sent > 0 && this.pause.as_mut().poll(task).is_pending() {
+                return Poll::Pending;
+            }
+            this.sent += 1;
+            this.pause = Box::pin(sleep(wall_now(), PAUSE));
+            let piece = BytesCursor::new(Bytes::from_static(PIECE));
+            Poll::Ready(Some(Ok(Frame::Data(piece))))
+        }
+    }
+
+    /// A plain server that answers all uploads on one connection and never
+    /// holds its own bytes back.
+    fn answer_uploads(listener: &TcpListener) {
+        let (mut stream, _) = listener.accept().expect("accept the client");
         stream.set_nodelay(true).expect("set the option");
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .expect("set the read limit");
-        let (mut times, mut response, mut buffer) = (Vec::new(), Vec::new(), [0; 4096]);
-        for _ in 0..EXCHANGES {
-            response.clear();
-            let sent = Instant::now();
-            stream
-                .write_all(b"GET /pieces HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-                .expect("send the request");
-            while !response.ends_with(b"\r\n0\r\n\r\n") {
-                let read = stream.read(&mut buffer).expect("read the response");
-                assert_ne!(read, 0, "ended in {:?}", String::from_utf8_lossy(&response));
-                response.extend_from_slice(&buffer[..read]);
+        let (mut request, mut buffer) = (Vec::new(), [0; 4096]);
+        for answered in 0..EXCHANGES {
+            request.clear();
+            while !request.ends_with(b"\r\n0\r\n\r\n") {
+                let read = stream.read(&mut buffer).expect("read the upload");
+                assert_ne!(read, 0, "the connection ended after {answered} uploads");
+                request.extend_from_slice(&buffer[..read]);
             }
-            times.push(sent.elapsed());
-            let pieces = response
+            let pieces = request
                 .windows(PIECE.len())
                 .filter(|part| *part == PIECE)
                 .count();
             assert_eq!(pieces, PIECES);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .expect("answer the upload");
         }
-        times
     }
 
     #[test]
-    fn e2e_http10_an_http1_response_in_pieces_is_not_held_back() {
+    fn e2e_http10_http1_uploads_in_pieces_are_not_held_back() {
         let started = Instant::now();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the server");
+        let port = listener.local_addr().expect("the bound address").port();
+        let server = std::thread::spawn(move || answer_uploads(&listener));
         let runtime = RuntimeBuilder::new()
             .worker_threads(2)
             .build()
             .expect("build runtime");
-        let handle = runtime.handle();
-        let (port, times) = runtime.block_on(async move {
-            let config = Http1ListenerConfig::default().http_config(Http1Config {
-                allowed_hosts: hosts(),
-                ..Http1Config::default()
-            });
-            let listener = Http1Listener::bind_produced_with_config(
-                "127.0.0.1:0",
-                |_cx, _request| async move {
-                    Http1ProducedResponse::chunked(
-                        NonZeroUsize::MIN,
-                        200,
-                        "OK",
-                        |cx, mut sender| async move {
-                            for piece in 0..PIECES {
-                                if piece > 0 {
-                                    sleep(wall_now(), PAUSE).await;
-                                }
-                                sender.send_chunk(&cx, PIECE).await?;
-                            }
-                            sender.finish(&cx)?;
-                            Ok(sender)
-                        },
-                    )
-                },
-                config,
-            )
-            .await
-            .expect("bind the listener");
-            let server = listener.local_addr().expect("the bound address");
-            let shutdown = listener.shutdown_signal();
-            let serving = handle
-                .clone()
-                .try_spawn(async move { listener.run_produced(&handle).await })
-                .expect("spawn the listener");
-            let reader = std::thread::spawn(move || read_responses(server));
-            while !reader.is_finished() {
-                sleep(wall_now(), Duration::from_millis(20)).await;
+        let times = runtime.block_on(async move {
+            let cx = Cx::current().expect("the context of the runtime");
+            let client = HttpClient::builder().build();
+            let mut times = Vec::new();
+            for _ in 0..EXCHANGES {
+                let sent = Instant::now();
+                let mut response = client
+                    .post(format!("http://127.0.0.1:{port}/pieces"))
+                    .send_with_body(&cx, Pieces::new())
+                    .await
+                    .expect("the head of the response");
+                assert_eq!(response.head.status, 200);
+                // Only a response that was read to its end gives the connection back.
+                while let Some(frame) =
+                    poll_fn(|task| Pin::new(&mut response.body).poll_frame(task)).await
+                {
+                    frame.expect("the body of the response");
+                }
+                times.push(sent.elapsed());
             }
-            let _ = shutdown.begin_drain(Duration::from_secs(1));
-            let _ = serving.await;
-            (server.port(), reader.join().expect("the reader"))
+            times
         });
-        judge("HTTP/1.1 response", port, times, started);
+        server.join().expect("one connection for all uploads");
+        judge("HTTP/1.1 uploads", port, times, started);
     }
 
     /// The library on both sides, over one HTTP/2 session.

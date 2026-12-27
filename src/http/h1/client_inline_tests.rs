@@ -2005,6 +2005,65 @@ mod streaming_upload {
     }
 
     #[test]
+    fn a_small_chunk_leaves_in_one_write_with_its_framing() {
+        static BYTES: [u8; 4097] = [b'x'; 4097];
+        // A larger one takes a write each for its size, its two segments and
+        // its line end.
+        for (length, writes) in [(1, 1), (4096, 1), (4097, 4)] {
+            let cx = Cx::for_testing();
+            let observed = Arc::new(Observed::default());
+            let (first, second) = BYTES[..length].split_at(length.div_ceil(2));
+            let mut transport = io(&observed, Some(b"\r\n0\r\n\r\n"));
+            transport.partial = false;
+            drive(Http1Client::request_with_body(
+                &cx,
+                transport,
+                head(&[]),
+                producer(
+                    &observed,
+                    None,
+                    vec![data(&[first, second]), data(&[first, second])],
+                ),
+            ))
+            .unwrap();
+            let mut expected = Vec::new();
+            for _ in 0..2 {
+                expected.extend_from_slice(format!("{length:X}\r\n").as_bytes());
+                expected.extend_from_slice(&BYTES[..length]);
+                expected.extend_from_slice(b"\r\n");
+            }
+            expected.extend_from_slice(b"0\r\n\r\n");
+            assert!(payload(&observed) == expected, "{length} bytes");
+            // The head, the two chunks, and the end of the body.
+            assert_eq!(
+                observed.write_polls.load(Ordering::SeqCst),
+                1 + 2 * writes + 1,
+                "{length} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn a_buf_without_the_bytes_that_it_announces_ends_the_upload() {
+        static BYTES: [u8; 4097] = [b'x'; 4097];
+        for length in [1, 4097] {
+            let cx = Cx::for_testing();
+            let observed = Arc::new(Observed::default());
+            let result = drive(Http1Client::request_with_body(
+                &cx,
+                io(&observed, None),
+                head(&[]),
+                producer(&observed, None, vec![data(&[b"", &BYTES[..length]])]),
+            ));
+            assert!(
+                matches!(result, Err(HttpError::Io(ref error)) if error.to_string().contains("an empty chunk")),
+                "{length} bytes"
+            );
+            assert_eq!(observed.transport_drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
     fn streaming_upload_checks_actual_length_and_drops_failed_exchange() {
         for (length, frames, sent) in [
             (4, vec![data(&[b"abc"])], &b"abc"[..]),
