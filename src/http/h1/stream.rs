@@ -183,7 +183,7 @@ impl IncomingBodyError {
         }
     }
 
-    fn cancelled(cx: &Cx) -> Self {
+    pub(super) fn cancelled(cx: &Cx) -> Self {
         Self::Cancelled {
             kind: cx
                 .cancel_reason()
@@ -1875,6 +1875,12 @@ pub(super) struct IncomingBodyConsumer {
 impl IncomingBodyConsumer {
     pub(super) fn dropped(&self) -> bool {
         self.shared.consumer_dropped()
+    }
+
+    /// Whether the consumer has met an error, after which it takes no more of the body.
+    pub(super) fn failed(&self) -> bool {
+        self.shared.consumer_terminal.load(Ordering::Acquire)
+            == IncomingConsumerTerminal::Failed as u8
     }
 }
 

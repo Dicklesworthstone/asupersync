@@ -3030,7 +3030,9 @@ async fn write_or_defer_produced_response<T>(
 where
     T: AsyncWrite + Unpin,
 {
-    if defer_completion {
+    // The transport takes nothing from a request that has ended, but its connection can still
+    // publish a complete answer.
+    if defer_completion || cx.checkpoint().is_err() {
         return Ok(ProducedCompletion::Buffered(response));
     }
     head_committed.store(true, Ordering::Release);
@@ -3504,10 +3506,11 @@ where
     );
     let body_is_empty = streaming.body_kind.is_empty();
     let consumer = writer.consumer_observer();
+    let is_head = request_method == Method::Head;
     let mut request = StreamingServerRequest::new(streaming.head, body);
     request.peer_addr = streaming.peer_addr;
     let handler = handler(request_cx.clone(), request);
-    async {
+    let result = async {
         let joined = {
             // A response producer may own the request body. Waiting for upload
             // EOF before polling that producer deadlocks a duplex exchange.
@@ -3660,7 +3663,7 @@ where
             ProducedFlowProgress::Waiting(produced) => produced,
             ProducedFlowProgress::Complete(result) => {
                 let completion = result?;
-                if defer_completion {
+                if defer_completion || request_cx.checkpoint().is_err() {
                     return Ok(completion);
                 }
                 // This may publish a buffered rejection or an empty fixed
@@ -3684,7 +3687,30 @@ where
         ))
         .await
     }
-    .await
+    .await;
+    // Only a request that has ended is refused by its transport or cancels its producer. A client
+    // that has gone and a forced shutdown fail in other ways, and get no answer.
+    let request_ended = match &result {
+        Err(HttpError::Io(error)) => error.kind() == std::io::ErrorKind::Interrupted,
+        Err(HttpError::BodyCancelled) => true,
+        _ => false,
+    };
+    // Ask the budget: a later cancellation may have replaced the deadline as the recorded reason.
+    if !request_ended
+        || head_committed.load(Ordering::Acquire)
+        || !request_cx
+            .budget()
+            .is_past_deadline(connection_now(request_cx))
+    {
+        return result;
+    }
+    // The deadline ended the request before any of its answer was sent.
+    let mut response = hop_error_response(request_version, 503, HTTP_DEADLINE_EXHAUSTED_DIAGNOSTIC);
+    add_connection_close(&mut response);
+    if is_head {
+        suppress_response_body_for_head(&mut response);
+    }
+    Ok(ProducedCompletion::Buffered(response))
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -4066,6 +4092,7 @@ where
     } else {
         // Once attempted, a partial head may be visible. Later failures must
         // close without a fallback status or successful message boundary.
+        let written = response_write.bytes_written.load(Ordering::Acquire);
         head_committed.store(true, Ordering::Release);
         if let Err(error) = write_all_within_idle(
             io,
@@ -4075,6 +4102,17 @@ where
         )
         .await
         {
+            if cx.is_cancel_requested()
+                && response_write.bytes_written.load(Ordering::Acquire) == written
+            {
+                // The request ended first, and the transport took nothing of this head. The
+                // producer knows why: a second cancellation would replace the recorded reason.
+                head_committed.store(false, Ordering::Release);
+                if producer_result.is_none() {
+                    let _ = timeout(connection_now(cx), drain_grace, producer.as_mut()).await;
+                }
+                return Err(HttpError::Io(error));
+            }
             record_h1_body_diagnostic(
                 WebBodyDiagnostic::ClientAbort,
                 "client transport failed while writing the response head",
@@ -4501,6 +4539,7 @@ where
     // admitted request task alongside the handler; both paths still bound
     // the protocol's socket waits independently of application progress.
     let mut read_budget = config.idle_timeout;
+    let consumer = writer.consumer_observer();
     loop {
         if writer.is_done() {
             let remainder = writer.take_remainder();
@@ -4526,26 +4565,44 @@ where
         }
 
         let mut chunk = [0_u8; 8192];
-        let read = io.read(&mut chunk);
-        let read_result = if let Some(remaining) = read_budget {
-            let started = connection_now(cx);
-            match timeout(started, remaining, read).await {
-                Ok(result) => {
-                    let waited = Duration::from_nanos(
-                        connection_now(cx)
-                            .as_nanos()
-                            .saturating_sub(started.as_nanos()),
-                    );
-                    read_budget = Some(remaining.saturating_sub(waited));
-                    result
+        let read_result = {
+            let mut read = std::pin::pin!(io.read(&mut chunk));
+            let read = poll_fn(|task_cx| {
+                // Once the body's consumer has ended with its request, nobody waits for the rest.
+                if consumer.failed() && cx.is_cancel_requested() {
+                    return Poll::Ready(Err(std::io::ErrorKind::Interrupted.into()));
                 }
-                Err(_) => Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+                read.as_mut().poll(task_cx)
+            });
+            if let Some(remaining) = read_budget {
+                let started = connection_now(cx);
+                match timeout(started, remaining, read).await {
+                    Ok(result) => {
+                        let waited = Duration::from_nanos(
+                            connection_now(cx)
+                                .as_nanos()
+                                .saturating_sub(started.as_nanos()),
+                        );
+                        read_budget = Some(remaining.saturating_sub(waited));
+                        result
+                    }
+                    Err(_) => Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+                }
+            } else {
+                read.await
             }
-        } else {
-            read.await
         };
         let count = match read_result {
             Ok(count) => count,
+            // Polled by a cancelled request, a transport refuses to read. That is the end of the
+            // request and says nothing about the client.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::Interrupted && cx.is_cancel_requested() =>
+            {
+                let error = IncomingBodyError::cancelled(cx);
+                writer.fail(error.clone());
+                return Err(error);
+            }
             Err(_) => {
                 let error = IncomingBodyError::ClientAborted;
                 writer.fail(error.clone());

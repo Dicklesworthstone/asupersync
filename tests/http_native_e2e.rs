@@ -1553,3 +1553,274 @@ mod bi2462_305_small_pieces_e2e {
         judge("HTTP/2 requests", port, times, started);
     }
 }
+
+/// Companion scenario for `asupersync-bi2462.310` (`E2E-HTTP-11`).
+///
+/// The deadline of a request passes while its client has gone silent in the middle of an upload,
+/// or shortly before its handler starts to answer. Every HTTP/1.1 server then owes the client the
+/// documented 503 with `ASUP-E501`.
+mod bi2462_310_answer_to_a_deadline_e2e {
+    use asupersync::Cx;
+    use asupersync::bytes::Buf;
+    use asupersync::http::body::Body;
+    use asupersync::http::h1::server::{
+        HostPolicy, Http1Config, Http1StreamingConfig, Http1StreamingServer,
+    };
+    use asupersync::http::h1::stream::{Http1ProducedResponse, StreamingServerRequest};
+    use asupersync::http::h1::types::Response;
+    use asupersync::net::TcpListener as AsyncTcpListener;
+    use asupersync::runtime::RuntimeBuilder;
+    use std::future::poll_fn;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::num::NonZeroUsize;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    const DEADLINE: Duration = Duration::from_secs(1);
+    /// Bounds a failed run. No result depends on it.
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    #[derive(Clone, Copy)]
+    enum Server {
+        Plain,
+        Owned,
+        Produced,
+        ProducedOwned,
+    }
+
+    /// What the request does when its deadline passes.
+    #[derive(Clone, Copy, PartialEq)]
+    enum When {
+        /// The handler waits for the rest of an upload whose client has gone silent.
+        Upload,
+        /// The handler notices the deadline and then starts its answer.
+        LateAnswer,
+        /// The control: the answer comes in time.
+        InTime,
+    }
+
+    struct Case {
+        name: &'static str,
+        server: Server,
+        when: When,
+        answer: &'static str,
+    }
+
+    const REFUSED: &str = "503 with ASUP-E501";
+    const ANSWERED: &str = "200 of the handler";
+
+    const fn case(name: &'static str, server: Server, when: When) -> Case {
+        let answer = match when {
+            When::InTime => ANSWERED,
+            When::Upload | When::LateAnswer => REFUSED,
+        };
+        Case {
+            name,
+            server,
+            when,
+            answer,
+        }
+    }
+
+    static CASES: [Case; 10] = [
+        case("upload, plain", Server::Plain, When::Upload),
+        case("upload, owned", Server::Owned, When::Upload),
+        case("upload, produced", Server::Produced, When::Upload),
+        case(
+            "upload, owned produced",
+            Server::ProducedOwned,
+            When::Upload,
+        ),
+        case("late answer, produced", Server::Produced, When::LateAnswer),
+        case(
+            "late answer, owned produced",
+            Server::ProducedOwned,
+            When::LateAnswer,
+        ),
+        case("in time, plain", Server::Plain, When::InTime),
+        case("in time, owned", Server::Owned, When::InTime),
+        case("in time, produced", Server::Produced, When::InTime),
+        case(
+            "in time, owned produced",
+            Server::ProducedOwned,
+            When::InTime,
+        ),
+    ];
+
+    /// The part of every handler before its answer. Sets `reached` in the situation of the case.
+    async fn work(cx: Cx, mut request: StreamingServerRequest, when: When, reached: &AtomicBool) {
+        match when {
+            When::Upload => {
+                let mut taken = 0;
+                let ended = loop {
+                    match poll_fn(|task| Pin::new(&mut request.body).poll_frame(task)).await {
+                        Some(Ok(frame)) => {
+                            taken += frame.data_ref().map_or(0, Buf::remaining);
+                        }
+                        Some(Err(_)) => break true,
+                        None => break false,
+                    }
+                };
+                reached.store(ended && taken == 5, Ordering::SeqCst);
+            }
+            When::LateAnswer => {
+                cx.cancelled().await;
+                reached.store(true, Ordering::SeqCst);
+            }
+            When::InTime => reached.store(!cx.is_cancel_requested(), Ordering::SeqCst),
+        }
+    }
+
+    /// The client. Sends its request, says nothing more and reads until the server ends the
+    /// connection.
+    fn ask(port: u16, when: When) -> String {
+        let mut peer = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        peer.set_read_timeout(Some(LIMIT))
+            .expect("set the read limit");
+        let request: &[u8] = if when == When::Upload {
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nfirst"
+        } else {
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        };
+        peer.write_all(request).expect("send the request");
+        let mut answer = Vec::new();
+        let end = peer.read_to_end(&mut answer);
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        match end {
+            Ok(_) => answer,
+            Err(error) => format!("{error}, after {answer:?}"),
+        }
+    }
+
+    /// One connection to a server of its own. Returns the port, whether the handler was in the
+    /// situation of the case, and what the client has read.
+    fn exchange(case: &Case, workers: usize) -> (u16, bool, String) {
+        let builder = if workers == 1 {
+            RuntimeBuilder::current_thread()
+        } else {
+            RuntimeBuilder::new().worker_threads(workers)
+        };
+        let runtime = builder.build().expect("build runtime");
+        let (server, when) = (case.server, case.when);
+        runtime.block_on(async move {
+            let listener = AsyncTcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the listener");
+            let port = listener.local_addr().expect("an address").port();
+            let client = std::thread::spawn(move || ask(port, when));
+            let (socket, _) = listener.accept().await.expect("accept the client");
+            let deadline = if when == When::InTime {
+                LIMIT
+            } else {
+                DEADLINE
+            };
+            let config = Http1StreamingConfig::from(
+                Http1Config::default()
+                    .host_policy(HostPolicy::allow_list(vec!["localhost".to_owned()]))
+                    .request_timeout(Some(deadline)),
+            );
+            let reached = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&reached);
+            let cx = Cx::current().expect("the context of the runtime");
+            let connection = if matches!(server, Server::Plain | Server::Owned) {
+                let handler = move |cx: Cx, request: StreamingServerRequest| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        work(cx, request, when, &seen).await;
+                        Response::new(200, "OK", b"an answer".to_vec())
+                    }
+                };
+                let http = Http1StreamingServer::with_config(handler, config);
+                cx.spawn(move |cx| async move {
+                    if matches!(server, Server::Owned) {
+                        http.serve_owned(&cx, socket).await.is_ok()
+                    } else {
+                        http.serve(&cx, socket).await.is_ok()
+                    }
+                })
+            } else {
+                let handler = move |cx: Cx, request: StreamingServerRequest| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        work(cx, request, when, &seen).await;
+                        Http1ProducedResponse::chunked(
+                            NonZeroUsize::MIN,
+                            200,
+                            "OK",
+                            |cx, mut sender| async move {
+                                sender.send_chunk(&cx, b"an answer").await?;
+                                sender.finish(&cx)?;
+                                Ok(sender)
+                            },
+                        )
+                    }
+                };
+                let http = Http1StreamingServer::with_config_produced(handler, config);
+                cx.spawn(move |cx| async move {
+                    if matches!(server, Server::ProducedOwned) {
+                        http.serve_produced_owned(&cx, socket).await.is_ok()
+                    } else {
+                        http.serve_produced(&cx, socket).await.is_ok()
+                    }
+                })
+            };
+            let mut connection = connection.expect("spawn the connection");
+            connection.join(&cx).await.expect("the connection ends");
+            let answer = client.join().expect("the client");
+            (port, reached.load(Ordering::SeqCst), answer)
+        })
+    }
+
+    /// Prints the row of one exchange and says whether it is as expected.
+    fn run(case: &Case, workers: usize) -> Result<(), String> {
+        let started = Instant::now();
+        let (port, reached, answer) = exchange(case, workers);
+        let one = answer.matches("HTTP/1.1 ").count() == 1;
+        let observed = if !reached {
+            "not in the situation of the case"
+        } else if one && answer.starts_with("HTTP/1.1 503 ") && answer.contains("[ASUP-E501]") {
+            REFUSED
+        } else if one && answer.starts_with("HTTP/1.1 200 ") && answer.contains("an answer") {
+            ANSWERED
+        } else if answer.is_empty() {
+            "closed without an answer"
+        } else {
+            answer.lines().next().unwrap_or_default()
+        };
+        let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
+        println!(
+            "E2E_ROW {{\"schema_version\":1,\"bead_id\":\"asupersync-bi2462.310\",\
+             \"scenario_id\":\"E2E-HTTP-11\",\"step\":\"{}, {workers} workers\",\
+             \"commit\":\"{commit}\",\"port\":{port},\"expected_outcome\":\"{}\",\
+             \"observed_outcome\":\"{observed}\",\"duration_ms\":{}}}",
+            case.name,
+            case.answer,
+            started.elapsed().as_millis()
+        );
+        if observed == case.answer {
+            Ok(())
+        } else {
+            Err(format!(
+                "{}, {workers} workers: {observed}, client read {answer:?}",
+                case.name
+            ))
+        }
+    }
+
+    #[test]
+    fn e2e_http11_a_request_whose_deadline_passes_is_answered_with_503() {
+        let failed: Vec<String> = std::thread::scope(|scope| {
+            let runs: Vec<_> = CASES
+                .iter()
+                .flat_map(|case| [1, 2].map(|workers| scope.spawn(move || run(case, workers))))
+                .collect();
+            runs.into_iter()
+                .filter_map(|run| run.join().expect("a run ends").err())
+                .collect()
+        });
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+}

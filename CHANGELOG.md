@@ -18,6 +18,15 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A deadline that passes during an upload is answered with 503 by every
+    HTTP/1.1 server (`asupersync-bi2462.310`)**: when the deadline of an HTTP/1.1 request passed
+    while its handler still read the body, `serve_owned`, `serve_produced` and
+    `serve_produced_owned` closed the connection without an answer, and the trace
+    blamed the client (`ASUP-E509`). A produced response that began only after
+    the deadline was lost in the same way. `serve` answered 408 when the client
+    had gone silent. All four servers now send the documented 503 with
+    `ASUP-E501`, and the trace names the cancellation. The produced servers have
+    been affected since v0.5.0, the owned ones since v0.6.0.
   - **A task may end while a durable remote call it dropped is still queued
     (`asupersync-bi2462.309`)**: with a concurrency limit, a
     `DurableRemoteComputation` gives each call a slot and lets one disk job at a

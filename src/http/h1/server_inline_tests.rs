@@ -3150,6 +3150,90 @@ fn body_diagnostic_incoming_driver_preserves_client_abort_for_consumer() {
     );
 }
 
+/// A socket refuses to read for a cancelled task with `Interrupted`. Only then the request, and not
+/// its client, has ended the body.
+#[test]
+fn incoming_body_driver_tells_the_end_of_its_request_from_a_lost_client() {
+    let deadline = IncomingBodyError::Cancelled {
+        kind: CancelKind::Deadline,
+    };
+    let runtime = RuntimeBuilder::current_thread()
+        .build()
+        .expect("build current-thread runtime");
+    for (cancelled, refusal, expected) in [
+        (true, io::ErrorKind::Interrupted, deadline),
+        (
+            false,
+            io::ErrorKind::Interrupted,
+            IncomingBodyError::ClientAborted,
+        ),
+        (
+            true,
+            io::ErrorKind::ConnectionReset,
+            IncomingBodyError::ClientAborted,
+        ),
+    ] {
+        let request_cx = Cx::for_testing();
+        let (writer, _body) =
+            IncomingRequestBody::channel_with_limits(&request_cx, BodyKind::ContentLength(1), 1, 1);
+        if cancelled {
+            request_cx.cancel_fast(CancelKind::Deadline);
+        }
+        let mut io =
+            TestIo::new(Vec::new(), Arc::new(Mutex::new(Vec::new()))).with_read_error(refusal);
+        let error = runtime
+            .block_on(drive_incoming_body(
+                &request_cx,
+                &mut io,
+                &mut BytesMut::new(),
+                writer,
+                &Http1StreamingConfig::default(),
+            ))
+            .expect_err("a refused read ends the body");
+        assert_eq!(error, expected, "cancelled: {cancelled}, {refusal:?}");
+    }
+}
+
+/// A client that has gone silent never completes the read. The end of the request must not wait
+/// for it, but a cancellation alone does not end the body: its handler may still answer.
+#[test]
+fn incoming_body_driver_leaves_a_silent_client_when_the_handler_has_met_the_cancellation() {
+    let request_cx = Cx::for_testing();
+    let (writer, mut body) =
+        IncomingRequestBody::channel_with_limits(&request_cx, BodyKind::ContentLength(1), 1, 1);
+    let reading = Arc::new(AtomicBool::new(false));
+    let mut io = TestIo::new(Vec::new(), Arc::new(Mutex::new(Vec::new())))
+        .with_pending_eof(Arc::clone(&reading));
+    let mut read_buffer = BytesMut::new();
+    let config = Http1StreamingConfig::default();
+    let mut driver = std::pin::pin!(drive_incoming_body(
+        &request_cx,
+        &mut io,
+        &mut read_buffer,
+        writer,
+        &config,
+    ));
+    let mut task = Context::from_waker(std::task::Waker::noop());
+
+    assert!(driver.as_mut().poll(&mut task).is_pending());
+    assert!(reading.load(Ordering::SeqCst), "the driver waits for bytes");
+    request_cx.cancel_fast(CancelKind::Deadline);
+    assert!(driver.as_mut().poll(&mut task).is_pending());
+
+    let expected = IncomingBodyError::Cancelled {
+        kind: CancelKind::Deadline,
+    };
+    match Pin::new(&mut body).poll_frame(&mut task) {
+        Poll::Ready(Some(Err(error))) => assert_eq!(error, expected),
+        other => panic!("the handler meets the cancellation: {other:?}"),
+    }
+    match driver.as_mut().poll(&mut task) {
+        Poll::Ready(Err(error)) => assert_eq!(error, expected),
+        Poll::Ready(Ok(_)) => panic!("the body never arrived"),
+        Poll::Pending => panic!("the driver still waits for the silent client"),
+    }
+}
+
 #[test]
 fn body_diagnostic_incoming_driver_classifies_unsynchronized_eof_as_client_abort() {
     let runtime = RuntimeBuilder::current_thread()
