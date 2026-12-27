@@ -98,6 +98,23 @@ impl Default for BrowserClockConfig {
     }
 }
 
+impl BrowserClockConfig {
+    /// The policy of a clock that samples its host on every read.
+    ///
+    /// A step limit spreads a jump over the host turns that feed the clock. Here the
+    /// next read takes the next step in the same turn, so the limit spreads nothing.
+    /// It only leaves the clock behind after an idle time, and a deadline computed
+    /// from such a reading passes as soon as the following reads catch up: a timeout
+    /// of five seconds could expire at once.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    const fn self_sampled() -> Self {
+        Self {
+            max_forward_step: Duration::ZERO,
+            jitter_floor: Duration::from_millis(1),
+        }
+    }
+}
+
 /// Browser monotonic clock built from host time samples.
 ///
 /// This clock is intended for browser scheduler/timer adapters. Call
@@ -159,7 +176,7 @@ impl BrowserMonotonicClock {
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn host_sampled() -> Self {
         Self::with_host_sampler(
-            BrowserClockConfig::default(),
+            BrowserClockConfig::self_sampled(),
             crate::time::wasm_monotonic_nanos,
         )
     }

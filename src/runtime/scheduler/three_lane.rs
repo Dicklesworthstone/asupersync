@@ -206,7 +206,6 @@ const SHORT_WAIT_LE_5MS_NANOS: u64 = 5_000_000;
 const IDLE_IO_POLL_MAX_TIMEOUT: Duration = Duration::from_millis(250);
 /// Detached cleanup/cancellation completion can release its final credit on
 /// another thread without publishing a runnable task or a new wake.
-#[cfg(not(target_arch = "wasm32"))]
 const HOST_CLEANUP_RECHECK_MAX_TIMEOUT: Duration = Duration::from_millis(250);
 const IO_POLL_ERROR_RETRY_NANOS: u64 = 1_000_000;
 #[cfg(any(test, feature = "test-internals"))]
@@ -3802,10 +3801,18 @@ impl ThreeLaneScheduler {
         self.coordinator.set_wake_notifier(notifier);
     }
 
-    /// A conservative host sleep bound after a caller-driven scheduling turn.
+    /// The clock [`Self::host_next_wake_after`] measures a deadline against, or
+    /// zero for a runtime without a timer driver.
+    pub(crate) fn host_clock_now(&self) -> Time {
+        self.timer_driver
+            .as_ref()
+            .map_or(Time::ZERO, TimerDriverHandle::now)
+    }
+
+    /// A conservative host sleep bound after a caller-driven scheduling turn or a
+    /// browser pump turn.
     /// The host must also observe its wake notifier before sleeping: this is
     /// a snapshot, not an atomic subscription to future work.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn host_next_wake_after(&self, io_pending: bool) -> Option<Duration> {
         // An idle pump can still have lifecycle work left after a bounded
         // admission/cancellation batch. None of it is necessarily represented

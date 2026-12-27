@@ -109,6 +109,8 @@ Purpose: preserve runtime progress while preventing UI starvation and perpetual 
 - Timer expirations observed in same host turn are normalized into deterministic order key `(deadline, timer_id, generation)`.
 - Late timer events after cancellation become typed stale-timer diagnostics.
 - Timer callback must enqueue wake signals, not inline task polling.
+- An idle pump keeps one host timer armed for its next deadline and none when nothing waits for time. The delay is rounded up to whole milliseconds and cut to 2^31-1 ms, the longest delay a host keeps.
+- The clock decides whether a deadline has passed, not the host timer: a host may fire early or late, so every wake reads the clock and arms the next timer.
 
 ### P3: Authority Boundary
 
@@ -295,6 +297,7 @@ Timer backend adaptation contract (`asupersync-umelq.5.2`) binds this to explici
 - Regressed host samples are clamped (runtime time never moves backward).
 - Small sub-floor jitter deltas are accumulated, then released deterministically.
 - Large forward deltas are capped per observation via `max_forward_step`, with remaining debt drained across subsequent observations.
+- The clock that a `wasm32` runtime builds for itself samples the host on every read and has no such cap. The next read would take the next step within the same host turn, so a cap would spread nothing; it would only leave the clock behind after an idle gap, and deadlines computed from it would pass too early. The pump's burst limit bounds the work that follows a gap.
 - Visibility suspend/resume must call clock suspend/resume so hidden-tab gaps do not explode timer deadlines in a single turn.
 
 ### F4 Capability Denial

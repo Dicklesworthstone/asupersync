@@ -48,6 +48,12 @@ The validation script:
 - Service-worker and shared-worker snapshots in this fixture are synthetic ladder inspections, not claims that those direct-runtime hosts are already shipped for Rust.
 - The bounded service-worker broker and shared-worker coordinator snapshots are host-class preflight diagnostics only; full registration, same-origin script resolution, and handshake admission remain on the JS helper surface.
 
+## Timers
+
+`RustTimers` runs tasks that only wait for time. `scripts/browser_journey_rust_timers.mjs`
+(E2E-WEB-05) opens it in a page and in a dedicated worker of Chromium, Firefox and WebKit
+and measures how late each task wakes. Its header says how to build the package.
+
 ## Deterministic Validation
 
 Run the maintained example through the canonical validation path:

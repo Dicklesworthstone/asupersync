@@ -671,9 +671,10 @@ should be portable. However:
 - The runtime scheduler and I/O reactor have native-specific code paths
   (`epoll`, `io_uring`, `polling`, `socket2`, `signal-hook`) that are
   `cfg`-gated for `not(target_arch = "wasm32")`.
-- A browser-specific scheduler pump (driven by `queueMicrotask` /
-  `MessageChannel` / `setTimeout`) exists in the design but is not yet
-  exposed as a Rust-callable API.
+- On `wasm32`, `RuntimeBuilder` drives its single worker with a
+  browser-specific scheduler pump: `queueMicrotask` for runnable work,
+  `MessageChannel` when a burst has used up its share of the event loop, and
+  one `setTimeout` for the next deadline.
 - The public Rust browser builder path is preview-only and dispatcher-backed;
   it should not be described as stable parity for external Rust consumers.
 

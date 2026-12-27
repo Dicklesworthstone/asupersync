@@ -189,7 +189,7 @@ use crate::runtime::scheduler::{ThreeLaneScheduler, ThreeLaneWorker};
 use crate::sync::pl::{Condvar, Mutex, MutexGuard};
 use crate::time::TimerDriverHandle;
 use crate::trace::distributed::LogicalClockMode;
-use crate::types::{Budget, CancelAttributionConfig};
+use crate::types::{Budget, CancelAttributionConfig, Time};
 use crate::util::EntropySource;
 #[cfg(target_arch = "wasm32")]
 use js_sys::{Reflect, global};
@@ -905,7 +905,9 @@ pub enum PumpDrainOutcome {
 ///
 /// Drives `ThreeLaneWorker::run_pump_step` in bounded microtask bursts, enforces
 /// a re-entrancy guard against recursive host turn invocation, and yields to the
-/// macro-task event loop when the burst limit is exhausted.
+/// macro-task event loop when the burst limit is exhausted. When it goes idle it
+/// keeps one host timer armed for the worker's next deadline, so tasks that only
+/// wait for time are woken too.
 pub struct BrowserWorkerPump {
     worker: Mutex<Option<ThreeLaneWorker>>,
     in_pump: AtomicBool,
@@ -914,6 +916,37 @@ pub struct BrowserWorkerPump {
     microtask_burst_limit: usize,
     self_weak: Mutex<Weak<Self>>,
     pump_turns: AtomicU32,
+    /// Weak, because a runtime owns its pump.
+    runtime: Mutex<Weak<RuntimeInner>>,
+    host_timers: &'static dyn HostTimers,
+    host_timer: Mutex<Option<ArmedHostTimer>>,
+}
+
+/// The host timer an idle pump waits for.
+#[derive(Debug, Clone, Copy)]
+struct ArmedHostTimer {
+    id: i32,
+    /// The deadline it was armed for, on the runtime's own clock.
+    due: Time,
+}
+
+/// How far a deadline may move back before an armed timer is replaced. The host
+/// counts in whole milliseconds, and the clock is read again after every wake.
+const HOST_TIMER_SLACK_NANOS: u64 = 1_000_000;
+
+/// The two host functions an idle pump needs.
+trait HostTimers: Sync {
+    /// Calls [`BrowserWorkerPump::host_timer_fired`] once after `delay_ms`, unless
+    /// the timer is cleared first. `None` on a host without timers.
+    fn set(&self, pump: &BrowserWorkerPump, delay_ms: i32) -> Option<i32>;
+    fn clear(&self, pump: &BrowserWorkerPump, id: i32);
+}
+
+/// A wait in the host's unit. It is rounded up, because a timer that fires before
+/// the deadline has to be armed again, and cut to the longest delay a host keeps: a
+/// browser runs a timer above 2^31-1 ms at once.
+fn host_delay_ms(wait: Duration) -> i32 {
+    i32::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
 }
 
 impl BrowserWorkerPump {
@@ -932,6 +965,9 @@ impl BrowserWorkerPump {
             },
             self_weak: Mutex::new(Weak::new()),
             pump_turns: AtomicU32::new(0),
+            runtime: Mutex::new(Weak::new()),
+            host_timers: &PlatformTimers,
+            host_timer: Mutex::new(None),
         }
     }
 
@@ -953,7 +989,8 @@ impl BrowserWorkerPump {
     }
 
     /// Installs the single worker and registers its wake notifier.
-    fn install_worker(&self, worker: ThreeLaneWorker, _runtime: &Arc<RuntimeInner>) {
+    fn install_worker(&self, worker: ThreeLaneWorker, runtime: &Arc<RuntimeInner>) {
+        *self.runtime.lock() = Arc::downgrade(runtime);
         let weak_self = self.self_weak.lock().clone();
         worker.set_wake_notifier(Arc::new(move || {
             if let Some(pump) = weak_self.upgrade() {
@@ -992,6 +1029,14 @@ impl BrowserWorkerPump {
         }
 
         self.scheduled.store(false, Ordering::Release);
+        // After a refused turn the next deadline is unknown, and clearing an armed
+        // timer then would lose its wake-up.
+        if matches!(
+            outcome,
+            PumpDrainOutcome::Idle | PumpDrainOutcome::Completed(_)
+        ) {
+            self.arm_host_timer();
+        }
         if self.wake_requested.load(Ordering::Acquire) {
             if !self.scheduled.swap(true, Ordering::AcqRel) {
                 let weak_self = self.self_weak.lock().clone();
@@ -1002,6 +1047,53 @@ impl BrowserWorkerPump {
                 });
             }
         }
+    }
+
+    /// Keeps a host timer armed for the worker's next deadline, and none when it
+    /// has no deadline or its runtime is gone.
+    fn arm_host_timer(&self) {
+        let runtime = self.runtime.lock().upgrade();
+        let wake = runtime
+            .as_ref()
+            .filter(|runtime| !runtime.scheduler.is_shutdown())
+            .and_then(|runtime| {
+                let wait = runtime.scheduler.host_next_wake_after(false)?;
+                Some((wait, runtime.scheduler.host_clock_now() + wait))
+            });
+        match wake {
+            Some((wait, due)) => self.wake_after(wait, due),
+            None => self.cancel_host_timer(),
+        }
+    }
+
+    /// Arms the host timer for `due`, which is `wait` away. A wait of zero goes
+    /// through the host's timer queue as well, so that a page can paint in between.
+    fn wake_after(&self, wait: Duration, due: Time) {
+        let armed = *self.host_timer.lock();
+        if armed.is_some_and(|timer| {
+            timer.due <= due && due <= timer.due.saturating_add_nanos(HOST_TIMER_SLACK_NANOS)
+        }) {
+            return;
+        }
+        self.cancel_host_timer();
+        // The host runs foreign code, so no lock is held around it.
+        let id = self.host_timers.set(self, host_delay_ms(wait));
+        *self.host_timer.lock() = id.map(|id| ArmedHostTimer { id, due });
+    }
+
+    fn cancel_host_timer(&self) {
+        let armed = self.host_timer.lock().take();
+        if let Some(timer) = armed {
+            self.host_timers.clear(self, timer.id);
+        }
+    }
+
+    /// The host timer fired. The turn it asks for reads the clock again and arms the
+    /// next timer, because a host may fire a little early, or late in a background tab.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn host_timer_fired(&self) {
+        *self.host_timer.lock() = None;
+        self.schedule_pump();
     }
 
     /// Drains runnable tasks up to `max_steps`, enforcing the re-entrancy guard.
@@ -1065,6 +1157,7 @@ impl BrowserWorkerPump {
             }
         };
         if let Some(worker) = retired {
+            self.cancel_host_timer();
             crate::runtime::local::retire_local_store(worker.local_store_key());
             // Worker/state destructors and completion callbacks must run after
             // the pump mutex is released, just like local-store destructors.
@@ -1108,19 +1201,89 @@ impl std::fmt::Debug for BrowserWorkerPump {
             )
             .field("microtask_burst_limit", &self.microtask_burst_limit)
             .field("pump_turns", &self.pump_turns.load(Ordering::Relaxed))
+            .field("host_timer", &*self.host_timer.lock())
             .finish()
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_pump_bindings {
+    use super::BrowserWorkerPump;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::sync::Weak;
+    use wasm_bindgen::JsCast;
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen]
     extern "C" {
         #[wasm_bindgen(js_name = queueMicrotask, catch)]
         pub fn js_queue_microtask(cb: &js_sys::Function) -> Result<(), JsValue>;
+
+        // Both exist in windows and in every kind of worker.
+        #[wasm_bindgen(js_name = setTimeout, catch)]
+        pub fn js_set_timeout(cb: &js_sys::Function, ms: i32, pump: u32) -> Result<i32, JsValue>;
+
+        #[wasm_bindgen(js_name = clearTimeout, catch)]
+        pub fn js_clear_timeout(id: i32) -> Result<(), JsValue>;
     }
+
+    thread_local! {
+        /// The pumps with an armed timer, by their address. The `Weak` keeps an
+        /// address from being given to another pump, and never keeps a runtime alive.
+        pub static WAITING: RefCell<BTreeMap<u32, Weak<BrowserWorkerPump>>> =
+            const { RefCell::new(BTreeMap::new()) };
+
+        /// One function for all timers. A function of its own would leak whenever a
+        /// timer is cleared before it fires (`Closure::once_into_js`).
+        pub static ON_TIMER: js_sys::Function = Closure::<dyn Fn(u32)>::new(|pump: u32| {
+            let waiting = WAITING.with_borrow_mut(|waiting| waiting.remove(&pump));
+            if let Some(pump) = waiting.and_then(|pump| pump.upgrade()) {
+                pump.host_timer_fired();
+            }
+        })
+        .into_js_value()
+        .unchecked_into();
+    }
+}
+
+/// `setTimeout` and `clearTimeout` in a browser. Native tests drive the pump
+/// directly, so a native host has no timers here.
+struct PlatformTimers;
+
+#[cfg(target_arch = "wasm32")]
+impl HostTimers for PlatformTimers {
+    fn set(&self, pump: &BrowserWorkerPump, delay_ms: i32) -> Option<i32> {
+        let weak = pump.self_weak.lock().clone();
+        let key = host_timer_key(pump);
+        let id = wasm_pump_bindings::ON_TIMER
+            .with(|fired| wasm_pump_bindings::js_set_timeout(fired, delay_ms, key))
+            .ok()?;
+        wasm_pump_bindings::WAITING.with_borrow_mut(|waiting| waiting.insert(key, weak));
+        Some(id)
+    }
+
+    fn clear(&self, pump: &BrowserWorkerPump, id: i32) {
+        let _ = wasm_pump_bindings::js_clear_timeout(id);
+        let key = host_timer_key(pump);
+        let _ = wasm_pump_bindings::WAITING.with_borrow_mut(|waiting| waiting.remove(&key));
+    }
+}
+
+/// A pointer has 32 bits on wasm32, so the address is unique.
+#[cfg(target_arch = "wasm32")]
+#[allow(clippy::cast_possible_truncation)]
+fn host_timer_key(pump: &BrowserWorkerPump) -> u32 {
+    std::ptr::from_ref(pump).addr() as u32
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HostTimers for PlatformTimers {
+    fn set(&self, _pump: &BrowserWorkerPump, _delay_ms: i32) -> Option<i32> {
+        None
+    }
+
+    fn clear(&self, _pump: &BrowserWorkerPump, _id: i32) {}
 }
 
 #[cfg(target_arch = "wasm32")]

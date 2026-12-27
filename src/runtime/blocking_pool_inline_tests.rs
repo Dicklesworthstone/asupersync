@@ -497,6 +497,28 @@ fn test_shutdown_and_wait_empty_pool() {
     assert_eq!(pool.active_threads(), 0);
 }
 
+/// bi2462.217: a browser runtime owns a pool that never starts a thread, and
+/// `Instant::now` panics on wasm32. Closing such a runtime ended the program.
+#[test]
+fn a_pool_with_nothing_to_wait_for_closes_without_reading_the_clock() {
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    fn counted_now() -> Instant {
+        READS.fetch_add(1, Ordering::SeqCst);
+        Instant::now()
+    }
+    let pool = BlockingPool::with_config(
+        0,
+        1,
+        BlockingPoolOptions {
+            time_getter: counted_now,
+            ..Default::default()
+        },
+    );
+    assert!(pool.shutdown_and_wait(Duration::from_secs(5)));
+    drop(pool);
+    assert_eq!(READS.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn test_shutdown_and_wait_timeout_respected() {
     let pool = BlockingPool::new(1, 1);

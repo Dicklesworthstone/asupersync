@@ -9,7 +9,7 @@ use asupersync::runtime::builder::{
     BrowserRuntimeSupportClass, BrowserRuntimeSupportReason,
     BrowserServiceWorkerBrokerSupportDiagnostics, BrowserServiceWorkerBrokerSupportReason,
     BrowserSharedWorkerCoordinatorSupportDiagnostics, BrowserSharedWorkerCoordinatorSupportReason,
-    BrowserWorkerFallbackTarget, RuntimeBuilder,
+    BrowserWorkerFallbackTarget, Runtime, RuntimeBuilder,
 };
 use asupersync::types::{
     ReactProviderConfig, ReactProviderPhase, ReactProviderState, WasmAbiOutcomeEnvelope,
@@ -572,4 +572,53 @@ pub fn select_rust_browser_runtime_preferred_dedicated_worker() -> Result<JsValu
             "failed to encode preferred dedicated-worker browser selection: {err}"
         ))
     })
+}
+
+/// A runtime whose tasks only wait for time (scripts/browser_journey_rust_timers.mjs).
+#[wasm_bindgen]
+pub struct RustTimers {
+    runtime: Runtime,
+    woke: js_sys::Function,
+}
+
+#[wasm_bindgen]
+impl RustTimers {
+    /// `woke(name)` is called when a task's wait is over.
+    #[wasm_bindgen(constructor)]
+    pub fn new(woke: js_sys::Function) -> Result<RustTimers, JsValue> {
+        let runtime = RuntimeBuilder::new()
+            .build()
+            .map_err(|err| js_error(format!("the runtime did not build: {err}")))?;
+        Ok(Self { runtime, woke })
+    }
+
+    pub fn sleep(&self, name: String, ms: u32) {
+        self.wait(name, asupersync::time::sleep, ms);
+    }
+
+    /// A timeout around a future that never ends.
+    pub fn time_out(&self, name: String, ms: u32) {
+        let endless =
+            |now, after| asupersync::time::timeout(now, after, std::future::pending::<()>());
+        self.wait(name, endless, ms);
+    }
+
+    /// Drops the runtime and the tasks that still wait.
+    pub fn close(self) {}
+
+    fn wait<F: Future + 'static>(
+        &self,
+        name: String,
+        wait: impl FnOnce(asupersync::types::Time, std::time::Duration) -> F + 'static,
+        ms: u32,
+    ) {
+        let woke = self.woke.clone();
+        drop(self.runtime.spawn_local(async move {
+            let now = asupersync::Cx::current()
+                .expect("a task has a context")
+                .now();
+            wait(now, std::time::Duration::from_millis(ms.into())).await;
+            let _ = woke.call1(&JsValue::NULL, &name.into());
+        }));
+    }
 }

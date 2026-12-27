@@ -1832,3 +1832,311 @@ mod wasm32_runtime_builder_microtask_pump {
         assert_eq!(poll_count.get(), 11);
     }
 }
+
+/// bi2462.217: Rust tasks that only wait for time. The pump went idle without asking
+/// for the next deadline, so nothing woke them.
+#[cfg(target_arch = "wasm32")]
+mod wasm32_runtime_host_timer {
+    use asupersync::Cx;
+    use asupersync::runtime::{Runtime, RuntimeBuilder};
+    use asupersync::time::{sleep, timeout};
+    use asupersync::types::Time;
+    use js_sys::Promise;
+    use std::cell::{Cell, RefCell};
+    use std::fmt::Debug;
+    use std::future::{Future, pending, poll_fn};
+    use std::pin::{Pin, pin};
+    use std::rc::Rc;
+    use std::task::{Poll, Waker};
+    use std::time::Duration;
+    use wasm_bindgen::prelude::wasm_bindgen;
+    use wasm_bindgen_futures::JsFuture;
+    use wasm_bindgen_test::{console_log, wasm_bindgen_test};
+
+    // Records every timer of the page while it exists. Its own waits go past the record.
+    #[wasm_bindgen(inline_js = r#"
+        export class HostTimerLog {
+            constructor() {
+                const set = globalThis.setTimeout, clear = globalThis.clearTimeout;
+                const live = new Map();
+                const armed = [];
+                let firedAt = 0;
+                const run = id => {
+                    const call = live.get(id);
+                    if (!call) return;
+                    live.delete(id);
+                    clear(id);
+                    firedAt = performance.now();
+                    call();
+                };
+                globalThis.setTimeout = (call, ms, ...rest) => {
+                    const id = set(() => run(id), ms);
+                    live.set(id, () => call(...rest));
+                    armed.push(ms);
+                    return id;
+                };
+                globalThis.clearTimeout = id => { live.delete(id); clear(id); };
+                this.now = () => performance.now();
+                this.fired_at = () => firedAt;
+                this.armed = () => armed.join(" ");
+                this.live = () => live.size;
+                this.fire_early = () => [...live.keys()].forEach(run);
+                this.sleep = ms => new Promise(done => set(done, ms));
+                this.restore = () => {
+                    globalThis.setTimeout = set;
+                    globalThis.clearTimeout = clear;
+                };
+            }
+        }
+    "#)]
+    extern "C" {
+        type HostTimerLog;
+        #[wasm_bindgen(constructor)]
+        fn new() -> HostTimerLog;
+        #[wasm_bindgen(method)]
+        fn now(this: &HostTimerLog) -> f64;
+        #[wasm_bindgen(method)]
+        fn fired_at(this: &HostTimerLog) -> f64;
+        #[wasm_bindgen(method)]
+        fn armed(this: &HostTimerLog) -> String;
+        #[wasm_bindgen(method)]
+        fn live(this: &HostTimerLog) -> u32;
+        #[wasm_bindgen(method)]
+        fn fire_early(this: &HostTimerLog);
+        #[wasm_bindgen(method)]
+        fn sleep(this: &HostTimerLog, ms: i32) -> Promise;
+        #[wasm_bindgen(method)]
+        fn restore(this: &HostTimerLog);
+    }
+
+    fn runtime() -> Runtime {
+        RuntimeBuilder::new()
+            .build()
+            .expect("a wasm32 runtime builds")
+    }
+
+    fn now() -> Time {
+        Cx::current().expect("a task has a context").now()
+    }
+
+    async fn host_sleep(timers: &HostTimerLog, ms: i32) {
+        JsFuture::from(timers.sleep(ms))
+            .await
+            .expect("a host timer fires");
+    }
+
+    /// The task's value, or `None` when it has not ended after `ms`.
+    async fn within<T, E: Debug>(
+        timers: &HostTimerLog,
+        ms: i32,
+        task: impl Future<Output = Result<T, E>>,
+    ) -> Option<T> {
+        let mut task = pin!(task);
+        let mut limit = pin!(host_sleep(timers, ms));
+        poll_fn(|cx| {
+            if let Poll::Ready(done) = task.as_mut().poll(cx) {
+                return Poll::Ready(Some(done.expect("the task was not cancelled")));
+            }
+            limit.as_mut().poll(cx).map(|()| None)
+        })
+        .await
+    }
+
+    /// Checks that something due `after_ms` after `start` ended on time. The log names
+    /// the host's own part of the delay, which a busy machine makes large.
+    fn assert_on_time(what: &str, timers: &HostTimerLog, start: f64, after_ms: f64) {
+        let late = timers.now() - start - after_ms;
+        let host = timers.fired_at() - start - after_ms;
+        console_log!(
+            "{what}: due after {after_ms} ms, {late:.1} ms late, the host timer {host:.1} ms late, \
+             armed for [{}] ms",
+            timers.armed()
+        );
+        assert!((-2.0..50.0).contains(&late), "{what}: {late:.1} ms late");
+    }
+
+    /// One timer was armed and is waiting, for `ms` less the few that had passed by then.
+    fn assert_armed_once(timers: &HostTimerLog, ms: u32) {
+        let armed = timers.armed();
+        let delay = armed.parse::<u32>().ok();
+        assert!(
+            timers.live() == 1 && delay.is_some_and(|delay| (ms - 20..=ms).contains(&delay)),
+            "{} timers live, armed for [{armed}] ms instead of {ms} ms",
+            timers.live()
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_task_that_only_sleeps_is_woken() {
+        let timers = HostTimerLog::new();
+        let runtime = runtime();
+        let start = timers.now();
+        let task = runtime.spawn_local(async { sleep(now(), Duration::from_millis(50)).await });
+        assert_eq!(
+            within(&timers, 2_000, task).await,
+            Some(()),
+            "a sleep of 50 ms had not ended after 2 s, host timers: [{}]",
+            timers.armed()
+        );
+        assert_on_time("a sleep alone", &timers, start, 50.0);
+        assert_eq!(timers.live(), 0);
+        timers.restore();
+    }
+
+    #[wasm_bindgen_test]
+    async fn sleeps_end_in_the_order_of_their_deadlines() {
+        let timers = HostTimerLog::new();
+        let runtime = runtime();
+        let ended = Rc::new(RefCell::new(Vec::new()));
+        let start = timers.now();
+        let [long, short] = [150_u64, 40].map(|ms| {
+            let ended = Rc::clone(&ended);
+            runtime.spawn_local(async move {
+                sleep(now(), Duration::from_millis(ms)).await;
+                ended.borrow_mut().push(ms);
+            })
+        });
+        assert_eq!(within(&timers, 2_000, short).await, Some(()));
+        assert_on_time("the shorter sleep", &timers, start, 40.0);
+        assert_eq!(within(&timers, 2_000, long).await, Some(()));
+        assert_on_time("the longer sleep", &timers, start, 150.0);
+        assert_eq!(*ended.borrow(), [40, 150]);
+        timers.restore();
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_timeout_ends_a_future_that_never_does() {
+        struct Dropped(Rc<Cell<bool>>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let timers = HostTimerLog::new();
+        let runtime = runtime();
+        let dropped = Rc::new(Cell::new(false));
+        let held = Dropped(Rc::clone(&dropped));
+        let start = timers.now();
+        let task = runtime.spawn_local(async move {
+            timeout(now(), Duration::from_millis(60), async move {
+                let _held = held;
+                pending::<()>().await;
+            })
+            .await
+            .is_err()
+        });
+        assert_eq!(within(&timers, 2_000, task).await, Some(true));
+        assert_on_time("a timeout", &timers, start, 60.0);
+        assert!(dropped.get(), "the future was dropped");
+        assert_eq!(timers.live(), 0);
+        timers.restore();
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_deadline_shortened_during_the_sleep_moves_the_host_timer() {
+        let timers = HostTimerLog::new();
+        let runtime = runtime();
+        let shorten = Rc::new(Cell::new(false));
+        let sleeper: Rc<RefCell<Option<Waker>>> = Rc::default();
+        let task = {
+            let (shorten, sleeper) = (Rc::clone(&shorten), Rc::clone(&sleeper));
+            runtime.spawn_local(async move {
+                let mut nap = sleep(now(), Duration::from_secs(600));
+                poll_fn(move |cx| {
+                    if shorten.take() {
+                        nap.reset(now() + Duration::from_millis(50));
+                    }
+                    *sleeper.borrow_mut() = Some(cx.waker().clone());
+                    Pin::new(&mut nap).poll(cx)
+                })
+                .await;
+            })
+        };
+        host_sleep(&timers, 20).await;
+        assert_armed_once(&timers, 600_000);
+
+        shorten.set(true);
+        let start = timers.now();
+        let waker = sleeper.borrow_mut().take().expect("the task sleeps");
+        waker.wake();
+        assert_eq!(within(&timers, 2_000, task).await, Some(()));
+        assert_on_time("a shortened sleep", &timers, start, 50.0);
+        assert_eq!(timers.live(), 0, "the timer of ten minutes is gone");
+        timers.restore();
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_sleep_of_thirty_days_needs_one_timer_at_a_time() {
+        // The timer wheel cuts a registration to a week, and the sleep registers again.
+        const WEEK_MS: f64 = 604_800_000.0;
+        let timers = HostTimerLog::new();
+        let runtime = runtime();
+        let task = runtime.spawn_local(async {
+            sleep(now(), Duration::from_secs(30 * 24 * 3_600)).await;
+        });
+        host_sleep(&timers, 1_000).await;
+        for fired in 0..2 {
+            let armed = timers.armed();
+            let delays: Vec<f64> = armed.split(' ').map(|ms| ms.parse().unwrap()).collect();
+            console_log!(
+                "a sleep of thirty days, fired early {fired} times: armed for [{armed}] ms"
+            );
+            assert_eq!((delays.len(), timers.live()), (fired + 1, 1), "[{armed}]");
+            assert!(
+                delays
+                    .iter()
+                    .all(|ms| (WEEK_MS - 10_000.0..=WEEK_MS).contains(ms)),
+                "[{armed}]"
+            );
+            timers.fire_early();
+            host_sleep(&timers, 50).await;
+        }
+        assert!(!task.is_finished());
+        timers.restore();
+    }
+
+    #[wasm_bindgen_test]
+    async fn closing_the_runtime_clears_the_host_timer() {
+        let timers = HostTimerLog::new();
+        let runtime = runtime();
+        let task = runtime.spawn_local(async { sleep(now(), Duration::from_secs(60)).await });
+        host_sleep(&timers, 20).await;
+        assert_armed_once(&timers, 60_000);
+        drop(runtime);
+        assert_eq!(timers.live(), 0);
+        assert!(task.is_finished());
+        timers.restore();
+    }
+
+    /// The runtime's clock took at most 250 ms per read. After an idle time a deadline
+    /// was therefore set too early, and a long sleep ended late.
+    #[wasm_bindgen_test]
+    async fn an_idle_time_does_not_move_the_next_deadlines() {
+        let timers = HostTimerLog::new();
+        let runtime = runtime();
+        let baseline = runtime.spawn_local(async { now() });
+        assert!(within(&timers, 2_000, baseline).await.is_some());
+        host_sleep(&timers, 1_500).await;
+
+        let start = timers.now();
+        let task = runtime.spawn_local(async {
+            let work = sleep(now(), Duration::from_millis(100));
+            timeout(now(), Duration::from_millis(400), work)
+                .await
+                .is_ok()
+        });
+        assert_eq!(
+            within(&timers, 3_000, task).await,
+            Some(true),
+            "work of 100 ms has 400 ms, and {:.0} ms are over",
+            timers.now() - start
+        );
+        assert_on_time("work after an idle time", &timers, start, 100.0);
+
+        let start = timers.now();
+        let task = runtime.spawn_local(async { sleep(now(), Duration::from_millis(900)).await });
+        assert_eq!(within(&timers, 5_000, task).await, Some(()));
+        assert_on_time("a sleep above 250 ms", &timers, start, 900.0);
+        timers.restore();
+    }
+}

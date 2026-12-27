@@ -764,6 +764,35 @@ fn browser_clock_with_a_host_sampler_advances_on_every_read() {
     crate::test_complete!("browser_clock_with_a_host_sampler_advances_on_every_read");
 }
 
+/// bi2462.217: a clock that samples itself had the step limit of a clock that is fed
+/// once per host turn. After ten idle seconds it was behind, a deadline computed from
+/// it was too early, and the reads that caught up let it pass within the same turn.
+#[test]
+fn a_deadline_set_after_an_idle_time_does_not_pass_early() {
+    static HOST_NANOS: AtomicU64 = AtomicU64::new(0);
+    init_test("a_deadline_set_after_an_idle_time_does_not_pass_early");
+    let clock = Arc::new(BrowserMonotonicClock::with_host_sampler(
+        BrowserClockConfig::self_sampled(),
+        || HOST_NANOS.load(Ordering::SeqCst),
+    ));
+    let driver = TimerDriver::with_clock(Arc::clone(&clock));
+    assert_eq!(clock.now(), Time::ZERO, "the first read is the baseline");
+
+    HOST_NANOS.fetch_add(10_000_000_000, Ordering::SeqCst);
+    let set_at = clock.now();
+    driver.register(set_at + Duration::from_secs(5), futures_waker());
+    let early: usize = (0..100).map(|_| driver.process_timers()).sum();
+    assert_eq!(
+        (set_at, early),
+        (Time::from_secs(10), 0),
+        "(clock after ten idle seconds, timers fired before their time)"
+    );
+
+    HOST_NANOS.fetch_add(5_000_000_000, Ordering::SeqCst);
+    assert_eq!(driver.process_timers(), 1);
+    crate::test_complete!("a_deadline_set_after_an_idle_time_does_not_pass_early");
+}
+
 // =========================================================================
 // WallClock Tests
 // =========================================================================

@@ -18,6 +18,16 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A Rust task in a browser wakes from a sleep (`asupersync-bi2462.217`)**:
+    on `wasm32`, a runtime that had nothing left to run never asked the host for
+    a timer. A task that only slept, or a timeout around a future that never
+    ended, waited until something else woke the runtime. An idle runtime now
+    keeps one `setTimeout` for its next deadline and clears it when it closes.
+    The runtime's clock also took at most 250 ms per reading, so after an idle
+    time it was behind, and a new timeout could expire long before its time. It
+    now follows the host at once. Affected: the missing timer v0.5.0 to v0.7.0,
+    the clock v0.6.0 to v0.7.0. A clock that the caller feeds with
+    `observe_host_time` keeps its limit.
   - **A refused Redis Pub/Sub command no longer closes the healthy connection
     (`asupersync-bi2462.311`)**: when `subscribe`, `psubscribe`, `unsubscribe`,
     `punsubscribe` or `ping` of `RedisPubSub` was called with a `Cx` that was

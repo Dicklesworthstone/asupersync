@@ -6823,6 +6823,196 @@ fn browser_host_services_pump_contract_and_local_future_resolution() {
     );
 }
 
+/// A host that writes down what an idle pump asks of its timers.
+struct RecordedTimers;
+
+thread_local! {
+    static HOST_TIMER_CALLS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static LAST_HOST_TIMER: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+impl HostTimers for RecordedTimers {
+    fn set(&self, _pump: &BrowserWorkerPump, delay_ms: i32) -> Option<i32> {
+        let id = LAST_HOST_TIMER.get() + 1;
+        LAST_HOST_TIMER.set(id);
+        HOST_TIMER_CALLS.with_borrow_mut(|calls| calls.push(format!("set {id}: {delay_ms} ms")));
+        Some(id)
+    }
+
+    fn clear(&self, _pump: &BrowserWorkerPump, id: i32) {
+        HOST_TIMER_CALLS.with_borrow_mut(|calls| calls.push(format!("clear {id}")));
+    }
+}
+
+/// What the pump asked for since the last call.
+fn host_timer_calls() -> String {
+    HOST_TIMER_CALLS.take().join(", ")
+}
+
+/// A runtime on a browser pump, with a virtual clock and recorded host timers. A
+/// native host runs no microtasks, so a test calls each pump turn itself.
+fn pump_with_recorded_timers() -> (
+    Runtime,
+    Arc<BrowserWorkerPump>,
+    Arc<crate::time::VirtualClock>,
+) {
+    HOST_TIMER_CALLS.take();
+    LAST_HOST_TIMER.set(0);
+    let mut pump = BrowserWorkerPump::new(32);
+    pump.host_timers = &RecordedTimers;
+    let pump = Arc::new(pump);
+    pump.set_self_weak(Arc::downgrade(&pump));
+    let clock = Arc::new(crate::time::VirtualClock::new());
+    let runtime = RuntimeBuilder::new()
+        .worker_threads(1)
+        .with_timer_driver(TimerDriverHandle::with_virtual_clock(Arc::clone(&clock)))
+        .browser_host_services(Arc::new(BrowserHostServices {
+            pump: Arc::clone(&pump),
+        }))
+        .build()
+        .expect("a runtime on a browser pump builds");
+    (runtime, pump, clock)
+}
+
+fn sleep_in_task(runtime: &Runtime, ms: u64) -> LocalJoinHandle<()> {
+    runtime.spawn_local(async move {
+        let now = Cx::current().expect("a task has a context").now();
+        sleep(now, Duration::from_millis(ms)).await;
+    })
+}
+
+/// The host timer fires after `ms`, and the pump takes the turn it asked for.
+fn fire_after(pump: &BrowserWorkerPump, clock: &crate::time::VirtualClock, ms: u64) {
+    clock.advance(ms * 1_000_000);
+    pump.host_timer_fired();
+    assert!(pump.scheduled.load(Ordering::SeqCst), "a turn is asked for");
+    pump.run_pump_turn();
+}
+
+/// bi2462.217: a browser pump went idle without asking for the next deadline, so a
+/// task that only slept was never woken.
+#[test]
+fn an_idle_browser_pump_arms_one_host_timer_for_its_next_deadline() {
+    let (runtime, pump, clock) = pump_with_recorded_timers();
+    pump.run_pump_turn();
+    assert_eq!(host_timer_calls(), "", "nothing waits for time");
+
+    let long = sleep_in_task(&runtime, 80);
+    let short = sleep_in_task(&runtime, 30);
+    pump.run_pump_turn();
+    assert_eq!(host_timer_calls(), "set 1: 30 ms");
+    pump.run_pump_turn();
+    assert_eq!(host_timer_calls(), "", "the same deadline keeps its timer");
+
+    fire_after(&pump, &clock, 30);
+    assert_eq!((short.is_finished(), long.is_finished()), (true, false));
+    assert_eq!(host_timer_calls(), "set 2: 50 ms");
+
+    // A host may fire early. The clock decides, not the timer.
+    fire_after(&pump, &clock, 49);
+    assert!(!long.is_finished());
+    assert_eq!(host_timer_calls(), "set 3: 1 ms");
+    fire_after(&pump, &clock, 1);
+    assert!(long.is_finished());
+    assert_eq!(host_timer_calls(), "", "no deadline is left");
+}
+
+#[test]
+fn a_browser_pumps_host_timer_follows_the_earliest_deadline() {
+    let (runtime, pump, clock) = pump_with_recorded_timers();
+    let (told, tell) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)));
+    let minute = {
+        let (told, tell) = (Arc::clone(&told), Arc::clone(&tell));
+        runtime.spawn_local(async move {
+            let now = Cx::current().expect("a task has a context").now();
+            let until_told = std::future::poll_fn(move |cx| {
+                if told.load(Ordering::SeqCst) {
+                    return Poll::Ready(());
+                }
+                *tell.lock() = Some(cx.waker().clone());
+                Poll::Pending
+            });
+            crate::time::timeout(now, Duration::from_secs(60), until_told)
+                .await
+                .is_ok()
+        })
+    };
+    pump.run_pump_turn();
+    assert_eq!(host_timer_calls(), "set 1: 60000 ms");
+
+    let short = sleep_in_task(&runtime, 50);
+    pump.run_pump_turn();
+    assert_eq!(host_timer_calls(), "clear 1, set 2: 50 ms");
+    fire_after(&pump, &clock, 50);
+    assert!(short.is_finished());
+    assert_eq!(host_timer_calls(), "set 3: 59950 ms");
+
+    // The timeout ends before its deadline. Nothing waits for time any more.
+    told.store(true, Ordering::SeqCst);
+    let waker: Waker = tell.lock().take().expect("the task waits");
+    waker.wake();
+    pump.run_pump_turn();
+    assert!(minute.is_finished());
+    assert_eq!(host_timer_calls(), "clear 3");
+}
+
+/// A refused turn knows no deadline, and clearing the timer then would lose a wake-up.
+#[test]
+fn a_refused_browser_pump_turn_leaves_the_host_timer_alone() {
+    let (runtime, pump, clock) = pump_with_recorded_timers();
+    let task = sleep_in_task(&runtime, 30);
+    pump.run_pump_turn();
+    assert_eq!(host_timer_calls(), "set 1: 30 ms");
+
+    pump.in_pump.store(true, Ordering::SeqCst);
+    pump.run_pump_turn();
+    pump.in_pump.store(false, Ordering::SeqCst);
+    assert_eq!(host_timer_calls(), "", "the turn was re-entrant");
+
+    let worker = pump.worker.lock();
+    pump.run_pump_turn();
+    drop(worker);
+    assert_eq!(host_timer_calls(), "", "the worker was unavailable");
+
+    fire_after(&pump, &clock, 30);
+    assert!(task.is_finished());
+}
+
+#[test]
+fn dropping_the_runtime_clears_the_browser_pumps_host_timer() {
+    let (runtime, pump, _clock) = pump_with_recorded_timers();
+    let task = sleep_in_task(&runtime, 60_000);
+    pump.run_pump_turn();
+    assert_eq!(host_timer_calls(), "set 1: 60000 ms");
+    drop(runtime);
+    assert_eq!(host_timer_calls(), "clear 1");
+    assert!(task.is_finished());
+
+    // A microtask that was already queued finds no worker and arms nothing.
+    pump.run_pump_turn();
+    assert_eq!(host_timer_calls(), "");
+}
+
+#[test]
+fn a_wait_above_the_hosts_longest_delay_is_cut_and_armed_once() {
+    let (_runtime, pump, _clock) = pump_with_recorded_timers();
+    let wait = Duration::from_millis(1 << 31);
+    for _ in 0..2 {
+        pump.wake_after(wait, Time::ZERO + wait);
+    }
+    assert_eq!(host_timer_calls(), "set 1: 2147483647 ms");
+
+    let delays = [
+        Duration::ZERO,
+        Duration::from_nanos(1),
+        Duration::from_millis(1),
+        Duration::from_nanos(1_000_001),
+        Duration::MAX,
+    ];
+    assert_eq!(delays.map(host_delay_ms), [0, 1, 1, 2, i32::MAX]);
+}
+
 /// br-asupersync-1pi7ne H1, trigger (b): a task that holds a strong
 /// `RuntimeHandle` (an accept loop spawning through a handle) used to keep
 /// the runtime alive forever. shutdown_timeout signalled the workers, but

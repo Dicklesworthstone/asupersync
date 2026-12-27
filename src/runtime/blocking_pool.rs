@@ -1103,7 +1103,10 @@ impl BlockingPool {
     pub fn shutdown_and_wait(&self, timeout: Duration) -> bool {
         self.shutdown();
 
-        let deadline = timeout_deadline(timeout, self.inner.time_getter);
+        // Read the clock only once there is something to wait for. A browser
+        // runtime closes a pool that never had a thread, and on wasm32
+        // `Instant::now` panics.
+        let mut deadline = None;
 
         // Wait until no worker is active, no retiring worker has a replacement
         // hand-off in flight (announced in `replacement_pending` before it
@@ -1124,6 +1127,8 @@ impl BlockingPool {
                     break drain_thread_handles(&mut handles);
                 }
             }
+            let deadline =
+                *deadline.get_or_insert_with(|| timeout_deadline(timeout, self.inner.time_getter));
             let remaining = timeout_remaining(deadline, self.inner.time_getter);
             if remaining.is_zero() {
                 return false;
