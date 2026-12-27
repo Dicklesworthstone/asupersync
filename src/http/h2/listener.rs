@@ -1748,6 +1748,12 @@ impl Drop for InFlightRequestGuard {
 /// Race `fut` against the shutdown signal reaching `ForceClosing`
 /// (HTTP/1.1 server parity): `None` means force-close fired and the future
 /// was dropped without completing.
+/// `fut` as it is, with `Send` proven here. Without this, a crate that names a handler for the
+/// listener has the compiler walk through all of `fut` again, past the default recursion limit.
+fn known_to_be_send<F: Future + Send>(fut: F) -> impl Future<Output = F::Output> + Send {
+    fut
+}
+
 async fn race_force_close<F: Future>(signal: &ShutdownSignal, fut: F) -> Option<F::Output> {
     let mut fut = std::pin::pin!(fut);
     let mut force_close_fut = std::pin::pin!(signal.wait_for_phase(ShutdownPhase::ForceClosing));
@@ -3853,7 +3859,7 @@ where
         let producer_signal = signal.clone();
         let handler_connection_cx = cx.clone();
         let response = {
-            let handler_future = async move {
+            let handler_future = known_to_be_send(async move {
                 match ServerRequestRegion::mint("h2", request_budget, request_now) {
                     Some(region) => {
                         // Race the whole hop against ForceClosing so a slow handler
@@ -3925,7 +3931,7 @@ where
                         }
                     }
                 }
-            };
+            });
 
             if let Some(timeout) = stream_idle_timeout {
                 match crate::time::timeout_at(request_now + timeout, handler_future).await {

@@ -424,7 +424,12 @@ where
                 *body_publication.lock() = Some(ServerHopOutcome::Cancelled);
                 return;
             }
-            let mut execution = Box::pin(CatchUnwind {
+            // The erased type ends the compiler's search for `Send` here. With the
+            // whole exchange in it, a crate that names an SSE handler for the owned
+            // TLS listener would pass the default recursion limit.
+            let mut execution: Pin<
+                Box<dyn Future<Output = std::thread::Result<ServerHopOutcome<R>>> + Send>,
+            > = Box::pin(CatchUnwind {
                 // Each protocol keeps its own drain boundary. In particular,
                 // streaming transport ownership must survive handler timeout.
                 inner: async move { factory(body_cx, region).await },
