@@ -2047,16 +2047,18 @@ async fn stop_group_failure_scenario(cx: Cx, mode: ManagedRestartMode, failure: 
         Poll::Ready(())
     })
     .await;
+    // The route is a child of its own, and the supervisor cancels its children one by one.
+    while router
+        .handle_with_cx(&cx, Request::new("GET", "/health"))
+        .await
+        .status
+        != StatusCode::SERVICE_UNAVAILABLE
+    {
+        yield_now().await;
+    }
     assert!(!witness.retired.load(Ordering::Acquire));
     assert_eq!(starts.load(Ordering::Acquire), 1);
     assert_eq!(sibling_starts.load(Ordering::Acquire), 1);
-    assert_eq!(
-        router
-            .handle_with_cx(&cx, Request::new("GET", "/health"))
-            .await
-            .status,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
     witness.release.store(true, Ordering::Release);
     witness.changed.notify_waiters();
     let report = joined.await.unwrap();
@@ -2354,7 +2356,8 @@ async fn grouped_local_restart_scenario(cx: Cx) {
         .changed
         .wait_until(|| witness.parked.load(Ordering::Acquire))
         .await;
-    while !tree.routes_ready() {
+    // Every worker starts in a task of its own, so nothing else says that the root worker has started.
+    while !tree.routes_ready() || root_starts.load(Ordering::Acquire) != 1 {
         yield_now().await;
     }
     let router = tree.router();
@@ -2477,16 +2480,18 @@ async fn grouped_parent_policy_scenario(cx: Cx, stop: bool, panic: bool) {
         .await;
     assert_eq!(root_starts.load(Ordering::Acquire), 1);
     assert_eq!(worker_starts.load(Ordering::Acquire), 1);
-    assert!(!witness.retired.load(Ordering::Acquire));
+    // A route is a child of its own, and the supervisor cancels its children one by one.
     for path in ["/health", "/workers"] {
-        assert_eq!(
-            router
-                .handle_with_cx(&cx, Request::new("GET", path))
-                .await
-                .status,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        while router
+            .handle_with_cx(&cx, Request::new("GET", path))
+            .await
+            .status
+            != StatusCode::SERVICE_UNAVAILABLE
+        {
+            yield_now().await;
+        }
     }
+    assert!(!witness.retired.load(Ordering::Acquire));
     {
         let mut joined = std::pin::pin!(tree.join());
         poll_fn(|task| {
@@ -2501,7 +2506,10 @@ async fn grouped_parent_policy_scenario(cx: Cx, stop: bool, panic: bool) {
     witness.release.store(true, Ordering::Release);
     witness.changed.notify_waiters();
     if !stop {
-        while worker_starts.load(Ordering::Acquire) != 2 || !tree.routes_ready() {
+        while root_starts.load(Ordering::Acquire) != 2
+            || worker_starts.load(Ordering::Acquire) != 2
+            || !tree.routes_ready()
+        {
             yield_now().await;
         }
         assert_eq!(root_starts.load(Ordering::Acquire), 2);
