@@ -582,6 +582,23 @@ impl CancellationTracer {
             .collect()
     }
 
+    /// The traces in progress that saw no step for the stuck-cancellation timeout.
+    pub(crate) fn stuck_traces(&self) -> Vec<CancellationTraceId> {
+        let now = crate::observability::replayable_system_time();
+        let timeout = Duration::from_millis(self.config.stuck_cancellation_timeout_ms);
+        self.in_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(_, held)| {
+                now.duration_since(held.last_step_time)
+                    .unwrap_or(Duration::ZERO)
+                    >= timeout
+            })
+            .map(|(&trace_id, _)| trace_id)
+            .collect()
+    }
+
     /// Gets traces related to a specific entity.
     pub fn traces_for_entity(&self, entity_id: &str) -> Vec<CancellationTraceId> {
         self.entity_traces

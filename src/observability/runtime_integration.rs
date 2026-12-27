@@ -13,7 +13,7 @@ use crate::observability::cancellation_tracer::{
 use crate::record::region::RegionState;
 use crate::types::{CancelKind, CancelReason, RegionId, TaskId};
 use crate::sync::pl::RwLock;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Integration hooks for cancellation tracing in the runtime.
@@ -57,8 +57,13 @@ impl CancellationTracerIntegration {
         cancel_kind: CancelKind,
         parent_task: Option<TaskId>,
     ) {
+        // A repeated request, for example with a stronger reason, stays in the trace of the first.
+        let tracked = self.task_traces.read().get(&task_id).copied();
+
         // Check if this is part of an existing trace
-        let (trace_id, _is_new_trace) = if let Some(parent) = parent_task {
+        let (trace_id, _is_new_trace) = if let Some(trace_id) = tracked {
+            (trace_id, false)
+        } else if let Some(parent) = parent_task {
             if let Some(&parent_trace_id) = self.task_traces.read().get(&parent) {
                 (parent_trace_id, false)
             } else {
@@ -94,8 +99,10 @@ impl CancellationTracerIntegration {
         );
 
         // Track the trace for this task
-        self.task_traces.write().insert(task_id, trace_id);
-        *self.trace_refs.write().entry(trace_id).or_insert(0) += 1;
+        if tracked.is_none() {
+            self.task_traces.write().insert(task_id, trace_id);
+            *self.trace_refs.write().entry(trace_id).or_insert(0) += 1;
+        }
     }
 
     /// Called when a task acknowledges cancellation.
@@ -193,8 +200,13 @@ impl CancellationTracerIntegration {
         cancel_kind: CancelKind,
         parent_region: Option<RegionId>,
     ) {
+        // A repeated request, for example with a stronger reason, stays in the trace of the first.
+        let tracked = self.region_traces.read().get(&region_id).copied();
+
         // Check if this is part of an existing trace
-        let (trace_id, _is_new_trace) = if let Some(parent) = parent_region {
+        let (trace_id, _is_new_trace) = if let Some(trace_id) = tracked {
+            (trace_id, false)
+        } else if let Some(parent) = parent_region {
             if let Some(&parent_trace_id) = self.region_traces.read().get(&parent) {
                 (parent_trace_id, false)
             } else {
@@ -230,8 +242,10 @@ impl CancellationTracerIntegration {
         );
 
         // Track the trace for this region
-        self.region_traces.write().insert(region_id, trace_id);
-        *self.trace_refs.write().entry(trace_id).or_insert(0) += 1;
+        if tracked.is_none() {
+            self.region_traces.write().insert(region_id, trace_id);
+            *self.trace_refs.write().entry(trace_id).or_insert(0) += 1;
+        }
     }
 
     /// Called when a region state transitions during cancellation.
@@ -309,12 +323,21 @@ impl CancellationTracerIntegration {
         self.region_traces.read().clone()
     }
 
-    /// Cleanup orphaned traces (for maintenance).
+    /// Completes orphaned traces (for periodic maintenance): those that no tracked task or region
+    /// belongs to and that saw no step for
+    /// [`stuck_cancellation_timeout_ms`](CancellationTracerConfig::stuck_cancellation_timeout_ms).
+    ///
+    /// A task or region that never reports its end stays tracked, and so does its trace.
     pub fn cleanup_orphaned_traces(&self) {
-        // This would be called periodically to clean up traces that may have
-        // been orphaned due to unexpected termination or other edge cases.
-        // Implementation would check for traces older than a threshold and
-        // complete them if no active references exist.
+        let stuck = self.tracer.stuck_traces();
+        let mut owned: HashSet<_> = self.task_traces.read().values().copied().collect();
+        owned.extend(self.region_traces.read().values().copied());
+        for trace_id in stuck {
+            if !owned.contains(&trace_id) {
+                self.trace_refs.write().remove(&trace_id);
+                self.tracer.complete_trace(trace_id);
+            }
+        }
     }
 }
 

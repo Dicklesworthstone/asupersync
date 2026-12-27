@@ -18,6 +18,12 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **`CancellationTracerIntegration::cleanup_orphaned_traces` completes
+    orphaned traces (`asupersync-bi2462.233`)**: it did nothing. It now
+    completes each trace that no tracked task or region belongs to and that saw
+    no step for `stuck_cancellation_timeout_ms`. A second cancel request for the
+    same task or region also stays in the trace of the first; it used to start
+    another one, and the first was never completed. Affected: v0.4.3 to v0.7.0.
   - **The graded-obligation report can fail (`asupersync-bi2462.233`)**:
     GRAD-006 (an obligation cannot be cloned) and GRAD-008 (it is `Send` and
     `Sync`) passed whatever the type was. They now ask the compiler about

@@ -53,6 +53,72 @@ fn test_task_cancel_flow() {
 }
 
 #[test]
+fn a_repeated_request_stays_in_the_first_trace_and_the_last_owner_ends_it() {
+    let integration = CancellationTracerIntegration::new(CancellationTracerConfig::default());
+    let reason = CancelReason::user("test");
+    let parent = TaskId::new_for_test(1, 0);
+    let child = TaskId::new_for_test(2, 0);
+    integration.on_task_cancel_initiated(parent, &reason, CancelKind::User, None);
+    integration.on_task_cancel_initiated(child, &reason, CancelKind::User, Some(parent));
+    // Both are asked again, for a stronger reason.
+    let stronger = CancelReason::shutdown();
+    integration.on_task_cancel_initiated(parent, &stronger, CancelKind::Shutdown, None);
+    integration.on_task_cancel_initiated(child, &stronger, CancelKind::Shutdown, Some(parent));
+    assert_eq!(integration.tracer().stats().traces_collected, 1);
+    integration.on_task_cancel_completed(parent);
+    assert_eq!(integration.tracer().in_progress_traces().len(), 1);
+    integration.on_task_cancel_completed(child);
+    assert_eq!(integration.tracer().in_progress_traces(), []);
+
+    let region = RegionId::new_for_test(1, 0);
+    integration.on_region_cancel_initiated(region, &reason, CancelKind::User, None);
+    integration.on_region_cancel_initiated(region, &stronger, CancelKind::Shutdown, None);
+    assert_eq!(integration.tracer().stats().traces_collected, 2);
+    integration.on_region_closed(region);
+    assert_eq!(integration.tracer().in_progress_traces(), []);
+}
+
+#[test]
+fn a_cleanup_completes_the_silent_traces_that_nobody_owns() {
+    let reason = CancelReason::user("test");
+    let task = TaskId::new_for_test(1, 0);
+    let region = RegionId::new_for_test(1, 0);
+    // With each limit: a trace of a task, one of a region, and one that belongs to neither.
+    let after_cleanup = |stuck_cancellation_timeout_ms| {
+        let integration = CancellationTracerIntegration::new(CancellationTracerConfig {
+            stuck_cancellation_timeout_ms,
+            ..CancellationTracerConfig::default()
+        });
+        integration.on_task_cancel_initiated(task, &reason, CancelKind::User, None);
+        integration.on_region_cancel_initiated(region, &reason, CancelKind::User, None);
+        let orphan = integration.tracer().start_trace(
+            "orphan".to_string(),
+            EntityType::Task,
+            &reason,
+            CancelKind::User,
+        );
+        integration.cleanup_orphaned_traces();
+        let mut held = integration.tracer().in_progress_traces();
+        held.sort_unstable();
+        let owned = [
+            integration.active_task_traces()[&task],
+            integration.active_region_traces()[&region],
+        ];
+        let completed = integration.tracer().completed_traces();
+        let completed: Vec<_> = completed.iter().map(|trace| trace.trace_id).collect();
+        (held, completed, owned, orphan)
+    };
+
+    let (held, completed, owned, orphan) = after_cleanup(0);
+    assert_eq!(held, owned);
+    assert_eq!(completed, [orphan]);
+
+    let (held, completed, owned, orphan) = after_cleanup(3_600_000);
+    assert_eq!(held, [owned[0], owned[1], orphan], "silent for too short");
+    assert_eq!(completed, []);
+}
+
+#[test]
 fn test_region_cancel_flow() {
     let config = CancellationTracerConfig::default();
     let integration = CancellationTracerIntegration::new(config);
