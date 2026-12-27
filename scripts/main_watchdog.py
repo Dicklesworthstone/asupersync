@@ -2332,6 +2332,9 @@ def workspace_members(head: str, manifest: dict[str, Any]) -> dict[str, str]:
 
 
 REGISTRATION_CONTRACT = "test_target_registration_contract"
+# It runs scripts/generate_api_surface_map.py, which reads all of these (bi2462.283).
+API_MAP_CONTRACT = "api_surface_map_contract"
+API_MAP_PATHS = re.compile(r"Cargo\.toml|(asupersync-macros/)?src/.+\.rs|examples/.+|artifacts/api_surface_map_v1\.json|scripts/(generate_)?api_surface_map.+")
 
 
 def touches_test_registration(paths: list[str]) -> bool:
@@ -2458,6 +2461,8 @@ def targeted_tests(head: str, paths: list[str]) -> dict[str, Any]:
     in_src = any(path.startswith("src/") and path.endswith(".rs") for path in paths)
     if (in_src or touches_test_registration(paths)) and f"tests/{REGISTRATION_CONTRACT}.rs" in existing:
         groups.setdefault("", set()).add(REGISTRATION_CONTRACT)
+    if any(map(API_MAP_PATHS.fullmatch, paths)) and f"tests/{API_MAP_CONTRACT}.rs" in existing:
+        groups.setdefault("", set()).add(API_MAP_CONTRACT)
     filters = compress_lib_filters(lib_filters)
     return {
         "groups": {k: sorted(v) for k, v in groups.items()},
@@ -2892,7 +2897,8 @@ PERIODIC_LANES = (
         min_passed=90,
     ),
     # What a user of the `asupersync` program meets: a daemon and its clients, local trees, stored traces, and the
-    # programs behind the README's links (bi2462.233, bi2462.282). No other lane runs these suites.
+    # programs behind the README's links and in the map of the API (bi2462.233, .282, .283). No other lane runs these
+    # suites, and they build the crate once for each feature set that an entry point needs.
     Periodic(
         "cli-journeys",
         (
@@ -2902,7 +2908,7 @@ PERIODIC_LANES = (
         dt.timedelta(days=7),
         "test",
         expected_targets=CLI_JOURNEY_SUITES,
-        min_passed=44,
+        min_passed=47,
     ),
     # The ATP services between processes, against somebody who sees and alters every byte, callers who want more than
     # they may have, and connections that only take up room (bi2462.231). The relay's own suite runs in atp-proof.

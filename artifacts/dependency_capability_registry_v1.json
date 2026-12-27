@@ -4637,7 +4637,7 @@
   "api_surface_snapshot": {
     "source_path": "artifacts/api_surface_map_v1.json",
     "root_export_count": 369,
-    "entry_point_count": 19,
+    "entry_point_count": 25,
     "semantic_sha256": "72db91c3814b59d1fe20db2732d224b58c41bf81cf56fc88694fa89513064da9",
     "semantic_projection": "kind TAB name TAB comma-joined-feature-flags TAB cfg NEWLINE in artifact order",
     "selector_policy": "every root export must match at least one selector; required_feature selectors also require that explicit API-map feature flag, and recovery/TLS/service additions must retain their specific capability owners",
@@ -5005,10 +5005,10 @@
       "api_use_case": "atp_daemon",
       "source_path": "examples/atp_daemon_basic.rs",
       "capability_ids": [
-        "CAP-CLI-ATPD",
-        "CAP-QUIC-HTTP3-ATP"
+        "CAP-QUIC-HTTP3-ATP",
+        "CAP-TLS-X509"
       ],
-      "baseline_state": "existing-documentation",
+      "baseline_state": "existing-example",
       "baseline_owner": "asupersync-dep-p1-foundations-upksjk.5.2",
       "e2e_owner": "asupersync-dep-p1-foundations-upksjk.6.3"
     },
@@ -5027,19 +5027,19 @@
     {
       "journey_id": "J-API-HTTP-CLIENT-REQUEST",
       "api_use_case": "http_client_fluent_request",
-      "source_path": "src/http/h1/http_client.rs",
+      "source_path": "tests/http_client_fluent_request_wire_conformance.rs",
       "capability_ids": [
         "CAP-PUBLIC-API-TOPOLOGY",
         "CAP-POLLING-SOCKET"
       ],
-      "baseline_state": "existing-source",
+      "baseline_state": "existing-test",
       "baseline_owner": "asupersync-dep-p1-foundations-upksjk.5.2",
       "e2e_owner": "asupersync-dep-p1-foundations-upksjk.6.3"
     },
     {
       "journey_id": "J-API-HTTP-CLIENT-POOL",
       "api_use_case": "http_client_pool",
-      "source_path": "src/real_http_h1_client_pool_integration_e2e_tests.rs",
+      "source_path": "tests/http_client_pool_wait.rs",
       "capability_ids": [
         "CAP-PUBLIC-API-TOPOLOGY",
         "CAP-POLLING-SOCKET",
@@ -5064,7 +5064,7 @@
     {
       "journey_id": "J-API-MPSC-SELECT",
       "api_use_case": "mpsc_select",
-      "source_path": "examples/channel_mpsc_select_e2e.rs",
+      "source_path": "examples/onramp_level3.rs",
       "capability_ids": [
         "CAP-STRUCTURED-CONCURRENCY",
         "CAP-REAL-SERVICE-E2E"
@@ -5076,11 +5076,11 @@
     {
       "journey_id": "J-API-PROCESS-GROUP",
       "api_use_case": "process_group_model",
-      "source_path": "src/spork.rs",
+      "source_path": "tests/spork_process_group_determinism.rs",
       "capability_ids": [
         "CAP-STRUCTURED-CONCURRENCY"
       ],
-      "baseline_state": "existing-source",
+      "baseline_state": "existing-test",
       "baseline_owner": "asupersync-dep-p1-foundations-upksjk.5.2",
       "e2e_owner": "asupersync-dep-p1-foundations-upksjk.6.4"
     },
@@ -5111,7 +5111,7 @@
     {
       "journey_id": "J-API-RAPTORQ",
       "api_use_case": "raptorq_transfer",
-      "source_path": "src/real_raptorq_scheduler_e2e_tests.rs",
+      "source_path": "tests/raptorq_pipeline_roundtrip_conformance.rs",
       "capability_ids": [
         "CAP-SIMD-RAPTORQ",
         "CAP-QUIC-HTTP3-ATP"
@@ -5160,47 +5160,47 @@
     {
       "journey_id": "J-API-WEB-PANIC",
       "api_use_case": "web_catch_panic",
-      "source_path": "tests/web_middleware_panic_recovery_audit.rs",
+      "source_path": "examples/web_middleware.rs",
       "capability_ids": [
         "CAP-DIAGNOSTICS",
         "CAP-STRUCTURED-CONCURRENCY"
       ],
-      "baseline_state": "existing-test",
+      "baseline_state": "existing-example",
       "baseline_owner": "asupersync-dep-p1-foundations-upksjk.5.2",
       "e2e_owner": "asupersync-dep-p1-foundations-upksjk.6.4"
     },
     {
       "journey_id": "J-API-WEB-COMPRESSION",
       "api_use_case": "web_compression",
-      "source_path": "src/web/compress.rs",
+      "source_path": "examples/web_middleware.rs",
       "capability_ids": [
         "CAP-HTTP-COMPRESSION"
       ],
-      "baseline_state": "existing-source",
+      "baseline_state": "existing-example",
       "baseline_owner": "asupersync-dep-p1-foundations-upksjk.5.2",
       "e2e_owner": "asupersync-0h6myr.5.7"
     },
     {
       "journey_id": "J-API-WEB-TRACE",
       "api_use_case": "web_request_trace",
-      "source_path": "tests/web_middleware_golden.rs",
+      "source_path": "examples/web_middleware.rs",
       "capability_ids": [
         "CAP-DIAGNOSTICS",
         "CAP-REGEX-PRIVACY"
       ],
-      "baseline_state": "existing-test",
+      "baseline_state": "existing-example",
       "baseline_owner": "asupersync-dep-p1-foundations-upksjk.5.2",
       "e2e_owner": "asupersync-dep-p1-foundations-upksjk.6.2"
     },
     {
       "journey_id": "J-API-WEB-MIDDLEWARE",
       "api_use_case": "web_router_middleware",
-      "source_path": "src/web/router.rs",
+      "source_path": "examples/web_middleware.rs",
       "capability_ids": [
         "CAP-PUBLIC-API-TOPOLOGY",
         "CAP-STRUCTURED-CONCURRENCY"
       ],
-      "baseline_state": "existing-source",
+      "baseline_state": "existing-example",
       "baseline_owner": "asupersync-dep-p1-foundations-upksjk.5.2",
       "e2e_owner": "asupersync-dep-p1-foundations-upksjk.6.3"
     },
@@ -5219,14 +5219,82 @@
     {
       "journey_id": "J-API-WEB-TIMEOUT",
       "api_use_case": "web_timeout_budget",
-      "source_path": "src/web/middleware.rs",
+      "source_path": "examples/web_middleware.rs",
       "capability_ids": [
         "CAP-STRUCTURED-CONCURRENCY",
         "CAP-TIME-UTC-RFC3339"
       ],
-      "baseline_state": "existing-source",
+      "baseline_state": "existing-example",
       "baseline_owner": "asupersync-dep-p1-foundations-upksjk.5.2",
       "e2e_owner": "asupersync-dep-p1-foundations-upksjk.6.4"
+    },
+    {
+      "journey_id": "J-API-DYNAMIC-SUPERVISOR",
+      "api_use_case": "dynamic_supervisor",
+      "source_path": "examples/dynamic_workers.rs",
+      "capability_ids": [
+        "CAP-STRUCTURED-CONCURRENCY"
+      ],
+      "baseline_state": "existing-example",
+      "baseline_owner": "asupersync-dep-p1-foundations-upksjk.5.2",
+      "e2e_owner": "asupersync-dep-p1-foundations-upksjk.6.3"
+    },
+    {
+      "journey_id": "J-API-EVENT-MANAGER",
+      "api_use_case": "event_manager",
+      "source_path": "examples/event_manager_handlers.rs",
+      "capability_ids": [
+        "CAP-STRUCTURED-CONCURRENCY"
+      ],
+      "baseline_state": "existing-example",
+      "baseline_owner": "asupersync-dep-p1-foundations-upksjk.5.2",
+      "e2e_owner": "asupersync-dep-p1-foundations-upksjk.6.3"
+    },
+    {
+      "journey_id": "J-API-GLOBAL-NAMES",
+      "api_use_case": "global_names",
+      "source_path": "examples/global_names.rs",
+      "capability_ids": [
+        "CAP-STRUCTURED-CONCURRENCY"
+      ],
+      "baseline_state": "existing-example",
+      "baseline_owner": "asupersync-dep-p1-foundations-upksjk.5.2",
+      "e2e_owner": "asupersync-dep-p1-foundations-upksjk.6.3"
+    },
+    {
+      "journey_id": "J-API-PROCESS-GROUP-BROADCAST",
+      "api_use_case": "process_group_broadcast",
+      "source_path": "examples/process_group_broadcast.rs",
+      "capability_ids": [
+        "CAP-STRUCTURED-CONCURRENCY"
+      ],
+      "baseline_state": "existing-example",
+      "baseline_owner": "asupersync-dep-p1-foundations-upksjk.5.2",
+      "e2e_owner": "asupersync-dep-p1-foundations-upksjk.6.3"
+    },
+    {
+      "journey_id": "J-API-RUNTIME-INSPECTOR",
+      "api_use_case": "runtime_inspector",
+      "source_path": "examples/runtime_inspector.rs",
+      "capability_ids": [
+        "CAP-DIAGNOSTICS",
+        "CAP-STRUCTURED-CONCURRENCY"
+      ],
+      "baseline_state": "existing-example",
+      "baseline_owner": "asupersync-dep-p1-foundations-upksjk.5.2",
+      "e2e_owner": "asupersync-dep-p1-foundations-upksjk.6.3"
+    },
+    {
+      "journey_id": "J-API-TYPED-REMOTE-CALL",
+      "api_use_case": "typed_remote_call",
+      "source_path": "examples/typed_remote_add.rs",
+      "capability_ids": [
+        "CAP-STRUCTURED-CONCURRENCY",
+        "CAP-TLS-X509"
+      ],
+      "baseline_state": "existing-example",
+      "baseline_owner": "asupersync-dep-p1-foundations-upksjk.5.2",
+      "e2e_owner": "asupersync-dep-p1-foundations-upksjk.6.3"
     },
     {
       "journey_id": "J-USER-GENERIC-SERDE",

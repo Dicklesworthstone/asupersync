@@ -1,7 +1,8 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +20,9 @@ use asupersync::types::CxInner;
 use parking_lot::RwLock;
 
 const ARTIFACT: &str = "artifacts/api_surface_map_v1.json";
+const GENERATOR: &str = "scripts/generate_api_surface_map.py";
+const CONFIG: &str = "scripts/api_surface_map_config_v1.json";
+const EXAMPLES: &str = "examples/metadata.json";
 const SOURCE: &str = "src/lib.rs";
 const README: &str = "README.md";
 const AGENTS: &str = "AGENTS.md";
@@ -186,6 +190,9 @@ fn api_surface_entry_points_are_actionable() {
         "entry_points must cover at least 10 use cases"
     );
 
+    let examples: Value = serde_json::from_str(&read(EXAMPLES)).expect("the index is JSON");
+    let examples = examples["examples"].as_array().expect("examples");
+
     let mut seen = BTreeSet::new();
     for entry in entry_points {
         let use_case = entry["use_case"]
@@ -207,6 +214,16 @@ fn api_surface_entry_points_are_actionable() {
             entry["example"]["exists"], true,
             "entry point {use_case} must record existing example"
         );
+        if example_path.starts_with("examples/") {
+            let example = examples
+                .iter()
+                .find(|example| example["file"] == example_path)
+                .unwrap_or_else(|| panic!("{EXAMPLES} has no {example_path}"));
+            assert_eq!(
+                entry["example"]["command"], example["run_command"],
+                "{ARTIFACT} and {EXAMPLES} start {example_path} alike"
+            );
+        }
     }
 
     let route_entry = entry_points
@@ -221,6 +238,116 @@ fn api_surface_entry_points_are_actionable() {
         route_entry["example"]["path"],
         "tests/web_router_dump_format.rs"
     );
+}
+
+/// The map that the generator writes for `config`, or why it refuses.
+fn generate(config: &Path) -> Result<Value, String> {
+    let folder = tempfile::tempdir().expect("a folder for the map");
+    let map = folder.path().join("map.json");
+    let ran = Command::new("python3")
+        .arg(repo_path(GENERATOR))
+        .arg("--config")
+        .arg(config)
+        .arg("--output")
+        .arg(&map)
+        .output()
+        .expect("python3 starts");
+    if !ran.status.success() {
+        return Err(String::from_utf8_lossy(&ran.stderr).into_owned());
+    }
+    let map = fs::read_to_string(map).expect("the generator wrote the map");
+    Ok(serde_json::from_str(&map).expect("the map is JSON"))
+}
+
+/// Most commits move lines and some reword a sentence, so these two may be older in the committed
+/// map. docs/release_checklist.md renews them.
+fn without_lines_and_sentences(mut map: Value) -> Value {
+    for list in ["root_exports", "modules"] {
+        for export in map[list].as_array_mut().expect("a list of exports") {
+            let export = export.as_object_mut().expect("an export");
+            export.remove("line");
+            export.remove("doc");
+        }
+    }
+    map
+}
+
+#[test]
+fn the_committed_map_is_what_the_generator_writes_today() {
+    let today = generate(&repo_path(CONFIG)).unwrap_or_else(|refusal| panic!("{refusal}"));
+    let undocumented: Vec<_> = today["root_exports"]
+        .as_array()
+        .expect("root_exports must be an array")
+        .iter()
+        .filter(|export| export["doc"] == "")
+        .map(|export| &export["name"])
+        .collect();
+    assert!(
+        undocumented.is_empty(),
+        "no sentence of documentation found for {undocumented:?}"
+    );
+
+    let committed: Value = serde_json::from_str(&read(ARTIFACT)).expect("artifact must be JSON");
+    let (committed, today) = (
+        without_lines_and_sentences(committed),
+        without_lines_and_sentences(today),
+    );
+    for part in ["entry_points", "root_exports", "modules"] {
+        let known: BTreeSet<_> = committed[part]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(Value::to_string)
+            .collect();
+        let new: Vec<_> = today[part]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .filter(|row| !known.contains(&row.to_string()))
+            .collect();
+        assert!(
+            new.is_empty(),
+            "run `python3 {GENERATOR}`; {ARTIFACT} lacks in {part}: {new:#?}"
+        );
+    }
+    assert!(
+        committed == today,
+        "run `python3 {GENERATOR}`; {ARTIFACT} has something that is gone"
+    );
+}
+
+/// Controls: entry points that a reader could not run, or that would not show what they promise.
+#[test]
+fn the_generator_refuses_an_entry_point_that_does_not_run() {
+    let config: Value = serde_json::from_str(&read(CONFIG)).expect("the configuration is JSON");
+    let folder = tempfile::tempdir().expect("a folder for the configuration");
+    let planted = folder.path().join("config.json");
+    for (field, value, reason) in [
+        (
+            // The map listed this file; no `mod` names it, so nothing ever compiled it.
+            "example_path",
+            json!("src/real_raptorq_scheduler_e2e_tests.rs"),
+            "is neither an example nor an integration test",
+        ),
+        (
+            "example_path",
+            json!("tests/conformance/mod.rs"),
+            "is neither an example nor an integration test",
+        ),
+        (
+            "example_path",
+            json!("examples/no_such_example.rs"),
+            "does not exist",
+        ),
+        ("symbol", json!("channel::NoSuchSymbol"), "does not name"),
+        ("features", json!(["no-such-feature"]), "has no feature"),
+    ] {
+        let mut config = config.clone();
+        config["entry_points"][0][field] = value;
+        fs::write(&planted, config.to_string()).expect("write the configuration");
+        let refusal = generate(&planted).expect_err("the generator refuses the entry point");
+        assert!(refusal.contains(reason), "{field}: {refusal}");
+    }
 }
 
 #[test]

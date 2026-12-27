@@ -58,7 +58,7 @@
     },
     {
       "use_case": "structured_scope",
-      "symbol": "Cx + Scope",
+      "symbol": "Cx + proc_macros::scope!",
       "summary": "Own spawned work under a structured scope.",
       "example_path": "examples/macros_basic.rs"
     },
@@ -71,8 +71,8 @@
     {
       "use_case": "mpsc_select",
       "symbol": "channel::mpsc",
-      "summary": "Use two-phase MPSC send/receive paths in an end-to-end example.",
-      "example_path": "examples/channel_mpsc_select_e2e.rs"
+      "summary": "Reserve a place in an MPSC channel, then send; the lab names a permit that is lost.",
+      "example_path": "examples/onramp_level3.rs"
     },
     {
       "use_case": "cancellation_injection",
@@ -88,19 +88,19 @@
     },
     {
       "use_case": "http_client_pool",
-      "symbol": "http",
-      "summary": "Exercise HTTP client pooling and protocol behavior.",
-      "example_path": "src/real_http_h1_client_pool_integration_e2e_tests.rs"
+      "symbol": "http::h1::HttpClient",
+      "summary": "Reuse the connections of a client, and wait for one when a host has as many as it may.",
+      "example_path": "tests/http_client_pool_wait.rs"
     },
     {
       "use_case": "http_client_fluent_request",
-      "symbol": "http::Client",
+      "symbol": "http::h1::HttpClient",
       "summary": "Build an explicit-Cx pooled HTTP request with fluent headers, query, JSON body, timeout, and response helpers.",
-      "example_path": "src/http/h1/http_client.rs"
+      "example_path": "tests/http_client_fluent_request_wire_conformance.rs"
     },
     {
       "use_case": "supervised_app",
-      "symbol": "spork",
+      "symbol": "app::AppSpec",
       "summary": "Build a minimal supervised application topology.",
       "example_path": "examples/spork_minimal_supervised_app.rs"
     },
@@ -108,7 +108,7 @@
       "use_case": "process_group_model",
       "symbol": "spork::process_group",
       "summary": "Use deterministic node-local process-group names, member snapshots, event cursors, and broadcast accounting.",
-      "example_path": "src/spork.rs"
+      "example_path": "tests/spork_process_group_determinism.rs"
     },
     {
       "use_case": "process_group_broadcast",
@@ -142,33 +142,36 @@
     },
     {
       "use_case": "runtime_inspector",
-      "symbol": "observability::TaskInspector",
+      "symbol": "runtime::Runtime::task_inspector",
       "summary": "See which task holds an obligation, directly and over HTTP.",
       "example_path": "examples/runtime_inspector.rs"
     },
     {
       "use_case": "raptorq_transfer",
-      "symbol": "raptorq",
-      "summary": "Run a deterministic RaptorQ transfer workflow.",
-      "example_path": "src/real_raptorq_scheduler_e2e_tests.rs"
+      "symbol": "raptorq::RaptorQReceiver",
+      "summary": "Encode an object into symbols, lose some, and decode it at the receiver.",
+      "example_path": "tests/raptorq_pipeline_roundtrip_conformance.rs"
     },
     {
       "use_case": "atp_daemon",
-      "symbol": "atp",
-      "summary": "Start from the native ATP daemon example.",
+      "symbol": "net::atp::sdk::AtpSdk",
+      "summary": "Receive files over QUIC from the senders on a list until the daemon is stopped, and send some.",
       "example_path": "examples/atp_daemon_basic.rs"
     },
     {
       "use_case": "prometheus_metrics",
       "symbol": "observability",
       "summary": "Expose metrics with the Prometheus example surface.",
-      "example_path": "examples/prometheus_metrics.rs"
+      "example_path": "examples/prometheus_metrics.rs",
+      "features": [
+        "metrics"
+      ]
     },
     {
       "use_case": "web_router_middleware",
-      "symbol": "web::Router::layer + web::middleware::Layer",
-      "summary": "Stack middleware onion-style onto a router via the unified Layer trait.",
-      "example_path": "src/web/router.rs"
+      "symbol": "web::Router::layer",
+      "summary": "Stack middleware onto a router; the layer added last is the outermost.",
+      "example_path": "examples/web_middleware.rs"
     },
     {
       "use_case": "web_router_routes",
@@ -180,25 +183,25 @@
       "use_case": "web_request_trace",
       "symbol": "web::middleware::RequestTraceLayer",
       "summary": "Structured request/response logging with outcome severity, duration, and 499-on-cancel.",
-      "example_path": "tests/web_middleware_golden.rs"
+      "example_path": "examples/web_middleware.rs"
     },
     {
       "use_case": "web_catch_panic",
       "symbol": "web::middleware::CatchPanicLayer",
       "summary": "Convert handler panics into [ASUP-E502] 500 responses without killing the worker.",
-      "example_path": "tests/web_middleware_panic_recovery_audit.rs"
+      "example_path": "examples/web_middleware.rs"
     },
     {
       "use_case": "web_timeout_budget",
       "symbol": "web::middleware::TimeoutLayer",
       "summary": "Per-route timeouts, optionally tightened by the request budget (min-plus).",
-      "example_path": "src/web/middleware.rs"
+      "example_path": "examples/web_middleware.rs"
     },
     {
       "use_case": "web_compression",
       "symbol": "web::middleware::CompressionLayer",
       "summary": "Negotiated response compression as a router layer.",
-      "example_path": "src/web/compress.rs"
+      "example_path": "examples/web_middleware.rs"
     }
   ]
 }

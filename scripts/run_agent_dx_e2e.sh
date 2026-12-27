@@ -8,15 +8,17 @@
 # Stages (each timed; emitted to events.ndjson):
 #   1. API surface map     — every entry_point in artifacts/api_surface_map_v1.json resolves to a
 #                            file that exists on disk (the map cannot promise a symbol it can't reach).
+#                            scripts/generate_api_surface_map.py refuses one that Cargo cannot run, and
+#                            tests/cli_journeys_e2e.rs builds and runs them all (weekly, in the watchdog).
 #   2. Error-code registry — 3 ASUP-Exxx codes resolve via docs/error_codes/registry.json to a
 #                            remediation page that carries the required template sections
 #                            (Symptom / Probable Causes / Fix / Example / Related).
 #   3. Guide templates     — AGENT-DX-TEMPLATE marker blocks in TESTING_FOR_AGENTS.md are extracted
 #                            and type-checked via rch (graceful skip while the guide has no markers).
-#   4. Live failure->code->registry — the canonical obligation-leak failure surfaces an [ASUP-Exxx]
-#                            token (proven by the runtime's own display_prefixes_live_asup_codes test
-#                            via rch), and that token resolves back through the registry. Removing the
-#                            registry row makes THIS stage fail (the deliberate-breakage rehearsal).
+#   4. Live failure->code->registry — a program that forgets a permit prints an [ASUP-Exxx] token, the
+#                            registry leads from it to a page, and what the page says ends the leak
+#                            (scenario E2E-CLI-09, via rch). Removing the registry row makes THIS stage
+#                            fail (the deliberate-breakage rehearsal).
 #   5. Summary             — schema-stable summary.json (e2e-suite-summary-v3) + events.ndjson with
 #                            per-stage timing and repro commands.
 #
@@ -194,30 +196,26 @@ PY
     emit_event live_failure_chain failed "obligation-leak code ${LEAK_CODE} does NOT resolve in the registry (broken affordance chain)" "$(took "$t0" "$(now_s)")"
     return 0
   fi
-  # (b) failure -> code: prove the runtime actually surfaces the token, via its own canonical test
-  #     (Error::new(ErrorKind::ObligationLeak).to_string() == "[ASUP-E101] ObligationLeak").
+  # (b) failure -> code -> page -> fix, in a program of its own.
   if [ "$AGENT_DX_SKIP_RCH" = "1" ]; then
     emit_event live_failure_chain skipped "${LEAK_CODE} resolves in registry; live-emission test skipped (AGENT_DX_SKIP_RCH=1)" "$(took "$t0" "$(now_s)")"
     return 0
   fi
   local tgt="${TMPDIR:-/tmp}/rch_target_agent_dx_leak"
   # br-asupersync-763izv, two defects fixed here:
-  # (1) FAIL-OPEN: the filter used the bare test name with --exact, but the
-  #     canonical test's full name is module-qualified
-  #     (error::tests::display_prefixes_live_asup_codes). --exact therefore
+  # (1) FAIL-OPEN: the filter named the test without its module, so --exact
   #     matched ZERO tests, cargo exits 0 on an empty filter, and the stage
-  #     reported "canonical test green" having run nothing. The filter now
-  #     uses the full path AND the pass is gated on the harness reporting
-  #     exactly one test run — a renamed/moved test fails the stage instead
-  #     of silently emptying it.
+  #     reported "canonical test green" having run nothing. The pass is gated
+  #     on the harness reporting exactly one test run — a renamed/moved test
+  #     fails the stage instead of silently emptying it.
   # (2) OOM: the full lib-test binary link (dev-dep-unified feature graph,
   #     see br-asupersync-z2kt29) with default test-profile debug info was
   #     SIGKILLed on standard fleet workers at ~754s wall. Debug info off
   #     (CARGO_PROFILE_TEST_DEBUG=0 + -C debuginfo=0, the repo's standard
   #     test trim) fits the link on standard workers.
-  if rch exec -- env CARGO_TARGET_DIR="$tgt" CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 RUSTFLAGS='-C debuginfo=0' cargo test -p asupersync --lib error::tests::display_prefixes_live_asup_codes -- --exact >"$OUT/leak_test.log" 2>&1 \
+  if rch exec -- env CARGO_TARGET_DIR="$tgt" CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 RUSTFLAGS='-C debuginfo=0' cargo test -p asupersync --features cli --test cli_journeys_e2e e2e_cli_09_the_page_of_a_printed_code_ends_the_leak -- --exact >"$OUT/leak_test.log" 2>&1 \
     && grep -q "^test result: ok. 1 passed" "$OUT/leak_test.log"; then
-    emit_event live_failure_chain passed "obligation-leak failure surfaces ${LEAK_CODE} (canonical test ran 1/1 green) and resolves in registry" "$(took "$t0" "$(now_s)")"
+    emit_event live_failure_chain passed "a program that forgets a permit prints ${LEAK_CODE}, and the fix on its page ends the leak (1/1 green)" "$(took "$t0" "$(now_s)")"
   else
     emit_event live_failure_chain failed "live-emission test failed/blocked/zero-ran (see leak_test.log) — chain unproven" "$(took "$t0" "$(now_s)")"
   fi

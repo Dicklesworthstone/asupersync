@@ -1395,7 +1395,7 @@ fn documented_api_entry_points_have_exact_journey_owners() {
         journey_use_cases, source_use_cases,
         "api_surface_map entry-point journeys drifted"
     );
-    assert_eq!(source_use_cases.len(), 19);
+    assert_eq!(source_use_cases.len(), 25);
     assert!(
         journey_ids.len() >= 30,
         "dependency-specific user journeys must remain explicit"

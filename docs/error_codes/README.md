@@ -11,11 +11,16 @@ short remediation page with the same template:
 - Example
 - Related
 
-`status = "live"` means the token is already emitted from `src/`.
+`status = "live"` means that the library or one of its programs prints the
+token. `status = "lint"` means that only a check of this repository's own
+source prints it, `scripts/semantic_lint.py`; no program can show it.
 `status = "reserved"` means the code and remediation page are allocated for
 the next source-wiring slice. Reserved codes are still useful for issue
 triage, but tests must not claim they are emitted until a source reference
 lands.
+
+An `asupersync::error::Error` starts with a token only if
+`ErrorKind::asup_code()` returns one for its kind. Most kinds have none.
 
 ## First-Day Catalog
 
@@ -68,10 +73,10 @@ lands.
 | ASUP-E804 | live | raptorq | [ATP pacer stall](./ASUP-E804.md) |
 | ASUP-E805 | live | raptorq | [ATP decode-rank stall](./ASUP-E805.md) |
 | ASUP-E901 | live | config-build | [Config invalid](./ASUP-E901.md) |
-| ASUP-E902 | live | config-build | [Semantic lint ambient determinism](./ASUP-E902.md) |
-| ASUP-E903 | live | config-build | [Semantic lint await holding resource](./ASUP-E903.md) |
-| ASUP-E904 | live | config-build | [Semantic lint loop checkpoint](./ASUP-E904.md) |
-| ASUP-E905 | live | config-build | [Semantic lint outcome severity](./ASUP-E905.md) |
-| ASUP-E906 | live | config-build | [Semantic lint race loser drain](./ASUP-E906.md) |
-| ASUP-E907 | live | config-build | [Semantic lint cleanup budget](./ASUP-E907.md) |
-| ASUP-E908 | live | config-build | [Semantic lint core Tokio boundary](./ASUP-E908.md) |
+| ASUP-E902 | lint | config-build | [Semantic lint ambient determinism](./ASUP-E902.md) |
+| ASUP-E903 | lint | config-build | [Semantic lint await holding resource](./ASUP-E903.md) |
+| ASUP-E904 | lint | config-build | [Semantic lint loop checkpoint](./ASUP-E904.md) |
+| ASUP-E905 | lint | config-build | [Semantic lint outcome severity](./ASUP-E905.md) |
+| ASUP-E906 | lint | config-build | [Semantic lint race loser drain](./ASUP-E906.md) |
+| ASUP-E907 | lint | config-build | [Semantic lint cleanup budget](./ASUP-E907.md) |
+| ASUP-E908 | lint | config-build | [Semantic lint core Tokio boundary](./ASUP-E908.md) |

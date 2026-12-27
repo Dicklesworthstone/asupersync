@@ -1,7 +1,7 @@
 {
   "schema_version": "asupersync-error-code-registry-v1",
   "namespace": "ASUP-Exxx",
-  "updated": "2026-09-01",
+  "updated": "2026-12-25",
   "ranges": [
     {
       "range": "ASUP-E0xx",
@@ -962,7 +962,7 @@
       "code": "ASUP-E902",
       "name": "semantic-lint-ambient-determinism",
       "area": "config-build",
-      "status": "live",
+      "status": "lint",
       "summary": "The semantic lint runner found ambient time or entropy in lab-sensitive code.",
       "probable_causes": [
         "Code used host wall-clock, monotonic time, or process entropy inside a replay-sensitive surface.",
@@ -980,7 +980,7 @@
       "code": "ASUP-E903",
       "name": "semantic-lint-await-holding-resource",
       "area": "config-build",
-      "status": "live",
+      "status": "lint",
       "summary": "The semantic lint runner found an await while a lock, permit, lease, or capability token remained live.",
       "probable_causes": [
         "A guard or permit binding stayed in scope across an await point.",
@@ -998,7 +998,7 @@
       "code": "ASUP-E904",
       "name": "semantic-lint-loop-checkpoint",
       "area": "config-build",
-      "status": "live",
+      "status": "lint",
       "summary": "The semantic lint runner found an async infinite loop without an explicit cancellation checkpoint.",
       "probable_causes": [
         "A loop awaits work repeatedly but never polls cancellation.",
@@ -1016,7 +1016,7 @@
       "code": "ASUP-E905",
       "name": "semantic-lint-outcome-severity",
       "area": "config-build",
-      "status": "live",
+      "status": "lint",
       "summary": "The semantic lint runner found ignored or collapsed Outcome severity.",
       "probable_causes": [
         "Outcome::Cancelled or Outcome::Panicked was mapped to a successful value.",
@@ -1034,7 +1034,7 @@
       "code": "ASUP-E906",
       "name": "semantic-lint-race-loser-drain",
       "area": "config-build",
-      "status": "live",
+      "status": "lint",
       "summary": "The semantic lint runner found a race loser that appears dropped or defused without loser-drain proof.",
       "probable_causes": [
         "A loser-named handle was dropped without abort, join, drain, or cancel evidence.",
@@ -1052,7 +1052,7 @@
       "code": "ASUP-E907",
       "name": "semantic-lint-cleanup-budget",
       "area": "config-build",
-      "status": "live",
+      "status": "lint",
       "summary": "The semantic lint runner found cleanup, drain, or finalizer code without an explicit bounded budget.",
       "probable_causes": [
         "Cleanup used Budget::INFINITE or ad hoc wall-duration constants.",
@@ -1070,7 +1070,7 @@
       "code": "ASUP-E908",
       "name": "semantic-lint-core-tokio-boundary",
       "area": "config-build",
-      "status": "live",
+      "status": "lint",
       "summary": "The semantic lint runner found malformed or leaking Tokio feature-boundary evidence.",
       "probable_causes": [
         "A production dependency graph is not classified tokio-free.",

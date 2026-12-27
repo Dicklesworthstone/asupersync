@@ -8,7 +8,8 @@ the receipt that goes into the release bead before `cargo publish`.
    Version Timeline bullet, README's crates.io snippet shows the new version.
    Receipt: the commit hash.
 2. **Compatibility floor.** Public surface compared against `v0.4.3`
-   (`artifacts/api_surface_map_v1.json` regenerated and diffed); any removed
+   (`artifacts/api_surface_map_v1.json` regenerated with
+   `python3 scripts/generate_api_surface_map.py` and diffed); any removed
    or changed public item is a release hold unless the owner approved it in
    writing. Receipt: the diff summary in the bead.
 3. **Gates on the exact commit.** `cargo check --all-targets --all-features

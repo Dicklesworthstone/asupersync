@@ -6,17 +6,35 @@
 
 #![cfg(unix)]
 
-use serde_json::json;
+use asupersync::Cx;
+use asupersync::channel::session::tracked_channel;
+use asupersync::cx::ChildRegionSpec;
+use asupersync::runtime::RuntimeBuilder;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const GUIDE: &str = "docs/distributed_and_otp_building_blocks.md";
+const API_MAP: &str = "artifacts/api_surface_map_v1.json";
+const ERROR_CODES: &str = "docs/error_codes/registry.json";
 /// The longest that one example may run, without its build.
 const RUN_LIMIT: Duration = Duration::from_secs(60);
+/// The same for the tests of one file.
+const TESTS_LIMIT: Duration = Duration::from_secs(600);
+const BUILD_LIMIT: Duration = Duration::from_secs(5400);
+
+/// Of two cargo commands with one target folder the second waits for the first, and that would
+/// count as time that its program runs. So the scenarios that start cargo take turns.
+static CARGO: Mutex<()> = Mutex::new(());
+
+fn cargo_turn() -> MutexGuard<'static, ()> {
+    CARGO.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn read(file: &str) -> String {
     std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).expect(file)
@@ -79,12 +97,15 @@ struct Run {
     children_left: usize,
 }
 
-/// Runs cargo as a process group of its own, so that no child escapes the check.
 fn run_cargo(arguments: &[&str], limit: Duration) -> Run {
+    run(Command::new(env!("CARGO")).args(arguments), limit)
+}
+
+/// Runs a program as a process group of its own, so that no child escapes the check.
+fn run(program: &mut Command, limit: Duration) -> Run {
     let folder = tempfile::tempdir().expect("a folder for the output");
     let path = |name: &str| folder.path().join(name);
-    let mut child = Command::new(env!("CARGO"))
-        .args(arguments)
+    let mut child = program
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .stdin(Stdio::null())
         .stdout(File::create(path("stdout")).expect("stdout"))
@@ -127,6 +148,7 @@ fn run_cargo(arguments: &[&str], limit: Duration) -> Run {
 
 #[test]
 fn e2e_cli_10_a_reader_of_the_readme_finds_and_runs_each_building_block() {
+    let _turn = cargo_turn();
     let steps = steps_behind(&read("README.md"), &read(GUIDE));
     assert_eq!(
         steps.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -157,7 +179,7 @@ fn e2e_cli_10_a_reader_of_the_readme_finds_and_runs_each_building_block() {
         let build: Vec<&str> = std::iter::once("build")
             .chain(words[2..].iter().copied())
             .collect();
-        let built = run_cargo(&build, Duration::from_secs(5400));
+        let built = run_cargo(&build, BUILD_LIMIT);
         let started = Instant::now();
         let ran = run_cargo(&words[1..], RUN_LIMIT);
         let succeeded = ran.status.is_some_and(|status| status.success());
@@ -185,6 +207,193 @@ fn e2e_cli_10_a_reader_of_the_readme_finds_and_runs_each_building_block() {
             failures.push(format!(
                 "{anchor}: `{}` ended with {:?}, {} processes left, stdout {:?}, stderr:\n{}\nbuild:\n{}",
                 step.command, ran.status, ran.children_left, ran.stdout, ran.stderr, built.stderr
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// How many tests the output of `cargo test` says have passed.
+fn tests_passed(stdout: &str) -> u64 {
+    stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("test result: ok. ")?.split(' ').next())
+        .filter_map(|count| count.parse::<u64>().ok())
+        .sum()
+}
+
+#[test]
+fn e2e_cli_09_every_entry_point_of_the_api_map_builds_and_runs() {
+    let _turn = cargo_turn();
+    let map: Value = serde_json::from_str(&read(API_MAP)).expect(API_MAP);
+    let mut by_command: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    for entry in map["entry_points"].as_array().expect("entry points") {
+        let command = entry["example"]["command"].as_str().expect("a command");
+        by_command.entry(command).or_default().push(entry);
+    }
+    assert!(!by_command.is_empty(), "{API_MAP} has entry points");
+
+    let mut failures = Vec::new();
+    for (command, entries) in &by_command {
+        let words: Vec<&str> = command.split(' ').collect();
+        let (build, limit) = match words[1] {
+            "run" => (vec!["build"], RUN_LIMIT),
+            "test" => (vec!["test", "--no-run"], TESTS_LIMIT),
+            other => panic!("cargo {other} runs no entry point"),
+        };
+        // Build first, so that the limit is one for the program alone.
+        let build: Vec<&str> = build
+            .into_iter()
+            .chain(words[2..].iter().copied())
+            .collect();
+        let built_in = Instant::now();
+        let built = run_cargo(&build, BUILD_LIMIT);
+        let build_ms = u64::try_from(built_in.elapsed().as_millis()).ok();
+        let started = Instant::now();
+        let ran = run_cargo(&words[1..], limit);
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).ok();
+        let tests = (words[1] == "test").then(|| tests_passed(&ran.stdout));
+        let passed = ran.status.is_some_and(|status| status.success())
+            && ran.children_left == 0
+            && tests != Some(0);
+        for entry in entries {
+            println!(
+                "E2E_ROW {}",
+                json!({
+                    "schema_version": 1,
+                    "bead_id": "asupersync-bi2462.283",
+                    "scenario_id": "E2E-CLI-09",
+                    "step": entry["use_case"],
+                    "commit": std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned()),
+                    "entry_point": entry["symbol"],
+                    "target": entry["example"]["path"],
+                    "command": command,
+                    "expected_outcome": "passed",
+                    "observed_outcome": if passed { "passed" } else { "failed" },
+                    "exit_code": ran.status.and_then(|status| status.code()),
+                    "tests_passed": tests,
+                    "build_ms": build_ms,
+                    "duration_ms": duration_ms,
+                    "children_left": ran.children_left,
+                })
+            );
+        }
+        if !passed {
+            failures.push(format!(
+                "`{command}` ended with {:?}, {} processes left, {tests:?} tests passed, stdout:\n{}\nstderr:\n{}\nbuild:\n{}",
+                ran.status, ran.children_left, ran.stdout, ran.stderr, built.stderr
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// Control: Cargo has no target for a file that no `mod` names, as two entry points once were.
+#[test]
+fn a_file_that_nothing_compiles_is_no_entry_point() {
+    let _turn = cargo_turn();
+    let orphan = "real_raptorq_scheduler_e2e_tests";
+    for kind in ["--example", "--test"] {
+        let ran = run_cargo(&["build", kind, orphan], RUN_LIMIT);
+        assert!(
+            ran.status.is_some_and(|status| !status.success()) && ran.stderr.contains(orphan),
+            "{:?}: {}",
+            ran.status,
+            ran.stderr
+        );
+    }
+}
+
+/// Tells a second start of this program what becomes of its permit.
+const PERMIT_ENDS_BY: &str = "E2E_CLI_09_PERMIT_ENDS_BY";
+
+/// The program of a reader: it reserves a place in a channel, and then the permit is sent,
+/// aborted, or forgotten.
+fn permit_program(end: &str) {
+    let runtime = RuntimeBuilder::current_thread().build().expect("a runtime");
+    runtime.block_on(async {
+        let cx = Cx::current().expect("the main task has a context");
+        let region = cx
+            .open_child_region(ChildRegionSpec::inherit())
+            .await
+            .expect("a child region");
+        let (sender, _receiver) = tracked_channel::<u8>(1);
+        let permit = sender.reserve(region.cx()).await.expect("a free place");
+        match end {
+            "send" => assert!(permit.send(7).is_ok(), "the receiver is there"),
+            "abort" => {
+                let _proof = permit.abort();
+            }
+            _ => drop(permit),
+        }
+        region.close().await.expect("the region closes");
+    });
+}
+
+#[test]
+fn e2e_cli_09_the_page_of_a_printed_code_ends_the_leak() {
+    if let Ok(end) = std::env::var(PERMIT_ENDS_BY) {
+        return permit_program(&end);
+    }
+    let registry: Value = serde_json::from_str(&read(ERROR_CODES)).expect(ERROR_CODES);
+    let mut failures = Vec::new();
+    // The page of the code says that each reserve needs a matching commit or abort.
+    for (step, end, leaks) in [
+        ("a permit that is forgotten", "drop", true),
+        ("a permit that is sent", "send", false),
+        ("a permit that is aborted", "abort", false),
+    ] {
+        let ran = run(
+            Command::new(std::env::current_exe().expect("the path of this program"))
+                .args(["--exact", "--nocapture"])
+                .arg("e2e_cli_09_the_page_of_a_printed_code_ends_the_leak")
+                .env(PERMIT_ENDS_BY, end),
+            RUN_LIMIT,
+        );
+        let code = ran
+            .stderr
+            .split_once("[ASUP-")
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .map(|(number, _)| format!("ASUP-{number}"));
+        let entry = registry["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .find(|entry| code.as_deref() == entry["code"].as_str());
+        let page = entry.and_then(|entry| entry["doc_path"].as_str());
+        let fix = page.map(read).and_then(|page| {
+            let (_, fix) = page.split_once("\n## Fix\n")?;
+            Some(fix.split("\n## ").next()?.to_owned())
+        });
+        let succeeded = ran.status.is_some_and(|status| status.success());
+        let passed = if leaks {
+            !succeeded
+                && code.as_deref() == Some("ASUP-E101")
+                && entry.is_some_and(|entry| entry["status"] == "live")
+                && fix.is_some_and(|fix| fix.contains("matching commit or abort"))
+        } else {
+            succeeded && code.is_none() && tests_passed(&ran.stdout) == 1
+        };
+        println!(
+            "E2E_ROW {}",
+            json!({
+                "schema_version": 1,
+                "bead_id": "asupersync-bi2462.283",
+                "scenario_id": "E2E-CLI-09",
+                "step": step,
+                "commit": std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned()),
+                "target": file!(),
+                "expected_outcome": "passed",
+                "observed_outcome": if passed { "passed" } else { "failed" },
+                "exit_code": ran.status.and_then(|status| status.code()),
+                "code": code,
+                "page": page,
+            })
+        );
+        if !passed {
+            failures.push(format!(
+                "{step}: {:?}, code {code:?}, page {page:?}, stderr:\n{}",
+                ran.status, ran.stderr
             ));
         }
     }

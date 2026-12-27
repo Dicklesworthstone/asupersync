@@ -75,6 +75,18 @@ artifacts.
     sends over each transport. `docs/atp_cli_architecture.md` showed a command with
     `--delete` that no parser accepts. The README also says how to install `atp` and
     `atpd`, which no release archive contains (`asupersync-bi2462.284`).
+  - **What the API map recommends can be run (`asupersync-bi2462.283`)**:
+    `artifacts/api_surface_map_v1.json` names one example or test for each use case. Two of
+    the 19 were files that nothing compiled, and five were files of the library itself. Each
+    of the now 25 is a Cargo example or test and stands there with its command. The map also
+    says in a sentence what each export is; 357 of 373 of these were empty.
+  - The example `atp_daemon_basic` receives files over QUIC from the senders on a list and
+    sends some to itself. It used to define types of its own and moved no byte. It now needs
+    `--features tls`. `macros_nested` and `macros_error_handling` run on the real runtime,
+    and `web_middleware` is new (`asupersync-bi2462.143`).
+  - In `docs/error_codes/registry.json` the codes ASUP-E902 to ASUP-E908 have the status
+    `lint` instead of `live`: only a check of this repository's source prints them, and no
+    program can (`asupersync-bi2462.283`).
   - **Capability tokens can be revoked (`asupersync-bi2462.241`)**: the contract of
     the token model promised revocation that cascades to descendants, and there was
     no code for it. A leaked token was good until it expired, or for ever, and the

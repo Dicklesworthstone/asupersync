@@ -155,8 +155,8 @@ fn semantic_lint_asup_codes_are_registered_documented_and_cataloged() {
             .unwrap_or_else(|| panic!("{} missing from registry", case.asup_code));
         assert_eq!(
             string(entry, "status"),
-            "live",
-            "{} must be live because the runner emits it",
+            "lint",
+            "{} must be a lint code because only the runner prints it",
             case.asup_code
         );
         assert_eq!(

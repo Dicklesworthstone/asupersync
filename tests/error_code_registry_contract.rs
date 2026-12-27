@@ -133,7 +133,7 @@ fn readme_catalog_entries() -> BTreeMap<String, ReadmeCatalogEntry> {
         let code = cells[0];
         assert!(is_error_code(code), "catalog row has invalid code: {line}");
         assert!(
-            matches!(cells[1], "live" | "reserved"),
+            matches!(cells[1], "live" | "lint" | "reserved"),
             "catalog row has invalid status: {line}"
         );
 
@@ -181,7 +181,7 @@ fn error_code_registry_schema_and_pages_are_complete() {
             );
         }
         assert!(
-            matches!(as_str(entry, "status"), "live" | "reserved"),
+            matches!(as_str(entry, "status"), "live" | "lint" | "reserved"),
             "{code} has invalid status"
         );
         assert!(
@@ -278,22 +278,52 @@ fn live_error_codes_are_bidirectionally_linked_to_source() {
         );
     }
 
-    for (code, entry) in by_code {
-        if as_str(entry, "status") != "live" {
-            continue;
-        }
-        let refs = as_array(entry, "source_refs");
-        assert!(!refs.is_empty(), "live {code} must list source refs");
-        let mut found_in_refs = false;
-        for source_ref in refs {
-            let path = source_ref
-                .as_str()
-                .unwrap_or_else(|| panic!("{code} source ref must be a string"));
-            let text = read(path);
-            found_in_refs |= text.contains(&code);
-        }
-        assert!(found_in_refs, "live {code} not found in listed source refs");
-    }
+    let unprinted: Vec<_> = by_code
+        .values()
+        .filter(|entry| !is_printed(entry))
+        .map(|entry| as_str(entry, "code"))
+        .collect();
+    assert!(
+        unprinted.is_empty(),
+        "their source_refs do not print them: {unprinted:?}"
+    );
+}
+
+/// Whether one of the files that `entry` lists prints its code: for a live code a file of the
+/// library or its programs, outside a comment, and for a lint code a script.
+fn is_printed(entry: &Value) -> bool {
+    let code = as_str(entry, "code");
+    let (folder, comment) = match as_str(entry, "status") {
+        "live" => ("src/", "//"),
+        "lint" => ("scripts/", "#"),
+        _ => return true,
+    };
+    as_array(entry, "source_refs")
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|path| path.starts_with(folder))
+        .any(|path| {
+            read(path)
+                .lines()
+                .any(|line| line.contains(code) && !line.trim_start().starts_with(comment))
+        })
+}
+
+/// Controls: what `is_printed` must refuse.
+#[test]
+fn a_code_that_nothing_prints_is_not_live() {
+    let printed = |code: &str, status: &str, source: &str| {
+        is_printed(&serde_json::json!({
+            "code": code, "status": status, "source_refs": [source],
+        }))
+    };
+    assert!(printed("ASUP-E101", "live", "src/error.rs"));
+    assert!(!printed("ASUP-E999", "live", "src/error.rs"));
+    // Named only in the documentation of a function there.
+    assert!(!printed("ASUP-E101", "live", "src/actor.rs"));
+    // A program of the library cannot show what only a script prints.
+    assert!(printed("ASUP-E902", "lint", "scripts/semantic_lint.py"));
+    assert!(!printed("ASUP-E902", "live", "scripts/semantic_lint.py"));
 }
 
 #[test]

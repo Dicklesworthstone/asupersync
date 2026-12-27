@@ -7,15 +7,17 @@
   "entry_points": [
     {
       "example": {
+        "command": "cargo run --example atp_daemon_basic --features tls",
         "exists": true,
         "path": "examples/atp_daemon_basic.rs"
       },
-      "summary": "Start from the native ATP daemon example.",
-      "symbol": "atp",
+      "summary": "Receive files over QUIC from the senders on a list until the daemon is stopped, and send some.",
+      "symbol": "net::atp::sdk::AtpSdk",
       "use_case": "atp_daemon"
     },
     {
       "example": {
+        "command": "cargo run --example cancellation_injection",
         "exists": true,
         "path": "examples/cancellation_injection.rs"
       },
@@ -25,6 +27,7 @@
     },
     {
       "example": {
+        "command": "cargo run --example dynamic_workers",
         "exists": true,
         "path": "examples/dynamic_workers.rs"
       },
@@ -34,6 +37,7 @@
     },
     {
       "example": {
+        "command": "cargo run --example event_manager_handlers",
         "exists": true,
         "path": "examples/event_manager_handlers.rs"
       },
@@ -43,6 +47,7 @@
     },
     {
       "example": {
+        "command": "cargo run --example global_names",
         "exists": true,
         "path": "examples/global_names.rs"
       },
@@ -52,24 +57,27 @@
     },
     {
       "example": {
+        "command": "cargo test --test http_client_fluent_request_wire_conformance",
         "exists": true,
-        "path": "src/http/h1/http_client.rs"
+        "path": "tests/http_client_fluent_request_wire_conformance.rs"
       },
       "summary": "Build an explicit-Cx pooled HTTP request with fluent headers, query, JSON body, timeout, and response helpers.",
-      "symbol": "http::Client",
+      "symbol": "http::h1::HttpClient",
       "use_case": "http_client_fluent_request"
     },
     {
       "example": {
+        "command": "cargo test --test http_client_pool_wait --features test-internals",
         "exists": true,
-        "path": "src/real_http_h1_client_pool_integration_e2e_tests.rs"
+        "path": "tests/http_client_pool_wait.rs"
       },
-      "summary": "Exercise HTTP client pooling and protocol behavior.",
-      "symbol": "http",
+      "summary": "Reuse the connections of a client, and wait for one when a host has as many as it may.",
+      "symbol": "http::h1::HttpClient",
       "use_case": "http_client_pool"
     },
     {
       "example": {
+        "command": "cargo test --test frankenlab_integration",
         "exists": true,
         "path": "tests/frankenlab_integration.rs"
       },
@@ -79,15 +87,17 @@
     },
     {
       "example": {
+        "command": "cargo run --example onramp_level3",
         "exists": true,
-        "path": "examples/channel_mpsc_select_e2e.rs"
+        "path": "examples/onramp_level3.rs"
       },
-      "summary": "Use two-phase MPSC send/receive paths in an end-to-end example.",
+      "summary": "Reserve a place in an MPSC channel, then send; the lab names a permit that is lost.",
       "symbol": "channel::mpsc",
       "use_case": "mpsc_select"
     },
     {
       "example": {
+        "command": "cargo run --example process_group_broadcast",
         "exists": true,
         "path": "examples/process_group_broadcast.rs"
       },
@@ -97,8 +107,9 @@
     },
     {
       "example": {
+        "command": "cargo test --test spork_process_group_determinism",
         "exists": true,
-        "path": "src/spork.rs"
+        "path": "tests/spork_process_group_determinism.rs"
       },
       "summary": "Use deterministic node-local process-group names, member snapshots, event cursors, and broadcast accounting.",
       "symbol": "spork::process_group",
@@ -106,6 +117,7 @@
     },
     {
       "example": {
+        "command": "cargo run --example prometheus_metrics --features metrics",
         "exists": true,
         "path": "examples/prometheus_metrics.rs"
       },
@@ -115,6 +127,7 @@
     },
     {
       "example": {
+        "command": "cargo run --example macros_race",
         "exists": true,
         "path": "examples/macros_race.rs"
       },
@@ -124,15 +137,17 @@
     },
     {
       "example": {
+        "command": "cargo test --test raptorq_pipeline_roundtrip_conformance",
         "exists": true,
-        "path": "src/real_raptorq_scheduler_e2e_tests.rs"
+        "path": "tests/raptorq_pipeline_roundtrip_conformance.rs"
       },
-      "summary": "Run a deterministic RaptorQ transfer workflow.",
-      "symbol": "raptorq",
+      "summary": "Encode an object into symbols, lose some, and decode it at the receiver.",
+      "symbol": "raptorq::RaptorQReceiver",
       "use_case": "raptorq_transfer"
     },
     {
       "example": {
+        "command": "cargo run --example external_consumer",
         "exists": true,
         "path": "examples/external_consumer.rs"
       },
@@ -142,33 +157,37 @@
     },
     {
       "example": {
+        "command": "cargo run --example runtime_inspector",
         "exists": true,
         "path": "examples/runtime_inspector.rs"
       },
       "summary": "See which task holds an obligation, directly and over HTTP.",
-      "symbol": "observability::TaskInspector",
+      "symbol": "runtime::Runtime::task_inspector",
       "use_case": "runtime_inspector"
     },
     {
       "example": {
+        "command": "cargo run --example macros_basic",
         "exists": true,
         "path": "examples/macros_basic.rs"
       },
       "summary": "Own spawned work under a structured scope.",
-      "symbol": "Cx + Scope",
+      "symbol": "Cx + proc_macros::scope!",
       "use_case": "structured_scope"
     },
     {
       "example": {
+        "command": "cargo run --example spork_minimal_supervised_app --features test-internals",
         "exists": true,
         "path": "examples/spork_minimal_supervised_app.rs"
       },
       "summary": "Build a minimal supervised application topology.",
-      "symbol": "spork",
+      "symbol": "app::AppSpec",
       "use_case": "supervised_app"
     },
     {
       "example": {
+        "command": "cargo run --example typed_remote_add --features tls",
         "exists": true,
         "path": "examples/typed_remote_add.rs"
       },
@@ -178,8 +197,9 @@
     },
     {
       "example": {
+        "command": "cargo run --example web_middleware --features compression",
         "exists": true,
-        "path": "tests/web_middleware_panic_recovery_audit.rs"
+        "path": "examples/web_middleware.rs"
       },
       "summary": "Convert handler panics into [ASUP-E502] 500 responses without killing the worker.",
       "symbol": "web::middleware::CatchPanicLayer",
@@ -187,8 +207,9 @@
     },
     {
       "example": {
+        "command": "cargo run --example web_middleware --features compression",
         "exists": true,
-        "path": "src/web/compress.rs"
+        "path": "examples/web_middleware.rs"
       },
       "summary": "Negotiated response compression as a router layer.",
       "symbol": "web::middleware::CompressionLayer",
@@ -196,8 +217,9 @@
     },
     {
       "example": {
+        "command": "cargo run --example web_middleware --features compression",
         "exists": true,
-        "path": "tests/web_middleware_golden.rs"
+        "path": "examples/web_middleware.rs"
       },
       "summary": "Structured request/response logging with outcome severity, duration, and 499-on-cancel.",
       "symbol": "web::middleware::RequestTraceLayer",
@@ -205,15 +227,17 @@
     },
     {
       "example": {
+        "command": "cargo run --example web_middleware --features compression",
         "exists": true,
-        "path": "src/web/router.rs"
+        "path": "examples/web_middleware.rs"
       },
-      "summary": "Stack middleware onion-style onto a router via the unified Layer trait.",
-      "symbol": "web::Router::layer + web::middleware::Layer",
+      "summary": "Stack middleware onto a router; the layer added last is the outermost.",
+      "symbol": "web::Router::layer",
       "use_case": "web_router_middleware"
     },
     {
       "example": {
+        "command": "cargo test --test web_router_dump_format",
         "exists": true,
         "path": "tests/web_router_dump_format.rs"
       },
@@ -223,8 +247,9 @@
     },
     {
       "example": {
+        "command": "cargo run --example web_middleware --features compression",
         "exists": true,
-        "path": "src/web/middleware.rs"
+        "path": "examples/web_middleware.rs"
       },
       "summary": "Per-route timeouts, optionally tightened by the request budget (min-plus).",
       "symbol": "web::middleware::TimeoutLayer",
@@ -237,17 +262,15 @@
     "config_path": "scripts/api_surface_map_config_v1.json",
     "notes": [
       "Default contract compares root public exports from src/lib.rs for fast drift detection.",
-      "Pass --rustdoc-json to extend item-level extraction without changing the artifact contract."
+      "It has no methods and no signatures of functions; read rustdoc for those."
     ],
-    "rustdoc_json_input": null,
-    "rustdoc_json_supported": true,
     "source_kind": "src-lib-rs-root-export-scan",
     "source_path": "src/lib.rs"
   },
   "modules": [
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Actor abstraction for region-owned, message-driven concurrency.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -259,7 +282,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic Testing for Actor System Core Modules br-metamorphic-24",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -271,7 +294,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Source-owned adapter certification declarations.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -283,7 +306,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Experimental: not used by the runtime.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -295,7 +318,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "SPORK Application layer: `AppSpec` + `AppHandle`.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -319,7 +342,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "ATP timing side-channel detection conformance tests.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -331,7 +354,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Ambient authority audit and hardening.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -343,7 +366,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Bytes and Buffer Management",
       "feature_flags": [],
       "kind": "module",
       "line": 197,
@@ -353,7 +376,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic testing for hot-path bytes, io, and time modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -365,7 +388,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Symbol broadcast cancellation protocol.",
       "feature_flags": [],
       "kind": "module",
       "line": 198,
@@ -375,7 +398,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic tests for cancel/*, cx/*, runtime/*, and channel/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -397,7 +420,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Channel Ordering Invariants Conformance Test Harness (br-conformance-4)",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -409,7 +432,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"cli\")]",
-      "doc": "",
+      "doc": "CLI utilities for Asupersync tools.",
       "feature_flags": [
         "cli"
       ],
@@ -421,7 +444,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic testing for CLI modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -433,7 +456,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Codec traits, built-in codecs, and framed transport adapters.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -445,7 +468,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Combinators for structured concurrency.",
       "feature_flags": [],
       "kind": "module",
       "line": 202,
@@ -455,7 +478,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Combinator Family Conformance Tests",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -467,7 +490,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"zstd\")]",
-      "doc": "",
+      "doc": "Streaming compression over the runtime's async I/O traits.",
       "feature_flags": [
         "zstd"
       ],
@@ -479,7 +502,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Configuration documents, tuning, and runtime profiles.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -491,7 +514,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Conformance testing infrastructure for runtime implementations.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -503,7 +526,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Console rendering primitives for terminal diagnostics and debugging.",
       "feature_flags": [],
       "kind": "module",
       "line": 209,
@@ -523,7 +546,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic testing for cx/*, obligation/leak_check+lyapunov, and trace/dpor modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -535,7 +558,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic Testing for Context, Scheduler & Remote Modules br-metamorphic-25",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -561,7 +584,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic tests for database/* and grpc/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -573,7 +596,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Database Metamorphic Testing: Connection Pooling, Authentication, and Transaction Isolation",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -585,7 +608,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Conformance tests for database primitives.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -597,7 +620,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "RaptorQ decoding pipeline (Phase 0).",
       "feature_flags": [
         "full-runtime"
       ],
@@ -609,7 +632,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"desktop-runtime-profile\")]",
-      "doc": "",
+      "doc": "Bounded runtime configuration for native desktop hosts.",
       "feature_flags": [
         "desktop-runtime-profile"
       ],
@@ -621,7 +644,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"desktop-runtime-profile\")]",
-      "doc": "",
+      "doc": "Bounded owned and host runtime samples for the desktop profile.",
       "feature_flags": [
         "desktop-runtime-profile"
       ],
@@ -633,7 +656,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Deterministic State Layer Golden Artifact Testing br-golden-3",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -645,7 +668,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Distributed region encoding, symbol distribution, recovery, and consensus.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -657,7 +680,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic testing for distributed consistent hashing and obligation e-process monitoring.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -669,7 +692,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Distributed Primitives Conformance Tests",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -681,7 +704,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "br-conformance-20 Distributed, security, and codec hot path conformance tests.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -693,7 +716,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic tests for distributed/*, service/*, and messaging/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -705,7 +728,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "RaptorQ encoding pipeline (Phase 0).",
       "feature_flags": [
         "full-runtime"
       ],
@@ -717,7 +740,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Epoch model types for time-bounded distributed operations.",
       "feature_flags": [],
       "kind": "module",
       "line": 223,
@@ -727,7 +750,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Error types and error handling strategy for Asupersync.",
       "feature_flags": [],
       "kind": "module",
       "line": 224,
@@ -737,7 +760,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Error Message Golden Artifacts (br-golden-5)",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -749,7 +772,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Spork Evidence Ledger Schema + Deterministic Rendering (bd-2dfoo)",
       "feature_flags": [
         "full-runtime"
       ],
@@ -761,7 +784,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Evidence sink trait and backends for runtime decision tracing (bd-1e2if.3).",
       "feature_flags": [
         "full-runtime"
       ],
@@ -785,7 +808,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic testing for filesystem and configuration modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -797,7 +820,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "br-conformance-17 FS Protocol Conformance Tests",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -809,7 +832,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Async future utilities.",
       "feature_flags": [],
       "kind": "module",
       "line": 262,
@@ -819,7 +842,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "GenServer: typed request-response and actor-adjacent message loop.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -831,7 +854,7 @@
     },
     {
       "cfg": "#[cfg(all( test, any( feature = \"legacy-internal-test-harnesses\", feature = \"serialization-golden-harnesses\" ) ))]",
-      "doc": "",
+      "doc": "Golden Artifact Testing for Hot-Path Modules br-golden-1",
       "feature_flags": [
         "legacy-internal-test-harnesses",
         "serialization-golden-harnesses"
@@ -858,7 +881,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Conformance tests for gRPC protocol primitives.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -884,7 +907,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "HTTP and gRPC Protocol Metamorphic Testing",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -896,7 +919,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Async I/O traits, adapters, and capability infrastructure.",
       "feature_flags": [],
       "kind": "module",
       "line": 236,
@@ -906,7 +929,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "br-conformance-18 IO, bytes, and time hot path conformance tests.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -930,7 +953,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Conformance tests for lab/* deterministic runtime.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -942,7 +965,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic tests for lab/*, trace/*, observability/*, and security/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -954,7 +977,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Process links and bidirectional exit signal propagation (Spork).",
       "feature_flags": [
         "full-runtime"
       ],
@@ -966,7 +989,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Messaging surfaces for external services today, and the future native Semantic Subject Fabric.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -978,7 +1001,7 @@
     },
     {
       "cfg": "#[cfg(all( test, any( feature = \"legacy-internal-test-harnesses\", feature = \"serialization-golden-harnesses\" ) ))]",
-      "doc": "",
+      "doc": "Conformance tests for messaging primitives.",
       "feature_flags": [
         "legacy-internal-test-harnesses",
         "serialization-golden-harnesses"
@@ -991,7 +1014,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Messaging and Scheduler Deep Dive Metamorphic Testing",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1003,7 +1026,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Migration path and backward compatibility layer.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -1015,7 +1038,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Process monitors and deterministic down notifications.",
       "feature_flags": [],
       "kind": "module",
       "line": 243,
@@ -1025,7 +1048,7 @@
     },
     {
       "cfg": "#[cfg(any(target_arch = \"wasm32\", feature = \"native-runtime\"))]",
-      "doc": "",
+      "doc": "Async networking primitives.",
       "feature_flags": [
         "native-runtime"
       ],
@@ -1037,7 +1060,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "br-conformance-19 Network Layer, CLI, and Audit Conformance Tests",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1049,7 +1072,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic tests for net/* and http/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1061,7 +1084,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Obligation analysis: static leak checking, graded types, marking, and contracts.",
       "feature_flags": [],
       "kind": "module",
       "line": 246,
@@ -1071,7 +1094,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic testing for obligation/*, choreography/*, and record/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1083,7 +1106,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic testing for obligation/* and combinator/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1095,7 +1118,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Obligation Leak Prevention Conformance Test Harness (br-conformance-2)",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1107,7 +1130,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Comprehensive observability and logging infrastructure.",
       "feature_flags": [],
       "kind": "module",
       "line": 247,
@@ -1117,7 +1140,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Plan DAG IR for concurrency combinators.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -1129,7 +1152,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic testing for plan/* and trace/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1141,7 +1164,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "One import to productivity: `use asupersync::prelude::*;`.",
       "feature_flags": [],
       "kind": "module",
       "line": 250,
@@ -1151,7 +1174,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"proc-macros\")]",
-      "doc": "",
+      "doc": "Proc-macro structured-concurrency DSL available when `proc-macros` is enabled.",
       "feature_flags": [
         "proc-macros"
       ],
@@ -1177,7 +1200,7 @@
     },
     {
       "cfg": "#[cfg(all( test, any( feature = \"legacy-internal-test-harnesses\", feature = \"serialization-golden-harnesses\" ) ))]",
-      "doc": "",
+      "doc": "Protocol/Serialization Golden Artifact Testing br-golden-2",
       "feature_flags": [
         "legacy-internal-test-harnesses",
         "serialization-golden-harnesses"
@@ -1190,7 +1213,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Public API Surface Golden Artifact Testing br-golden-4",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1212,7 +1235,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Deep Dive Metamorphic Testing for RaptorQ Forward Error Correction",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1224,7 +1247,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "RaptorQ RFC 6330 conformance checks over production seams.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1236,7 +1259,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"channel-mpsc-select-e2e\")]",
-      "doc": "",
+      "doc": "br-e2e-226: channel/mpsc <-> combinator/select integration E2E tests",
       "feature_flags": [
         "channel-mpsc-select-e2e"
       ],
@@ -1248,7 +1271,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"cross-subsystem-recovery-e2e\"))]",
-      "doc": "",
+      "doc": "Maintained cross-subsystem recovery journeys for `asupersync-d24mms.12.3`.",
       "feature_flags": [
         "cross-subsystem-recovery-e2e"
       ],
@@ -1260,7 +1283,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"real-service-e2e\"))]",
-      "doc": "",
+      "doc": "E2E Test Hardening and Consolidation",
       "feature_flags": [
         "real-service-e2e"
       ],
@@ -1272,7 +1295,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"h3-websocket-e2e\"))]",
-      "doc": "",
+      "doc": "Real E2E integration tests for http/h3 server \u2194 websocket upgrade integration.",
       "feature_flags": [
         "h3-websocket-e2e"
       ],
@@ -1284,7 +1307,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"obligation-cleanup-e2e\")]",
-      "doc": "",
+      "doc": "Real obligation/leak_check E2E tests",
       "feature_flags": [
         "obligation-cleanup-e2e"
       ],
@@ -1296,7 +1319,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"raptorq-roundtrip-e2e\"))]",
-      "doc": "",
+      "doc": "E2E Integration Tests: raptorq roundtrip with deterministic seed",
       "feature_flags": [
         "raptorq-roundtrip-e2e"
       ],
@@ -1308,7 +1331,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Internal records for runtime entities.",
       "feature_flags": [],
       "kind": "module",
       "line": 252,
@@ -1318,7 +1341,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Remote task execution via named computations.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -1340,7 +1363,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Runtime State Machine Conformance Test Harness (br-conformance-3)",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1352,7 +1375,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Scheduler Priority Ordering Conformance Test Harness (br-conformance-5)",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1364,7 +1387,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Symbol authentication and security infrastructure.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -1376,7 +1399,7 @@
     },
     {
       "cfg": "#[cfg(all( feature = \"full-runtime\", any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\") ))]",
-      "doc": "",
+      "doc": "Server lifecycle and connection management.",
       "feature_flags": [
         "full-runtime",
         "service-protocols",
@@ -1390,7 +1413,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic Testing for Server, Session, Evidence, Epoch & Spork Modules br-metamorphic-26",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1414,7 +1437,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Service Layer Conformance Tests",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1426,7 +1449,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Session types for protocol-safe communication.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -1462,7 +1485,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Async stream processing primitives.",
       "feature_flags": [],
       "kind": "module",
       "line": 274,
@@ -1472,7 +1495,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Supervision policies for actor failure handling.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -1484,7 +1507,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic Testing for Supervision, GenServer, Actor, IO, and FS Modules",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1506,7 +1529,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Sync primitive conformance checks over production implementations.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1518,7 +1541,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic tests for sync/* and scheduler/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1530,7 +1553,7 @@
     },
     {
       "cfg": "#[cfg(any(test, feature = \"test-internals\"))]",
-      "doc": "",
+      "doc": "Comprehensive test logging infrastructure for Asupersync.",
       "feature_flags": [
         "test-internals"
       ],
@@ -1542,7 +1565,7 @@
     },
     {
       "cfg": "#[cfg(any(test, feature = \"test-internals\"))]",
-      "doc": "",
+      "doc": "NDJSON event schema, trace file naming, and artifact bundle helpers (bd-1t58q).",
       "feature_flags": [
         "test-internals"
       ],
@@ -1554,7 +1577,7 @@
     },
     {
       "cfg": "#[cfg(any(test, feature = \"test-internals\"))]",
-      "doc": "",
+      "doc": "Test utilities for Asupersync.",
       "feature_flags": [
         "test-internals"
       ],
@@ -1566,7 +1589,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Time primitives: sleep, timeout, and interval operations.",
       "feature_flags": [],
       "kind": "module",
       "line": 278,
@@ -1576,7 +1599,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Timer Wheel Conformance Tests",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1588,7 +1611,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "TLS/SSL support via rustls.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -1600,7 +1623,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Comprehensive tests for TLS certificate and private key generation helpers.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1612,7 +1635,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Tracing infrastructure for deterministic replay.",
       "feature_flags": [],
       "kind": "module",
       "line": 279,
@@ -1622,7 +1645,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Conformance tests for trace/* causality and DPOR.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1634,7 +1657,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Tracing compatibility layer for structured logging and spans.",
       "feature_flags": [],
       "kind": "module",
       "line": 280,
@@ -1644,7 +1667,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Transport layer abstraction.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -1656,7 +1679,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Core types for the Asupersync runtime.",
       "feature_flags": [],
       "kind": "module",
       "line": 283,
@@ -1666,7 +1689,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Internal utilities for the Asupersync runtime.",
       "feature_flags": [],
       "kind": "module",
       "line": 284,
@@ -1690,7 +1713,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Conformance tests for web/* protocol implementations.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1702,7 +1725,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic Testing for Web, TLS, Codec, and RaptorQ Modules",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1716,7 +1739,7 @@
   "root_exports": [
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Actor abstraction for region-owned, message-driven concurrency.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -1728,7 +1751,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic Testing for Actor System Core Modules br-metamorphic-24",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1740,7 +1763,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Source-owned adapter certification declarations.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -1752,7 +1775,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Experimental: not used by the runtime.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -1764,7 +1787,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "SPORK Application layer: `AppSpec` + `AppHandle`.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -1788,7 +1811,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "ATP timing side-channel detection conformance tests.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1800,7 +1823,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Ambient authority audit and hardening.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -1812,7 +1835,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Bytes and Buffer Management",
       "feature_flags": [],
       "kind": "module",
       "line": 197,
@@ -1822,7 +1845,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic testing for hot-path bytes, io, and time modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1834,7 +1857,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Symbol broadcast cancellation protocol.",
       "feature_flags": [],
       "kind": "module",
       "line": 198,
@@ -1844,7 +1867,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic tests for cancel/*, cx/*, runtime/*, and channel/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1866,7 +1889,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Channel Ordering Invariants Conformance Test Harness (br-conformance-4)",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1878,7 +1901,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"cli\")]",
-      "doc": "",
+      "doc": "CLI utilities for Asupersync tools.",
       "feature_flags": [
         "cli"
       ],
@@ -1890,7 +1913,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic testing for CLI modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1902,7 +1925,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Codec traits, built-in codecs, and framed transport adapters.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -1914,7 +1937,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Combinators for structured concurrency.",
       "feature_flags": [],
       "kind": "module",
       "line": 202,
@@ -1924,7 +1947,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Combinator Family Conformance Tests",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -1936,7 +1959,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"zstd\")]",
-      "doc": "",
+      "doc": "Streaming compression over the runtime's async I/O traits.",
       "feature_flags": [
         "zstd"
       ],
@@ -1948,7 +1971,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Configuration documents, tuning, and runtime profiles.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -1960,7 +1983,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Conformance testing infrastructure for runtime implementations.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -1972,7 +1995,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Console rendering primitives for terminal diagnostics and debugging.",
       "feature_flags": [],
       "kind": "module",
       "line": 209,
@@ -1992,7 +2015,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic testing for cx/*, obligation/leak_check+lyapunov, and trace/dpor modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2004,7 +2027,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic Testing for Context, Scheduler & Remote Modules br-metamorphic-25",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2030,7 +2053,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic tests for database/* and grpc/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2042,7 +2065,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Database Metamorphic Testing: Connection Pooling, Authentication, and Transaction Isolation",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2054,7 +2077,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Conformance tests for database primitives.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2066,7 +2089,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "RaptorQ decoding pipeline (Phase 0).",
       "feature_flags": [
         "full-runtime"
       ],
@@ -2078,7 +2101,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"desktop-runtime-profile\")]",
-      "doc": "",
+      "doc": "Bounded runtime configuration for native desktop hosts.",
       "feature_flags": [
         "desktop-runtime-profile"
       ],
@@ -2090,7 +2113,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"desktop-runtime-profile\")]",
-      "doc": "",
+      "doc": "Bounded owned and host runtime samples for the desktop profile.",
       "feature_flags": [
         "desktop-runtime-profile"
       ],
@@ -2102,7 +2125,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Deterministic State Layer Golden Artifact Testing br-golden-3",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2114,7 +2137,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Distributed region encoding, symbol distribution, recovery, and consensus.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -2126,7 +2149,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic testing for distributed consistent hashing and obligation e-process monitoring.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2138,7 +2161,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Distributed Primitives Conformance Tests",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2150,7 +2173,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "br-conformance-20 Distributed, security, and codec hot path conformance tests.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2162,7 +2185,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic tests for distributed/*, service/*, and messaging/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2174,7 +2197,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "RaptorQ encoding pipeline (Phase 0).",
       "feature_flags": [
         "full-runtime"
       ],
@@ -2186,7 +2209,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Epoch model types for time-bounded distributed operations.",
       "feature_flags": [],
       "kind": "module",
       "line": 223,
@@ -2196,7 +2219,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Error types and error handling strategy for Asupersync.",
       "feature_flags": [],
       "kind": "module",
       "line": 224,
@@ -2206,7 +2229,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Error Message Golden Artifacts (br-golden-5)",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2218,7 +2241,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Spork Evidence Ledger Schema + Deterministic Rendering (bd-2dfoo)",
       "feature_flags": [
         "full-runtime"
       ],
@@ -2230,7 +2253,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Evidence sink trait and backends for runtime decision tracing (bd-1e2if.3).",
       "feature_flags": [
         "full-runtime"
       ],
@@ -2254,7 +2277,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic testing for filesystem and configuration modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2266,7 +2289,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "br-conformance-17 FS Protocol Conformance Tests",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2278,7 +2301,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Async future utilities.",
       "feature_flags": [],
       "kind": "module",
       "line": 262,
@@ -2288,7 +2311,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "GenServer: typed request-response and actor-adjacent message loop.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -2300,7 +2323,7 @@
     },
     {
       "cfg": "#[cfg(all( test, any( feature = \"legacy-internal-test-harnesses\", feature = \"serialization-golden-harnesses\" ) ))]",
-      "doc": "",
+      "doc": "Golden Artifact Testing for Hot-Path Modules br-golden-1",
       "feature_flags": [
         "legacy-internal-test-harnesses",
         "serialization-golden-harnesses"
@@ -2327,7 +2350,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Conformance tests for gRPC protocol primitives.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2353,7 +2376,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "HTTP and gRPC Protocol Metamorphic Testing",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2365,7 +2388,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Async I/O traits, adapters, and capability infrastructure.",
       "feature_flags": [],
       "kind": "module",
       "line": 236,
@@ -2375,7 +2398,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "br-conformance-18 IO, bytes, and time hot path conformance tests.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2399,7 +2422,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Conformance tests for lab/* deterministic runtime.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2411,7 +2434,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic tests for lab/*, trace/*, observability/*, and security/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2423,7 +2446,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Process links and bidirectional exit signal propagation (Spork).",
       "feature_flags": [
         "full-runtime"
       ],
@@ -2435,7 +2458,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Messaging surfaces for external services today, and the future native Semantic Subject Fabric.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -2447,7 +2470,7 @@
     },
     {
       "cfg": "#[cfg(all( test, any( feature = \"legacy-internal-test-harnesses\", feature = \"serialization-golden-harnesses\" ) ))]",
-      "doc": "",
+      "doc": "Conformance tests for messaging primitives.",
       "feature_flags": [
         "legacy-internal-test-harnesses",
         "serialization-golden-harnesses"
@@ -2460,7 +2483,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Messaging and Scheduler Deep Dive Metamorphic Testing",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2472,7 +2495,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Migration path and backward compatibility layer.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -2484,7 +2507,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Process monitors and deterministic down notifications.",
       "feature_flags": [],
       "kind": "module",
       "line": 243,
@@ -2494,7 +2517,7 @@
     },
     {
       "cfg": "#[cfg(any(target_arch = \"wasm32\", feature = \"native-runtime\"))]",
-      "doc": "",
+      "doc": "Async networking primitives.",
       "feature_flags": [
         "native-runtime"
       ],
@@ -2506,7 +2529,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "br-conformance-19 Network Layer, CLI, and Audit Conformance Tests",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2518,7 +2541,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic tests for net/* and http/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2530,7 +2553,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Obligation analysis: static leak checking, graded types, marking, and contracts.",
       "feature_flags": [],
       "kind": "module",
       "line": 246,
@@ -2540,7 +2563,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic testing for obligation/*, choreography/*, and record/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2552,7 +2575,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic testing for obligation/* and combinator/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2564,7 +2587,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Obligation Leak Prevention Conformance Test Harness (br-conformance-2)",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2576,7 +2599,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Comprehensive observability and logging infrastructure.",
       "feature_flags": [],
       "kind": "module",
       "line": 247,
@@ -2586,7 +2609,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Plan DAG IR for concurrency combinators.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -2598,7 +2621,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic testing for plan/* and trace/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2610,7 +2633,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "One import to productivity: `use asupersync::prelude::*;`.",
       "feature_flags": [],
       "kind": "module",
       "line": 250,
@@ -2620,7 +2643,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"proc-macros\")]",
-      "doc": "",
+      "doc": "Proc-macro structured-concurrency DSL available when `proc-macros` is enabled.",
       "feature_flags": [
         "proc-macros"
       ],
@@ -2646,7 +2669,7 @@
     },
     {
       "cfg": "#[cfg(all( test, any( feature = \"legacy-internal-test-harnesses\", feature = \"serialization-golden-harnesses\" ) ))]",
-      "doc": "",
+      "doc": "Protocol/Serialization Golden Artifact Testing br-golden-2",
       "feature_flags": [
         "legacy-internal-test-harnesses",
         "serialization-golden-harnesses"
@@ -2659,7 +2682,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Public API Surface Golden Artifact Testing br-golden-4",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2681,7 +2704,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Deep Dive Metamorphic Testing for RaptorQ Forward Error Correction",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2693,7 +2716,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "RaptorQ RFC 6330 conformance checks over production seams.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2705,7 +2728,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"channel-mpsc-select-e2e\")]",
-      "doc": "",
+      "doc": "br-e2e-226: channel/mpsc <-> combinator/select integration E2E tests",
       "feature_flags": [
         "channel-mpsc-select-e2e"
       ],
@@ -2717,7 +2740,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"cross-subsystem-recovery-e2e\"))]",
-      "doc": "",
+      "doc": "Maintained cross-subsystem recovery journeys for `asupersync-d24mms.12.3`.",
       "feature_flags": [
         "cross-subsystem-recovery-e2e"
       ],
@@ -2729,7 +2752,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"real-service-e2e\"))]",
-      "doc": "",
+      "doc": "E2E Test Hardening and Consolidation",
       "feature_flags": [
         "real-service-e2e"
       ],
@@ -2741,7 +2764,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"h3-websocket-e2e\"))]",
-      "doc": "",
+      "doc": "Real E2E integration tests for http/h3 server \u2194 websocket upgrade integration.",
       "feature_flags": [
         "h3-websocket-e2e"
       ],
@@ -2753,7 +2776,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"obligation-cleanup-e2e\")]",
-      "doc": "",
+      "doc": "Real obligation/leak_check E2E tests",
       "feature_flags": [
         "obligation-cleanup-e2e"
       ],
@@ -2765,7 +2788,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"raptorq-roundtrip-e2e\"))]",
-      "doc": "",
+      "doc": "E2E Integration Tests: raptorq roundtrip with deterministic seed",
       "feature_flags": [
         "raptorq-roundtrip-e2e"
       ],
@@ -2777,7 +2800,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Internal records for runtime entities.",
       "feature_flags": [],
       "kind": "module",
       "line": 252,
@@ -2787,7 +2810,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Remote task execution via named computations.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -2809,7 +2832,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Runtime State Machine Conformance Test Harness (br-conformance-3)",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2821,7 +2844,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Scheduler Priority Ordering Conformance Test Harness (br-conformance-5)",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2833,7 +2856,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Symbol authentication and security infrastructure.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -2845,7 +2868,7 @@
     },
     {
       "cfg": "#[cfg(all( feature = \"full-runtime\", any(not(feature = \"slim-runtime-profile\"), feature = \"service-protocols\") ))]",
-      "doc": "",
+      "doc": "Server lifecycle and connection management.",
       "feature_flags": [
         "full-runtime",
         "service-protocols",
@@ -2859,7 +2882,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic Testing for Server, Session, Evidence, Epoch & Spork Modules br-metamorphic-26",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2883,7 +2906,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Service Layer Conformance Tests",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2895,7 +2918,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Session types for protocol-safe communication.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -2931,7 +2954,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Async stream processing primitives.",
       "feature_flags": [],
       "kind": "module",
       "line": 274,
@@ -2941,7 +2964,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Supervision policies for actor failure handling.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -2953,7 +2976,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic Testing for Supervision, GenServer, Actor, IO, and FS Modules",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2975,7 +2998,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Sync primitive conformance checks over production implementations.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2987,7 +3010,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic tests for sync/* and scheduler/* modules.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -2999,7 +3022,7 @@
     },
     {
       "cfg": "#[cfg(any(test, feature = \"test-internals\"))]",
-      "doc": "",
+      "doc": "Comprehensive test logging infrastructure for Asupersync.",
       "feature_flags": [
         "test-internals"
       ],
@@ -3011,7 +3034,7 @@
     },
     {
       "cfg": "#[cfg(any(test, feature = \"test-internals\"))]",
-      "doc": "",
+      "doc": "NDJSON event schema, trace file naming, and artifact bundle helpers (bd-1t58q).",
       "feature_flags": [
         "test-internals"
       ],
@@ -3023,7 +3046,7 @@
     },
     {
       "cfg": "#[cfg(any(test, feature = \"test-internals\"))]",
-      "doc": "",
+      "doc": "Test utilities for Asupersync.",
       "feature_flags": [
         "test-internals"
       ],
@@ -3035,7 +3058,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Time primitives: sleep, timeout, and interval operations.",
       "feature_flags": [],
       "kind": "module",
       "line": 278,
@@ -3045,7 +3068,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Timer Wheel Conformance Tests",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -3057,7 +3080,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "TLS/SSL support via rustls.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3069,7 +3092,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Comprehensive tests for TLS certificate and private key generation helpers.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -3081,7 +3104,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Tracing infrastructure for deterministic replay.",
       "feature_flags": [],
       "kind": "module",
       "line": 279,
@@ -3091,7 +3114,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Conformance tests for trace/* causality and DPOR.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -3103,7 +3126,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Tracing compatibility layer for structured logging and spans.",
       "feature_flags": [],
       "kind": "module",
       "line": 280,
@@ -3113,7 +3136,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Transport layer abstraction.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3125,7 +3148,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Core types for the Asupersync runtime.",
       "feature_flags": [],
       "kind": "module",
       "line": 283,
@@ -3135,7 +3158,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Internal utilities for the Asupersync runtime.",
       "feature_flags": [],
       "kind": "module",
       "line": 284,
@@ -3159,7 +3182,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Conformance tests for web/* protocol implementations.",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -3171,7 +3194,7 @@
     },
     {
       "cfg": "#[cfg(all(test, feature = \"legacy-internal-test-harnesses\"))]",
-      "doc": "",
+      "doc": "Metamorphic Testing for Web, TLS, Codec, and RaptorQ Modules",
       "feature_flags": [
         "legacy-internal-test-harnesses"
       ],
@@ -3183,7 +3206,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"proc-macros\")]",
-      "doc": "",
+      "doc": "Derives the owned `asupersync::grpc::protobuf::ProtoMessage` contract.",
       "feature_flags": [
         "proc-macros"
       ],
@@ -3195,7 +3218,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"proc-macros\")]",
-      "doc": "",
+      "doc": "Derives the owned `asupersync::grpc::protobuf::ProtoOneof` contract.",
       "feature_flags": [
         "proc-macros"
       ],
@@ -3207,7 +3230,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"proc-macros\")]",
-      "doc": "",
+      "doc": "Joins multiple futures, waiting for all to complete.",
       "feature_flags": [
         "proc-macros"
       ],
@@ -3219,7 +3242,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"proc-macros\")]",
-      "doc": "",
+      "doc": "Joins multiple futures into an array, waiting for all to complete.",
       "feature_flags": [
         "proc-macros"
       ],
@@ -3231,7 +3254,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"proc-macros\")]",
-      "doc": "",
+      "doc": "Runs a deterministic lab-runtime test with optional seed matrices.",
       "feature_flags": [
         "proc-macros"
       ],
@@ -3243,7 +3266,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"proc-macros\")]",
-      "doc": "",
+      "doc": "Runs an async `main` function on an asupersync production runtime.",
       "feature_flags": [
         "proc-macros"
       ],
@@ -3255,7 +3278,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"proc-macros\")]",
-      "doc": "",
+      "doc": "Races multiple futures, returning the first to complete \u2014 **losers are drained**.",
       "feature_flags": [
         "proc-macros"
       ],
@@ -3267,7 +3290,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"proc-macros\")]",
-      "doc": "",
+      "doc": "Creates a structured concurrency scope.",
       "feature_flags": [
         "proc-macros"
       ],
@@ -3279,7 +3302,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"proc-macros\")]",
-      "doc": "",
+      "doc": "Selects over heterogeneous branches \u2014 **losers are drained** \u2014 with an optional non-blocking `else` arm.",
       "feature_flags": [
         "proc-macros"
       ],
@@ -3291,7 +3314,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"proc-macros\")]",
-      "doc": "",
+      "doc": "Spawns a task within the current scope.",
       "feature_flags": [
         "proc-macros"
       ],
@@ -3303,7 +3326,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"proc-macros\")]",
-      "doc": "",
+      "doc": "Runs an async test function on an asupersync production runtime.",
       "feature_flags": [
         "proc-macros"
       ],
@@ -3315,7 +3338,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Adaptive path selection configuration.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3327,7 +3350,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Backoff configuration for transport retries.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3339,7 +3362,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Configuration errors.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3351,7 +3374,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Configuration loader with layered sources.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3363,7 +3386,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Encoding configuration.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3375,7 +3398,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Path selection strategies.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3387,7 +3410,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Top-level configuration for the RaptorQ runtime.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3399,7 +3422,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Resource limits.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3411,7 +3434,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Pre-defined configuration profiles.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3423,7 +3446,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Security settings.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3435,7 +3458,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Timeout policies.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3447,7 +3470,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Transport configuration.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3459,7 +3482,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Spec-to-test traceability matrix generation.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3471,7 +3494,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "The capability context for a task.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 483,
@@ -3481,7 +3504,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "A scope for spawning work within a region.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 483,
@@ -3491,7 +3514,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-governance\")]",
-      "doc": "",
+      "doc": "Specification for carving a child context from a parent `UnifiedCx`.",
       "feature_flags": [
         "full-governance"
       ],
@@ -3503,7 +3526,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-governance\")]",
-      "doc": "",
+      "doc": "Capability-name summary carried by a read-only `franken_kernel::Cx` snapshot projected from `UnifiedCx`.",
       "feature_flags": [
         "full-governance"
       ],
@@ -3515,7 +3538,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-governance\")]",
-      "doc": "",
+      "doc": "Single-owner capability context unifying `asupersync::Cx` and `franken_kernel::KernelContext` without parallel spendable grants.",
       "feature_flags": [
         "full-governance"
       ],
@@ -3527,7 +3550,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-governance\")]",
-      "doc": "",
+      "doc": "Conservatively project an `asupersync::Budget` into a `franken_kernel::Budget` at reference instant `now`.",
       "feature_flags": [
         "full-governance"
       ],
@@ -3539,7 +3562,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-governance\")]",
-      "doc": "",
+      "doc": "Strictly project an `asupersync::Budget` into a `franken_kernel::Budget` at reference instant `now`, refusing unrepresentable sub-millisecond remainders or exhausted runtime dimensions.",
       "feature_flags": [
         "full-governance"
       ],
@@ -3551,7 +3574,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-governance\")]",
-      "doc": "",
+      "doc": "Convert a `franken_kernel::Budget` into an `asupersync::Budget` anchored at `now`, failing closed on nanosecond overflow instead of silently turning a finite budget into an infinite or saturated deadline.",
       "feature_flags": [
         "full-governance"
       ],
@@ -3563,7 +3586,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-governance\")]",
-      "doc": "",
+      "doc": "Losslessly convert a runtime `RegionId` into the shared `franken_kernel::KernelRegionId` vocabulary.",
       "feature_flags": [
         "full-governance"
       ],
@@ -3575,7 +3598,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-governance\")]",
-      "doc": "",
+      "doc": "Losslessly convert a runtime `TaskId` into the shared `franken_kernel::KernelTaskId` vocabulary.",
       "feature_flags": [
         "full-governance"
       ],
@@ -3587,7 +3610,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-governance\")]",
-      "doc": "",
+      "doc": "Tighten an existing `parent` `asupersync::Budget` using a `franken_kernel::Budget` at instant `now`, rejecting any conversion that would increase authority.",
       "feature_flags": [
         "full-governance"
       ],
@@ -3599,7 +3622,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Configuration for decoding operations.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3611,7 +3634,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Errors produced by the decoding pipeline.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3623,7 +3646,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Main decoding pipeline.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3635,7 +3658,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Progress summary for decoding.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3647,7 +3670,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Reasons a symbol may be rejected by the decoder.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3659,7 +3682,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Result of feeding a symbol into the decoder.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3671,7 +3694,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Encoder output with metadata.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3683,7 +3706,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Errors produced by the encoding pipeline.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3695,7 +3718,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Main encoding pipeline.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3707,7 +3730,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Statistics for the most recent encoding run.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -3719,7 +3742,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Result of waiting at a barrier.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3729,7 +3752,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Reason for a barrier to be triggered.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3739,7 +3762,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Full epoch state with metadata.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3749,7 +3772,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Synchronization primitive for coordinating epoch transitions.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3759,7 +3782,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Errors from epoch-aware bulkhead operations.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3769,7 +3792,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Errors from epoch-aware circuit breaker operations.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3779,7 +3802,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "A clock that tracks monotonic epoch progression.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3789,7 +3812,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Configuration for epoch behavior.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3799,7 +3822,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Context for epoch-scoped operations.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3809,7 +3832,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Error types for epoch operations.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3819,7 +3842,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Unique identifier for an epoch in the distributed system.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3829,7 +3852,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Future for epoch-aware join of two operations.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3839,7 +3862,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Policy for epoch-aware combinators.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3849,7 +3872,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Future for epoch-aware race of two operations.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3859,7 +3882,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Wrapper that makes any future epoch-aware.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3869,7 +3892,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Future for epoch-aware select.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3879,7 +3902,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Source of the current epoch for transition detection.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3889,7 +3912,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "State of an epoch.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3899,7 +3922,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Behavior when an epoch transition occurs.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3909,7 +3932,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Defines the epoch range during which a symbol is valid.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3919,7 +3942,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Execute a bulkhead operation with epoch checks.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3929,7 +3952,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Execute a weighted bulkhead operation with epoch checks.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3939,7 +3962,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Execute a circuit breaker call with epoch checks.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3949,7 +3972,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Helper to create an epoch-aware join combinator.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3959,7 +3982,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Helper to create an epoch-aware race combinator.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3969,7 +3992,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Helper to create an epoch-aware select combinator.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 497,
@@ -3979,7 +4002,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Error when acquiring a semaphore-like permit.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 505,
@@ -3989,7 +4012,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Hints for configuring exponential backoff.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 505,
@@ -3999,7 +4022,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "The main error type for Asupersync operations.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 505,
@@ -4009,7 +4032,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "High-level error category for grouping related errors.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 505,
@@ -4019,7 +4042,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "The kind of error.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 505,
@@ -4029,7 +4052,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Classification of error recoverability for retry logic.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 505,
@@ -4039,7 +4062,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Recommended recovery action for an error.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 505,
@@ -4049,7 +4072,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Error when receiving from a channel.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 505,
@@ -4059,7 +4082,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "A specialized Result type for Asupersync operations.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 505,
@@ -4069,7 +4092,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Extension trait for adding context to Results.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 505,
@@ -4079,7 +4102,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Error when sending on a channel.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 505,
@@ -4089,7 +4112,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Configuration for the lab runtime.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4101,7 +4124,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "The deterministic lab runtime.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4113,7 +4136,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Request to cancel a running remote task.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4125,7 +4148,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "A record of a compensation that was executed during saga abort.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4137,7 +4160,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Name of a computation that can be executed on a remote node.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4149,7 +4172,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Default consecutive discovery-failure budget before the driver stops.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4162,7 +4185,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Default interval between successful native remote discovery polls.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4175,7 +4198,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Default delay after a refused or failed native remote discovery poll.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4188,7 +4211,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Default cap on live operations admitted by `NativeRemoteRuntime`.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4201,7 +4224,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Default V2/V3 terminal-outcome retention window for retry replay.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4213,7 +4236,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Default maximum encoded request or response frame for the remote service.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4225,7 +4248,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Default V2/V3 retained/in-flight key cap per authenticated peer.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4237,7 +4260,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Decision from the idempotency store when a request arrives.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4249,7 +4272,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Idempotency key for bounded remote-spawn deduplication.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4261,7 +4284,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Recorded state of an admitted idempotent request.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4273,7 +4296,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Stable fingerprint of the semantic spawn request guarded by an `IdempotencyKey`.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4285,7 +4308,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Store for tracking idempotent request deduplication.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4297,7 +4320,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "A time-bounded obligation that keeps remote work alive.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4309,7 +4332,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Error type for lease operations.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4321,7 +4344,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Lease renewal / heartbeat for an active remote task.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4333,7 +4356,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "State of a lease.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4345,7 +4368,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Invalid active-discovery driver configuration.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4358,7 +4381,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Polling and retry policy for `NativeRemoteDiscoveryDriver`.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4371,7 +4394,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Caller-owned active discovery driver for one native remote destination.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4384,7 +4407,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Terminal failure from `NativeRemoteDiscoveryDriver::run`.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4397,7 +4420,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Terminal accounting from one caller-owned discovery driver run.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4410,7 +4433,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Provisioned destination route for `NativeRemoteRuntime`.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4423,7 +4446,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Production `RemoteRuntime` adapter backed by runtime-owned V3 sessions.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4436,7 +4459,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Configuration or live route-publication error for `NativeRemoteRuntime`.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4449,7 +4472,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Admission and graceful-drain policy for `NativeRemoteRuntime`.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4462,7 +4485,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Identifier for a remote node in the cluster.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4474,7 +4497,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Failure mode used when `spawn_remote()` is called without an attached `RemoteRuntime`.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4486,7 +4509,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Retry policy for the no-runtime remote fallback.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4498,7 +4521,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Configuration for the no-runtime remote fallback path.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4510,7 +4533,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"remote-service\", unix))]",
-      "doc": "",
+      "doc": "Strict file-schema version for the configured production remote service.",
       "feature_flags": [
         "full-runtime",
         "remote-service"
@@ -4523,7 +4546,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"remote-service\", unix))]",
-      "doc": "",
+      "doc": "Existing textual protocol label accepted by the configured service boundary.",
       "feature_flags": [
         "full-runtime",
         "remote-service"
@@ -4536,7 +4559,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Capability token authorizing remote task operations.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4548,7 +4571,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Native TCP+mTLS client for the authenticated remote-computation service.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4561,7 +4584,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Bounded connection and retry policy for `RemoteComputationClient`.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4574,7 +4597,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Terminal local failure from a native remote-computation client call.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4587,7 +4610,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Failure returned before or during executable named-computation dispatch.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4599,7 +4622,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Caller-owned future produced by a registered remote computation.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4611,7 +4634,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Authenticated invocation passed to executable named-computation handlers.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4623,7 +4646,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Fatal listener lifecycle failure for `RemoteComputationService`.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4636,7 +4659,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Executable, schema-identified registry for remote named computations.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4648,7 +4671,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "TCP+mTLS listener that owns every connection through a child region.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4661,7 +4684,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"remote-service\", unix))]",
-      "doc": "",
+      "doc": "Opaque, fully validated configured-service bootstrap.",
       "feature_flags": [
         "full-runtime",
         "remote-service"
@@ -4674,7 +4697,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"remote-service\", unix))]",
-      "doc": "",
+      "doc": "Failure while preparing the strict configured remote-service boundary.",
       "feature_flags": [
         "full-runtime",
         "remote-service"
@@ -4687,7 +4710,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Runtime-owned listener configuration for authenticated remote computations.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4700,7 +4723,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Local failure while constructing or transporting a remote-service exchange.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4712,7 +4735,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Cloneable control plane for a running `RemoteComputationService`.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4725,7 +4748,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"remote-service\", unix))]",
-      "doc": "",
+      "doc": "Deterministic identity of the executable registry prepared for one service.",
       "feature_flags": [
         "full-runtime",
         "remote-service"
@@ -4738,7 +4761,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"remote-service\", unix))]",
-      "doc": "",
+      "doc": "Explicit network-exposure policy for a configured remote service listener.",
       "feature_flags": [
         "full-runtime",
         "remote-service"
@@ -4751,7 +4774,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\", not(target_arch = \"wasm32\")))]",
-      "doc": "",
+      "doc": "Terminal accounting for one structured remote-computation listener run.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4764,7 +4787,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\"))]",
-      "doc": "",
+      "doc": "One active V3 remote computation bound to one authenticated transport.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4777,7 +4800,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\"))]",
-      "doc": "",
+      "doc": "Result of starting one V3 computation on an authenticated stream.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4790,7 +4813,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Errors that can occur during remote task operations.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4802,7 +4825,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Handle to a remote task, analogous to `TaskHandle`.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4814,7 +4837,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "A message in the remote structured concurrency protocol.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4826,7 +4849,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Terminal outcome of a remote task execution.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4838,7 +4861,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Fail-closed peer negotiation and dispatch diagnostics.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4850,7 +4873,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Capability policy applied after a network adapter authenticates a peer.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4862,7 +4885,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Peer metadata presented before remote protocol messages are dispatched.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4874,7 +4897,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Immutable capability grant produced by successful peer admission.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4886,7 +4909,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Stable version identifier for the remote-service wire protocol.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4898,7 +4921,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Abstract interface for the remote runtime (transport + state).",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4910,7 +4933,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Machine-readable refusal category returned before a handler result exists.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4922,7 +4945,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\"))]",
-      "doc": "",
+      "doc": "Authenticated lifecycle command for one protocol V3 computation session.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4935,7 +4958,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\"))]",
-      "doc": "",
+      "doc": "Protocol or transport failure while driving one V3 computation session.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4948,7 +4971,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\"))]",
-      "doc": "",
+      "doc": "Server event emitted by a protocol V3 computation session.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -4961,7 +4984,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Bounded framing policy for one authenticated remote-service exchange.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4973,7 +4996,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Stable terminal-outcome representation used by the remote-service adapter.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4985,7 +5008,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Stable wire request for one authenticated named computation.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -4997,7 +5020,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "One fully flushed outcome or fail-closed refusal from the remote service.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5009,7 +5032,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "A unique identifier for a remote task.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5021,7 +5044,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Delivery of a remote task's terminal result.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5033,7 +5056,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Saga: a sequence of steps with structured compensations.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5045,7 +5068,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "State of a saga.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5057,7 +5080,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Error from a saga step.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5069,7 +5092,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Acknowledgement of a spawn request.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5081,7 +5104,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Status of a spawn acknowledgement.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5093,7 +5116,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Reason for rejecting a spawn request.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5105,7 +5128,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Request to spawn a named computation on a remote node.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5117,7 +5140,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\"))]",
-      "doc": "",
+      "doc": "Sends one bounded request and awaits its fully decoded TLS response.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -5130,7 +5153,7 @@
     },
     {
       "cfg": "#[cfg(all(feature = \"full-runtime\", feature = \"tls\"))]",
-      "doc": "",
+      "doc": "Executes one bounded authenticated named computation over established TLS.",
       "feature_flags": [
         "full-runtime",
         "tls"
@@ -5143,7 +5166,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Spawns a named computation on a remote node.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5155,7 +5178,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "A budget constraining resource usage for a task or region.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5165,7 +5188,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "The kind of cancellation request.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5175,7 +5198,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "The reason for a cancellation, including kind, attribution, and optional context.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5185,7 +5208,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Explicit resource envelope carried by capability contexts and regions.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5195,7 +5218,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Resource dimension covered by a `CapabilityBudget`.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5205,7 +5228,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Fail-closed refusal for capability-budget planning.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5215,7 +5238,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Required resource dimensions for fail-closed capability-budget admission.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5225,7 +5248,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Error returned when deserialization fails.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5237,7 +5260,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Deserializer for typed symbols.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5249,7 +5272,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Phase of the Next.js client bootstrap sequence.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5261,7 +5284,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Snapshot of the Next.js integration state for diagnostics.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5273,7 +5296,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Navigation type that affects runtime lifecycle.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5285,7 +5308,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Next.js rendering environment where a component executes.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5297,7 +5320,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "A unique identifier for an obligation in the runtime.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5307,7 +5330,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "The four-valued outcome of a concurrent operation.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5317,7 +5340,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Error type for converting Outcome to Result.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5327,7 +5350,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Payload from a caught panic.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5337,7 +5360,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Policy for region outcome handling.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5347,7 +5370,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Progressive loading slot within a Suspense boundary.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5359,7 +5382,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Snapshot of a multi-source progressive loading Suspense boundary.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5371,7 +5394,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Configuration for a React runtime provider.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5383,7 +5406,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "React provider lifecycle phases.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5395,7 +5418,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "React provider state machine managing runtime lifecycle.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5407,7 +5430,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "A unique identifier for a region in the runtime.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5417,7 +5440,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "A point-in-time snapshot of the remaining headroom in a `Budget`.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5427,7 +5450,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Serde-backed serializer/deserializer.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5439,7 +5462,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Error returned when serialization fails.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5451,7 +5474,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Supported serialization formats for typed symbols.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5463,7 +5486,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Serializer for typed symbols.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5475,7 +5498,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Severity level of an outcome.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5485,7 +5508,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "How a WASM runtime outcome maps to a React Suspense boundary state.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5497,7 +5520,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Diagnostic event for Suspense/transition integration.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5509,7 +5532,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Configuration for Suspense-integrated task execution.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5521,7 +5544,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Tracks the state of a task integrated with a Suspense boundary.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5533,7 +5556,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Atomic system pressure state shared via `Arc<SystemPressure>`.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5543,7 +5566,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Header length in bytes.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5555,7 +5578,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Magic prefix for typed symbols.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5567,7 +5590,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Current typed-symbol schema version.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5579,7 +5602,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "A unique identifier for a task in the runtime.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5589,7 +5612,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "A logical timestamp for the runtime.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -5599,7 +5622,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Context for a React transition (`startTransition`) that wraps runtime work.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5611,7 +5634,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Type descriptor registered for typed symbols.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5623,7 +5646,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Error returned when a symbol header does not match the expected type.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5635,7 +5658,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Registry for known types.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5647,7 +5670,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Typed decoder for converting typed symbols into values.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5659,7 +5682,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Typed encoder for converting values into typed symbols.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5671,7 +5694,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "A typed wrapper around a symbol.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5683,7 +5706,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Current ABI major version.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5695,7 +5718,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Current ABI minor version.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5707,7 +5730,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Canonical symbol set for ABI v1.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5719,7 +5742,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Expected fingerprint of `WASM_ABI_SIGNATURES_V1`.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5731,7 +5754,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Structured boundary-event payload for deterministic observability.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5743,7 +5766,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Encoded cancellation payload for boundary transport.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5755,7 +5778,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "ABI change class used to decide required version bump policy.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5767,7 +5790,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Result of ABI compatibility negotiation between producer and consumer.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5779,7 +5802,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Error code classes for boundary failures.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5791,7 +5814,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Encoded boundary failure.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5803,7 +5826,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Encoded outcome envelope for boundary transport.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5815,7 +5838,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Boundary payload shape classes (wire-format contracts).",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5827,7 +5850,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Recoverability class for boundary failures.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5839,7 +5862,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Contract signature tuple for one ABI symbol.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5851,7 +5874,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Stable boundary symbols exported by the WASM adapter.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5863,7 +5886,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "JS/WASM wire value.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5875,7 +5898,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Semantic ABI version used by the JS package and wasm artifact.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5887,7 +5910,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Required semantic version bump for a change class.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5899,7 +5922,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Snapshot of boundary state used when applying cancel/abort interop rules.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5911,7 +5934,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Deterministic interop update result for one cancel/abort step.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5923,7 +5946,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Cancellation propagation policy between runtime cancel tokens and browser `AbortSignal`.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5935,7 +5958,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Ownership/boundary state for JS-visible handles.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5947,7 +5970,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Error emitted when a boundary state transition violates contract.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5959,7 +5982,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Export dispatcher implementing the 8-symbol wasm boundary contract.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5971,7 +5994,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Handle classes surfaced by the wasm boundary.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5983,7 +6006,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Encoded handle reference crossing JS <-> WASM boundary.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -5995,7 +6018,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Extension trait for inspecting `WasmAbiOutcomeEnvelope` values.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -6007,7 +6030,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Request payload for `TaskCancel`.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -6019,7 +6042,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Builder for `WasmTaskSpawnRequest` \u2014 reduces boilerplate for task spawning.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -6031,7 +6054,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Applies a JS `AbortSignal` abort event to boundary state.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -6043,7 +6066,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Applies a runtime cancellation phase event to boundary + abort state.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -6055,7 +6078,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Classify compatibility between a producer ABI and consumer ABI.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -6067,7 +6090,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Returns true when a bootstrap phase transition is valid.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -6079,7 +6102,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Returns true when a state transition is legal.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -6091,7 +6114,7 @@
     },
     {
       "cfg": null,
-      "doc": "",
+      "doc": "Compares two outcomes by severity and returns the worse one.",
       "feature_flags": [],
       "kind": "reexport",
       "line": 551,
@@ -6101,7 +6124,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Maps a `WasmAbiOutcomeEnvelope` to the appropriate error boundary action.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -6113,7 +6136,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Maps a `WasmAbiOutcomeEnvelope` to the appropriate Suspense boundary state.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -6125,7 +6148,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Maps a `WasmAbiOutcomeEnvelope` to a transition task state.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -6137,7 +6160,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Computes the required semantic version bump for a given ABI change class.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -6149,7 +6172,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Validates a state transition against contract rules.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -6161,7 +6184,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Computes a deterministic fingerprint for a signature set.",
       "feature_flags": [
         "full-runtime"
       ],
@@ -6173,7 +6196,7 @@
     },
     {
       "cfg": "#[cfg(feature = \"full-runtime\")]",
-      "doc": "",
+      "doc": "Maps runtime cancellation phase to boundary-state intent.",
       "feature_flags": [
         "full-runtime"
       ],
