@@ -89,13 +89,16 @@ pub(super) async fn send(
     let result = erase_send(async {
         let mut early = None;
         let binding = Some((session, manifest));
-        keep_peer_alive_while(
-            cx,
-            link,
-            control,
-            validate_quic_prepared_delta_source_unchanged(cx, prepared, config),
-        )
-        .await?;
+        // With nothing to send, the check before the completion is the only one needed.
+        if !request.missing_chunks.is_empty() {
+            keep_peer_alive_while(
+                cx,
+                link,
+                control,
+                validate_quic_prepared_delta_source_unchanged(cx, prepared, config),
+            )
+            .await?;
+        }
         check_source_stream_control(cx, link, control, &mut early, binding).await?;
         let mut queued = 0u64;
         if tree_delta::is_tree(manifest) {
@@ -792,6 +795,12 @@ pub(super) async fn receive(
                 });
             }
         }
+    }
+    if options.resume_cleanup()
+        && result.is_ok()
+        && let Some(store) = plan.resume
+    {
+        super::super::resume::remove(cx, store).await;
     }
     // The legacy delta path normalizes a failed terminal Proof to cancellation
     // after cleanup when the receive was stopped. Preserve that classification

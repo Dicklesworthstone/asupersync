@@ -10,7 +10,8 @@ set -euo pipefail
 # Per (size x regime x change-mode):
 #   1. gen a base payload; do an INITIAL full sync to seed the receiver's prior
 #      state (atp into one dest, rsync into another) — UNMEASURED setup;
-#   2. MUTATE the source (0% / 1% / 10% byte flips / append / insert / rename);
+#   2. MUTATE the source (0% / 1% / 10% byte flips / one contiguous range of 1% /
+#      append / insert / rename);
 #   3. RE-SYNC (measured): ATP with delta control default-on and tuned rsync
 #      delta mode each into their pre-seeded dest. Measure bytes-on-wire (netns
 #      veth tx+rx byte counters, tool-agnostic), wall, peak RSS;
@@ -20,8 +21,8 @@ set -euo pipefail
 #      nonzero authenticated-control wire bytes. FAIL-CLOSED: a mismatch is
 #      recorded status!=ok and can never score as a win.
 # Emits one JSONL row per (size, regime, change-mode, method). Requires root
-# (netns/tc). Changed-source modes currently expose authenticated full-object
-# fallback and are never labeled or scored as missing-chunk delta.
+# (netns/tc). Of a changed file ATP sends the missing chunks or all of it. The row
+# says which one the sender reported.
 #
 #   sudo env BIN=/tmp/atp_bench/atp bash scripts/atp_bench/resync_bench.sh
 #   # resync.jsonl is functional evidence, not a headline score_matrix input.
@@ -30,10 +31,10 @@ set -euo pipefail
 # The default RQ lane uses one strict per-run key over protected stdin. Delta
 # negotiation stays on the real framed control connection: there is no port+1
 # state listener or cached-state shortcut. The 0pct cell is a fail-closed live
-# zero-payload gate; changed cells honestly expose full fallback until the
-# authenticated missing-chunk data path is enabled. QUIC needs a separate TLS +
-# protected-control-key acceptance profile; this RQ-only harness does not claim
-# that profile exists or admit QUIC evidence.
+# zero-payload gate. The byte flips are scattered: 1% of them touches every chunk,
+# so everything is sent. 1pct-range is an edit in one place. QUIC needs a separate
+# TLS + protected-control-key acceptance profile; this RQ-only harness does not
+# claim that profile exists or admit QUIC evidence.
 # ─────────────────────────────────────────────────────────────────────────────
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -47,7 +48,7 @@ RESULTS="${RESULTS:-${RUN_DIR}/resync.jsonl}"
 # label:bytes for single-file workloads; trees handled via CHANGE=rename.
 SIZES="${SIZES:-5M:5242880 100M:104857600 500M:524288000}"
 REGIMES="${REGIMES:-perfect good bad}"
-# 0pct/1pct/10pct/append/insert mutate a file; rename mutates a tree.
+# 0pct/1pct/10pct/1pct-range/append/insert mutate a file; rename mutates a tree.
 CHANGES="${CHANGES:-0pct}"
 
 WORKERS="${WORKERS:-4}"
@@ -267,6 +268,13 @@ with open(p, "r+b") as f:
         f.seek(rng.randrange(size)); f.write(bytes([rng.randrange(256)]))
 PY
             ;;
+        1pct-range) python3 - "$path" "$size" <<'PY'
+import random, sys
+p, size = sys.argv[1], int(sys.argv[2])
+with open(p, "r+b") as f:
+    f.seek(size // 5 * 2); f.write(random.Random(4321).randbytes(max(1, size // 100)))
+PY
+            ;;
         append) dd if=/dev/urandom bs=64K count=1 status=none >>"$path" ;;
         insert) python3 - "$path" <<'PY'
 import os, sys
@@ -423,6 +431,28 @@ if not 0 < wire_bytes < source_bytes:
         f"authenticated control wire bytes must satisfy 0 < wire < source size; "
         f"wire={wire_bytes} source={source_bytes}"
     )
+PY
+}
+
+# What the sender of a changed file reported: missing chunks, or the whole object.
+observed_delta_mode() {
+    local sender_log="$1" source_bytes="$2"
+    python3 - "$sender_log" "$source_bytes" <<'PY'
+import json
+import sys
+
+sent = []
+with open(sys.argv[1], encoding="utf-8") as handle:
+    for line in handle:
+        try:
+            candidate = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if candidate.get("event") == "atp_send":
+            sent.append(candidate["bytes_sent"])
+if len(sent) != 1:
+    raise SystemExit(f"expected exactly one atp_send JSON report, got {len(sent)}")
+print("missing_chunks" if sent[0] < int(sys.argv[2]) else "full_object_fallback")
 PY
 }
 
@@ -603,7 +633,7 @@ run_file_cell() {
             a_sc=$((a_sc + verify_status + 1))
         fi
     elif [ "$a_sc" = "0" ]; then
-        delta_mode="full_object_fallback"
+        delta_mode="$(observed_delta_mode "$case_dir/atp_send.log" "$(stat -c%s "$atp_src")")"
     fi
     emit_row "file_${label}" "$bytes" "$regime" "$change" "atp-rq-authenticated-transfer" \
         "$a_wire" "$a_wall" "$a_rss" "$a_src_sha" "$a_dst_sha" "$a_sc" \

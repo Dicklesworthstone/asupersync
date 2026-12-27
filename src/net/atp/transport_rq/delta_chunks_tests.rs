@@ -557,3 +557,34 @@ fn cdc_manifest_requires_negotiation_and_receiver_owned_geometry_limits() {
         Err(RqError::Frame(message)) if message.contains("too many chunks")
     ));
 }
+
+#[test]
+fn an_automatic_plan_has_to_save_half_and_may_fail() {
+    let cx = Cx::for_testing();
+    let manifest = manifest();
+    let plan = |missing_bytes, baseline: Option<&str>| {
+        Ok(Some(ReceivePlan {
+            request: DeltaObjectRequest {
+                missing_bytes,
+                ..request(&manifest)
+            },
+            baseline: baseline.map(PathBuf::from),
+            reusable: BTreeMap::new(),
+            remote_offsets: BTreeMap::new(),
+        }))
+    };
+    let kept = |plan| worthwhile_plan(&cx, plan, 12).map(|plan| plan.is_some());
+    assert!(matches!(kept(plan(6, Some("payload.bin"))), Ok(true)));
+    assert!(matches!(kept(plan(7, Some("payload.bin"))), Ok(false)));
+    assert!(
+        matches!(kept(plan(4, None)), Ok(false)),
+        "repetitions within the file alone are no reason"
+    );
+    assert!(matches!(kept(Ok(None)), Ok(false)));
+    let failed = RqError::Control("the file is a symbolic link".to_string());
+    assert!(matches!(kept(Err(failed)), Ok(false)));
+    assert!(matches!(
+        kept(Err(RqError::Cancelled)),
+        Err(RqError::Cancelled)
+    ));
+}

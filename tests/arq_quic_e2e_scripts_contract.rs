@@ -894,6 +894,47 @@ fn fleet_script_structure_validation_is_no_claim_and_deterministic() {
     assert!(stdout.contains("G1/G2 own two-machine evidence"));
 }
 
+/// `atp` sends the missing chunks of a changed file by default (asupersync-bi2462.284). The row
+/// has to say what happened, and a run without a report of the sender must not get a row.
+#[cfg(unix)]
+#[test]
+fn a_changed_resync_cell_is_labeled_after_the_report_of_its_sender() {
+    let label_after = |label: &str, sender_log: &str| {
+        let log = unique_tmp(label).join("atp_send.log");
+        write_file(&log, sender_log);
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg(
+                r#"
+set -euo pipefail
+source <(awk '
+    /^observed_delta_mode\(\)/ { emit = 1 }
+    /^run_cell_strict\(\)/ { exit }
+    emit { print }
+' "$RESYNC_BENCH_PATH")
+observed_delta_mode "$SENDER_LOG" 1000
+"#,
+            )
+            .env(
+                "RESYNC_BENCH_PATH",
+                repo_root().join("scripts/atp_bench/resync_bench.sh"),
+            )
+            .env("SENDER_LOG", &log)
+            .output()
+            .expect("run the labels of the resync benchmark");
+        let label = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        output.status.success().then_some(label)
+    };
+    let report = |bytes: u64| format!("{{\"event\":\"atp_send\",\"bytes_sent\":{bytes}}}\n");
+
+    let chunks = label_after("resync-chunks", &format!("a log line\n{}", report(10)));
+    assert_eq!(chunks.as_deref(), Some("missing_chunks"));
+    let whole = label_after("resync-whole", &report(1000));
+    assert_eq!(whole.as_deref(), Some("full_object_fallback"));
+    assert_eq!(label_after("resync-none", "a log line\n"), None);
+    assert_eq!(label_after("resync-two", &report(10).repeat(2)), None);
+}
+
 #[cfg(unix)]
 #[test]
 fn atp_bench_rq_auth_keys_use_protected_stdin_only() {

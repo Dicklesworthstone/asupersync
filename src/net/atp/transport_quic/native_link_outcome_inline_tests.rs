@@ -817,6 +817,175 @@ fn an_offer_that_is_not_taken_leaves_the_control_stream_its_credit() {
     }
 }
 
+/// Transfers between programs that both leave it to the transport what to send again.
+mod automatic_delta {
+    use super::mirror_on_request::ended;
+    use super::*;
+    use crate::net::atp::transport_quic::{self as quic, QuicSendOptions};
+
+    const SIZE: usize = 4 * 1024 * 1024;
+
+    fn content(size: usize, mut state: u64) -> Vec<u8> {
+        let next = |_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 56) as u8
+        };
+        (0..size).map(next).collect()
+    }
+
+    struct Pair {
+        root: tempfile::TempDir,
+        key: bool,
+        send: QuicSendOptions,
+        receive: QuicReceiveOptions,
+    }
+
+    impl Pair {
+        fn new(key: bool) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            for name in ["source/tree", "received"] {
+                std::fs::create_dir_all(root.path().join(name)).unwrap();
+            }
+            Self {
+                root,
+                key,
+                send: QuicSendOptions::new().with_auto_delta(true),
+                receive: QuicReceiveOptions::new().with_auto_delta(true),
+            }
+        }
+
+        fn write(&self, file: &str, bytes: &[u8]) {
+            std::fs::write(self.root.path().join("source").join(file), bytes).unwrap();
+        }
+
+        /// Sends `name`, and returns how many bytes of content arrived for it.
+        fn transfer(&self, name: &str) -> u64 {
+            let root = self.root.path().canonicalize().unwrap();
+            let (source, destination) = (root.join("source").join(name), root.join("received"));
+            let (mut sender, mut receiver) = configs(TransferMode::ChangedChunks);
+            if !self.key {
+                sender.delta_control_auth_context = None;
+                receiver.delta_control_auth_context = None;
+            }
+            let (send, receive) = (self.send, self.receive);
+            native(async move {
+                let cx = Cx::current().expect("native root authority");
+                let scope = cx.scope();
+                let endpoint = bind_server_endpoint(&cx, "127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let address = endpoint.local_addr();
+                let receiving = cx
+                    .spawn_in(&scope, move |child| async move {
+                        erase_send(receive_on_endpoint_with_options(
+                            &child,
+                            endpoint,
+                            &destination,
+                            &receiver,
+                            "auto-receiver",
+                            receive,
+                        ))
+                        .await
+                    })
+                    .unwrap();
+                let sending = cx
+                    .spawn_in(&scope, move |child| async move {
+                        erase_send(quic::send_path_with_options(
+                            &child,
+                            address,
+                            &source,
+                            sender,
+                            "auto-sender",
+                            send,
+                        ))
+                        .await
+                    })
+                    .unwrap();
+                let sent = ended(&cx, "sender", sending).await.unwrap();
+                let received = ended(&cx, "receiver", receiving).await.unwrap();
+                assert!(sent.receipt.committed && received.committed);
+                assert_eq!(sent.bytes_sent, received.bytes_received);
+                received.bytes_received
+            })
+        }
+
+        /// Replaces the source file, sends it, and returns the share of it that arrived in percent.
+        fn percent_of(&self, bytes: &[u8]) -> u64 {
+            self.write("file.bin", bytes);
+            let arrived = self.transfer("file.bin");
+            let received = std::fs::read(self.root.path().join("received/file.bin")).unwrap();
+            assert!(received == bytes, "the received file differs");
+            arrived * 100 / bytes.len() as u64
+        }
+    }
+
+    #[test]
+    fn a_file_is_sent_whole_once_and_after_that_only_where_it_changed() {
+        let pair = Pair::new(true);
+        let mut file = content(SIZE, 1);
+        assert_eq!(pair.percent_of(&file), 100);
+        assert_eq!(pair.transfer("file.bin"), 0);
+
+        let changed = SIZE / 2..SIZE / 2 + SIZE / 100;
+        file[changed].copy_from_slice(&content(SIZE / 100, 2));
+        assert!(pair.percent_of(&file) < 10);
+
+        let mut longer = content(1000, 3);
+        longer.extend_from_slice(&file);
+        assert!(pair.percent_of(&longer) < 10);
+
+        // For most of a file the ordinary transfer is the faster one.
+        longer[..SIZE * 3 / 4].copy_from_slice(&content(SIZE * 3 / 4, 4));
+        assert_eq!(pair.percent_of(&longer), 100);
+    }
+
+    #[test]
+    fn a_directory_is_sent_whole_once_and_after_that_only_its_changed_files() {
+        let pair = Pair::new(true);
+        for number in 0..8 {
+            let name = format!("tree/{number}.bin");
+            pair.write(&name, &content(64 * 1024 + number, number as u64 + 10));
+        }
+        let total: usize = (0..8).map(|number| 64 * 1024 + number).sum();
+        assert_eq!(pair.transfer("tree"), total as u64);
+        assert_eq!(pair.transfer("tree"), 0);
+        pair.write("tree/3.bin", &content(70_000, 30));
+        assert_eq!(pair.transfer("tree"), 70_000);
+        let received = std::fs::read(pair.root.path().join("received/tree/3.bin")).unwrap();
+        assert!(received == content(70_000, 30));
+    }
+
+    #[test]
+    fn a_peer_that_does_not_reuse_anything_gets_the_whole_file() {
+        let cases = [
+            (false, true, true),
+            (true, true, false),
+            (true, false, true),
+        ];
+        for (key, sender, receiver) in cases {
+            let mut pair = Pair::new(key);
+            let mut file = content(SIZE / 8, 5);
+            assert_eq!(pair.percent_of(&file), 100);
+            pair.send = pair.send.with_auto_delta(sender);
+            pair.receive = pair.receive.with_auto_delta(receiver);
+            file[7] ^= 1;
+            assert_eq!(pair.percent_of(&file), 100, "{key} {sender} {receiver}");
+        }
+    }
+
+    #[test]
+    fn a_plan_that_cannot_be_made_leads_to_the_ordinary_transfer() {
+        let cx = Cx::for_testing();
+        let unreadable = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let plan = worthwhile_plan(&cx, Err(QuicTransportError::Io(unreadable)), 10);
+        assert!(matches!(plan, Ok(None)));
+        let plan = worthwhile_plan(&cx, Err(QuicTransportError::Cancelled), 10);
+        assert!(matches!(plan, Err(QuicTransportError::Cancelled)));
+    }
+}
+
 /// Mirrors on request of the sender, over each way in which a tree reaches the receiver.
 mod mirror_on_request {
     use super::*;
@@ -862,7 +1031,7 @@ mod mirror_on_request {
 
     /// Bounds a wait for one side well below its idle timeout, so that no side is left waiting
     /// for a peer that has given up.
-    async fn ended<T>(cx: &Cx, side: &str, mut task: TaskHandle<T>) -> T {
+    pub(super) async fn ended<T>(cx: &Cx, side: &str, mut task: TaskHandle<T>) -> T {
         let joined = crate::time::timeout(cx.now(), TIMEOUT / 2, task.join(cx)).await;
         let joined = joined.unwrap_or_else(|_| panic!("the {side} still waits"));
         joined.unwrap_or_else(|error| panic!("the {side} did not return: {error:?}"))

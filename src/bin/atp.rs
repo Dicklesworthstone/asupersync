@@ -298,6 +298,15 @@ impl Transport {
     }
 }
 
+/// Whether a transfer leaves out what the receiver already has.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum Delta {
+    /// Send only what the receiver lacks, as far as both peers can find that out.
+    Auto,
+    /// Send everything.
+    Off,
+}
+
 /// Bulk-data compression for `atp send` (br-asupersync-t1fblr.18).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum Compress {
@@ -574,10 +583,39 @@ struct SendArgs {
     /// metadata commitments under `transport_integrity`.
     #[arg(long)]
     dry_run: bool,
-    /// Disable transparent ATP delta planning and force the current full-object
-    /// transfer path.
-    #[arg(long)]
+    /// Send only what the receiver lacks, or everything.
+    ///
+    /// Over TCP the receiver always says what it has. Over RQ and QUIC it does so
+    /// for a sender with the same shared key, which an SSH target gets from this
+    /// command, and over QUIC only with --compress off. Where it cannot, everything
+    /// is sent.
+    #[arg(long, value_enum, value_name = "MODE", default_value_t = Delta::Auto)]
+    delta: Delta,
+    /// The same as --delta off.
+    #[arg(long, conflicts_with = "delta")]
     no_delta: bool,
+    /// Go on where an earlier attempt to send the same was interrupted.
+    ///
+    /// Requires --transport quic, --compress off, a shared key that is the same in
+    /// every attempt, and --resume on a Unix receiver, which an SSH target gets
+    /// from this command. A file continues within, a directory with the first file
+    /// that was not complete. More than 1 GiB starts again. Both sides give up when
+    /// they have heard nothing from the other for 20 seconds.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "no_delta",
+            "rq_allow_unauthenticated_lab",
+            "rq_authenticated_control",
+            "rq_delta_chunks",
+            "rq_cdc_delta",
+            "quic_delta_chunks",
+            "quic_cdc_delta",
+            "quic_tree_delta",
+            "quic_resume"
+        ]
+    )]
+    resume: bool,
     /// Authenticate RQ control, receipts and UDP symbols for a file or directory.
     /// Use --transport rq and a shared key on both peers (forwarded over SSH).
     /// Trees and files outside the delta limits use full transfer. A matching
@@ -585,6 +623,7 @@ struct SendArgs {
     /// Payloads are plaintext. Requires delta negotiation; conflicts with --no-delta.
     #[arg(
         long,
+        hide = true,
         conflicts_with_all = [
             "no_delta",
             "rq_allow_unauthenticated_lab",
@@ -601,6 +640,7 @@ struct SendArgs {
     /// transfers keep that path.
     #[arg(
         long,
+        hide = true,
         conflicts_with_all = [
             "no_delta", "rq_allow_unauthenticated_lab", "rq_cdc_delta",
             "quic_delta_chunks", "quic_cdc_delta", "quic_tree_delta", "quic_resume"
@@ -611,7 +651,7 @@ struct SendArgs {
     /// control. Requires --transport rq, a shared auth key, and a receiver with
     /// --rq-cdc-delta (forwarded for SSH targets). Peers without CDC can use
     /// authenticated fixed-chunk/full fallback; legacy control is refused.
-    #[arg(long, conflicts_with_all = ["no_delta", "rq_allow_unauthenticated_lab"])]
+    #[arg(long, hide = true, conflicts_with_all = ["no_delta", "rq_allow_unauthenticated_lab"])]
     rq_cdc_delta: bool,
     /// Send only missing fixed chunks of one regular file over authenticated
     /// QUIC. Requires --transport quic and a shared authentication key. Enable
@@ -619,6 +659,7 @@ struct SendArgs {
     /// retain full/no-op fallback. Changed chunks currently require --compress off.
     #[arg(
         long,
+        hide = true,
         conflicts_with_all = ["no_delta", "rq_allow_unauthenticated_lab", "rq_cdc_delta"]
     )]
     quic_delta_chunks: bool,
@@ -628,6 +669,7 @@ struct SendArgs {
     /// Other peers retain authenticated fixed-chunk or full/no-op fallback.
     #[arg(
         long,
+        hide = true,
         conflicts_with_all = [
             "no_delta",
             "rq_allow_unauthenticated_lab",
@@ -643,6 +685,7 @@ struct SendArgs {
     /// files are preserved; this option does not enable mirror deletions.
     #[arg(
         long,
+        hide = true,
         conflicts_with_all = [
             "no_delta",
             "rq_allow_unauthenticated_lab",
@@ -665,6 +708,7 @@ struct SendArgs {
     /// authenticated transfer path.
     #[arg(
         long,
+        hide = true,
         conflicts_with_all = [
             "no_delta",
             "rq_allow_unauthenticated_lab",
@@ -780,14 +824,42 @@ struct RecvArgs {
     /// Maximum QUIC handshake wait, in milliseconds (quic only).
     #[arg(long, default_value_t = 30_000)]
     quic_handshake_timeout_ms: u64,
-    /// Disable receiver-side delta package application and state refresh.
-    #[arg(long)]
+    /// Tell senders what is here already, so that they leave it out, or take
+    /// everything.
+    ///
+    /// Over RQ and QUIC only a sender with the same shared key learns that.
+    #[arg(long, value_enum, value_name = "MODE", default_value_t = Delta::Auto)]
+    delta: Delta,
+    /// The same as --delta off.
+    #[arg(long, conflicts_with = "delta")]
     no_delta: bool,
+    /// Keep what arrives, so that `atp send --resume` can go on after an
+    /// interruption.
+    ///
+    /// Requires Unix, --transport quic and a shared key. Until a transfer is
+    /// complete, everything that was received is also in the destination, below
+    /// `.atp-quic-resume-*`. What nobody continues stays there and can be deleted.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "no_delta",
+            "rq_allow_unauthenticated_lab",
+            "rq_authenticated_control",
+            "rq_delta_chunks",
+            "rq_cdc_delta",
+            "quic_delta_chunks",
+            "quic_cdc_delta",
+            "quic_tree_delta",
+            "quic_resume"
+        ]
+    )]
+    resume: bool,
     /// Require authenticated RQ control, receipts and session-bound UDP symbols
     /// for files and directories. Use --transport rq and a shared key. Requires
     /// delta negotiation and conflicts with --no-delta. Payloads are plaintext.
     #[arg(
         long,
+        hide = true,
         conflicts_with_all = [
             "no_delta",
             "rq_allow_unauthenticated_lab",
@@ -802,6 +874,7 @@ struct RecvArgs {
     /// Requires --transport rq and a shared key. Legacy unauthenticated control is refused.
     #[arg(
         long,
+        hide = true,
         conflicts_with_all = [
             "no_delta", "rq_allow_unauthenticated_lab", "rq_cdc_delta",
             "quic_delta_chunks", "quic_cdc_delta", "quic_tree_delta", "quic_resume"
@@ -812,13 +885,14 @@ struct RecvArgs {
     /// senders using --rq-cdc-delta. Requires --transport rq and a shared auth
     /// key. Negotiates content-defined chunk reuse or authenticated fallback;
     /// legacy unauthenticated control and directory transfers are refused.
-    #[arg(long, conflicts_with_all = ["no_delta", "rq_allow_unauthenticated_lab"])]
+    #[arg(long, hide = true, conflicts_with_all = ["no_delta", "rq_allow_unauthenticated_lab"])]
     rq_cdc_delta: bool,
     /// Accept authenticated fixed-chunk reuse from --quic-delta-chunks senders.
     /// Requires --transport quic and a shared authentication key. Full and
     /// already-in-sync transfers from existing peers retain their ordinary path.
     #[arg(
         long,
+        hide = true,
         conflicts_with_all = ["no_delta", "rq_allow_unauthenticated_lab", "rq_cdc_delta"]
     )]
     quic_delta_chunks: bool,
@@ -828,6 +902,7 @@ struct RecvArgs {
     /// fixed-chunk or full/no-op fallback.
     #[arg(
         long,
+        hide = true,
         conflicts_with_all = [
             "no_delta",
             "rq_allow_unauthenticated_lab",
@@ -841,6 +916,7 @@ struct RecvArgs {
     /// remain intact; peers without this option retain full transfers.
     #[arg(
         long,
+        hide = true,
         conflicts_with_all = [
             "no_delta",
             "rq_allow_unauthenticated_lab",
@@ -858,6 +934,7 @@ struct RecvArgs {
     /// for whole files in directories. Both peers must select the same layout.
     #[arg(
         long,
+        hide = true,
         conflicts_with_all = [
             "no_delta",
             "rq_allow_unauthenticated_lab",
@@ -1395,7 +1472,8 @@ fn rq_cli_receive_options(args: &RecvArgs) -> transport_rq::RqReceiveOptions {
     let options = rq_receive_options(args.allow_special_files, args.sparse_files)
         .with_authenticated_control(args.rq_authenticated_control)
         .with_delta_chunks(args.rq_delta_chunks)
-        .with_cdc_delta(args.rq_cdc_delta);
+        .with_cdc_delta(args.rq_cdc_delta)
+        .with_auto_delta(!args.no_delta);
     args.mirror
         .allow_mirror
         .map_or(options, |percent| options.with_mirror_allowed(percent))
@@ -1406,6 +1484,7 @@ fn rq_cli_send_options(args: &SendArgs) -> transport_rq::RqSendOptions {
         .with_authenticated_control(args.rq_authenticated_control)
         .with_delta_chunks(args.rq_delta_chunks)
         .with_cdc_delta(args.rq_cdc_delta)
+        .with_auto_delta(!args.no_delta)
 }
 
 // A private validator over explicit CLI mode flags, not a public configuration API.
@@ -1431,7 +1510,7 @@ fn validate_rq_control_options(
         return Err(format!("{option} requires --transport rq"));
     }
     if no_delta {
-        return Err(format!("{option} conflicts with --no-delta"));
+        return Err(format!("{option} conflicts with --delta off"));
     }
     if unauthenticated_lab {
         return Err(format!(
@@ -1471,7 +1550,7 @@ fn validate_quic_delta_chunks_options(
         return Err(format!("{option} requires --transport quic"));
     }
     if no_delta {
-        return Err(format!("{option} conflicts with --no-delta"));
+        return Err(format!("{option} conflicts with --delta off"));
     }
     if unauthenticated_lab {
         return Err(format!(
@@ -1483,6 +1562,31 @@ fn validate_quic_delta_chunks_options(
         return Err(format!("{option} currently requires --compress off"));
     }
     Ok(())
+}
+
+/// `--resume` has the requirements of `--quic-resume`, and names itself when one is not met.
+fn validate_resume_option(
+    resume: bool,
+    transport: Transport,
+    no_delta: bool,
+    unauthenticated_lab: bool,
+    compression: Compress,
+) -> Result<(), String> {
+    validate_quic_delta_chunks_options(
+        transport,
+        false,
+        false,
+        false,
+        resume,
+        no_delta,
+        unauthenticated_lab,
+        compression,
+    )
+    .map_err(naming_resume)
+}
+
+fn naming_resume(error: String) -> String {
+    error.replacen("--quic-resume", "--resume", 1)
 }
 
 #[cfg(feature = "tls")]
@@ -1523,8 +1627,9 @@ fn quic_cli_send_options(args: &SendArgs) -> asupersync::net::atp::transport_qui
         .with_compression(args.compress.mode())
         .with_delta_chunks(args.quic_delta_chunks)
         .with_cdc_delta(args.quic_cdc_delta)
-        .with_tree_delta(args.quic_tree_delta)
-        .with_resume(args.quic_resume)
+        .with_tree_delta(args.quic_tree_delta || (args.resume && args.source.is_dir()))
+        .with_resume(args.quic_resume || args.resume)
+        .with_auto_delta(!args.no_delta)
 }
 
 #[cfg(feature = "tls")]
@@ -1535,8 +1640,11 @@ fn quic_cli_receive_options(
         .with_sparse_files(args.sparse_files)
         .with_delta_chunks(args.quic_delta_chunks)
         .with_cdc_delta(args.quic_cdc_delta)
-        .with_tree_delta(args.quic_tree_delta)
-        .with_resume(args.quic_resume);
+        // This accepts the pieces of one file as well.
+        .with_tree_delta(args.quic_tree_delta || args.resume)
+        .with_resume(args.quic_resume || args.resume)
+        .with_resume_cleanup(args.resume)
+        .with_auto_delta(!args.no_delta);
     args.mirror
         .allow_mirror
         .map_or(options, |percent| options.with_mirror_allowed(percent))
@@ -1994,6 +2102,18 @@ fn quic_with_resolved_auth(
     }
 }
 
+/// How long the peer may be silent. An attempt that can be resumed ends soon, since a receiver
+/// that waits for a sender which is gone is in the way of the next attempt. This is less than
+/// the default of `--quic-handshake-timeout-ms`, with which that attempt waits for it.
+#[cfg(feature = "tls")]
+fn quic_idle_timeout(resume: bool) -> Duration {
+    if resume {
+        Duration::from_secs(20)
+    } else {
+        asupersync::net::atp::transport_quic::DEFAULT_IDLE_TIMEOUT
+    }
+}
+
 /// Build the sending QUIC config: client TLS trust + transport auth + tuning.
 #[cfg(feature = "tls")]
 fn quic_source_config(
@@ -2014,6 +2134,7 @@ fn quic_source_config(
         metadata_policy: selected_cli_opt_in_metadata_policy(args.preserve_xattrs),
         allow_special_files: args.allow_special_files,
         preserve_hardlinks: true,
+        idle_timeout: quic_idle_timeout(args.resume),
         ..QuicConfig::default()
     };
     let cfg = match auth_override {
@@ -2031,6 +2152,8 @@ fn quic_source_config(
         args.quic_resume,
         &cfg,
     )?;
+    validate_quic_delta_chunks_auth(false, false, false, args.resume, &cfg)
+        .map_err(naming_resume)?;
     Ok(cfg)
 }
 
@@ -2101,6 +2224,7 @@ fn quic_config_recv(
         metadata_policy: selected_cli_opt_in_metadata_policy(args.preserve_xattrs),
         allow_special_files: args.allow_special_files,
         preserve_hardlinks: true,
+        idle_timeout: quic_idle_timeout(args.resume),
         ..QuicConfig::default()
     };
     let mut cfg = match auth_override {
@@ -2118,6 +2242,8 @@ fn quic_config_recv(
         args.quic_resume,
         &cfg,
     )?;
+    validate_quic_delta_chunks_auth(false, false, false, args.resume, &cfg)
+        .map_err(naming_resume)?;
     cfg.server_tls = Some(QuicServerTls { config });
     Ok(cfg)
 }
@@ -2498,6 +2624,7 @@ fn send_filter(args: &SendArgs) -> FilterSet {
 }
 
 fn run_send(mut args: SendArgs) -> Result<(), String> {
+    args.no_delta |= args.delta == Delta::Off;
     validate_rq_control_options(
         args.transport,
         args.rq_authenticated_control,
@@ -2512,6 +2639,13 @@ fn run_send(mut args: SendArgs) -> Result<(), String> {
         args.quic_cdc_delta,
         args.quic_tree_delta,
         args.quic_resume,
+        args.no_delta,
+        args.rq_allow_unauthenticated_lab,
+        args.compress,
+    )?;
+    validate_resume_option(
+        args.resume,
+        args.transport,
         args.no_delta,
         args.rq_allow_unauthenticated_lab,
         args.compress,
@@ -2533,6 +2667,13 @@ fn run_send(mut args: SendArgs) -> Result<(), String> {
                  files are not supported in this mode"
                     .to_string(),
             );
+        }
+    }
+    if args.resume {
+        let metadata = fs::symlink_metadata(&args.source)
+            .map_err(|error| format!("inspect source {}: {error}", args.source.display()))?;
+        if !(metadata.is_file() || metadata.is_dir()) {
+            return Err("--resume requires a regular file or a directory".to_string());
         }
     }
     let rq_chunks = args.rq_delta_chunks || args.rq_cdc_delta;
@@ -5132,15 +5273,20 @@ fn run_send_via_ssh(
     }
     // The permanent cache is authenticated with this key on every invocation.
     // A fresh bootstrap key works once and then strands the journal on retry.
-    let prepared_auth = if args.quic_resume && prepared_auth.is_none() {
+    let prepared_auth = if (args.quic_resume || args.resume) && prepared_auth.is_none() {
         let key = args
             .rq_auth_key_hex
             .take()
             .map(SecretString::from_string)
             .or_else(|| configured_rq_auth_key(None))
             .ok_or_else(|| {
+                let option = if args.resume {
+                    "--resume"
+                } else {
+                    "--quic-resume"
+                };
                 format!(
-                    "--quic-resume over SSH requires the same shared key on every attempt: \
+                    "{option} over SSH requires the same shared key on every attempt: \
                  use --rq-auth-key-stdin, set {RQ_AUTH_ENV}, or pass --rq-auth-key-hex"
                 )
             })?;
@@ -8677,6 +8823,9 @@ fn probe_remote_tailscale_ipv4(
 
 fn append_remote_receiver_options(args: &SendArgs, argv: &mut Vec<String>) {
     if args.transport == Transport::Quic {
+        if args.resume {
+            argv.push("--resume".to_string());
+        }
         if args.quic_resume {
             argv.push("--quic-resume".to_string());
         }
@@ -10583,6 +10732,7 @@ async fn create_receive_destination(dest: &Path) -> Result<(), String> {
 }
 
 fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
+    args.no_delta |= args.delta == Delta::Off;
     validate_rq_control_options(
         args.transport,
         args.rq_authenticated_control,
@@ -10597,6 +10747,13 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
         args.quic_cdc_delta,
         args.quic_tree_delta,
         args.quic_resume,
+        args.no_delta,
+        args.rq_allow_unauthenticated_lab,
+        Compress::Off,
+    )?;
+    validate_resume_option(
+        args.resume,
+        args.transport,
         args.no_delta,
         args.rq_allow_unauthenticated_lab,
         Compress::Off,
@@ -12058,6 +12215,171 @@ mod tests {
             let error = validate_quic_delta_chunks_auth(fixed, cdc, tree, resume, &unauthenticated)
                 .expect_err("every delta mode requires explicit control authority");
             assert!(error.contains(flag), "{error}");
+        }
+    }
+
+    const EXPERT_DELTA_FLAGS: [(&str, &str); 7] = [
+        ("rq", "--rq-authenticated-control"),
+        ("rq", "--rq-delta-chunks"),
+        ("rq", "--rq-cdc-delta"),
+        ("quic", "--quic-delta-chunks"),
+        ("quic", "--quic-cdc-delta"),
+        ("quic", "--quic-tree-delta"),
+        ("quic", "--quic-resume"),
+    ];
+
+    fn parse_send(source: &str, options: &[&str]) -> Result<SendArgs, String> {
+        let command = ["atp-send", source, "user@host:/inbox"];
+        SendArgs::try_parse_from(command.iter().chain(options)).map_err(|error| error.to_string())
+    }
+
+    fn parse_recv(options: &[&str]) -> Result<RecvArgs, String> {
+        RecvArgs::try_parse_from(["atp-recv", "never-created"].iter().chain(options))
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn delta_is_automatic_until_it_is_turned_off() {
+        for (options, automatic) in [
+            (&[][..], true),
+            (&["--delta", "auto"][..], true),
+            (&["--no-delta"][..], false),
+        ] {
+            let send = parse_send("payload.bin", options).expect("sender options");
+            let recv = parse_recv(options).expect("receiver options");
+            assert_eq!(rq_cli_send_options(&send).auto_delta(), automatic);
+            assert_eq!(rq_cli_receive_options(&recv).auto_delta(), automatic);
+            // It asks for nothing that an older or keyless peer would have to refuse.
+            assert!(!rq_cli_send_options(&send).authenticated_control());
+            assert!(!rq_cli_receive_options(&recv).authenticated_control());
+            #[cfg(feature = "tls")]
+            {
+                assert_eq!(quic_cli_send_options(&send).auto_delta(), automatic);
+                assert_eq!(quic_cli_receive_options(&recv).auto_delta(), automatic);
+                assert!(!quic_cli_send_options(&send).delta_chunks());
+                assert!(!quic_cli_receive_options(&recv).delta_chunks());
+            }
+            // A receiver that is started over SSH chooses for itself, and may be older.
+            for transport in ["rq", "quic"] {
+                let options = [&["--transport", transport][..], options].concat();
+                let send = parse_send("payload.bin", &options).unwrap();
+                let mut remote = Vec::new();
+                append_remote_receiver_options(&send, &mut remote);
+                assert_eq!(remote, Vec::<String>::new());
+            }
+        }
+        let refused: [&[&str]; 2] = [&["--delta", "off", "--no-delta"], &["--delta", "on"]];
+        for options in refused {
+            assert!(parse_send("payload.bin", options).is_err(), "{options:?}");
+            assert!(parse_recv(options).is_err(), "{options:?}");
+        }
+    }
+
+    #[test]
+    fn delta_off_refuses_every_expert_flag_before_anything_is_read() {
+        for (transport, flag) in EXPERT_DELTA_FLAGS.into_iter().chain([("quic", "--resume")]) {
+            let options = ["--transport", transport, "--delta", "off", flag];
+            let expected = format!("{flag} conflicts with --delta off");
+            let send = parse_send("source-must-not-be-read", &options).expect("sender options");
+            assert_eq!(run_send(send).unwrap_err(), expected);
+            let recv = parse_recv(&options).expect("receiver options");
+            assert_eq!(run_recv(recv, false).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn the_help_shows_one_choice_and_no_expert_flag() {
+        use clap::CommandFactory as _;
+        for mut command in [SendArgs::command(), RecvArgs::command()] {
+            let help = command.render_long_help().to_string();
+            for shown in ["--delta <MODE>", "--no-delta", "--resume"] {
+                assert!(help.contains(shown), "{shown} is missing in {help}");
+            }
+            for (_, flag) in EXPERT_DELTA_FLAGS {
+                assert!(!help.contains(flag), "{flag} is shown in {help}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tls")]
+    fn resume_takes_the_layout_from_the_source_and_cleans_up() {
+        let directory = tempfile::tempdir().expect("source directory");
+        let file = directory.path().join("payload.bin");
+        fs::write(&file, b"resumable contents").expect("write source");
+        let key = ["--rq-auth-key-hex", VALID_KEY_HEX];
+        let quic = ["--transport", "quic", "--resume"];
+        for (source, tree) in [(file.as_path(), false), (directory.path(), true)] {
+            let source = source.to_str().expect("UTF-8 path");
+            let send = parse_send(source, &quic).expect("resumable sender");
+            let options = quic_cli_send_options(&send);
+            assert!(options.resume() && !options.cdc_delta());
+            assert_eq!(options.tree_delta(), tree);
+            let mut remote = Vec::new();
+            append_remote_receiver_options(&send, &mut remote);
+            assert_eq!(remote, ["--resume"]);
+            let error = quic_source_config(&send, Some(&RqAuthChoice::UnauthenticatedLab))
+                .expect_err("resume needs a key");
+            assert!(
+                error.starts_with("--resume requires --rq-auth-key-hex"),
+                "{error}"
+            );
+            let send = parse_send(source, &[&quic[..], &key, &["--dry-run"]].concat()).unwrap();
+            let config = quic_source_config(&send, None).expect("resume with a key");
+            let patience = Duration::from_millis(send.quic_handshake_timeout_ms);
+            assert!(config.idle_timeout < patience, "too long for the next");
+            run_send(send).expect("a plan needs no peer");
+        }
+        let options = quic_cli_receive_options(&parse_recv(&quic).expect("resumable receiver"));
+        assert!(options.resume() && options.resume_cleanup());
+        assert!(options.tree_delta() && !options.cdc_delta());
+        // The expert flag keeps its cache, as it always did.
+        let expert = parse_recv(&["--transport", "quic", "--quic-resume"]).unwrap();
+        assert!(!quic_cli_receive_options(&expert).resume_cleanup());
+    }
+
+    #[test]
+    fn resume_names_what_it_needs_before_anything_is_read() {
+        for transport in ["tcp", "rq", "auto"] {
+            let options = ["--transport", transport, "--resume"];
+            let expected = "--resume requires --transport quic";
+            let send = parse_send("source-must-not-be-read", &options).unwrap();
+            assert_eq!(run_send(send).unwrap_err(), expected);
+            let recv = parse_recv(&options).unwrap();
+            assert_eq!(run_recv(recv, false).unwrap_err(), expected);
+        }
+        let quic = ["--transport", "quic", "--resume"];
+        let options = [&quic[..], &["--compress", "zstd"]].concat();
+        let send = parse_send("source-must-not-be-read", &options).unwrap();
+        assert_eq!(
+            run_send(send).unwrap_err(),
+            "--resume currently requires --compress off"
+        );
+        for other in EXPERT_DELTA_FLAGS
+            .map(|(_, flag)| flag)
+            .into_iter()
+            .chain(["--no-delta", "--rq-allow-unauthenticated-lab"])
+        {
+            let options = [&quic[..], &[other]].concat();
+            for error in [
+                parse_send("payload.bin", &options).err(),
+                parse_recv(&options).err(),
+            ] {
+                let error = error.expect("the options exclude each other");
+                assert!(error.contains("--resume"), "{error}");
+                assert!(error.contains(other), "{error}");
+            }
+        }
+        #[cfg(unix)]
+        {
+            let directory = tempfile::tempdir().expect("source directory");
+            let link = directory.path().join("link");
+            std::os::unix::fs::symlink(directory.path(), &link).expect("create link");
+            let send = parse_send(link.to_str().expect("UTF-8 path"), &quic).unwrap();
+            assert_eq!(
+                run_send(send).unwrap_err(),
+                "--resume requires a regular file or a directory"
+            );
         }
     }
 

@@ -2472,24 +2472,34 @@ path, so the QUIC sender is window-limited at ~90 ms RTT. No unqualified
 
 ### Repeated and Mirrored Transfers (`atp send`)
 
-What a second `atp send` of the same source sends again depends on the transport. Where the table
-names an option, a transfer without it sends the whole file or directory:
+A second `atp send` of the same source sends only what the receiver lacks. How closely it finds
+that out depends on the transport:
 
 | | `--transport tcp` (default) | `--transport rq` | `--transport quic` |
 |---|---|---|---|
 | Payload on the wire | plaintext, or inside SSH with `--ssh-stdio` or `--ssh-tunnel` | plaintext, authenticated with a shared key | TLS 1.3 |
-| Unchanged file | not sent again | not sent again if both sides have a shared key | not sent again if both sides have a shared key |
-| Unchanged directory | not sent again | `--rq-authenticated-control` | `--quic-tree-delta` |
-| Changed file | sends the changed chunks | `--rq-delta-chunks`, or `--rq-cdc-delta` after insertions | `--quic-delta-chunks`, or `--quic-cdc-delta` after insertions |
-| Changed directory | sends the changed chunks | sent whole | `--quic-tree-delta` sends the changed files |
-| Interrupted transfer | starts again | starts again | `--quic-resume` continues it |
+| Unchanged file or directory | not sent again | not sent again | not sent again |
+| Changed file | sends the changed blocks of 256 KiB, and everything after an insertion | sends the changed parts, also after an insertion | sends the changed parts, also after an insertion |
+| Changed directory | sends the changed blocks | sent whole | sends the changed files |
+| Interrupted transfer | starts again | starts again | `--resume` continues it |
 | Mirror | `--mirror` | `--mirror` | `--mirror` |
-| Together with `--compress` | works | never compresses | the four `--quic-` options above need `--compress off` |
-| Limits | a directory that contains a symbolic link, a hard link or an empty directory is sent whole | one file of at most 4 GiB, with `--rq-cdc-delta` 64 MiB | 1 GiB and 4,096 chunks or files; `--quic-resume` needs a Unix receiver |
+| Together with `--compress` | works | never compresses | everything is sent, and `--resume` is refused |
+| Sent whole nevertheless | a directory with a symbolic link, a hard link or an empty directory | a file over 4 GiB, a directory with anything but files and directories | more than 1 GiB, a directory of more than 4,096 files |
+| Insertions up to | | 64 MiB | about 100 MiB |
 
-The `--rq-` and `--quic-` options need a shared key (`--rq-auth-key-stdin`) and have to be given
-to both sides. An SSH target gets the options and a key from the sender. The key is a new one each
-time, so `--quic-resume` over SSH needs one of your own. `--no-delta` sends everything again.
+Over RQ and QUIC the receiver tells what it has only to a sender with the same shared key
+(`--rq-auth-key-stdin` on both sides). Without a key, everything is sent. An SSH target gets a key
+from the sender. If more than half of a file or directory is missing, these two send all of it. An
+`atp` 0.7.0 on the other side takes everything but an unchanged file. `--delta off` on either side
+sends everything again.
+
+`--resume` has to be given to both sides, with a shared key that stays the same. An SSH target gets
+the option from the sender, but the key has to be yours, because the sender makes a new one each
+time. The receiver needs Unix, and space for the source twice: until the transfer is complete, it
+also keeps what has arrived in a directory `.atp-quic-resume-*` at the destination. An attempt that
+nobody continues leaves that directory there. A receiver that is killed leaves its working directory
+(`.atp-staging-*`, `.atp-rq-staging-*` or `.atp-quic-staging-*`), over every transport and with or
+without `--resume`. All of these can be deleted when no transfer is running.
 
 `--mirror` lists what the destination has and the source directory does not. `--delete` also
 removes it, after the files are in place:

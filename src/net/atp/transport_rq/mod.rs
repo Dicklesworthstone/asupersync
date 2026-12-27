@@ -681,6 +681,7 @@ pub struct RqSendOptions {
     authenticated_control: bool,
     delta_chunks: bool,
     cdc_delta: bool,
+    auto_delta: bool,
 }
 
 impl RqSendOptions {
@@ -692,6 +693,7 @@ impl RqSendOptions {
             authenticated_control: false,
             delta_chunks: false,
             cdc_delta: false,
+            auto_delta: false,
         }
     }
 
@@ -759,6 +761,35 @@ impl RqSendOptions {
     pub const fn cdc_delta(&self) -> bool {
         self.cdc_delta
     }
+
+    /// Send only what the receiver lacks, and the whole object where that is not possible.
+    ///
+    /// This needs [`RqConfig::enable_delta`], a strict symbol-authentication key, and a
+    /// receiver with the same key and [`RqReceiveOptions::with_auto_delta`]. Then a changed
+    /// file travels as the chunks that the receiver does not have, if they are at most half
+    /// of it, and an unchanged directory of regular files not at all. A changed directory is
+    /// sent whole. Every other receiver, those before this option included, gets the whole
+    /// object as without it. The files of a directory are read once more before they are
+    /// sent. Nothing is demanded of the receiver: that is what
+    /// [`Self::with_authenticated_control`] and the options that imply it are for, and they
+    /// take precedence.
+    #[must_use]
+    pub const fn with_auto_delta(mut self, enabled: bool) -> Self {
+        self.auto_delta = enabled;
+        self
+    }
+
+    /// Whether [`Self::with_auto_delta`] is set.
+    #[must_use]
+    pub const fn auto_delta(&self) -> bool {
+        self.auto_delta
+    }
+
+    /// Whether [`Self::with_auto_delta`] applies: `config` permits a signed delta, and no
+    /// other option demands one.
+    fn automatic_delta(&self, config: &RqConfig) -> bool {
+        self.auto_delta && !self.authenticated_control() && permits_signed_delta(config)
+    }
 }
 
 /// Receiver-only filesystem reconstruction options for ATP-over-RaptorQ.
@@ -775,6 +806,7 @@ pub struct RqReceiveOptions {
     authenticated_control: bool,
     delta_chunks: bool,
     cdc_delta: bool,
+    auto_delta: bool,
     mirror_limit: Option<u8>,
 }
 
@@ -788,6 +820,7 @@ impl RqReceiveOptions {
             authenticated_control: false,
             delta_chunks: false,
             cdc_delta: false,
+            auto_delta: false,
             mirror_limit: None,
         }
     }
@@ -853,6 +886,33 @@ impl RqReceiveOptions {
     #[must_use]
     pub const fn cdc_delta(&self) -> bool {
         self.cdc_delta
+    }
+
+    /// Reuse what is at the destination already, and take the whole object where that is not
+    /// possible.
+    ///
+    /// This needs [`RqConfig::enable_delta`], a strict symbol-authentication key, and a sender
+    /// with the same key and [`RqSendOptions::with_auto_delta`]. Other senders are served as
+    /// without it. The receiver asks for chunks if at most half of a file is missing, and for
+    /// nothing if a directory of regular files is as in the source. It looks for that in half
+    /// of [`RqConfig::delta_control_timeout`] at most. A demand for authenticated control
+    /// ([`Self::authenticated_control`]) takes precedence.
+    #[must_use]
+    pub const fn with_auto_delta(mut self, enabled: bool) -> Self {
+        self.auto_delta = enabled;
+        self
+    }
+
+    /// Whether [`Self::with_auto_delta`] is set.
+    #[must_use]
+    pub const fn auto_delta(&self) -> bool {
+        self.auto_delta
+    }
+
+    /// Whether [`Self::with_auto_delta`] applies: `config` permits a signed delta, and no
+    /// other option demands one.
+    fn automatic_delta(&self, config: &RqConfig) -> bool {
+        self.auto_delta && !self.authenticated_control() && permits_signed_delta(config)
     }
 
     /// Recreate portable special files when the platform and kind support it.
@@ -4560,8 +4620,21 @@ fn rq_delta_control_auth_context(config: &RqConfig) -> Option<&SecurityContext> 
         .filter(|context| context.mode() == AuthMode::Strict)
 }
 
+fn permits_signed_delta(config: &RqConfig) -> bool {
+    config.enable_delta && rq_delta_control_auth_context(config).is_some()
+}
+
+/// Whether a receiver gets each changed chunk within `deadline` although its sender keeps to
+/// `bandwidth_limit`.
+fn chunks_keep_deadline(bandwidth_limit: Option<u64>, deadline: Duration) -> bool {
+    bandwidth_limit.is_none_or(|limit| {
+        u128::from(limit) * deadline.as_millis() / 1_000
+            >= 4 * delta_chunks::DATA_FRAGMENT_BYTES as u128
+    })
+}
+
 fn validate_authenticated_control_config(config: &RqConfig) -> Result<(), RqError> {
-    if !config.enable_delta || rq_delta_control_auth_context(config).is_none() {
+    if !permits_signed_delta(config) {
         return Err(RqError::Authentication(
             "authenticated RQ control requires enable_delta and a strict symbol-authentication key"
                 .to_string(),
@@ -5087,12 +5160,33 @@ fn make_rq_delta_request_envelope(
     })
 }
 
+#[cfg(test)]
 fn validate_rq_delta_request_envelope(
     context: &SecurityContext,
     session: RqDeltaSessionContext,
     manifest: &TransferManifest,
     envelope: &RqDeltaObjectRequestEnvelope,
     control_source_stream: bool,
+) -> Result<DeltaWireMode, RqError> {
+    validate_rq_delta_request(
+        context,
+        session,
+        manifest,
+        envelope,
+        control_source_stream,
+        false,
+    )
+}
+
+/// `automatic` is true if the sender offered delta without a demand. Then the whole object
+/// may travel in its usual way, and chunks may replace a source stream.
+fn validate_rq_delta_request(
+    context: &SecurityContext,
+    session: RqDeltaSessionContext,
+    manifest: &TransferManifest,
+    envelope: &RqDeltaObjectRequestEnvelope,
+    control_source_stream: bool,
+    automatic: bool,
 ) -> Result<DeltaWireMode, RqError> {
     if envelope.control_seq != 1
         || envelope.session_id != session.session_id
@@ -5117,8 +5211,9 @@ fn validate_rq_delta_request_envelope(
     let delta = manifest.delta_manifest.as_ref();
     let request = &envelope.request;
     if delta.is_none()
-        && (control_source_stream || !match request.mode {
-            DeltaWireMode::FullObject => request.fallback_reason.as_deref() == Some(FULL_OBJECT_CONTROL_V1),
+        && ((control_source_stream && !automatic) || !match request.mode {
+            DeltaWireMode::FullObject => automatic
+                || request.fallback_reason.as_deref() == Some(FULL_OBJECT_CONTROL_V1),
             DeltaWireMode::AlreadyInSync => tree_noop::supported(manifest),
             DeltaWireMode::DeltaChunks => false,
         })
@@ -5187,7 +5282,7 @@ fn validate_rq_delta_request_envelope(
                 request,
                 envelope.udp_port,
                 &envelope.udp_ports,
-                control_source_stream,
+                control_source_stream && !automatic,
             )?;
         }
     }
@@ -5931,6 +6026,18 @@ async fn build_rq_delta_manifest_with_merkle(
     })
 }
 
+/// Whether `manifest` leaves room in its frame for the signed envelope around it.
+fn fits_rq_delta_envelope(manifest: &TransferManifest) -> Result<bool, RqError> {
+    match json_frame(FrameType::ObjectManifest, manifest) {
+        Ok(frame) => Ok(frame.payload().len()
+            <= usize::try_from(MAX_FRAME_SIZE)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(RQ_DELTA_ENVELOPE_WIRE_BUDGET)),
+        Err(RqError::Frame(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 async fn maybe_attach_rq_delta_manifest(
     cx: &Cx,
     manifest: &mut TransferManifest,
@@ -5974,23 +6081,15 @@ async fn maybe_attach_rq_delta_manifest(
     )
     .await?;
     manifest.delta_manifest = Some(delta);
-    match json_frame(FrameType::ObjectManifest, manifest) {
-        Ok(frame)
-            if frame.payload().len()
-                <= usize::try_from(MAX_FRAME_SIZE)
-                    .unwrap_or(usize::MAX)
-                    .saturating_sub(RQ_DELTA_ENVELOPE_WIRE_BUDGET) => {}
-        Ok(_) | Err(RqError::Frame(_)) => {
-            manifest.delta_manifest = None;
-            cx.trace_with_fields(
-                "atp_rq.delta_manifest_fallback",
-                &[
-                    ("reason", "authenticated_envelope_budget"),
-                    ("mode", "full_object"),
-                ],
-            );
-        }
-        Err(error) => return Err(error),
+    if !fits_rq_delta_envelope(manifest)? {
+        manifest.delta_manifest = None;
+        cx.trace_with_fields(
+            "atp_rq.delta_manifest_fallback",
+            &[
+                ("reason", "authenticated_envelope_budget"),
+                ("mode", "full_object"),
+            ],
+        );
     }
     Ok(())
 }
@@ -6142,6 +6241,49 @@ async fn build_rq_receiver_delta_request_with_merkle(
         stale_chunks: 0,
         missing_chunks: Vec::new(),
     })
+}
+
+/// What a receiver with [`RqReceiveOptions::with_auto_delta`] asks for: nothing if it has the
+/// file, the chunks that it lacks if the sender offers them and they are worth it, or the
+/// whole object. It asks for that too if it has no answer in half of the time that the sender
+/// waits.
+async fn build_automatic_rq_delta_request(
+    cx: &Cx,
+    dest_dir: &Path,
+    config: &RqConfig,
+    manifest: &TransferManifest,
+    expected_merkle_v2: Option<&str>,
+    chunks_offered: bool,
+) -> Result<(DeltaObjectRequest, Option<delta_chunks::ReceivePlan>), RqError> {
+    let compare = async {
+        let request = build_rq_receiver_delta_request_with_merkle(
+            cx,
+            dest_dir,
+            config,
+            manifest,
+            expected_merkle_v2,
+        )
+        .await?;
+        if !chunks_offered || request.mode != DeltaWireMode::FullObject {
+            return Ok((request, None));
+        }
+        let plan = delta_chunks::plan(cx, dest_dir, config, manifest).await;
+        let plan = delta_chunks::worthwhile_plan(cx, plan, manifest.total_bytes)?;
+        Ok(plan.map_or((request, None), |plan| (plan.request.clone(), Some(plan))))
+    };
+    if let Ok(compared) =
+        crate::time::timeout(cx.now(), config.delta_control_timeout / 2, compare).await
+    {
+        return compared;
+    }
+    cx.trace_with_fields(
+        "atp_rq.delta_plan_fallback",
+        &[("error", "the comparison with the destination takes too long")],
+    );
+    let root = manifest.delta_manifest.as_ref();
+    let root = root.map_or(&manifest.merkle_root_hex, |delta| &delta.merkle_root_hex);
+    let whole = DeltaObjectRequest::full(root.clone(), None, "full_object_required");
+    Ok((whole, None))
 }
 
 /// Complete the already-negotiated zero-byte transfer against the live
@@ -9629,8 +9771,8 @@ async fn send_path_inner(
     cx.checkpoint().map_err(|_| RqError::Cancelled)?;
     let mut bandwidth_limiter = BandwidthLimiter::new(options.bandwidth_limit())?;
     let require_authenticated_control = options.authenticated_control();
-    let offer_delta_chunks = options.delta_chunks();
-    let offer_cdc_delta = options.cdc_delta();
+    let automatic_delta = options.automatic_delta(&config);
+    let started = cx.now();
     if require_authenticated_control {
         validate_authenticated_control_config(&config)?;
     }
@@ -9675,10 +9817,15 @@ async fn send_path_inner(
             max: config.max_transfer_bytes,
         });
     }
-    let delta_hash_first_candidate = config.enable_delta
-        && rq_delta_control_auth_context(&config).is_some()
-        && !is_directory
-        && raw_entries.len() == 1
+    let reusable_tree = automatic_delta
+        && is_directory
+        && !raw_entries.is_empty()
+        && raw_entries.iter().all(|entry| {
+            entry.metadata.file_kind == FileKind::Regular
+                && entry.metadata.hardlink_target.is_none()
+        });
+    let delta_hash_first_candidate = permits_signed_delta(&config)
+        && (reusable_tree || (!is_directory && raw_entries.len() == 1))
         && preflight_total_bytes <= MAX_FIXED_DELTA_BYTES;
     let prefer_control_source_stream =
         control_source_stream_eligible(preflight_total_bytes, &config)
@@ -9913,7 +10060,15 @@ async fn send_path_inner(
         entries: manifest_entries,
     };
     maybe_attach_rq_delta_manifest(cx, &mut manifest, &entries, &config).await?;
-    let full_manifest_only = require_authenticated_control && manifest.delta_manifest.is_none();
+    // Before its first chunk, and before the receiver may keep a tree, the sender reads the
+    // source once more while the receiver waits. An automatic delta must not fail there.
+    let prepared_in = Duration::from_nanos(cx.now().duration_since(started));
+    let automatic_delta = automatic_delta && prepared_in <= config.delta_control_timeout / 2;
+    let automatic_chunks = automatic_delta
+        && chunks_keep_deadline(options.bandwidth_limit(), config.delta_control_timeout);
+    let offer_delta_chunks = options.delta_chunks() || automatic_chunks;
+    let offer_cdc_delta = options.cdc_delta() || automatic_chunks;
+    let mut full_manifest_only = require_authenticated_control && manifest.delta_manifest.is_none();
     if offer_delta_chunks && full_manifest_only {
         return Err(RqError::Authentication(
             "authenticated RQ control requires a supported bounded single-file delta manifest"
@@ -9922,7 +10077,7 @@ async fn send_path_inner(
     }
     let delta_auth = rq_delta_control_auth_context(&config).cloned();
     let offer_signed_manifest = manifest.delta_manifest.is_some() || full_manifest_only;
-    let delta_transfer_nonce = if offer_signed_manifest && delta_auth.is_some() {
+    let mut delta_transfer_nonce = if offer_signed_manifest && delta_auth.is_some() {
         Some(fresh_rq_delta_nonce(cx, b"sender", None)?)
     } else {
         None
@@ -9981,6 +10136,22 @@ async fn send_path_inner(
         &hello,
         delta_auth.as_ref().filter(|_| delta_transfer_nonce.is_some()),
     )?;
+    let quiet_offer = match &delta_auth {
+        Some(context)
+            if automatic_delta
+                && tree_noop::supported(&manifest)
+                && fits_rq_delta_envelope(&manifest)? =>
+        {
+            let nonce = fresh_rq_delta_nonce(cx, b"sender", None)?;
+            Some(tree_noop::offer_quietly(
+                &mut hello_frame,
+                context,
+                &hello,
+                nonce,
+            )?)
+        }
+        _ => None,
+    };
     if let Some(request) = mirror {
         request.offer(&mut hello_frame);
     }
@@ -10029,6 +10200,13 @@ async fn send_path_inner(
         .map(|request| request.granted(&ack_frame))
         .transpose()
         .map_err(|reason| RqError::HandshakeRejected(reason.to_string()))?;
+    if let Some(signed) = quiet_offer
+        && ack.delta_transfer_nonce.is_some()
+    {
+        delta_transfer_nonce = signed.delta_transfer_nonce;
+        hello = signed;
+        full_manifest_only = true;
+    }
     let delta_handshake = if let Some(context) = delta_auth.as_ref() {
         validate_rq_delta_ack(context, &hello, &ack)?
     } else if ack.delta_transfer_nonce.is_some()
@@ -10051,7 +10229,8 @@ async fn send_path_inner(
     if delta_transfer_nonce.is_some() && delta_handshake.is_none() {
         manifest.delta_manifest = None;
     }
-    if full_manifest_only {
+    // A receiver that took a quiet offer knows full manifests.
+    if full_manifest_only && require_authenticated_control {
         let context = delta_auth.as_ref().ok_or_else(|| {
             RqError::Authentication("missing authenticated RQ full-manifest key".into())
         })?;
@@ -10186,12 +10365,13 @@ async fn send_path_inner(
             });
         }
         let request: RqDeltaObjectRequestEnvelope = parse_json(&request_frame)?;
-        match validate_rq_delta_request_envelope(
+        match validate_rq_delta_request(
             context,
             session,
             &manifest,
             &request,
             control_source_stream,
+            automatic_delta,
         )? {
             DeltaWireMode::FullObject => {
                 let authenticated =
@@ -13073,7 +13253,7 @@ where
     let symbol_auth_enabled = symbol_auth.is_some();
 
     // Handshake.
-    let hello_frame =
+    let mut hello_frame =
         match crate::time::timeout(cx.now(), config.accept_timeout, control.recv()).await {
             Ok(result) => result?,
             Err(_) => {
@@ -13089,7 +13269,12 @@ where
             expected: "Handshake",
         });
     }
-    let hello: Hello = parse_json(&hello_frame)?;
+    let mut hello: Hello = parse_json(&hello_frame)?;
+    let automatic_delta = options.automatic_delta(&config);
+    // A receiver with more ports than a signed answer can name refuses a signed offer.
+    if automatic_delta && config.udp_fanout.max(1) <= RQ_DELTA_MAX_ADVERTISED_UDP_PORTS {
+        tree_noop::take_quiet_offer(&mut hello_frame, &mut hello)?;
+    }
     let strict_delta_context = rq_delta_control_auth_context(&config);
     let authenticated_delta_nonce = validate_rq_delta_hello(strict_delta_context, &hello)?;
     let delta_offered = authenticated_delta_nonce.is_some();
@@ -13225,7 +13410,7 @@ where
         })?;
         authenticated_control::advertise_full_manifest(&mut ack_frame, context, &hello, &ack)?;
     }
-    let cdc_negotiated = if options.cdc_delta() && delta_handshake.is_some() {
+    let cdc_negotiated = if (options.cdc_delta() || automatic_delta) && delta_handshake.is_some() {
         let context = strict_delta_context.ok_or_else(|| {
             RqError::Authentication(
                 "RQ CDC acknowledgement requires strict authentication".to_string(),
@@ -13324,7 +13509,23 @@ where
             dest_dir,
         )?;
 
-        let mut request = if envelope.manifest.delta_manifest.is_some() {
+        let chunks_offered = envelope.manifest.delta_manifest.is_some()
+            && (options.delta_chunks() || automatic_delta)
+            && delta_chunks::offered(&manifest_frame, context, session, &envelope.manifest)?;
+        let mut chunk_plan = None;
+        let mut request = if envelope.manifest.delta_manifest.is_some() && automatic_delta {
+            let (request, plan) = build_automatic_rq_delta_request(
+                cx,
+                dest_dir,
+                &config,
+                &envelope.manifest,
+                control.expected_merkle_v2(),
+                chunks_offered,
+            )
+            .await?;
+            chunk_plan = plan;
+            request
+        } else if envelope.manifest.delta_manifest.is_some() {
             build_rq_receiver_delta_request_with_merkle(
                 cx,
                 dest_dir,
@@ -13333,9 +13534,11 @@ where
                 control.expected_merkle_v2(),
             )
             .await?
-        } else if options.authenticated_control() && !control_source_stream {
+        } else if automatic_delta || (options.authenticated_control() && !control_source_stream) {
             let mut request = DeltaObjectRequest::full(
-                envelope.manifest.merkle_root_hex.clone(), None, FULL_OBJECT_CONTROL_V1,
+                envelope.manifest.merkle_root_hex.clone(),
+                None,
+                "full_object_required",
             );
             if let Some(root) = control.expected_merkle_v2()
                 && tree_noop::supported(&envelope.manifest)
@@ -13343,10 +13546,13 @@ where
             {
                 // Keep optional filesystem scans inside the sender's control deadline.
                 let inspect = tree_noop::verify_destination(cx, dest_dir, &config, &envelope.manifest, root, false);
-                if let Ok(result) = crate::time::timeout(cx.now(), config.delta_control_timeout / 2, inspect).await
-                    && result?.is_some()
-                {
-                    request = tree_noop::request(&envelope.manifest);
+                match crate::time::timeout(cx.now(), config.delta_control_timeout / 2, inspect).await {
+                    Ok(Ok(Some(_))) => request = tree_noop::request(&envelope.manifest),
+                    // An automatic comparison that fails is no reason to refuse the files.
+                    Ok(Err(error)) if !automatic_delta || matches!(error, RqError::Cancelled) => {
+                        return Err(error);
+                    }
+                    _ => {}
                 }
             }
             request
@@ -13355,15 +13561,9 @@ where
                 "a full-only RQ manifest requires authenticated UDP delivery".into(),
             ));
         };
-        let chunk_plan = if envelope.manifest.delta_manifest.is_some()
-            && options.delta_chunks()
-            && delta_chunks::offered(&manifest_frame, context, session, &envelope.manifest)?
-            && request.mode == DeltaWireMode::FullObject
-        {
-            delta_chunks::plan(cx, dest_dir, &config, &envelope.manifest).await?
-        } else {
-            None
-        };
+        if options.delta_chunks() && chunks_offered && request.mode == DeltaWireMode::FullObject {
+            chunk_plan = delta_chunks::plan(cx, dest_dir, &config, &envelope.manifest).await?;
+        }
         if let Some(plan) = &chunk_plan {
             request = plan.request.clone();
         }

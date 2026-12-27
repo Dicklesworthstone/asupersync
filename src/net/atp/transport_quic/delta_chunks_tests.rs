@@ -139,6 +139,54 @@ fn changed_chunks_are_explicit_and_require_strict_delta_authority() {
 }
 
 #[test]
+fn automatic_delta_takes_what_the_configuration_permits_and_demands_nothing() {
+    let send = QuicSendOptions::new().with_auto_delta(true);
+    let receive = QuicReceiveOptions::new().with_auto_delta(true);
+    assert!(send.auto_delta() && !send.delta_chunks());
+    assert!(receive.auto_delta() && !receive.delta_chunks());
+    assert!(receive.validate_detached().is_ok());
+
+    let without_key = QuicConfig {
+        enable_delta: true,
+        ..QuicConfig::default()
+    };
+    let config = without_key
+        .clone()
+        .with_delta_control_auth(SecurityContext::for_testing(284));
+    let switched_off = QuicConfig {
+        enable_delta: false,
+        ..config.clone()
+    };
+    for config in [&QuicConfig::default(), &without_key, &switched_off] {
+        assert_eq!(send.resolved(config), QuicSendOptions::new());
+        assert_eq!(receive.resolved(config), QuicReceiveOptions::new());
+    }
+
+    let chosen = send.resolved(&config);
+    assert!(chosen.auto_delta() && chosen.cdc_delta() && chosen.tree_delta());
+    chosen.validate(&config).unwrap();
+    let accepted = receive.resolved(&config);
+    assert!(accepted.auto_delta() && accepted.cdc_delta() && accepted.tree_delta());
+    accepted.validate().unwrap();
+
+    // Compression was asked for and automatic delta was not, so compression stays.
+    let zstd = super::super::CompressionMode::Zstd;
+    assert_eq!(
+        send.with_compression(zstd).resolved(&config),
+        QuicSendOptions::new().with_compression(zstd)
+    );
+    // The same holds for each of the other delta options.
+    assert_eq!(
+        send.with_delta_chunks(true).resolved(&config),
+        QuicSendOptions::new().with_delta_chunks(true)
+    );
+    assert_eq!(
+        receive.with_resume(true).resolved(&config),
+        QuicReceiveOptions::new().with_resume(true)
+    );
+}
+
+#[test]
 fn capability_preserves_legacy_payload_and_authenticates_exact_session_manifest() {
     let context = SecurityContext::for_testing(138);
     let manifest = manifest();

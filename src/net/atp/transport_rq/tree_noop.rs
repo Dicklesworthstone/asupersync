@@ -2,17 +2,67 @@
 
 use super::{
     BTreeMap, Cx, DeferredParentSyncs, DeltaObjectRequest, DeltaWireMode, EntryDigest,
-    EntryMetadata, FileKind, Frame, Path, PathBuf, RQ_STREAM_HASH_BUFFER_SIZE, RqConfig,
-    RqDeltaSessionContext, RqError, SecurityContext, TransferManifest,
-    flat_merkle_root_from_digests, hash_file_streaming, hex_encode, join_relative, merkle,
-    read_rq_entry_metadata, reject_destination_symlink_prefix, rq_decode_delta_root,
-    rq_merkle_error, safe_base_for_root_name, sign_rq_delta_control, verify_reused_regular_file,
-    verify_rq_delta_control,
+    EntryMetadata, FileKind, Frame, FrameType, Hello, Path, PathBuf, RQ_MERKLE_AUTH_EXTENSION,
+    RQ_STREAM_HASH_BUFFER_SIZE, RqConfig, RqDeltaSessionContext, RqError, SecurityContext,
+    TransferManifest, TransferNonce, flat_merkle_root_from_digests, hash_file_streaming,
+    hex_encode, join_relative, json_frame, merkle, offer_rq_merkle_v2, read_rq_entry_metadata,
+    reject_destination_symlink_prefix, rq_decode_delta_root, rq_merkle_error, rq_merkle_tag,
+    safe_base_for_root_name, sign_rq_delta_control, sign_rq_delta_hello,
+    verify_reused_regular_file, verify_rq_delta_control,
 };
 
 const OFFER: u16 = 0x5257;
 const KEY: &[u8] = b"atp-rq-tree-noop-key-v1";
 const DOMAIN: &[u8] = b"ATP-RQ-TREE-NOOP-V1\0";
+
+/// The nonce, the tag of the handshake with this nonce, and the tag of its Merkle offer.
+pub(super) const QUIET_OFFER: u16 = 0x5258;
+
+/// Offers a signed session beside `hello`, whose frame is `frame`, and returns the handshake
+/// that counts if the receiver takes it. A receiver up to 0.7.0 cannot take the offer of a
+/// directory in the handshake itself without strict options. It ignores this one.
+pub(super) fn offer_quietly(
+    frame: &mut Frame,
+    context: &SecurityContext,
+    hello: &Hello,
+    nonce: TransferNonce,
+) -> Result<Hello, RqError> {
+    let mut signed = hello.clone();
+    signed.delta_transfer_nonce = Some(nonce);
+    let tag = sign_rq_delta_hello(context, &signed)?;
+    signed.delta_client_auth_tag = Some(tag);
+    let mut signed_frame = json_frame(FrameType::Handshake, &signed)?;
+    offer_rq_merkle_v2(&mut signed_frame, &signed, Some(context))?;
+    let merkle_tag = rq_merkle_tag(&signed_frame)?;
+    let offer = [nonce.as_bytes().as_slice(), &tag, &merkle_tag].concat();
+    frame.header.extensions.insert(QUIET_OFFER, offer);
+    Ok(signed)
+}
+
+/// Puts a quiet offer into the handshake beside which it stands. The caller verifies `hello`
+/// and the Merkle offer of `frame` as if the sender had sent them like this.
+pub(super) fn take_quiet_offer(frame: &mut Frame, hello: &mut Hello) -> Result<(), RqError> {
+    let Some(offer) = frame.header.extensions.remove(&QUIET_OFFER) else {
+        return Ok(());
+    };
+    let ([nonce, tag, merkle_tag], []) = offer.as_chunks::<32>() else {
+        return Err(RqError::Authentication(
+            "malformed RQ offer beside the handshake".into(),
+        ));
+    };
+    if hello.delta_transfer_nonce.is_some() {
+        return Err(RqError::Authentication(
+            "an RQ handshake with two offers of a signed session".into(),
+        ));
+    }
+    hello.delta_transfer_nonce = Some(TransferNonce::new(*nonce));
+    hello.delta_client_auth_tag = Some(*tag);
+    frame
+        .header
+        .extensions
+        .insert(RQ_MERKLE_AUTH_EXTENSION, merkle_tag.to_vec());
+    Ok(())
+}
 
 pub(super) fn supported(manifest: &TransferManifest) -> bool {
     manifest.is_directory

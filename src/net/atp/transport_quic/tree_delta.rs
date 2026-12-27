@@ -282,10 +282,13 @@ async fn read_range(
     Ok((cid.finalize(), sha.finalize().into()))
 }
 
+/// With `reread`, the ids come from the files as they are now. Without it, they
+/// are those that the preparation computed, as far as it did.
 #[cfg(any(feature = "tls", test))]
 async fn build_manifest(
     cx: &Cx,
     prepared: &QuicPreparedSource,
+    reread: bool,
 ) -> Result<DeltaManifestWire, QuicTransportError> {
     let mut delta = DeltaManifestWire {
         schema: MANIFEST_SCHEMA.to_string(),
@@ -309,14 +312,20 @@ async fn build_manifest(
             content_id_hex: String::new(),
         };
         let (path, start) = source_for_chunk(prepared, &chunk)?;
-        let source_size = prepared.entries[chunk.entry_index as usize].size;
-        let (cid, sha) = read_range(cx, path, start, file.size, source_size, &mut buffer).await?;
-        if super::hex_encode(&sha) != file.sha256_hex {
-            return Err(QuicTransportError::Source(
-                "prepared tree file changed content".to_string(),
-            ));
-        }
-        chunk.content_id_hex = cid.to_hex();
+        let prepared_id = prepared.content_ids.get(file.rel_path);
+        chunk.content_id_hex = if let Some(cid) = prepared_id.filter(|_| !reread) {
+            cid.to_hex()
+        } else {
+            let source_size = prepared.entries[chunk.entry_index as usize].size;
+            let (cid, sha) =
+                read_range(cx, path, start, file.size, source_size, &mut buffer).await?;
+            if super::hex_encode(&sha) != file.sha256_hex {
+                return Err(QuicTransportError::Source(
+                    "prepared tree file changed content".to_string(),
+                ));
+            }
+            cid.to_hex()
+        };
         offset = offset
             .checked_add(file.size)
             .ok_or_else(|| QuicTransportError::Source("tree file size overflow".to_string()))?;
@@ -333,6 +342,7 @@ async fn build_manifest(
 
 /// Build before connecting: a candidate that exceeds the envelope budget must
 /// never make the receiver enter a session requiring the new tree schema.
+/// The source is read again before the receiver may commit, and not here.
 #[cfg(any(feature = "tls", test))]
 pub(super) async fn select_manifest(
     cx: &Cx,
@@ -343,7 +353,7 @@ pub(super) async fn select_manifest(
         return Ok(false);
     }
     let mut candidate = prepared.manifest.clone();
-    candidate.delta_manifest = Some(build_manifest(cx, prepared).await?);
+    candidate.delta_manifest = Some(build_manifest(cx, prepared, false).await?);
     match super::json_frame(FrameType::ObjectManifest, &candidate) {
         Ok(frame)
             if frame.payload().len()
@@ -407,7 +417,7 @@ pub(super) async fn revalidate_source(
 ) -> Result<(), QuicTransportError> {
     cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
     validate_source_metadata(cx, prepared, config).await?;
-    let current = build_manifest(cx, prepared).await?;
+    let current = build_manifest(cx, prepared, true).await?;
     if prepared.manifest.delta_manifest.as_ref() != Some(&current) {
         return Err(QuicTransportError::Source(
             "prepared tree delta content changed".to_string(),

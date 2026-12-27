@@ -12448,6 +12448,33 @@ async fn run_receiver_session_with_outcome(
     Ok(outcome)
 }
 
+/// Whether `dest_dir` holds nothing that a transfer could reuse. A sender whose offer of reuse
+/// is declined for that reason does not read its source once more for nothing.
+async fn is_empty_destination(dest_dir: &Path) -> bool {
+    match crate::fs::read_dir(dest_dir).await {
+        Ok(mut entries) => matches!(entries.next_entry().await, Ok(None)),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// What a receiver that nobody told to reuse chunks makes of `plan`. The ordinary transfer
+/// replaces files that cannot be read here, and it is the faster way for most of an object.
+fn worthwhile_plan(
+    cx: &Cx,
+    plan: Result<Option<super::delta_chunks::ReceivePlan>, QuicTransportError>,
+    total_bytes: u64,
+) -> Result<Option<super::delta_chunks::ReceivePlan>, QuicTransportError> {
+    match plan {
+        Err(QuicTransportError::Cancelled) => Err(QuicTransportError::Cancelled),
+        Err(error) => {
+            let error = error.to_string();
+            cx.trace_with_fields("atp_quic.delta_plan_fallback", &[("error", error.as_str())]);
+            Ok(None)
+        }
+        Ok(plan) => Ok(plan.filter(|plan| plan.request.missing_bytes <= total_bytes / 2)),
+    }
+}
+
 /// Drive an ATP-over-QUIC receive over an established link and retain its
 /// verified publication independently of terminal Proof and staging cleanup.
 async fn run_receiver_session_inner(
@@ -12487,7 +12514,8 @@ async fn run_receiver_session_inner(
         .or_else(|| terms.refusal.map(str::to_owned))
         .or_else(|| mirror.err().map(str::to_owned));
     let accepted = reason.is_none();
-    let tree_sender_nonce = if accepted && options.tree_delta() && config.enable_delta {
+    let may_reuse = accepted && !(options.auto_delta() && is_empty_destination(dest_dir).await);
+    let tree_sender_nonce = if may_reuse && options.tree_delta() && config.enable_delta {
         match super::quic_delta_control_auth_context(&config) {
             Some(context) => super::tree_delta::offered(&hello_frame, context, &hello)?,
             None => None,
@@ -12548,7 +12576,7 @@ async fn run_receiver_session_inner(
         })?;
         super::tree_delta::acknowledge(&mut ack_frame, context, &hello, &ack, nonce)?;
     }
-    let negotiated_cdc = if options.cdc_delta() && delta_handshake.is_some() {
+    let negotiated_cdc = if may_reuse && options.cdc_delta() && delta_handshake.is_some() {
         let context = super::quic_delta_control_auth_context(&config).ok_or_else(|| {
             QuicTransportError::Config("QUIC CDC requires strict delta authentication".to_string())
         })?;
@@ -12818,7 +12846,12 @@ async fn run_receiver_session_inner(
                 let plan = if changed_chunks_offered
                     && request.request.mode == super::DeltaWireMode::FullObject
                 {
-                    super::delta_chunks::plan(cx, dest_dir, config, &manifest).await?
+                    let plan = super::delta_chunks::plan(cx, dest_dir, config, &manifest).await;
+                    if options.auto_delta() {
+                        worthwhile_plan(cx, plan, manifest.total_bytes)?
+                    } else {
+                        plan?
+                    }
                 } else {
                     None
                 };
@@ -12996,16 +13029,15 @@ async fn run_receiver_session_inner(
                     committed_paths: vec![committed_path],
                     peer: link.peer,
                 };
-                return finish_native_receive(
-                    cx,
-                    link,
-                    &mut control,
-                    &proof,
-                    &receipt,
-                    report,
-                    config,
-                )
-                .await;
+                let outcome =
+                    finish_native_receive(cx, link, &mut control, &proof, &receipt, report, config)
+                        .await?;
+                if options.resume_cleanup()
+                    && let Some(store) = changed_plan.and_then(|plan| plan.resume)
+                {
+                    super::resume::remove(cx, store).await;
+                }
+                return Ok(outcome);
             }
             super::DeltaWireMode::DeltaChunks => {
                 let plan = changed_plan.ok_or_else(|| {
@@ -13834,6 +13866,7 @@ async fn receive_on_endpoint_inner(
     retain_outcome: bool,
     terms: impl Future<Output = ClientTerms> + Send,
 ) -> Result<QuicReceiveOutcome, QuicTransportError> {
+    let options = options.resolved(config);
     let work = async {
         options.validate()?;
         super::validate_quic_delta_chunks_option(options.delta_chunks(), config)?;

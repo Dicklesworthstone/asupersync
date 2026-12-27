@@ -357,6 +357,20 @@ fn tree_revalidation_rejects_same_length_prepared_source_mutation() {
 }
 
 #[test]
+fn an_offer_of_a_tree_does_not_read_the_prepared_files_again() {
+    let (scratch, cx, _config, prepared) = fixture();
+    let offered = prepared.manifest.delta_manifest.clone();
+    assert!(offered.is_some());
+    assert_eq!(block_on(build_manifest(&cx, &prepared, true)).ok(), offered);
+    std::fs::write(scratch.path().join("tree/a-large.bin"), b"another file").unwrap();
+    assert!(block_on(build_manifest(&cx, &prepared, true)).is_err());
+    assert_eq!(
+        block_on(build_manifest(&cx, &prepared, false)).ok(),
+        offered
+    );
+}
+
+#[test]
 fn tree_revalidation_rejects_same_length_plain_source_mutation() {
     let (_scratch, cx, config, prepared) = fixture();
     block_on(revalidate_source(&cx, &prepared, &config)).unwrap();

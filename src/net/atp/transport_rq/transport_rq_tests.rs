@@ -13092,23 +13092,28 @@ mod mirror_on_request {
     type Received = Result<RqReceiveOutcome, RqError>;
 
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Way {
+    pub(super) enum Way {
         /// The files travel over the TCP connection.
         Stream,
         /// The files travel in datagrams.
         Datagrams,
         /// As before with signed frames. Files that the receiver has are not sent again.
         Signed,
+        /// As [`Self::Stream`], unless the receiver has the files.
+        Automatic,
     }
 
-    fn config(way: Way) -> RqConfig {
+    pub(super) fn config(way: Way) -> RqConfig {
         RqConfig {
             max_block_size: 64 * 1024,
             udp_fanout: 1,
-            round0_loss_target: if way == Way::Stream { 0.0 } else { 0.01 },
+            round0_loss_target: match way {
+                Way::Stream | Way::Automatic => 0.0,
+                Way::Datagrams | Way::Signed => 0.01,
+            },
             round_tail_drain: Duration::from_millis(10),
             accept_timeout: Duration::from_secs(10),
-            enable_delta: way == Way::Signed,
+            enable_delta: matches!(way, Way::Signed | Way::Automatic),
             metadata_policy: MetadataPolicy {
                 preserve_timestamps: true,
                 ..MetadataPolicy::default()
@@ -13118,7 +13123,7 @@ mod mirror_on_request {
         .with_symbol_auth(SecurityContext::for_testing(284))
     }
 
-    fn on_runtime<F, Fut, T>(scenario: F) -> T
+    pub(super) fn on_runtime<F, Fut, T>(scenario: F) -> T
     where
         F: FnOnce(Cx) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = T> + Send + 'static,
@@ -13211,9 +13216,10 @@ mod mirror_on_request {
             });
             let address = bound.recv_timeout(Duration::from_secs(30)).unwrap();
             let source = self.source.clone();
-            let signed = options.authenticated_control();
             let sent = on_runtime(move |cx| async move {
-                let options = RqSendOptions::new().with_authenticated_control(signed);
+                let options = RqSendOptions::new()
+                    .with_authenticated_control(options.authenticated_control())
+                    .with_auto_delta(options.auto_delta());
                 send_path_mirrored(&cx, address, &source, sender, "sender", options, request).await
             });
             (sent, receiving.join().unwrap())
@@ -13222,10 +13228,11 @@ mod mirror_on_request {
 
     #[test]
     fn the_preview_lists_what_the_deletion_removes_whichever_way_the_files_take() {
-        for way in [Way::Stream, Way::Datagrams, Way::Signed] {
+        for way in [Way::Stream, Way::Datagrams, Way::Signed, Way::Automatic] {
             let trees = Trees::new();
             let allowed = RqReceiveOptions::new()
                 .with_authenticated_control(way == Way::Signed)
+                .with_auto_delta(way == Way::Automatic)
                 .with_mirror_allowed(50);
             let mirror = |request| trees.mirror((config(way), config(way)), allowed, request);
 
@@ -13236,7 +13243,8 @@ mod mirror_on_request {
                 mirror: preview,
             } = sent.unwrap();
             assert_eq!(received.unwrap().mirror.as_ref(), Some(&preview));
-            assert_eq!(report.symbols_sent == 0, way == Way::Stream, "{way:?}");
+            let streamed = matches!(way, Way::Stream | Way::Automatic);
+            assert_eq!(report.symbols_sent == 0, streamed, "{way:?}");
             assert!(preview.dry_run && preview.refused.is_none());
             assert_eq!((preview.planned, preview.dest_entries), (2, 5));
             let listed = preview.listed.iter();
@@ -13255,7 +13263,8 @@ mod mirror_on_request {
             assert!(sent.is_ok(), "{way:?}: {sent:?}, {received:?}");
             let real = sent.unwrap();
             assert!(real.report.receipt.committed);
-            assert_eq!(real.report.bytes_sent == 0, way == Way::Signed, "{way:?}");
+            let reused = matches!(way, Way::Signed | Way::Automatic);
+            assert_eq!(real.report.bytes_sent == 0, reused, "{way:?}");
             assert_eq!(received.unwrap().mirror.as_ref(), Some(&real.mirror));
             assert_eq!(real.mirror.listed, preview.listed);
             assert_eq!((real.mirror.deleted, real.mirror.refused), (2, None));
@@ -13276,9 +13285,11 @@ mod mirror_on_request {
 
     #[test]
     fn a_receiver_that_did_not_agree_gets_no_file_and_deletes_none() {
-        for way in [Way::Stream, Way::Datagrams, Way::Signed] {
+        for way in [Way::Stream, Way::Datagrams, Way::Signed, Way::Automatic] {
             let trees = Trees::new();
-            let options = RqReceiveOptions::new().with_authenticated_control(way == Way::Signed);
+            let options = RqReceiveOptions::new()
+                .with_authenticated_control(way == Way::Signed)
+                .with_auto_delta(way == Way::Automatic);
             let request = MirrorRequest::delete();
             let (sent, received) = trees.mirror((config(way), config(way)), options, request);
             let sent = sent.expect_err("a refusal").to_string();
@@ -13439,5 +13450,316 @@ mod mirror_on_request {
                 .collect::<Vec<_>>(),
             ["a.txt", "drafts", "plain.txt", "sub/b.txt", "video.mkv"]
         );
+    }
+}
+
+/// What `with_auto_delta` saves, and what it leaves as it was.
+mod automatic_delta {
+    use super::mirror_on_request::{Way, config, on_runtime};
+    use super::*;
+    use std::sync::mpsc;
+
+    const SIZE: usize = 4 * 1024 * 1024;
+
+    struct Peers {
+        scratch: CanonTempDir,
+        config: RqConfig,
+        sender: RqSendOptions,
+        receiver: RqReceiveOptions,
+    }
+
+    impl Peers {
+        fn new(way: Way) -> Self {
+            Self {
+                scratch: canon_tempdir(),
+                config: RqConfig {
+                    enable_delta: true,
+                    ..config(way)
+                },
+                sender: RqSendOptions::new().with_auto_delta(true),
+                receiver: RqReceiveOptions::new().with_auto_delta(true),
+            }
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) {
+            let path = self.scratch.path().join("source").join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        /// Sends `name`, and returns how many bytes of files travelled for it.
+        fn send(&self, name: &str) -> u64 {
+            let source = self.scratch.path().join("source").join(name);
+            let received = self.scratch.path().join("received");
+            let expected = files(&source);
+            let copy = received.join(name);
+
+            let (address, bound) = mpsc::channel();
+            let (config, options) = (self.config.clone(), self.receiver);
+            let receiving = std::thread::spawn(move || {
+                on_runtime(move |cx| async move {
+                    let listener = TcpListener::bind("127.0.0.1:0").await?;
+                    address.send(listener.local_addr()?).unwrap();
+                    receive_once_with_options_and_outcome(
+                        &cx,
+                        &listener,
+                        "127.0.0.1",
+                        &received,
+                        config,
+                        "receiver",
+                        options,
+                    )
+                    .await
+                })
+            });
+            let address = bound.recv_timeout(Duration::from_secs(30)).unwrap();
+            let (config, options) = (self.config.clone(), self.sender);
+            let sent = on_runtime(move |cx| async move {
+                send_path_with_options(&cx, address, &source, config, "sender", options).await
+            });
+            let received = receiving.join().unwrap();
+            assert!(
+                sent.is_ok() && received.is_ok(),
+                "{name}: {sent:?}, {received:?}"
+            );
+            assert!(received.unwrap().report.committed);
+            assert!(files(&copy) == expected, "{name} arrives as it is sent");
+            sent.unwrap().bytes_sent
+        }
+    }
+
+    fn files(path: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut found = BTreeMap::new();
+        let mut open = vec![path.to_path_buf()];
+        while let Some(next) = open.pop() {
+            if next.is_dir() {
+                open.extend(
+                    std::fs::read_dir(next)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+            } else {
+                let name = next.strip_prefix(path).unwrap().to_path_buf();
+                found.insert(name, std::fs::read(next).unwrap());
+            }
+        }
+        found
+    }
+
+    fn noise(len: usize, mut seed: u64) -> Vec<u8> {
+        std::iter::repeat_with(|| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed.to_le_bytes()[3]
+        })
+        .take(len)
+        .collect()
+    }
+
+    #[test]
+    fn a_file_costs_what_the_receiver_lacks_of_it() {
+        for way in [Way::Stream, Way::Datagrams] {
+            let peers = Peers::new(way);
+            let total = SIZE as u64;
+            let mut bytes = noise(SIZE, 1);
+            peers.write("movie.bin", &bytes);
+            assert_eq!(peers.send("movie.bin"), total, "{way:?}: a first copy");
+            assert_eq!(peers.send("movie.bin"), 0, "{way:?}: an unchanged file");
+
+            bytes[SIZE / 3..][..SIZE / 100].fill(7);
+            peers.write("movie.bin", &bytes);
+            let sent = peers.send("movie.bin");
+            assert!(
+                0 < sent && sent < total / 10,
+                "{way:?}: {sent} bytes for one overwritten percent"
+            );
+
+            bytes.splice(..0, noise(1_000, 2));
+            peers.write("movie.bin", &bytes);
+            let sent = peers.send("movie.bin");
+            assert!(
+                0 < sent && sent < total / 10,
+                "{way:?}: {sent} bytes for an insertion at the front"
+            );
+
+            let changed = bytes.len() / 4 * 3;
+            bytes[..changed].copy_from_slice(&noise(changed, 3));
+            peers.write("movie.bin", &bytes);
+            assert_eq!(
+                peers.send("movie.bin"),
+                bytes.len() as u64,
+                "{way:?}: a file that changed for the most part"
+            );
+        }
+    }
+
+    #[test]
+    fn a_directory_costs_nothing_until_a_file_in_it_changes() {
+        for way in [Way::Stream, Way::Datagrams] {
+            let peers = Peers::new(way);
+            peers.write("site/index.html", b"<html>");
+            peers.write("site/img/photo.raw", &noise(300_000, 1));
+            assert_eq!(peers.send("site"), 300_006, "{way:?}: a first copy");
+            assert_eq!(peers.send("site"), 0, "{way:?}: an unchanged directory");
+            peers.write("site/index.html", b"<HTML>");
+            assert_eq!(peers.send("site"), 300_006, "{way:?}: a changed file");
+            assert_eq!(peers.send("site"), 0, "{way:?}: unchanged once more");
+        }
+    }
+
+    #[test]
+    fn a_peer_without_the_option_or_the_key_gets_every_byte() {
+        for way in [Way::Stream, Way::Datagrams] {
+            let new = || Peers::new(way);
+            let older_receiver = Peers {
+                receiver: RqReceiveOptions::new(),
+                ..new()
+            };
+            let older_sender = Peers {
+                sender: RqSendOptions::new(),
+                ..new()
+            };
+            let without_key = Peers {
+                config: new().config.allow_unauthenticated_for_trusted_transport(),
+                ..new()
+            };
+            for (who, peers) in [
+                ("receiver", older_receiver),
+                ("sender", older_sender),
+                ("key", without_key),
+            ] {
+                peers.write("site/a.txt", b"unchanged");
+                assert_eq!(peers.send("site"), 9, "{way:?}, no {who}: a first copy");
+                assert_eq!(peers.send("site"), 9, "{way:?}, no {who}: a second one");
+                let mut bytes = noise(200_000, 1);
+                peers.write("a.bin", &bytes);
+                assert_eq!(peers.send("a.bin"), 200_000, "{way:?}, no {who}");
+                bytes[100] ^= 1;
+                peers.write("a.bin", &bytes);
+                assert_eq!(peers.send("a.bin"), 200_000, "{way:?}, no {who}: one byte");
+            }
+        }
+    }
+
+    #[test]
+    fn the_offer_of_a_directory_stands_beside_an_unchanged_handshake() {
+        let context = SecurityContext::for_testing(284);
+        let hello = Hello {
+            protocol: ATP_RQ_PROTOCOL,
+            role: "sender".to_string(),
+            peer_id: "sender".to_string(),
+            symbol_size: 1_024,
+            max_block_size: 64 * 1024,
+            symbol_auth: true,
+            total_bytes: 9,
+            prefer_control_source_stream: true,
+            delta_transfer_nonce: None,
+            delta_client_auth_tag: None,
+        };
+        let nonce = TransferNonce::new([3; 32]);
+        let mut usual = json_frame(FrameType::Handshake, &hello).unwrap();
+        offer_rq_merkle_v2(&mut usual, &hello, None).unwrap();
+        let mut offer = usual.clone();
+        let signed = tree_noop::offer_quietly(&mut offer, &context, &hello, nonce).unwrap();
+
+        // This is what a receiver sees that does not know the offer.
+        let mut seen = offer.clone();
+        assert!(
+            seen.header
+                .extensions
+                .remove(&tree_noop::QUIET_OFFER)
+                .is_some()
+        );
+        assert_eq!(seen, usual);
+
+        let take = |frame: &Frame, hello: &Hello| {
+            let (mut frame, mut hello) = (frame.clone(), hello.clone());
+            tree_noop::take_quiet_offer(&mut frame, &mut hello).map(|()| (frame, hello))
+        };
+        let verify = |(frame, hello): (Frame, Hello), context: &SecurityContext| {
+            let taken = validate_rq_delta_hello(Some(context), &hello)?;
+            verify_rq_delta_auth_tag(
+                context,
+                RQ_MERKLE_HELLO_KEY,
+                rq_delta_hello_auth_symbol(&hello)?,
+                rq_merkle_tag(&frame)?,
+                "RQ Merkle v2 offer",
+            )?;
+            Ok::<_, RqError>(taken)
+        };
+        let taken = take(&offer, &hello).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&taken.1).unwrap(),
+            serde_json::to_vec(&signed).unwrap()
+        );
+        assert_eq!(verify(taken, &context).unwrap(), Some(nonce));
+        let (_, plain) = take(&usual, &hello).unwrap();
+        assert!(plain.delta_transfer_nonce.is_none(), "no offer, no session");
+
+        let other_key = SecurityContext::for_testing(285);
+        assert!(matches!(
+            verify(take(&offer, &hello).unwrap(), &other_key),
+            Err(RqError::Authentication(_))
+        ));
+        for position in [0, 32, 64] {
+            let mut changed = offer.clone();
+            changed
+                .header
+                .extensions
+                .get_mut(&tree_noop::QUIET_OFFER)
+                .unwrap()[position] ^= 1;
+            assert!(matches!(
+                verify(take(&changed, &hello).unwrap(), &context),
+                Err(RqError::Authentication(_))
+            ));
+        }
+        for length in [0, 95, 97, 128] {
+            let mut changed = offer.clone();
+            changed
+                .header
+                .extensions
+                .insert(tree_noop::QUIET_OFFER, vec![1; length]);
+            assert!(matches!(
+                take(&changed, &hello),
+                Err(RqError::Authentication(_))
+            ));
+        }
+        assert!(matches!(
+            take(&offer, &signed),
+            Err(RqError::Authentication(_))
+        ));
+    }
+
+    #[test]
+    fn it_demands_nothing_and_applies_only_where_a_signed_delta_is_possible() {
+        let possible = Peers::new(Way::Stream).config;
+        let mut without_key = possible.clone();
+        without_key.symbol_auth_context = None;
+        let switched_off = RqConfig {
+            enable_delta: false,
+            ..possible.clone()
+        };
+        assert!(!RqSendOptions::new().auto_delta() && !RqReceiveOptions::new().auto_delta());
+
+        let send = RqSendOptions::new().with_auto_delta(true);
+        assert!(send.auto_delta() && !send.authenticated_control());
+        assert!(!send.delta_chunks() && !send.cdc_delta());
+        assert!(send.automatic_delta(&possible));
+        assert!(!send.automatic_delta(&without_key) && !send.automatic_delta(&switched_off));
+        assert!(!send.with_cdc_delta(true).automatic_delta(&possible));
+
+        let receive = RqReceiveOptions::new().with_auto_delta(true);
+        assert!(receive.auto_delta() && !receive.authenticated_control());
+        assert!(!receive.delta_chunks() && !receive.cdc_delta());
+        assert!(receive.automatic_delta(&possible));
+        assert!(!receive.automatic_delta(&without_key) && !receive.automatic_delta(&switched_off));
+        assert!(!receive.with_delta_chunks(true).automatic_delta(&possible));
+
+        let second = Duration::from_secs(1);
+        assert!(chunks_keep_deadline(None, second));
+        assert!(chunks_keep_deadline(Some(256 * 1024), second));
+        assert!(!chunks_keep_deadline(Some(256 * 1024 - 1), second));
+        assert!(!chunks_keep_deadline(Some(1), 60 * second));
     }
 }

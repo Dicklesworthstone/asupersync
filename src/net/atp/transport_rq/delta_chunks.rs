@@ -35,7 +35,7 @@ const OFFER_DOMAIN: &[u8] = b"ATP-RQ-DELTA-CHUNKS-OFFER-V1\0";
 const DATA_HEADER_BYTES: usize = 12;
 // Leave ample room for the canonical header and sequenced authentication tag;
 // a manifest chunk can be almost MAX_FRAME_SIZE before either is added.
-const DATA_FRAGMENT_BYTES: usize = 64 * 1024;
+pub(super) const DATA_FRAGMENT_BYTES: usize = 64 * 1024;
 
 pub(super) const CDC_HELLO_EXTENSION: u16 = 0x5253;
 pub(super) const CDC_ACK_EXTENSION: u16 = 0x5254;
@@ -463,6 +463,26 @@ pub(super) async fn plan(
         &receiver_chunks,
         reusable,
     )
+}
+
+/// Keeps a plan that reuses the file at the destination and saves at least half of the
+/// bytes. The whole object needs no plan, so one that failed is as good as none.
+pub(super) fn worthwhile_plan(
+    cx: &Cx,
+    plan: Result<Option<ReceivePlan>, RqError>,
+    total_bytes: u64,
+) -> Result<Option<ReceivePlan>, RqError> {
+    match plan {
+        Err(RqError::Cancelled) => Err(RqError::Cancelled),
+        Err(error) => {
+            let error = error.to_string();
+            cx.trace_with_fields("atp_rq.delta_plan_fallback", &[("error", error.as_str())]);
+            Ok(None)
+        }
+        Ok(plan) => Ok(plan.filter(|plan| {
+            plan.baseline.is_some() && plan.request.missing_bytes <= total_bytes / 2
+        })),
+    }
 }
 
 fn plan_from_inventory(

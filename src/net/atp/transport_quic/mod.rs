@@ -1046,6 +1046,8 @@ pub struct QuicReceiveOptions {
     cdc_delta: bool,
     tree_delta: bool,
     resume: bool,
+    resume_cleanup: bool,
+    auto_delta: bool,
     mirror_limit: Option<u8>,
 }
 
@@ -1059,6 +1061,8 @@ impl QuicReceiveOptions {
             cdc_delta: false,
             tree_delta: false,
             resume: false,
+            resume_cleanup: false,
+            auto_delta: false,
             mirror_limit: None,
         }
     }
@@ -1160,6 +1164,57 @@ impl QuicReceiveOptions {
         self.resume
     }
 
+    /// Remove the cache of [`Self::with_resume`] once its transfer is committed.
+    ///
+    /// Without this option the cache stays, which is a second copy of everything
+    /// that was received. What an attempt leaves that nobody continues stays in
+    /// either case.
+    #[must_use]
+    pub const fn with_resume_cleanup(mut self, enabled: bool) -> Self {
+        self.resume_cleanup = enabled;
+        self
+    }
+
+    /// Whether the cache of a committed transfer is removed.
+    #[must_use]
+    pub const fn resume_cleanup(&self) -> bool {
+        self.resume_cleanup
+    }
+
+    /// Reuse what the destination already has whenever that is possible, without
+    /// demanding it.
+    ///
+    /// On the native UDP receive path, with [`QuicConfig::enable_delta`] and a
+    /// strict delta control key, this accepts content-defined chunks of a file
+    /// and unchanged files of a directory from senders that offer them. Whatever
+    /// stands in the way of that, a missing key included, leads to the ordinary
+    /// transfer and never to an error. So does a transfer of which more than half
+    /// is missing here, and one into an empty destination.
+    ///
+    /// Any of the other delta options takes precedence over this one.
+    #[must_use]
+    pub const fn with_auto_delta(mut self, enabled: bool) -> Self {
+        self.auto_delta = enabled;
+        self
+    }
+
+    /// Whether the receiver reuses what it has whenever that is possible.
+    #[must_use]
+    pub const fn auto_delta(&self) -> bool {
+        self.auto_delta
+    }
+
+    /// Turns [`Self::with_auto_delta`] into the options that `config` permits. It
+    /// stays set only if it made the choice.
+    #[cfg(any(feature = "tls", test))]
+    fn resolved(mut self, config: &QuicConfig) -> Self {
+        self.auto_delta &=
+            !self.delta_chunks() && validate_quic_delta_chunks_option(true, config).is_ok();
+        self.cdc_delta |= self.auto_delta;
+        self.tree_delta |= self.auto_delta;
+        self
+    }
+
     /// Lets senders ask this receiver to delete what their source does not have,
     /// each within the directory that it sends (see [`MirrorRequest`]). A request
     /// never deletes more than `max_delete_percent` of that directory, whatever
@@ -1243,6 +1298,7 @@ pub struct QuicSendOptions {
     cdc_delta: bool,
     tree_delta: bool,
     resume: bool,
+    auto_delta: bool,
     /// Set only by [`send_path_mirrored`], which returns what came of it.
     mirror: Option<MirrorRequest>,
 }
@@ -1264,6 +1320,7 @@ impl QuicSendOptions {
             cdc_delta: false,
             tree_delta: false,
             resume: false,
+            auto_delta: false,
             mirror: None,
         }
     }
@@ -1375,6 +1432,37 @@ impl QuicSendOptions {
     #[must_use]
     pub const fn resume(&self) -> bool {
         self.resume
+    }
+
+    /// Offer the receiver to send only what it lacks, whenever that is possible.
+    ///
+    /// With [`QuicConfig::enable_delta`], a strict delta control key and
+    /// compression off, this offers content-defined chunks of a file and the
+    /// unchanged files of a directory. In every other case, and to a receiver
+    /// that does not accept the offer, the transfer is the ordinary one.
+    ///
+    /// Any of the other delta options takes precedence over this one.
+    #[must_use]
+    pub const fn with_auto_delta(mut self, enabled: bool) -> Self {
+        self.auto_delta = enabled;
+        self
+    }
+
+    /// Whether the sender offers to send only what the receiver lacks.
+    #[must_use]
+    pub const fn auto_delta(&self) -> bool {
+        self.auto_delta
+    }
+
+    /// Turns [`Self::with_auto_delta`] into the options that `config` permits. It
+    /// stays set only if it made the choice.
+    fn resolved(mut self, config: &QuicConfig) -> Self {
+        self.auto_delta &= !self.delta_chunks()
+            && self.compression == CompressionMode::Off
+            && validate_quic_delta_chunks_option(true, config).is_ok();
+        self.cdc_delta |= self.auto_delta;
+        self.tree_delta |= self.auto_delta;
+        self
     }
 
     fn validate(&self, config: &QuicConfig) -> Result<(), QuicTransportError> {
@@ -4017,6 +4105,9 @@ struct QuicSourceEntry {
 pub(crate) struct QuicPreparedSource {
     manifest: TransferManifest,
     entries: Vec<QuicSourceEntry>,
+    /// What the files of a directory contained when they were hashed for the
+    /// manifest, by their paths there. Empty without a use for it.
+    content_ids: BTreeMap<String, ContentId>,
     max_block_size: usize,
     /// Keeps materialized pack temp files alive for the duration of the send
     /// (pack entries' `abs_path` points into this directory).
@@ -5358,9 +5449,19 @@ async fn prepare_source_manifest_filtered(
     maybe_attach_quic_delta_manifest(cx, &mut manifest, &entries, &effective_config).await?;
     validate_quic_manifest(&manifest, &effective_config)?;
 
+    let mut content_ids = BTreeMap::new();
+    if is_directory && validate_quic_delta_chunks_option(true, config).is_ok() {
+        for digest in digests {
+            if let crate::atp::object::ObjectId::Content(id) = digest.content_id {
+                content_ids.insert(digest.rel_path, id);
+            }
+        }
+    }
+
     Ok(QuicPreparedSource {
         manifest,
         entries,
+        content_ids,
         max_block_size: effective_config.max_block_size,
         pack_tempdir: pack_tempdir.map(std::sync::Arc::new),
     })
@@ -12939,6 +13040,7 @@ async fn send_path_outcome_filtered(
     filter: &FilterSet,
     on_progress: QuicSendProgressObserver<'_>,
 ) -> Result<(QuicSendOutcome, Option<MirrorSummary>), QuicTransportError> {
+    let options = options.resolved(&config);
     let work = async {
         cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
         options.validate(&config)?;

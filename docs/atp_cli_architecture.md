@@ -524,7 +524,7 @@ asupersync atp config --set interface=eth1 --set max_concurrent=2
 - **Auto-detection**: Profile, output format, network interface
 - **Sensible defaults**: Compression enabled, repair symbols at 20%
 - **Progress indication**: Automatic in interactive terminals
-- **Error recovery**: Automatic resume for interrupted transfers
+- **Error recovery**: `atp send --resume` continues an interrupted transfer over QUIC
 
 ### Deeply Explainable
 

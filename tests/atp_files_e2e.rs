@@ -1258,11 +1258,11 @@ mod changed_chunks_and_donors {
         bead: "asupersync-bi2462.296",
     };
 
-    /// How long the recorder keeps every datagram of the receiver.
-    const DELAY: Duration = Duration::from_millis(100);
+    /// How long the recorder keeps every datagram of the receiver, if the credit matters.
+    pub(super) const DELAY: Duration = Duration::from_millis(100);
 
-    /// Takes the datagrams of one sender to a receiver at once, and the answers back after
-    /// `DELAY`. Whatever the sender sends within `DELAY`, it sends without a word about it from
+    /// Takes the datagrams of one sender to a receiver at once, and the answers back after a
+    /// delay. Whatever the sender sends within `DELAY`, it sends without a word about it from
     /// the receiver, so the recorded times show the credit that it takes for granted.
     pub(super) struct Recorder {
         pub(super) entrance: SocketAddr,
@@ -1272,7 +1272,7 @@ mod changed_chunks_and_donors {
     }
 
     impl Recorder {
-        pub(super) fn start(receiver: SocketAddr) -> Self {
+        pub(super) fn start(receiver: SocketAddr, delay: Duration) -> Self {
             let [near, far] = [(), ()].map(|()| {
                 let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
                 // The system may grant less. What does not fit is lost, and the sender repeats it.
@@ -1308,7 +1308,7 @@ mod changed_chunks_and_donors {
                     let mut buffer = vec![0; 65536];
                     while !stopped.load(Ordering::Relaxed) {
                         if let Ok(length) = far.recv(&mut buffer) {
-                            let answer = (Instant::now() + DELAY, buffer[..length].to_vec());
+                            let answer = (Instant::now() + delay, buffer[..length].to_vec());
                             let _ = answers.send(answer);
                         }
                     }
@@ -1332,6 +1332,12 @@ mod changed_chunks_and_donors {
                     thread::spawn(back),
                 ],
             }
+        }
+
+        /// The bytes of the sender until now.
+        pub(super) fn so_far(&self) -> usize {
+            let arrivals = self.arrivals.lock().unwrap();
+            arrivals.iter().map(|&(_, length)| length).sum()
         }
 
         /// All bytes of the sender, and the most of them that came within `DELAY`.
@@ -1387,7 +1393,7 @@ mod changed_chunks_and_donors {
             let rest = line.strip_prefix("atp: quic listening on ")?;
             rest.split_once(", dest ")?.0.parse().ok()
         });
-        let recorder = Recorder::start(address);
+        let recorder = Recorder::start(address, DELAY);
         let mut sending = Peer::start(
             "sender of changed chunks",
             Command::new(sender)
@@ -1631,7 +1637,7 @@ mod mirrors {
     ];
 
     /// Every file, link and directory below `root`, with what it holds.
-    fn contents(root: &Path) -> BTreeMap<String, String> {
+    pub(super) fn contents(root: &Path) -> BTreeMap<String, String> {
         fn walk(root: &Path, directory: &Path, found: &mut BTreeMap<String, String>) {
             for entry in std::fs::read_dir(directory).unwrap() {
                 let path = entry.unwrap().path();
@@ -1697,7 +1703,7 @@ mod mirrors {
     }
 
     /// Passes the connection of one sender on to a receiver, and counts what the sender sends.
-    enum Relay {
+    pub(super) enum Relay {
         Datagrams(Recorder),
         Stream {
             entrance: SocketAddr,
@@ -1707,9 +1713,9 @@ mod mirrors {
     }
 
     impl Relay {
-        fn start(transport: &str, receiver: SocketAddr) -> Self {
+        pub(super) fn start(transport: &str, receiver: SocketAddr) -> Self {
             if transport == "quic" {
-                return Self::Datagrams(Recorder::start(receiver));
+                return Self::Datagrams(Recorder::start(receiver, Duration::ZERO));
             }
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -1750,14 +1756,14 @@ mod mirrors {
             }
         }
 
-        fn entrance(&self) -> SocketAddr {
+        pub(super) fn entrance(&self) -> SocketAddr {
             match self {
                 Self::Datagrams(recorder) => recorder.entrance,
                 Self::Stream { entrance, .. } => *entrance,
             }
         }
 
-        fn finish(self) -> usize {
+        pub(super) fn finish(self) -> usize {
             match self {
                 Self::Datagrams(recorder) => recorder.finish().0,
                 Self::Stream {
@@ -1770,20 +1776,30 @@ mod mirrors {
         }
     }
 
-    struct Pair<'a> {
-        transport: &'static str,
-        sender: &'a Path,
-        receiver: &'a Path,
-        identities: &'a Identities,
+    pub(super) struct Pair<'a> {
+        pub(super) transport: &'static str,
+        pub(super) sender: &'a Path,
+        pub(super) receiver: &'a Path,
+        pub(super) identities: &'a Identities,
     }
 
     impl Pair<'_> {
-        fn receive(&self, inbox: &Path, options: &[&str]) -> (Peer, SocketAddr) {
+        /// A receiver for one transfer.
+        pub(super) fn receive(&self, inbox: &Path, options: &[&str]) -> (Peer, SocketAddr) {
+            self.listen(inbox, &["--listen", "127.0.0.1:0", "--once"], options)
+        }
+
+        pub(super) fn listen(
+            &self,
+            inbox: &Path,
+            place: &[&str],
+            options: &[&str],
+        ) -> (Peer, SocketAddr) {
             let mut command = Command::new(self.receiver);
             command
                 .arg("recv")
                 .arg(inbox)
-                .args(["--listen", "127.0.0.1:0", "--once"])
+                .args(place)
                 .args(["--transport", self.transport])
                 .args(options);
             if self.transport == "quic" {
@@ -1805,7 +1821,13 @@ mod mirrors {
         }
 
         /// `wrapper` is the command that starts the program, if the test does not do it itself.
-        fn send(&self, wrapper: &[&str], source: &Path, to: SocketAddr, options: &[&str]) -> Peer {
+        pub(super) fn send(
+            &self,
+            wrapper: &[&str],
+            source: &Path,
+            to: SocketAddr,
+            options: &[&str],
+        ) -> Peer {
             let mut words: Vec<&std::ffi::OsStr> = wrapper.iter().map(AsRef::as_ref).collect();
             words.push(self.sender.as_os_str());
             let mut command = Command::new(words[0]);
@@ -2100,5 +2122,441 @@ mod mirrors {
             lists.push(sent["mirror"]["listed"].clone());
         }
         assert_eq!(lists[0], lists[1]);
+    }
+}
+
+/// Transfers that are repeated, changed or interrupted (asupersync-bi2462.284). The table in the
+/// README says the same of each transport.
+mod repeats {
+    use super::changed_chunks_and_donors::{DELAY, Recorder};
+    use super::mirrors::{Pair, Relay, contents};
+    use super::*;
+    use std::net::UdpSocket;
+
+    const AGAIN: Scenario = Scenario {
+        id: "E2E-ATPFILE-09",
+        bead: "asupersync-bi2462.284",
+    };
+    const INTERRUPTED: Scenario = Scenario {
+        id: "E2E-ATPFILE-10",
+        bead: "asupersync-bi2462.284",
+    };
+
+    /// Bytes that repeat nothing, so that only an older copy of them can stand in for them.
+    fn noise(length: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        let mut bytes = Vec::with_capacity(length + 8);
+        while bytes.len() < length {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut word = state;
+            word = (word ^ (word >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            word = (word ^ (word >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            bytes.extend_from_slice(&(word ^ (word >> 31)).to_le_bytes());
+        }
+        bytes.truncate(length);
+        bytes
+    }
+
+    /// What an inbox holds that has received `source` and nothing else.
+    fn copy_of(source: &Path) -> BTreeMap<String, String> {
+        let name = source.file_name().unwrap().to_str().unwrap();
+        if source.is_file() {
+            return BTreeMap::from([(name.to_owned(), sha256(&std::fs::read(source).unwrap()))]);
+        }
+        let mut copy = BTreeMap::from([(name.to_owned(), "directory".to_owned())]);
+        for (below, content) in contents(source) {
+            copy.insert(format!("{name}/{below}"), content);
+        }
+        copy
+    }
+
+    /// One digest of everything that `copy` lists.
+    fn digest(copy: &BTreeMap<String, String>) -> String {
+        sha256(json!(copy).to_string().as_bytes())
+    }
+
+    struct Transfer<'a> {
+        pair: Pair<'a>,
+        peer_version: &'static str,
+        source: PathBuf,
+        inbox: PathBuf,
+        /// Of the files in `source`.
+        size: usize,
+    }
+
+    impl Transfer<'_> {
+        /// Sends the source with these options, and returns how many bytes the sender sent.
+        fn run(&self, what: &str, options: &[&str]) -> usize {
+            let started = Instant::now();
+            let (mut receiver, address) = self.pair.receive(&self.inbox, &[]);
+            let relay = Relay::start(self.pair.transport, address);
+            let mut sender = self.pair.send(&[], &self.source, relay.entrance(), options);
+            let sent = sender.event("atp_send");
+            sender.finish();
+            let received = receiver.event("atp_receive");
+            receiver.finish();
+            let bytes = relay.finish();
+            for report in [&sent, &received] {
+                assert_eq!(report["committed"], true, "{what}: {report}");
+            }
+            if self.pair.transport == "rq" {
+                // Symbols would go past the relay.
+                assert_eq!(sent["symbols_sent"], 0, "{what}: {sent}");
+            }
+            let copy = copy_of(&self.source);
+            assert_eq!(contents(&self.inbox), copy, "{what}");
+            let observed = json!({
+                "transport": self.pair.transport, "peer_version": self.peer_version,
+                "transfer_id": sent["transfer_id"], "digest": digest(&copy),
+                "bytes_file": self.size, "bytes_wire": bytes, "payload_sent": sent["bytes_sent"],
+            });
+            let transport = self.pair.transport;
+            let version = self.peer_version;
+            AGAIN.row(
+                &format!("{transport}, receiver {version}: {what}"),
+                &observed,
+                started,
+            );
+            bytes
+        }
+    }
+
+    const NEW: &str = "a new file";
+    const SAME: &str = "the same file again";
+    const CHANGED: &str = "the file after one range of 1 % was overwritten";
+
+    fn change_a_file(transport: &'static str) {
+        const SIZE: usize = 64 << 20;
+        let atp = documented_atp();
+        let old = noise(SIZE, 9);
+        let mut new = old.clone();
+        new[SIZE / 5 * 2..][..SIZE / 100].copy_from_slice(&noise(SIZE / 100, 10));
+        for (peer_version, receiver) in [("this tree", Ok(atp)), ("0.7.0", released_atp())] {
+            let receiver = match receiver {
+                Ok(receiver) => receiver,
+                Err(reason) => {
+                    for what in [NEW, SAME, CHANGED] {
+                        let step = format!("{transport}, receiver {peer_version}: {what}");
+                        AGAIN.not_run(&step, reason, RELEASE_BUILD);
+                    }
+                    continue;
+                }
+            };
+            let scratch = tempfile::tempdir().unwrap();
+            let identities = Identities::write_below(scratch.path());
+            let transfer = Transfer {
+                pair: Pair {
+                    transport,
+                    sender: atp,
+                    receiver,
+                    identities: &identities,
+                },
+                peer_version,
+                source: scratch.path().join("source/payload.bin"),
+                inbox: scratch.path().join("inbox"),
+                size: SIZE,
+            };
+            write(&transfer.source, &old);
+            // This also shows that the relay counts whatever is sent.
+            let bytes = transfer.run(NEW, &[]);
+            assert!(bytes >= SIZE, "{transport}: {bytes}");
+            let same = transfer.run(SAME, &[]);
+            write(&transfer.source, &new);
+            let changed = transfer.run(CHANGED, &[]);
+            if peer_version == "0.7.0" {
+                // It may take everything. That it ends without an error is what counts.
+                continue;
+            }
+            assert!(same < SIZE / 50, "{transport}: {same}");
+            assert!(
+                (SIZE / 100..SIZE / 10).contains(&changed),
+                "{transport}: {changed}"
+            );
+            let bytes = transfer.run("everything with --delta off", &["--delta", "off"]);
+            assert!(bytes >= SIZE, "{transport}: {bytes}");
+        }
+    }
+
+    #[test]
+    fn e2e_atpfile_09_a_changed_file_costs_what_changed_over_tcp() {
+        change_a_file("tcp");
+    }
+
+    #[test]
+    fn e2e_atpfile_09_a_changed_file_costs_what_changed_over_quic() {
+        change_a_file("quic");
+    }
+
+    #[test]
+    fn e2e_atpfile_09_a_changed_file_costs_what_changed_over_rq() {
+        change_a_file("rq");
+    }
+
+    fn change_a_directory(transport: &'static str) {
+        const EACH: usize = 256 << 10;
+        const SIZE: usize = 32 * EACH;
+        let atp = documented_atp();
+        let scratch = tempfile::tempdir().unwrap();
+        let identities = Identities::write_below(scratch.path());
+        let transfer = Transfer {
+            pair: Pair {
+                transport,
+                sender: atp,
+                receiver: atp,
+                identities: &identities,
+            },
+            peer_version: "this tree",
+            source: scratch.path().join("source/tree"),
+            inbox: scratch.path().join("inbox"),
+            size: SIZE,
+        };
+        let file = |number: u64| transfer.source.join(format!("{}/{number}", number % 4));
+        for number in 0..32 {
+            write(&file(number), &noise(EACH, number));
+        }
+        let bytes = transfer.run("a new directory", &[]);
+        assert!(bytes >= SIZE, "{transport}: {bytes}");
+        let bytes = transfer.run("the same directory again", &[]);
+        assert!(bytes < SIZE / 50, "{transport}: {bytes}");
+        write(&file(17), &noise(EACH, 1017));
+        let bytes = transfer.run("the directory after one of 32 files changed", &[]);
+        if transport == "rq" {
+            assert!(bytes >= SIZE, "{transport}: {bytes}");
+        } else {
+            assert!((EACH..SIZE / 10).contains(&bytes), "{transport}: {bytes}");
+        }
+    }
+
+    #[test]
+    fn e2e_atpfile_09_a_directory_costs_what_changed_over_tcp() {
+        change_a_directory("tcp");
+    }
+
+    #[test]
+    fn e2e_atpfile_09_a_directory_costs_what_changed_over_quic() {
+        change_a_directory("quic");
+    }
+
+    #[test]
+    fn e2e_atpfile_09_a_directory_costs_what_changed_over_rq() {
+        change_a_directory("rq");
+    }
+
+    /// Enough that half of it takes the recorder's delay several times.
+    const PART: usize = 16 << 20;
+
+    /// A transfer over QUIC with `--resume` on both sides, that is interrupted.
+    struct Interrupted<'a> {
+        pair: Pair<'a>,
+        source: PathBuf,
+        inbox: PathBuf,
+    }
+
+    impl<'a> Interrupted<'a> {
+        fn plant(root: &Path, identities: &'a Identities, directory: bool) -> Self {
+            let source = root.join("source/payload");
+            let bytes = noise(PART, 21);
+            if directory {
+                for (number, bytes) in bytes.chunks(1 << 20).enumerate() {
+                    write(&source.join(format!("{number:02}")), bytes);
+                }
+            } else {
+                write(&source, &bytes);
+            }
+            let atp = documented_atp();
+            Self {
+                pair: Pair {
+                    transport: "quic",
+                    sender: atp,
+                    receiver: atp,
+                    identities,
+                },
+                source,
+                inbox: root.join("inbox"),
+            }
+        }
+
+        fn receive(&self) -> (Peer, SocketAddr) {
+            self.pair.receive(&self.inbox, &["--resume"])
+        }
+
+        fn send(&self, to: SocketAddr) -> (Peer, Recorder) {
+            let recorder = Recorder::start(to, DELAY);
+            let sender = self
+                .pair
+                .send(&[], &self.source, recorder.entrance, &["--resume"]);
+            (sender, recorder)
+        }
+
+        /// A sender when half of the source has left it.
+        fn half_way(&self, to: SocketAddr) -> (Peer, Recorder) {
+            let (mut sender, recorder) = self.send(to);
+            let started = Instant::now();
+            while recorder.so_far() < PART / 2 {
+                let running = started.elapsed() < STEP_LIMIT && sender.is_running();
+                if !running {
+                    sender.seen.extend(sender.lines.try_iter());
+                    panic!("{} bytes: {:#?}", recorder.so_far(), sender.seen);
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(sender.is_running(), "the transfer is over");
+            (sender, recorder)
+        }
+
+        /// The same command again. Afterwards the inbox has the source, and of each receiver that
+        /// was killed the directory where it put the files together.
+        fn completes(&self, receiver: &mut Peer, to: SocketAddr, killed: usize) -> usize {
+            let (mut sender, recorder) = self.send(to);
+            let sent = sender.event("atp_send");
+            sender.finish();
+            let received = receiver.event("atp_receive");
+            for report in [&sent, &received] {
+                assert_eq!(report["committed"], true, "{report}");
+            }
+            let (left, arrived): (BTreeMap<_, _>, BTreeMap<_, _>) = contents(&self.inbox)
+                .into_iter()
+                .partition(|(name, _)| name.starts_with(".atp-quic-staging-"));
+            let left = left.keys().filter(|name| !name.contains('/')).count();
+            assert_eq!(left, killed);
+            assert_eq!(arrived, copy_of(&self.source));
+            recorder.finish().0
+        }
+
+        fn row(&self, step: &str, first: usize, again: usize, started: Instant) {
+            let observed = json!({
+                "transport": "quic", "digest": digest(&copy_of(&self.source)),
+                "bytes_file": PART, "bytes_wire_before": first, "bytes_wire": again,
+            });
+            INTERRUPTED.row(step, &observed, started);
+        }
+    }
+
+    fn end(peer: &mut Peer) {
+        peer.child.kill().unwrap();
+        peer.child.wait().unwrap();
+    }
+
+    /// What was under way when a process was killed is sent again, and what had arrived is not.
+    fn assert_only_the_rest(again: usize) {
+        assert!((PART / 4..PART / 4 * 3).contains(&again), "{again} bytes");
+    }
+
+    /// The receiver is a service, and only the command of the sender is repeated.
+    fn kill_the_sender(what: &str, directory: bool) {
+        let started = Instant::now();
+        let scratch = tempfile::tempdir().unwrap();
+        let identities = Identities::write_below(scratch.path());
+        let transfer = Interrupted::plant(scratch.path(), &identities, directory);
+        let free = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().to_string();
+        drop(free);
+        let (mut service, address) =
+            transfer
+                .pair
+                .listen(&transfer.inbox, &["--listen", &port], &["--resume"]);
+        let (mut sender, recorder) = transfer.half_way(address);
+        end(&mut sender);
+        let first = recorder.finish().0;
+        let again = transfer.completes(&mut service, address, 0);
+        assert!(service.is_running(), "{:#?}", service.seen);
+        assert_only_the_rest(again);
+        let step = format!("{what}: the sender is killed, and the service goes on");
+        transfer.row(&step, first, again, started);
+    }
+
+    #[test]
+    fn e2e_atpfile_10_a_killed_sender_goes_on_where_it_was() {
+        kill_the_sender("a file", false);
+    }
+
+    #[test]
+    fn e2e_atpfile_10_a_killed_sender_goes_on_where_it_was_with_a_directory() {
+        kill_the_sender("a directory", true);
+    }
+
+    fn kill_the_receiver(what: &str, directory: bool) {
+        let started = Instant::now();
+        let scratch = tempfile::tempdir().unwrap();
+        let identities = Identities::write_below(scratch.path());
+        let transfer = Interrupted::plant(scratch.path(), &identities, directory);
+        let (mut receiver, address) = transfer.receive();
+        let (sender, recorder) = transfer.half_way(address);
+        end(&mut receiver);
+        // The sender finds out by itself, and not only after minutes.
+        sender.fail();
+        let first = recorder.finish().0;
+        let (mut receiver, address) = transfer.receive();
+        let again = transfer.completes(&mut receiver, address, 1);
+        receiver.finish();
+        assert_only_the_rest(again);
+        transfer.row(
+            &format!("{what}: the receiver is killed"),
+            first,
+            again,
+            started,
+        );
+    }
+
+    #[test]
+    fn e2e_atpfile_10_a_killed_receiver_goes_on_where_it_was() {
+        kill_the_receiver("a file", false);
+    }
+
+    #[test]
+    fn e2e_atpfile_10_a_killed_receiver_goes_on_where_it_was_with_a_directory() {
+        kill_the_receiver("a directory", true);
+    }
+
+    /// Over SSH each attempt has a receiver of its own, and the one before may still wait.
+    #[test]
+    fn e2e_atpfile_10_a_new_receiver_takes_over_from_one_that_still_waits() {
+        let started = Instant::now();
+        let scratch = tempfile::tempdir().unwrap();
+        let identities = Identities::write_below(scratch.path());
+        let transfer = Interrupted::plant(scratch.path(), &identities, false);
+        let (mut abandoned, address) = transfer.receive();
+        let (mut sender, recorder) = transfer.half_way(address);
+        end(&mut sender);
+        let first = recorder.finish().0;
+        let (mut receiver, address) = transfer.receive();
+        assert!(abandoned.is_running(), "{:#?}", abandoned.seen);
+        let again = transfer.completes(&mut receiver, address, 0);
+        receiver.finish();
+        abandoned.fail();
+        assert_only_the_rest(again);
+        let step = "a file: the sender is killed, and its receiver still waits";
+        transfer.row(step, first, again, started);
+    }
+
+    /// The control: it is the saved state that saves the bytes.
+    #[test]
+    fn e2e_atpfile_10_without_the_saved_state_everything_is_sent() {
+        let started = Instant::now();
+        let scratch = tempfile::tempdir().unwrap();
+        let identities = Identities::write_below(scratch.path());
+        let transfer = Interrupted::plant(scratch.path(), &identities, false);
+        let (mut receiver, address) = transfer.receive();
+        let (mut sender, recorder) = transfer.half_way(address);
+        end(&mut receiver);
+        end(&mut sender);
+        let first = recorder.finish().0;
+        // Outside of the inbox nobody looks for it.
+        let entries: Vec<PathBuf> = std::fs::read_dir(&transfer.inbox)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let saved = |path: &&PathBuf| path.to_string_lossy().contains("/.atp-quic-resume-");
+        assert_eq!(entries.iter().filter(saved).count(), 1, "{entries:?}");
+        for (number, entry) in entries.iter().enumerate() {
+            let away = scratch.path().join(format!("away-{number}"));
+            std::fs::rename(entry, away).unwrap();
+        }
+        let (mut receiver, address) = transfer.receive();
+        let again = transfer.completes(&mut receiver, address, 0);
+        receiver.finish();
+        assert!(again >= PART, "{again} bytes");
+        let step = "a file: the receiver is killed, and its saved state is gone";
+        transfer.row(step, first, again, started);
     }
 }

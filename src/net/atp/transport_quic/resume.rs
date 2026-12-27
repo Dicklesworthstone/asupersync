@@ -142,11 +142,15 @@ mod storage {
     use std::fs::{File, OpenOptions};
     use std::io::{self, Read, Seek, SeekFrom, Write};
     use std::sync::Arc;
+    use std::time::Duration;
 
     const MAX_HISTORY_BYTES: u64 = 8 * 1024 * 1024;
     const MAX_RECORDS: usize = MAX_CHUNKS * 4 + 1;
     const MAX_JOURNAL_FILES: usize = 4;
     const JOURNAL_KEY_DOMAIN: &[u8] = b"atp-quic-resume-private-journal-key-v1";
+    /// How long a receiver waits for a cache that another one has. The sender of that one may
+    /// be gone, and it gives up when it has heard nothing for its idle timeout.
+    const OWNER_PATIENCE: Duration = Duration::from_secs(30);
 
     struct State {
         // The original payload inode is also the exclusive cache lock. Every
@@ -742,22 +746,24 @@ mod storage {
             dest_dir, &root,
         ))
         .await?;
-        let owned_manifest = manifest.clone();
         let timestamp = cx.now().as_nanos();
-        let store = Arc::new(
-            blocking(cx, move |child| {
-                open(
-                    &child,
-                    root,
-                    transfer,
-                    identity,
-                    key,
-                    owned_manifest,
-                    timestamp,
-                )
+        let deadline = cx.now() + OWNER_PATIENCE;
+        let store = loop {
+            let (root, transfer, key) = (root.clone(), transfer.clone(), key.clone());
+            let manifest = manifest.clone();
+            let opened = blocking(cx, move |child| {
+                open(&child, root, transfer, identity, key, manifest, timestamp)
             })
-            .await?,
-        );
+            .await;
+            match opened {
+                Err(QuicTransportError::Io(error))
+                    if error.kind() == io::ErrorKind::WouldBlock && cx.now() < deadline =>
+                {
+                    crate::time::sleep(cx.now(), Duration::from_millis(100)).await;
+                }
+                opened => break Arc::new(opened?),
+            }
+        };
         let mut reusable = BTreeMap::new();
         for chunk in store.state.lock().durable.values() {
             reusable
@@ -846,6 +852,49 @@ mod storage {
         ));
         plan.resume = Some(store);
         Ok(plan)
+    }
+
+    fn remove_journal(path: &Path) -> io::Result<()> {
+        match directory(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            found => found?,
+        }
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?.path();
+            regular(&entry)?;
+            std::fs::remove_file(entry)?;
+        }
+        std::fs::remove_dir(path)
+    }
+
+    impl Store {
+        /// Removes this cache while its owner still holds the lock.
+        fn remove(&self) -> io::Result<()> {
+            let journal = self.root.join("journal");
+            let retired = self.root.join("retired");
+            let mut state = self.state.lock();
+            state.failed = true;
+            same_handle(&self.root, &state.directory, true)?;
+            same_handle(&self.payload_path, &state.payload, false)?;
+            same_handle(&journal, &state.journal_directory, true)?;
+            // The receipts go first and at once. A crash from here on leaves a
+            // payload that counts for nothing, and never a receipt without one.
+            remove_journal(&retired)?;
+            std::fs::rename(&journal, &retired)?;
+            state.directory.sync_all()?;
+            remove_journal(&retired)?;
+            std::fs::remove_file(&self.payload_path)?;
+            std::fs::remove_dir(&self.root)
+        }
+    }
+
+    /// Removes the cache of a transfer that is committed. One that resists stays
+    /// for a later attempt, because the transfer itself has succeeded.
+    pub(in super::super) async fn remove(cx: &Cx, store: Arc<Store>) {
+        if let Err(error) = blocking(cx, move |_| store.remove()).await {
+            let error = error.to_string();
+            cx.trace_with_fields("atp_quic.resume_cache_kept", &[("error", error.as_str())]);
+        }
     }
 
     #[cfg(feature = "test-internals")]
@@ -1147,6 +1196,92 @@ mod storage {
         }
 
         #[test]
+        fn a_cache_that_is_removed_leaves_nothing_and_a_crash_in_between_leaves_no_receipts() {
+            let (dir, source, manifest, bytes) = fixture();
+            let chunk = &manifest.delta_manifest.as_ref().unwrap().chunks[0];
+            let names = || {
+                let mut names: Vec<_> = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                names.sort();
+                names
+            };
+            let before = names();
+            let store = reopen(dir.path(), &manifest, 138).unwrap();
+            store
+                .checkpoint_sync(&Cx::for_testing(), chunk, &source, 124)
+                .unwrap();
+            store.remove().unwrap();
+            assert!(
+                store
+                    .checkpoint_sync(&Cx::for_testing(), chunk, &source, 125)
+                    .is_err(),
+                "a removed cache takes no more receipts"
+            );
+            drop(store);
+            assert_eq!(names(), before);
+            assert_eq!(std::fs::read(&source).unwrap(), bytes);
+
+            // The process ends after the receipts are gone and before the payload is.
+            let store = reopen(dir.path(), &manifest, 138).unwrap();
+            store
+                .checkpoint_sync(&Cx::for_testing(), chunk, &source, 126)
+                .unwrap();
+            let root = store.root.clone();
+            drop(store);
+            std::fs::rename(root.join("journal"), root.join("retired")).unwrap();
+            let store = reopen(dir.path(), &manifest, 138).unwrap();
+            assert!(!store.contains(chunk.index), "a payload alone is no proof");
+            store
+                .checkpoint_sync(&Cx::for_testing(), chunk, &source, 127)
+                .unwrap();
+            store.remove().unwrap();
+            assert_eq!(names(), before);
+
+            // Somebody else's file in the cache stays, and the directory with it.
+            let store = reopen(dir.path(), &manifest, 138).unwrap();
+            std::fs::write(store.root.join("notes"), b"not ours").unwrap();
+            assert!(store.remove().is_err());
+            assert_eq!(
+                std::fs::read(store.root.join("notes")).unwrap(),
+                b"not ours"
+            );
+        }
+
+        #[test]
+        fn a_cache_that_another_receiver_has_is_awaited() {
+            use crate::net::atp::transport_quic::QuicConfig;
+            use std::time::{Duration, Instant};
+
+            let (dir, _, manifest, _) = fixture();
+            let destination = dir.path().to_path_buf();
+            let config = QuicConfig::default()
+                .with_delta_control_auth(crate::security::SecurityContext::for_testing(138));
+            let runtime = crate::runtime::RuntimeBuilder::multi_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(runtime.handle().spawn(async move {
+                let held = Duration::from_millis(300);
+                let cx = Cx::current().unwrap();
+                let owner = super::plan(&cx, &destination, &config, &manifest)
+                    .await
+                    .unwrap();
+                let started = Instant::now();
+                let ends = std::thread::spawn(move || {
+                    std::thread::sleep(held);
+                    drop(owner);
+                });
+                let next = super::plan(&cx, &destination, &config, &manifest)
+                    .await
+                    .unwrap();
+                assert!(started.elapsed() >= held);
+                assert!(next.resume.is_some());
+                ends.join().unwrap();
+            }));
+        }
+
+        #[test]
         fn durable_resume_refuses_symlinked_or_multiply_linked_payloads() {
             let (dir, source, manifest, bytes) = fixture();
             let identity = cache_identity(&manifest).unwrap();
@@ -1220,7 +1355,7 @@ mod storage {
 #[cfg(all(feature = "tls", feature = "test-internals"))]
 pub(super) use storage::checkpoint_bytes;
 #[cfg(feature = "tls")]
-pub(super) use storage::{Store, plan};
+pub(super) use storage::{Store, plan, remove};
 
 #[cfg(test)]
 #[path = "resume_tests.rs"]

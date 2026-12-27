@@ -24,6 +24,30 @@ artifacts.
     SSH. The policy stays with the receiver: without `--allow-mirror` it refuses before a
     file is sent, and its own limit on deletions applies next to that of the sender. With
     `atp` 0.7.0 at the destination the command stops before it sends a file.
+  - **`atp send` over RQ and QUIC sends only what the receiver lacks
+    (`asupersync-bi2462.284`)**: the parts for that were there, but each waited behind a flag
+    of its own that both sides had to give. Without them, a file of which 1 % had changed was
+    sent whole, and so was an unchanged directory. With the same shared key on both sides,
+    which an SSH target gets from the sender, this is now the default, as it was over TCP. New
+    is `--delta auto|off`; `--no-delta` means `--delta off`. Whatever stands in the way leads
+    to a whole transfer and not to an error, an `atp` 0.7.0 on the other side included.
+  - `--resume` of `atp send` and `atp recv` goes on with an interrupted transfer over QUIC,
+    of a file or a directory. Unlike `--quic-resume`, it removes the second copy that the
+    receiver keeps for that as soon as the transfer is complete, and each side gives up after
+    20 seconds of silence instead of six minutes, so that the next attempt gets its turn
+    (`asupersync-bi2462.284`).
+  - A receiver that resumes a transfer waits up to 30 seconds for another one that still has
+    the saved state, where it used to fail at once (`asupersync-bi2462.284`).
+  - The seven flags of single strategies (`--rq-authenticated-control`, `--rq-delta-chunks`,
+    `--rq-cdc-delta`, `--quic-delta-chunks`, `--quic-cdc-delta`, `--quic-tree-delta`,
+    `--quic-resume`) work as before and no longer appear in the help
+    (`asupersync-bi2462.284`).
+  - Two effects of the new default over RQ: a directory that is sent with a key to a receiver
+    with another key is refused, as a file already was, and the sender reads a directory of
+    regular files once more before it sends it (`asupersync-bi2462.284`).
+  - In the library, `with_auto_delta` of the send and receive options of RQ and QUIC does the
+    same and is off by default. `QuicReceiveOptions::with_resume_cleanup` removes the saved
+    state of a transfer that is complete (`asupersync-bi2462.284`).
   - In the library, `send_path_mirrored` of the three transports asks for a mirror, and
     `with_mirror_allowed` of their receive options agrees to it. The other functions
     behave as before (`asupersync-bi2462.284`).
