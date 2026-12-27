@@ -259,14 +259,13 @@ fn transfer(
                         )
                         .await?;
                     } else {
+                        let max = config.max_active_connections.max(1);
                         serve_with_receiver(
                             &child,
                             listener,
-                            destination_root,
-                            config,
-                            "outcome-server".to_string(),
-                            on_result,
-                            move |worker, stream, peer, dest_dir, config, peer_id| {
+                            config.accept_timeout,
+                            |active| active >= max,
+                            |stream, peer| {
                                 let faulted = ReceiptFaultStream {
                                     stream,
                                     // Cancel the server at the actual Proof write.
@@ -280,18 +279,20 @@ fn transfer(
                                     remaining: 0,
                                     proof: false,
                                 };
-                                async move {
+                                let (dest_dir, config) = (destination_root.clone(), config.clone());
+                                Ok(move |worker: Cx| async move {
                                     receive_on_transport_with_outcome(
                                         &worker,
                                         FrameTransport::new(faulted),
                                         peer,
                                         &dest_dir,
                                         config,
-                                        &peer_id,
+                                        "outcome-server",
                                     )
                                     .await
-                                }
+                                })
                             },
+                            on_result,
                         )
                         .await?;
                     }

@@ -56,6 +56,7 @@ use crate::atp::safety::{
     portable_path_collision_key, validate_portable_path_component, validate_portable_path_set,
     validate_portable_relative_path,
 };
+use crate::net::atp::transport_common::admission::{Arrivals, TransferLimit, TransferRefusal};
 #[cfg(not(windows))]
 use crate::net::atp::transport_common::apply_entry_metadata_sync;
 use crate::net::atp::transport_common::bandwidth::BandwidthLimiter;
@@ -155,6 +156,9 @@ const MAX_CONSECUTIVE_ACCEPT_FAILURES: u32 = 64;
 /// once. This bounds child task fan-out while preventing one slow peer from
 /// monopolizing the accept loop.
 pub const DEFAULT_MAX_ACTIVE_CONNECTIONS: usize = 64;
+
+/// How long a client of [`serve_with_limit`] may take from its connect to the end of its Hello.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Transport tuning knobs.
 ///
@@ -5173,7 +5177,8 @@ where
 {
     // Keep the legacy result and cancellation acknowledgement behavior. Only
     // the opt-in outcome API acknowledges a completed, undelivered receipt.
-    receive_on_transport_inner(cx, transport, peer, dest_dir, config, peer_id)
+    let terms = ClientTerms::any(&config);
+    receive_on_transport_inner(cx, transport, peer, dest_dir, config, peer_id, terms)
         .await?
         .into_result()
 }
@@ -5189,8 +5194,42 @@ async fn receive_on_transport_with_outcome<S>(
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
+    let terms = ClientTerms::any(&config);
+    receive_on_terms(cx, transport, peer, dest_dir, config, peer_id, terms).await
+}
+
+/// What a listener asks of a client before its transfer.
+struct ClientTerms<F> {
+    /// How long its Hello may take.
+    hello_timeout: Duration,
+    /// Polled after a valid Hello. Turns the client away with the reason that it returns.
+    refusal: F,
+}
+
+impl ClientTerms<std::future::Ready<Option<&'static str>>> {
+    /// Every client is welcome.
+    fn any(config: &TransferConfig) -> Self {
+        Self {
+            hello_timeout: config.idle_timeout,
+            refusal: std::future::ready(None),
+        }
+    }
+}
+
+async fn receive_on_terms<S>(
+    cx: &Cx,
+    transport: FrameTransport<S>,
+    peer: SocketAddr,
+    dest_dir: &Path,
+    config: TransferConfig,
+    peer_id: &str,
+    terms: ClientTerms<impl Future<Output = Option<&'static str>>>,
+) -> Result<ReceiveOutcome, TransportError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
     let outcome =
-        receive_on_transport_inner(cx, transport, peer, dest_dir, config, peer_id).await?;
+        receive_on_transport_inner(cx, transport, peer, dest_dir, config, peer_id, terms).await?;
     // The report and the actual receipt failure are owned before acknowledging
     // cancellation. Publication and bounded receipt work have both finished;
     // there is no pending protocol work to abandon or retry here.
@@ -5207,6 +5246,7 @@ async fn receive_on_transport_inner<S>(
     dest_dir: &Path,
     config: TransferConfig,
     peer_id: &str,
+    terms: ClientTerms<impl Future<Output = Option<&'static str>>>,
 ) -> Result<ReceiveOutcome, TransportError>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
@@ -5219,7 +5259,7 @@ where
     // Handshake.
     let hello_frame = with_transport_timeout(
         cx,
-        config.idle_timeout,
+        terms.hello_timeout,
         "receive handshake",
         transport.recv(),
     )
@@ -5231,20 +5271,21 @@ where
         });
     }
     let hello: Hello = parse_json(&hello_frame)?;
-    let accepted = hello.protocol == ATP_TCP_PROTOCOL;
+    let refusal = if hello.protocol == ATP_TCP_PROTOCOL {
+        terms.refusal.await.map(str::to_string)
+    } else {
+        Some(format!(
+            "unsupported protocol {} (this peer speaks {ATP_TCP_PROTOCOL})",
+            hello.protocol
+        ))
+    };
+    let accepted = refusal.is_none();
     let mut handshake_ack = json_frame(
         FrameType::HandshakeAck,
         &HelloAck {
             accepted,
             peer_id: peer_id.to_string(),
-            reason: if accepted {
-                None
-            } else {
-                Some(format!(
-                    "unsupported protocol {} (this peer speaks {ATP_TCP_PROTOCOL})",
-                    hello.protocol
-                ))
-            },
+            reason: refusal.clone(),
         },
     )?;
     let merkle_v2 = accepted && merkle::accept_v2(&hello_frame, &mut handshake_ack);
@@ -5273,11 +5314,8 @@ where
         transport.send(&handshake_ack),
     )
     .await?;
-    if !accepted {
-        return Err(TransportError::HandshakeRejected(format!(
-            "unsupported protocol {}",
-            hello.protocol
-        )));
+    if let Some(reason) = refusal {
+        return Err(TransportError::HandshakeRejected(reason));
     }
 
     // Manifest.
@@ -6554,18 +6592,15 @@ pub async fn serve<F>(
 where
     F: FnMut(Result<ReceiveReport, TransportError>),
 {
-    serve_with_receiver(
-        cx,
-        listener,
-        dest_dir,
-        config,
-        peer_id,
-        on_result,
-        |child, stream, peer, dest_dir, config, peer_id| async move {
+    let (accept_timeout, max) = (config.accept_timeout, config.max_active_connections.max(1));
+    let start = |stream, peer| {
+        let (dest_dir, config, peer_id) = (dest_dir.clone(), config.clone(), peer_id.clone());
+        Ok(move |child: Cx| async move {
             receive_connection(&child, stream, peer, &dest_dir, config, &peer_id).await
-        },
-    )
-    .await
+        })
+    };
+    let is_full = |active| active >= max;
+    serve_with_receiver(cx, listener, accept_timeout, is_full, start, on_result).await
 }
 
 /// Run a persistent receiver while retaining each verified local publication
@@ -6591,50 +6626,127 @@ pub async fn serve_with_outcome<F>(
 where
     F: FnMut(Result<ReceiveOutcome, TransportError>),
 {
-    serve_with_receiver(
-        cx,
-        listener,
-        dest_dir,
-        config,
-        peer_id,
-        on_result,
-        |child, stream, peer, dest_dir, config, peer_id| async move {
-            receive_connection_with_outcome(&child, stream, peer, &dest_dir, config, &peer_id)
-                .await
-        },
-    )
-    .await
+    let (accept_timeout, max) = (config.accept_timeout, config.max_active_connections.max(1));
+    let start = |stream, peer| {
+        let (dest_dir, config, peer_id) = (dest_dir.clone(), config.clone(), peer_id.clone());
+        Ok(move |child: Cx| async move {
+            receive_connection_with_outcome(&child, stream, peer, &dest_dir, config, &peer_id).await
+        })
+    };
+    let is_full = |active| active >= max;
+    serve_with_receiver(cx, listener, accept_timeout, is_full, start, on_result).await
 }
 
-async fn serve_with_receiver<T, F, R, Fut>(
+/// What happens at the listener of [`serve_with_limit`].
+#[derive(Debug)]
+#[non_exhaustive]
+// One is passed by value for each transfer.
+#[allow(clippy::large_enum_variant)]
+pub enum TcpListenEvent {
+    /// A client was turned away.
+    Refused {
+        /// Where it connected from.
+        peer: SocketAddr,
+        /// The limit that it met.
+        reason: TransferRefusal,
+    },
+    /// A client's transfer has ended, or its handshake has failed.
+    Finished {
+        /// Where it connected from.
+        peer: SocketAddr,
+        /// The transfer's result.
+        result: Result<ReceiveOutcome, TransportError>,
+    },
+    /// A connection could not be accepted, or the task that served one was lost.
+    Failed(TransportError),
+}
+
+/// Like [`serve_with_outcome`], but a client that `limit` has no place for gets an answer.
+///
+/// [`serve`] accepts nobody while [`TransferConfig::max_active_connections`] receives are running,
+/// so further clients wait in silence. Here `limit` takes the place of that number, and other
+/// listeners may share it. A client above it has its handshake refused, with a reason that starts
+/// with "busy", unless a transfer ends within a second.
+///
+/// A client takes no place from the transfers before its own starts. It has ten seconds for its
+/// Hello, or [`TransferConfig::idle_timeout`] if that is shorter. Up to 64 clients can be at that
+/// point, 16 of them from one source. One more from that source is disconnected without an answer.
+pub async fn serve_with_limit(
     cx: &Cx,
     listener: TcpListener,
     dest_dir: PathBuf,
     config: TransferConfig,
     peer_id: String,
+    limit: TransferLimit,
+    mut on_event: impl FnMut(TcpListenEvent),
+) -> Result<(), TransportError> {
+    let accept_timeout = config.accept_timeout;
+    let hello_timeout = config.idle_timeout.min(HELLO_TIMEOUT);
+    let arrivals = Arrivals::default();
+    let start = |stream, peer| {
+        let Some(mut place) = arrivals.place(peer) else {
+            let reason = TransferRefusal::SourceBusy;
+            return Err(TcpListenEvent::Refused { peer, reason });
+        };
+        let (dest_dir, config, peer_id) = (dest_dir.clone(), config.clone(), peer_id.clone());
+        let limit = limit.clone();
+        Ok(move |child: Cx| async move {
+            let mut refused = None;
+            let refusal = async {
+                match limit.place(&child, peer).await {
+                    // Gives the place among the arrivals back.
+                    Ok(transfer) => place = transfer,
+                    Err(reason) => refused = Some(reason),
+                }
+                refused.map(TransferRefusal::message)
+            };
+            let terms = ClientTerms {
+                hello_timeout,
+                refusal,
+            };
+            let transport = FrameTransport::new(stream);
+            let result =
+                receive_on_terms(&child, transport, peer, &dest_dir, config, &peer_id, terms).await;
+            drop(place);
+            Ok(match refused {
+                Some(reason) => TcpListenEvent::Refused { peer, reason },
+                None => TcpListenEvent::Finished { peer, result },
+            })
+        })
+    };
+    let is_full = |_| arrivals.is_full();
+    let on_result = |result: Result<_, _>| on_event(result.unwrap_or_else(TcpListenEvent::Failed));
+    serve_with_receiver(cx, listener, accept_timeout, is_full, start, on_result).await
+}
+
+/// Accepts connections until `cx` is cancelled, but none while `is_full`, which is asked with the
+/// number of running receives. `start` returns the task of a new connection, or what to report
+/// when it has turned the connection away.
+async fn serve_with_receiver<T, F, S, R, Fut>(
+    cx: &Cx,
+    listener: TcpListener,
+    accept_timeout: Duration,
+    is_full: impl Fn(usize) -> bool,
+    start: S,
     mut on_result: F,
-    receive: R,
 ) -> Result<(), TransportError>
 where
     T: Send + 'static,
     F: FnMut(Result<T, TransportError>),
-    R: Fn(Cx, TcpStream, SocketAddr, PathBuf, TransferConfig, String) -> Fut
-        + Clone
-        + Send
-        + 'static,
+    S: Fn(TcpStream, SocketAddr) -> Result<R, T>,
+    R: FnOnce(Cx) -> Fut + Send + 'static,
     Fut: Future<Output = Result<T, TransportError>> + Send + 'static,
 {
     let mut consecutive_failures: u32 = 0;
-    let max_active_connections = config.max_active_connections.max(1);
     // A zero `accept_timeout` makes `with_transport_timeout` return immediately,
     // which would turn this accept loop into a CPU-burning busy-spin that never
     // accepts a connection (the immediate `Timeout` is matched as "no pending
     // connection" and loops). Clamp it to a sane default and use the same bounded
     // wait for both the capacity backoff sleep and the accept call.
-    let accept_wait = if config.accept_timeout.is_zero() {
+    let accept_wait = if accept_timeout.is_zero() {
         DEFAULT_ACCEPT_TIMEOUT
     } else {
-        config.accept_timeout
+        accept_timeout
     };
     let mut active: Vec<ReceiveTaskHandle<T>> = Vec::new();
     loop {
@@ -6643,7 +6755,7 @@ where
             abort_and_drain_receive_tasks(cx, &mut active, &mut on_result).await;
             return Ok(());
         }
-        if active.len() >= max_active_connections {
+        if is_full(active.len()) {
             // A child can finish immediately after the drain above. Poll the
             // capacity slot promptly instead of sleeping for the full accept
             // timeout (normally 60s), which would stall a queued fallback or
@@ -6665,13 +6777,14 @@ where
         match accept {
             Ok((stream, peer)) => {
                 consecutive_failures = 0;
-                let dest_dir = dest_dir.clone();
-                let peer_id = peer_id.clone();
-                let config = config.clone();
-                let receive = receive.clone();
-                match cx.spawn(move |child| {
-                    receive(child, stream, peer, dest_dir, config, peer_id)
-                }) {
+                let receive = match start(stream, peer) {
+                    Ok(receive) => receive,
+                    Err(turned_away) => {
+                        on_result(Ok(turned_away));
+                        continue;
+                    }
+                };
+                match cx.spawn(receive) {
                     Ok(handle) => active.push(handle),
                     Err(err) => on_result(Err(TransportError::Frame(format!(
                         "spawn receive task failed: {err}"

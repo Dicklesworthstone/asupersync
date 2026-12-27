@@ -5058,3 +5058,268 @@ fn supplied_duplex_sender_preflights_then_verifies_a_real_transfer() {
     assert!(outcome.receipt_error.is_none());
     assert_eq!(std::fs::read(destination.join("payload")).unwrap(), content);
 }
+
+/// [`serve_with_limit`] with connections on loopback, each scenario with one and with two workers.
+mod limited {
+    use super::*;
+    use crate::channel::mpsc;
+    use crate::net::atp::transport_common::admission::MAX_ARRIVALS_PER_SOURCE;
+    use crate::runtime::{RuntimeBuilder, TaskHandle, yield_now};
+    use crate::time::timeout;
+    use std::time::Instant;
+
+    const PATIENCE: Duration = Duration::from_secs(60);
+
+    fn on_runtime<F, T>(scenario: F)
+    where
+        F: Fn(Cx, PathBuf) -> T + Copy + Send + 'static,
+        T: Future<Output = ()> + Send + 'static,
+    {
+        for workers in [1, 2] {
+            let files = tempfile::tempdir().expect("folder");
+            let path = files.path().canonicalize().expect("folder");
+            let runtime = RuntimeBuilder::multi_thread()
+                .worker_threads(workers)
+                .build()
+                .expect("runtime");
+            runtime.block_on(runtime.handle().spawn(async move {
+                Box::pin(scenario(Cx::current().expect("context"), path)).await;
+            }));
+            let ended = Instant::now();
+            while !runtime.is_quiescent() {
+                assert!(ended.elapsed() < PATIENCE, "a task is left over");
+                runtime.block_on(yield_now());
+            }
+            assert!(runtime.shutdown_timeout(PATIENCE));
+        }
+    }
+
+    /// A running [`serve_with_limit`] and what it has reported.
+    struct Receiver {
+        address: SocketAddr,
+        inbox: PathBuf,
+        events: mpsc::UnboundedReceiver<TcpListenEvent>,
+        task: TaskHandle<Result<(), TransportError>>,
+    }
+
+    impl Receiver {
+        async fn start(
+            cx: &Cx,
+            files: &Path,
+            config: TransferConfig,
+            limit: &TransferLimit,
+        ) -> Self {
+            let inbox = files.join("inbox");
+            std::fs::create_dir(&inbox).expect("inbox");
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let address = listener.local_addr().expect("address");
+            let (report, events) = mpsc::unbounded_channel();
+            let (to, limit) = (inbox.clone(), limit.clone());
+            let task = cx
+                .spawn(move |cx| async move {
+                    let on_event = move |event| drop(report.send(event));
+                    let peer_id = "receiver".to_string();
+                    serve_with_limit(&cx, listener, to, config, peer_id, limit, on_event).await
+                })
+                .expect("listener task");
+            Self {
+                address,
+                inbox,
+                events,
+                task,
+            }
+        }
+
+        async fn event(&mut self, cx: &Cx) -> TcpListenEvent {
+            let event = timeout(cx.now(), PATIENCE, self.events.recv(cx)).await;
+            event.expect("an event in time").expect("the listener runs")
+        }
+
+        async fn finished(&mut self, cx: &Cx) -> Result<ReceiveReport, TransportError> {
+            match self.event(cx).await {
+                TcpListenEvent::Finished { result, .. } => {
+                    result.and_then(ReceiveOutcome::into_result)
+                }
+                other => panic!("no transfer has ended: {other:?}"),
+            }
+        }
+
+        async fn refused(&mut self, cx: &Cx) -> TransferRefusal {
+            match self.event(cx).await {
+                TcpListenEvent::Refused { reason, .. } => reason,
+                other => panic!("nobody was refused: {other:?}"),
+            }
+        }
+
+        /// Sends a file of its own to the receiver, which has to store it.
+        async fn takes_a_file(&mut self, cx: &Cx, files: &Path, name: &str) {
+            let file = source(files, name);
+            let sent = send_file(cx, self.address, &file).await;
+            assert!(sent.expect("sent").receipt.committed);
+            self.finished(cx).await.expect("received");
+            let received = std::fs::read(self.inbox.join(name)).expect("received file");
+            assert!(received == std::fs::read(&file).expect("source file"));
+        }
+
+        /// Cancels the listener and returns the number of events that it still reports. All of
+        /// them are ends of connections.
+        async fn end(mut self, cx: &Cx) -> usize {
+            self.task.abort();
+            let ended = timeout(cx.now(), PATIENCE, self.task.join(cx)).await;
+            let ended = ended.expect("the listener ends in time");
+            assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+            let rest: Vec<_> = std::iter::from_fn(|| self.events.try_recv().ok()).collect();
+            for event in &rest {
+                let cut_short = matches!(
+                    event,
+                    TcpListenEvent::Finished { result: Err(_), .. }
+                        | TcpListenEvent::Failed(TransportError::Cancelled)
+                );
+                assert!(cut_short, "{event:?}");
+            }
+            rest.len()
+        }
+    }
+
+    fn source(files: &Path, name: &str) -> PathBuf {
+        let path = files.join(name);
+        std::fs::write(&path, name.repeat(50_000)).expect("source file");
+        path
+    }
+
+    async fn send_file(cx: &Cx, to: SocketAddr, path: &Path) -> Result<SendReport, TransportError> {
+        let path = path.to_path_buf();
+        let mut sending = cx
+            .spawn(move |cx| async move {
+                send_path(&cx, to, &path, TransferConfig::default(), "sender").await
+            })
+            .expect("sender task");
+        sending.join(cx).await.expect("the sender's task ends")
+    }
+
+    async fn connect(to: SocketAddr) -> FrameTransport<TcpStream> {
+        FrameTransport::new(TcpStream::connect(to).await.expect("connect"))
+    }
+
+    /// Says Hello and returns the answer.
+    async fn hello(cx: &Cx, client: &mut FrameTransport<TcpStream>) -> HelloAck {
+        let hello = Hello {
+            protocol: ATP_TCP_PROTOCOL,
+            role: "sender".to_string(),
+            peer_id: "client".to_string(),
+        };
+        let hello = json_frame(FrameType::Handshake, &hello).expect("Hello");
+        client.send(&hello).await.expect("Hello sent");
+        let answer = timeout(cx.now(), PATIENCE, client.recv()).await;
+        let answer = answer.expect("an answer in time").expect("an answer");
+        parse_json(&answer).expect("a readable answer")
+    }
+
+    #[test]
+    fn a_client_above_the_limit_is_told_that_the_receiver_is_busy() {
+        on_runtime(|cx, files| async move {
+            let limit = TransferLimit::new(1, 1);
+            let config = TransferConfig::default();
+            let mut receiver = Receiver::start(&cx, &files, config, &limit).await;
+            // Its transfer has started, and nothing of it follows.
+            let mut first = connect(receiver.address).await;
+            assert!(hello(&cx, &mut first).await.accepted);
+            assert_eq!(limit.running(), 1);
+
+            let file = source(&files, "refused");
+            let refused = send_file(&cx, receiver.address, &file).await;
+            assert!(
+                matches!(&refused, Err(TransportError::HandshakeRejected(reason))
+                    if reason == "busy: too many transfers at a time"),
+                "{refused:?}"
+            );
+            assert_eq!(receiver.refused(&cx).await, TransferRefusal::Busy);
+            assert!(!receiver.inbox.join("refused").exists());
+
+            drop(first);
+            receiver.finished(&cx).await.expect_err("no transfer");
+            receiver.takes_a_file(&cx, &files, "next").await;
+            assert_eq!(limit.running(), 0);
+            assert_eq!(receiver.end(&cx).await, 0);
+        });
+    }
+
+    #[test]
+    fn a_transfer_at_another_listener_counts() {
+        on_runtime(|cx, files| async move {
+            let limit = TransferLimit::new(2, 1);
+            let config = TransferConfig::default();
+            let mut receiver = Receiver::start(&cx, &files, config, &limit).await;
+            let elsewhere = limit.place(&cx, receiver.address).await.expect("a place");
+
+            let file = source(&files, "refused");
+            let refused = send_file(&cx, receiver.address, &file).await;
+            assert!(
+                matches!(&refused, Err(TransportError::HandshakeRejected(reason))
+                    if reason == "busy: too many transfers from this source at a time"),
+                "{refused:?}"
+            );
+            assert_eq!(receiver.refused(&cx).await, TransferRefusal::SourceBusy);
+
+            drop(elsewhere);
+            receiver.takes_a_file(&cx, &files, "next").await;
+            assert_eq!(receiver.end(&cx).await, 0);
+        });
+    }
+
+    #[test]
+    fn clients_without_a_hello_hold_up_nobody() {
+        on_runtime(|cx, files| async move {
+            let limit = TransferLimit::new(1, 1);
+            let config = TransferConfig::default();
+            let mut receiver = Receiver::start(&cx, &files, config, &limit).await;
+            let mut silent = Vec::new();
+            for _ in 0..MAX_ARRIVALS_PER_SOURCE - 1 {
+                silent.push(connect(receiver.address).await);
+            }
+            for number in 0..5 {
+                let name = format!("file-{number}");
+                receiver.takes_a_file(&cx, &files, &name).await;
+            }
+
+            // One more fits, and the next one does not.
+            silent.push(connect(receiver.address).await);
+            let mut one_more = connect(receiver.address).await;
+            assert_eq!(receiver.refused(&cx).await, TransferRefusal::SourceBusy);
+            let answer = timeout(cx.now(), PATIENCE, one_more.recv()).await;
+            assert!(answer.expect("an end in time").is_err());
+
+            drop(silent.pop());
+            receiver.finished(&cx).await.expect_err("no transfer");
+            receiver.takes_a_file(&cx, &files, "last").await;
+            assert_eq!(receiver.end(&cx).await, silent.len());
+        });
+    }
+
+    #[test]
+    fn a_client_without_a_hello_is_disconnected() {
+        on_runtime(|cx, files| async move {
+            let config = TransferConfig {
+                idle_timeout: Duration::from_millis(300),
+                ..TransferConfig::default()
+            };
+            let limit = TransferLimit::default();
+            let mut receiver = Receiver::start(&cx, &files, config, &limit).await;
+            let mut silent = connect(receiver.address).await;
+            let ended = receiver.finished(&cx).await;
+            assert!(
+                matches!(
+                    ended,
+                    Err(TransportError::Timeout {
+                        operation: "receive handshake",
+                        ..
+                    })
+                ),
+                "{ended:?}"
+            );
+            let answer = timeout(cx.now(), PATIENCE, silent.recv()).await;
+            assert!(answer.expect("an end in time").is_err());
+            assert_eq!(receiver.end(&cx).await, 0);
+        });
+    }
+}

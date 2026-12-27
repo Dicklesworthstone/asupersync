@@ -146,8 +146,8 @@ struct StartArgs {
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
-    /// Maximum concurrent QUIC transfers; from four on, one source address gets
-    /// at most three quarters of them, rounded up
+    /// Maximum concurrent transfers, over TCP and QUIC together; from four on,
+    /// one source address gets at most three quarters of them, rounded up
     #[arg(long)]
     max_transfers: Option<u32>,
 
@@ -355,9 +355,9 @@ pub struct JournalConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferConfig {
-    /// Maximum concurrent QUIC transfers. Zero counts as one. From four on, one
-    /// source address gets at most three quarters of them, rounded up. Transfers
-    /// over TCP are not limited yet.
+    /// Maximum concurrent transfers, over TCP and QUIC together. Zero counts as
+    /// one. From four on, one source address gets at most three quarters of them,
+    /// rounded up. A client above that is refused.
     pub max_concurrent: u32,
     /// Default transfer timeout in seconds
     pub default_timeout_secs: u64,
@@ -1776,7 +1776,7 @@ async fn run_daemon_service(
     );
     let transfer_listener_addr = {
         use asupersync::net::TcpListener as AsupTcpListener;
-        use asupersync::net::atp::transport_tcp::{TransferConfig, serve};
+        use asupersync::net::atp::transport_tcp::{TransferConfig, serve_with_limit};
 
         let bind_addr = config.network.bind_addr;
         let inbox_dir = config.storage.data_dir.join("inbox");
@@ -1823,26 +1823,10 @@ async fn run_daemon_service(
                 max_transfer_bytes: max_bytes,
                 ..atpd_transfer_config_defaults()
             };
-            let result = serve(
-                &cx,
-                listener,
-                inbox_dir,
-                cfg,
-                peer_label,
-                |outcome| match outcome {
-                    Ok(report) => {
-                        stats.record_committed(report.bytes_received);
-                        info!(
-                            transfer_id = %report.transfer_id,
-                            bytes = report.bytes_received,
-                            files = report.files,
-                            "ATP transfer committed to inbox"
-                        );
-                    }
-                    Err(err) => stats.record_failed_receive("ATP transfer failed", &err),
-                },
-            )
-            .await;
+            let limit = stats.limit.clone();
+            let on_event = |event| stats.record_tcp_event(event);
+            let result =
+                serve_with_limit(&cx, listener, inbox_dir, cfg, peer_label, limit, on_event).await;
             stats.log_listener_exit("ATP transfer listener", &result);
         });
 
@@ -2868,6 +2852,41 @@ impl TransferStats {
         self.record_failed();
         self.shutdown.note_failure();
         warn!("{context}: {error}");
+    }
+
+    /// Counts and logs what the TCP listener reports.
+    fn record_tcp_event(&self, event: asupersync::net::atp::transport_tcp::TcpListenEvent) {
+        use asupersync::net::atp::transport_tcp::{ReceiveOutcome, TcpListenEvent};
+
+        match event {
+            TcpListenEvent::Refused { peer, reason } => {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                let running = self.limit.running();
+                warn!(address = %peer, running, "ATP transfer refused: {reason}");
+            }
+            TcpListenEvent::Finished { peer, result } => {
+                match result.and_then(ReceiveOutcome::into_result) {
+                    Ok(report) => {
+                        self.record_committed(report.bytes_received);
+                        info!(
+                            address = %peer,
+                            transfer_id = %report.transfer_id,
+                            bytes = report.bytes_received,
+                            files = report.files,
+                            "ATP transfer committed to inbox"
+                        );
+                    }
+                    Err(error) => {
+                        let error = format!("{error} (from {peer})");
+                        self.record_failed_receive("ATP transfer failed", &error);
+                    }
+                }
+            }
+            TcpListenEvent::Failed(error) => {
+                self.record_failed_receive("ATP transfer failed", &error);
+            }
+            _ => {}
+        }
     }
 
     /// Counts and logs what the QUIC listener reports.

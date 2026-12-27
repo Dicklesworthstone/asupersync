@@ -422,11 +422,15 @@ fn e2e_atpfile_01_documented_build_moves_files_over_quic_and_live() {
     );
 }
 
-/// One `atpd` with several clients at a time (asupersync-bi2462.268).
+/// One `atpd` with several clients at a time (asupersync-bi2462.268 and .232).
 #[cfg(all(feature = "atpd-daemon", feature = "tls"))]
 mod daemon {
     use super::*;
-    use std::io::Write;
+    use asupersync::bytes::BytesMut;
+    use asupersync::codec::Decoder;
+    use asupersync::net::atp::protocol::{AtpFrameCodec, Frame, FrameType, ProtocolVersion};
+    use socket2::{Domain, Socket, Type};
+    use std::io::{ErrorKind, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
@@ -753,6 +757,102 @@ mod daemon {
         (sender, relay)
     }
 
+    /// A TCP connection to atpd that goes only as far as a step needs.
+    struct RawClient {
+        stream: TcpStream,
+        codec: AtpFrameCodec,
+        received: BytesMut,
+    }
+
+    impl RawClient {
+        fn connect(from: Ipv4Addr, atpd: SocketAddr) -> Self {
+            let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+            socket.bind(&SocketAddr::from((from, 0)).into()).unwrap();
+            socket.connect(&atpd.into()).unwrap();
+            let stream = TcpStream::from(socket);
+            stream.set_read_timeout(Some(STEP_LIMIT)).unwrap();
+            Self {
+                stream,
+                codec: AtpFrameCodec::new(),
+                received: BytesMut::new(),
+            }
+        }
+
+        fn send(&mut self, kind: FrameType, payload: &Value) {
+            let payload = serde_json::to_vec(payload).unwrap();
+            let frame = Frame::new(ProtocolVersion::CURRENT, kind, payload).unwrap();
+            // atpd may have ended the connection. The next `receive` tells.
+            let _ = self.stream.write_all(&frame.to_wire_bytes().unwrap());
+        }
+
+        /// The next frame, or `None` if atpd has ended the connection.
+        fn receive(&mut self) -> Option<Frame> {
+            loop {
+                if let Some(frame) = self.codec.decode(&mut self.received).unwrap() {
+                    return Some(frame);
+                }
+                let mut buffer = [0; 4096];
+                match self.stream.read(&mut buffer) {
+                    Ok(0) => return None,
+                    Ok(length) => self.received.extend_from_slice(&buffer[..length]),
+                    Err(error) => {
+                        assert_eq!(error.kind(), ErrorKind::ConnectionReset, "{error}");
+                        return None;
+                    }
+                }
+            }
+        }
+
+        fn say_hello(&mut self) {
+            let hello = json!({"protocol": 2, "role": "sender", "peer_id": "raw"});
+            self.send(FrameType::Handshake, &hello);
+        }
+
+        /// After its Hello: if atpd accepts it, it announces a file of one GiB, and nothing of the
+        /// file follows.
+        fn is_accepted(&mut self) -> bool {
+            let accepted = self.receive().is_some_and(|answer| {
+                let answer: Value = serde_json::from_slice(answer.payload()).unwrap();
+                answer["accepted"] == true
+            });
+            if accepted {
+                let zeros = "0".repeat(64);
+                let manifest = json!({
+                    "transfer_id": "raw", "root_name": "raw", "is_directory": false,
+                    "total_bytes": 1 << 30, "merkle_root_hex": zeros,
+                    "entries": [{
+                        "index": 0, "rel_path": "raw", "size": 1 << 30, "sha256_hex": zeros,
+                    }],
+                });
+                self.send(FrameType::ObjectManifest, &manifest);
+                let request = self.receive().expect("atpd asks for the file");
+                assert_eq!(request.frame_type(), FrameType::ObjectRequest);
+            }
+            accepted
+        }
+    }
+
+    /// Opens 64 connections and says Hello on each, then 16 that say nothing. Returns the accepted
+    /// ones, and the silent ones.
+    fn greedy_clients(from: Ipv4Addr, atpd: SocketAddr) -> [Vec<RawClient>; 2] {
+        let connect = |_| RawClient::connect(from, atpd);
+        let mut clients: Vec<_> = (0..64).map(connect).collect();
+        clients.iter_mut().for_each(RawClient::say_hello);
+        clients.retain_mut(RawClient::is_accepted);
+        [clients, (0..16).map(connect).collect()]
+    }
+
+    fn median(times: &[u64]) -> u64 {
+        let mut times = times.to_vec();
+        times.sort_unstable();
+        let middle = times.len() / 2;
+        if times.len() % 2 == 0 {
+            times[middle - 1].midpoint(times[middle])
+        } else {
+            times[middle]
+        }
+    }
+
     #[test]
     fn e2e_atpfile_07_a_silent_quic_client_and_many_senders() {
         const SCENARIO: Scenario = Scenario {
@@ -928,9 +1028,119 @@ mod daemon {
             let reason = "this system has no address 127.0.0.2 until somebody adds it";
             SCENARIO.not_run(step, reason, "a Linux machine");
         }
-        let reason = "atpd does not limit its TCP transfers yet";
-        let step = "the same limits over TCP";
-        SCENARIO.not_run(step, reason, "asupersync-bi2462.232");
+    }
+
+    #[test]
+    fn e2e_atpfile_08_the_limit_of_transfers_holds_over_tcp() {
+        const SCENARIO: Scenario = Scenario {
+            id: "E2E-ATPFILE-08",
+            bead: "asupersync-bi2462.232",
+        };
+        const TCP: [&str; 2] = ["--transport", "tcp"];
+        // The times mean something with the release profile.
+        const BYTES: usize = (if cfg!(debug_assertions) { 8 } else { 128 }) << 20;
+        let scratch = tempfile::tempdir().unwrap();
+        // Two transfers that do not end: one over each transport.
+        let two_clients = |daemon: &Daemon| {
+            let over_quic = silent_client(daemon, Ipv4Addr::LOCALHOST);
+            let mut over_tcp = RawClient::connect(Ipv4Addr::LOCALHOST, daemon.tcp);
+            over_tcp.say_hello();
+            assert!(over_tcp.is_accepted());
+            (over_quic, over_tcp)
+        };
+
+        let started = Instant::now();
+        let mut daemon = Daemon::start(scratch.path().join("tcp-two"), 2);
+        let _clients = two_clients(&daemon);
+        let source = daemon.source("third", 1 << 20);
+        let over_tcp = daemon.send(&source, daemon.tcp, &TCP);
+        over_tcp.ends_refused(BUSY);
+        let over_quic = daemon.send_over_quic(&source, daemon.quic, &[]);
+        over_quic.ends_refused(BUSY);
+        daemon.wait_for_transfers("two refused", |seen| seen == [0, 0, 2]);
+        assert!(!daemon.inbox().join("third").exists());
+        let step = "limit 2: beside a TCP and a QUIC client, a third of either kind is refused";
+        SCENARIO.row(step, &json!({"limit": 2, "reason": BUSY}), started);
+
+        let started = Instant::now();
+        let mut daemon = Daemon::start(scratch.path().join("tcp-three"), 3);
+        let _clients = two_clients(&daemon);
+        let source = daemon.source("third", 1 << 20);
+        daemon.send(&source, daemon.tcp, &TCP).finish();
+        daemon.wait_for_transfers("one committed", |seen| seen == [1, 0, 0]);
+        let received = std::fs::read(daemon.inbox().join("third")).unwrap();
+        assert!(received == std::fs::read(&source).unwrap());
+        let step = "limit 3: beside a TCP and a QUIC client, a TCP client is served";
+        SCENARIO.row(step, &json!({"limit": 3, "committed": 1}), started);
+
+        let started = Instant::now();
+        let mut daemon = Daemon::start(scratch.path().join("tcp-silent"), 1);
+        let silent = [(); 3].map(|()| RawClient::connect(Ipv4Addr::LOCALHOST, daemon.tcp));
+        let source = daemon.source("beside", 1 << 20);
+        daemon.send(&source, daemon.tcp, &TCP).finish();
+        for mut client in silent {
+            assert!(client.receive().is_none());
+        }
+        let connected = started.elapsed();
+        assert!(connected < Duration::from_secs(30), "{connected:?}");
+        daemon.wait_for_transfers("three failed", |seen| seen == [1, 3, 0]);
+        assert_eq!(digests(&daemon.inbox()), daemon.sources());
+        let step = "limit 1: three TCP clients without a Hello hold up nobody and are disconnected";
+        let observed = json!({"limit": 1, "committed": 1, "seconds": connected.as_secs()});
+        SCENARIO.row(step, &observed, started);
+
+        let served = "a greedy TCP client leaves places for others";
+        let as_fast = "an honest TCP client is as fast beside a greedy one";
+        if !cfg!(target_os = "linux") {
+            let reason = "this system has no address 127.0.0.2 until somebody adds it";
+            SCENARIO.not_run(served, reason, "a Linux machine");
+            SCENARIO.not_run(as_fast, reason, "a Linux machine");
+            return;
+        }
+        let started = Instant::now();
+        let mut daemon = Daemon::start(scratch.path().join("tcp-eight"), 8);
+        let source = daemon.source("honest", BYTES);
+        let honest = |daemon: &Daemon| {
+            let started = Instant::now();
+            let mut sender = daemon.send(&source, daemon.tcp, &TCP);
+            sender.child.wait().unwrap();
+            let time = started.elapsed();
+            sender.finish();
+            u64::try_from(time.as_micros()).unwrap()
+        };
+        let (mut alone, mut beside) = (Vec::new(), Vec::new());
+        for turn in 1..=10 {
+            alone.push(honest(&daemon));
+            let [accepted, silent] = greedy_clients(Ipv4Addr::new(127, 0, 0, 2), daemon.tcp);
+            // Two of the eight places are not for one address alone.
+            assert_eq!(accepted.len(), 6);
+            beside.push(honest(&daemon));
+            drop((accepted, silent));
+            // Each of the 80 connections ends as a failure or as a refusal.
+            daemon.wait_for_transfers("the greedy clients gone", |seen| {
+                seen[0] == 2 * turn && seen[1] + seen[2] == 80 * turn
+            });
+        }
+        assert_eq!(digests(&daemon.inbox()), daemon.sources());
+        let observed = json!({
+            "limit": 8, "greedy_connections": 80, "greedy_accepted": 6, "honest_committed": 20,
+        });
+        SCENARIO.row(served, &observed, started);
+
+        let turns = [0, 1].map(|first| alone.iter().skip(first).step_by(2).copied().collect());
+        let turns = turns.map(|times: Vec<u64>| median(&times));
+        let medians = [median(&alone), median(&beside)];
+        let observed = json!({
+            "bytes": BYTES, "release": !cfg!(debug_assertions),
+            "alone_us": alone, "beside_us": beside, "median_us": medians,
+        });
+        if turns[0].abs_diff(turns[1]) * 10 >= turns[0].min(turns[1]) {
+            let reason = format!("not measured: alone, {turns:?} differ by a tenth; {observed}");
+            SCENARIO.not_run(as_fast, &reason, "a quieter machine");
+            return;
+        }
+        assert!(medians[1] * 10 < medians[0] * 11, "{observed}");
+        SCENARIO.row(as_fast, &observed, started);
     }
 
     #[test]

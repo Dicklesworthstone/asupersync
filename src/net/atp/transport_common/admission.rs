@@ -5,9 +5,6 @@
 //! have places of their own, for each listener apart, so clients that go no further take none from
 //! the transfers.
 
-// The QUIC listener is the only user so far, and it needs TLS.
-#![cfg_attr(not(feature = "tls"), allow(dead_code))]
-
 use crate::cx::Cx;
 use crate::sync::Notify;
 use parking_lot::Mutex;
@@ -88,6 +85,7 @@ impl TransferLimit {
     }
 
     /// Why no transfer from `address` could start now.
+    #[cfg(any(feature = "tls", test))]
     pub(crate) fn refusal(&self, address: SocketAddr) -> Option<TransferRefusal> {
         self.0.taken.lock().refusal(source_of(address))
     }
@@ -131,6 +129,12 @@ impl Arrivals {
     /// A place for a new arrival, if there is one.
     pub(crate) fn place(&self, address: SocketAddr) -> Option<Place> {
         self.0.take(address).ok()
+    }
+
+    /// Whether no source gets a place.
+    pub(crate) fn is_full(&self) -> bool {
+        let taken = self.0.taken.lock();
+        taken.all >= taken.max
     }
 }
 
@@ -271,9 +275,11 @@ mod tests {
             }
             assert!(arrivals.place(address).is_none(), "source {source}");
         }
+        assert!(arrivals.is_full());
         assert!(arrivals.place(address("192.0.2.200:1")).is_none());
         assert_eq!(limit.running(), 0);
         held.pop();
+        assert!(!arrivals.is_full());
         assert!(arrivals.place(address("192.0.2.200:1")).is_some());
         drop(held);
         let taken = arrivals.0.taken.lock();

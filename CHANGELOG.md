@@ -18,22 +18,26 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
-  - **`atpd` receives from many QUIC senders at once (`asupersync-bi2462.268`)**:
-    its QUIC listener served one client at a time and closed the port after each,
-    so a client that connected and then sent nothing kept everybody else out.
-    `--max-transfers` limited nothing. It now limits the QUIC transfers that run
-    at a time (16 by default), and from four on, one source address gets at most
-    three quarters of them, rounded up. A sender above a limit gets an answer
-    that starts with "busy" when no place becomes free within a second. A client
-    has 30 seconds for its first frame. A lost socket is bound again for up to a
-    minute, and meanwhile the diagnostics name the error instead of the address.
-    Waiting for a client no longer counts as a failed transfer. The diagnostics
-    count `transfers_refused` and `transfers_running`. Two transfers into one
-    name no longer mix their files, over QUIC and TCP. A reload keeps the
-    options of the command line, which it used to forget, and applies a new
-    `max_concurrent` to running listeners. The listener is public as
-    `net::atp::transport_quic::listener::listen`, its limit as
-    `net::atp::transport_common::TransferLimit`.
+  - **`atpd` receives from many senders at once, within one limit
+    (`asupersync-bi2462.268`, `asupersync-bi2462.232`)**: its QUIC listener
+    served one client at a time and closed the port after each, so a client that
+    connected and then sent nothing kept everybody else out. Over TCP, a 65th
+    client waited without an answer. `--max-transfers` limited nothing. It now
+    limits the transfers over QUIC and TCP together (16 by default), and from
+    four on, one source address gets at most three quarters of them, rounded up.
+    A sender above a limit gets an answer that starts with "busy" when no place
+    becomes free within a second. A client has 30 seconds for its first frame
+    over QUIC, and ten for its Hello over TCP. A lost QUIC socket is bound again
+    for up to a minute, and meanwhile the diagnostics name the error instead of
+    the address. Waiting for a client no longer counts as a failed transfer. The
+    diagnostics count `transfers_refused` and `transfers_running`. Two transfers
+    into one name no longer mix their files, over QUIC and TCP. A reload keeps
+    the options of the command line, which it used to forget, and applies a new
+    `max_concurrent` to running listeners. The listeners are public as
+    `net::atp::transport_quic::listener::listen` and
+    `net::atp::transport_tcp::serve_with_limit`, their limit as
+    `net::atp::transport_common::TransferLimit`. `transport_tcp::serve` works as
+    before.
   - **Permits without a record show up in the conservation report
     (`asupersync-bi2462.152`)**: `reserve`, `acquire`, `try_acquire` and the other
     default calls return their permit before the runtime decides about its
