@@ -1839,7 +1839,8 @@ mod wasm32_runtime_builder_microtask_pump {
 mod wasm32_runtime_host_timer {
     use asupersync::Cx;
     use asupersync::runtime::{
-        LocalJoinHandle, RootDrainOutcome, Runtime, RuntimeBuilder, yield_now,
+        BrowserReactor, Interest, IoDriverHandle, LocalJoinHandle, Reactor, RootDrainOutcome,
+        Runtime, RuntimeBuilder, yield_now,
     };
     use asupersync::time::{sleep, timeout};
     use asupersync::types::Time;
@@ -1849,11 +1850,14 @@ mod wasm32_runtime_host_timer {
     use std::future::{Future, pending, poll_fn};
     use std::pin::{Pin, pin};
     use std::rc::Rc;
+    use std::sync::Arc;
     use std::task::{Poll, Waker};
     use std::time::Duration;
+    use wasm_bindgen::JsValue;
     use wasm_bindgen::prelude::wasm_bindgen;
     use wasm_bindgen_futures::JsFuture;
     use wasm_bindgen_test::{console_log, wasm_bindgen_test};
+    use web_sys::MessageChannel;
 
     // Records every timer of the page while it exists. Its own waits go past the record.
     #[wasm_bindgen(inline_js = r#"
@@ -2304,6 +2308,47 @@ mod wasm32_runtime_host_timer {
         host_sleep(&timers, 400).await;
         assert!(cleaned.get() && task.is_finished());
         assert!(runtime.root_drain_progress().is_quiescent());
+        timers.restore();
+    }
+
+    /// bi2462.313: a host event went into the reactor's queue, and an idle runtime
+    /// never looked there.
+    #[wasm_bindgen_test]
+    async fn a_message_wakes_the_task_of_an_idle_runtime() {
+        let timers = HostTimerLog::new();
+        let reactor = Arc::new(BrowserReactor::default());
+        let io = IoDriverHandle::new(Arc::clone(&reactor) as Arc<dyn Reactor>);
+        let runtime = RuntimeBuilder::new()
+            .with_io_driver(io.clone())
+            .build()
+            .expect("a wasm32 runtime builds");
+        let channel = MessageChannel::new().expect("a page has message channels");
+        let (port, peer) = (channel.port1(), channel.port2());
+        let mut registered = None;
+        let task = runtime.spawn_local(poll_fn(move |cx| {
+            if let Some(token) = registered {
+                return Poll::Ready(reactor.deregister(token).is_ok());
+            }
+            let token = io.lock().register_waker(cx.waker().clone());
+            reactor
+                .register_message_port(&port, token, Interest::READABLE)
+                .expect("a message port registers");
+            registered = Some(token);
+            Poll::Pending
+        }));
+        host_sleep(&timers, 50).await;
+        assert!(!task.is_finished(), "no message was sent");
+
+        let start = timers.now();
+        peer.post_message(&JsValue::from_str("a message"))
+            .expect("the message is sent");
+        assert_eq!(
+            within(&timers, 2_000, task).await,
+            Some(true),
+            "a message had not woken its task after 2 s"
+        );
+        console_log!("a message: {:.1} ms", timers.now() - start);
+        peer.close();
         timers.restore();
     }
 }

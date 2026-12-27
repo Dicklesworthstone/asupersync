@@ -9685,27 +9685,31 @@ impl ThreeLaneWorker {
     }
 
     // Keep the infrequent lock/reactor path out of each scheduling turn.
+    // Returns whether the reactor had events.
     #[cold]
     #[inline(never)]
-    fn poll_busy_io(&mut self) {
+    fn poll_busy_io(&mut self) -> bool {
         self.busy_turns_since_io = 0;
         if let Some(io) = &self.io_driver {
             // With no registered I/O there is nothing to wake. Recheck on
             // the next bounded turn if a concurrent task registers a source.
             // In particular, yield-only work must not issue empty syscalls.
             if io.is_empty() {
-                return;
+                return false;
             }
             // Never wait for I/O or its polling leader while runnable work
             // remains. Driver locks are released before readiness wakes tasks.
-            if !matches!(io.try_turn_with(Some(Duration::ZERO), |_, _| {}), Ok(None)) {
+            let polled = io.try_turn_with(Some(Duration::ZERO), |_, _| {});
+            if !matches!(polled, Ok(None)) {
                 // A peer can enter follower parking during this brief turn,
                 // even when it returns no events. Pass the released reactor
                 // on before the next task poll; no idle-loop flag exists on
                 // the single-step root-pump path (GH #83).
                 self.coordinator.release_reactor();
             }
+            return matches!(polled, Ok(Some(events)) if events > 0);
         }
+        false
     }
 
     /// Runs a single scheduling step.
@@ -9757,11 +9761,11 @@ impl ThreeLaneWorker {
         self.coordinator.set_wake_notifier(notifier);
     }
 
-    /// Poll native readiness once without waiting before an embedding host's
-    /// bounded turn. Timer expiry is processed by every `run_pump_step`.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn prepare_host_turn(&mut self) {
-        self.poll_busy_io();
+    /// Polls readiness once without waiting: before an embedding host's bounded
+    /// turn, and before a browser pump goes idle. Returns whether there was any.
+    /// Timer expiry is processed by every `run_pump_step`.
+    pub(crate) fn prepare_host_turn(&mut self) -> bool {
+        self.poll_busy_io()
     }
 
     /// Runs a single scheduling pump step with thread-local worker context installed.

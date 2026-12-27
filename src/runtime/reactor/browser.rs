@@ -47,7 +47,7 @@ use crate::sync::pl::{Mutex, MutexGuard};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -100,6 +100,8 @@ struct BrowserReactorInner {
     registrations: Mutex<BTreeMap<Token, Interest>>,
     pending_events: Mutex<Vec<super::Event>>,
     wake_pending: AtomicBool,
+    /// Wake the runtimes that poll this reactor.
+    notifiers: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
 }
 
 #[cfg(any(target_arch = "wasm32", all(test, unix)))]
@@ -308,6 +310,7 @@ impl BrowserReactorInner {
             registrations: Mutex::new(BTreeMap::new()),
             pending_events: Mutex::new(Vec::new()),
             wake_pending: AtomicBool::new(false),
+            notifiers: Mutex::new(Vec::new()),
         }
     }
 
@@ -340,6 +343,19 @@ impl BrowserReactorInner {
     /// when the token is unknown or the readiness does not intersect the
     /// token's registered interest.
     fn notify_ready(&self, token: Token, ready: Interest) -> bool {
+        let queued = self.queue_ready(token, ready);
+        if queued {
+            // An idle runtime polls nothing until it is told to. Its notifier may use
+            // this reactor, so no lock is held during the call.
+            let notifiers = self.notifiers.lock().clone();
+            for notify in notifiers.iter().filter_map(Weak::upgrade) {
+                notify();
+            }
+        }
+        queued
+    }
+
+    fn queue_ready(&self, token: Token, ready: Interest) -> bool {
         let registrations = self.registrations_mut();
         let Some(interest) = registrations.get(&token).copied() else {
             return false;
@@ -757,6 +773,12 @@ impl Reactor for BrowserReactor {
     fn registration_count(&self) -> usize {
         self.inner.registration_count()
     }
+
+    fn register_readiness_notifier(&self, notifier: Weak<dyn Fn() + Send + Sync>) {
+        let mut notifiers = self.inner.notifiers.lock();
+        notifiers.retain(|notifier| notifier.strong_count() != 0);
+        notifiers.push(notifier);
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1136,6 +1158,38 @@ mod tests {
         let n = reactor.poll(&mut events, Some(Duration::ZERO)).unwrap();
         assert_eq!(n, 0);
         assert!(events.is_empty());
+    }
+
+    /// bi2462.313: an idle runtime never heard of what its host reported.
+    #[test]
+    fn browser_reactor_calls_its_notifiers_only_for_queued_readiness() {
+        let reactor = Arc::new(BrowserReactor::default());
+        let token = Token::new(3);
+        reactor
+            .register(&TestFdSource, token, Interest::READABLE)
+            .unwrap();
+        let polled = Arc::new(Mutex::new(Vec::new()));
+        let notifier: Arc<dyn Fn() + Send + Sync> = {
+            let (reactor, polled) = (Arc::clone(&reactor), Arc::clone(&polled));
+            Arc::new(move || {
+                // A poll takes the reactor's locks.
+                let mut events = Events::with_capacity(1);
+                let count = reactor.poll(&mut events, Some(Duration::ZERO)).unwrap();
+                polled.lock().push(count);
+            })
+        };
+        reactor.register_readiness_notifier(Arc::downgrade(&notifier));
+
+        assert!(!reactor.notify_ready(token, Interest::WRITABLE).unwrap());
+        let unknown = Token::new(4);
+        assert!(!reactor.notify_ready(unknown, Interest::READABLE).unwrap());
+        assert!(polled.lock().is_empty(), "nothing was queued");
+        assert!(reactor.notify_ready(token, Interest::READABLE).unwrap());
+        assert_eq!(*polled.lock(), [1]);
+
+        drop(notifier);
+        assert!(reactor.notify_ready(token, Interest::READABLE).unwrap());
+        assert_eq!(*polled.lock(), [1], "its runtime is gone");
     }
 
     #[test]

@@ -179,6 +179,11 @@ impl IoDriverHandle {
         self._shared_owner.register_host_notifier(notifier);
     }
 
+    /// Have the reactor call `notifier` when readiness arrives between two polls.
+    pub(crate) fn register_readiness_notifier(&self, notifier: Weak<dyn Fn() + Send + Sync>) {
+        self.reactor.register_readiness_notifier(notifier);
+    }
+
     /// Give each runtime its own poll election and retained wake state while
     /// sharing the existing dispatcher, registrations and physical poll gate.
     /// Ordinary clones within that runtime still share the same election.
@@ -281,6 +286,10 @@ impl Reactor for ParticipantReactor {
 
     fn registration_count(&self) -> usize {
         self.backend.registration_count()
+    }
+
+    fn register_readiness_notifier(&self, notifier: Weak<dyn Fn() + Send + Sync>) {
+        self.backend.register_readiness_notifier(notifier);
     }
 }
 

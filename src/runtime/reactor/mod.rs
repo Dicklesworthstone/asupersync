@@ -180,7 +180,7 @@ pub use windows::IocpReactor;
 pub use kqueue::KqueueReactor;
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "native-runtime"))]
 pub use uring::IoUringReactor;
@@ -1057,6 +1057,15 @@ pub trait Reactor: Send + Sync {
     fn take_error(&self, _token: Token) -> Option<io::Error> {
         None
     }
+
+    /// Registers a function to call when readiness arrives between two polls.
+    ///
+    /// A runtime that its host drives in turns, as a browser does, polls nothing
+    /// while it is idle. A reactor whose host callbacks queue readiness has to call
+    /// every notifier that is still alive, with none of its locks held, so that the
+    /// runtime takes a turn. The default does nothing, which is right for reactors
+    /// that wait inside [`Self::poll`].
+    fn register_readiness_notifier(&self, _notifier: Weak<dyn Fn() + Send + Sync>) {}
 
     /// Deregisters a previously registered source by token.
     ///

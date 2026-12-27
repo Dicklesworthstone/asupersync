@@ -111,6 +111,7 @@ Purpose: preserve runtime progress while preventing UI starvation and perpetual 
 - Timer callback must enqueue wake signals, not inline task polling.
 - An idle pump keeps one host timer armed for its next deadline and none when nothing waits for time. The delay is rounded up to whole milliseconds and cut to 2^31-1 ms, the longest delay a host keeps.
 - The clock decides whether a deadline has passed, not the host timer: a host may fire early or late, so every wake reads the clock and arms the next timer.
+- Readiness that a host callback queues in the reactor schedules the pump of every runtime that polls it, and a pump polls the reactor once more before it goes idle.
 
 ### P3: Authority Boundary
 

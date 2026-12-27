@@ -6886,6 +6886,16 @@ fn pump_with_recorded_timers() -> (
     Arc<BrowserWorkerPump>,
     Arc<crate::time::VirtualClock>,
 ) {
+    pump_for(RuntimeBuilder::new())
+}
+
+fn pump_for(
+    builder: RuntimeBuilder,
+) -> (
+    Runtime,
+    Arc<BrowserWorkerPump>,
+    Arc<crate::time::VirtualClock>,
+) {
     HOST_TIMER_CALLS.take();
     LAST_HOST_TIMER.set(0);
     let mut pump = BrowserWorkerPump::new(32);
@@ -6893,7 +6903,7 @@ fn pump_with_recorded_timers() -> (
     let pump = Arc::new(pump);
     pump.set_self_weak(Arc::downgrade(&pump));
     let clock = Arc::new(crate::time::VirtualClock::new());
-    let runtime = RuntimeBuilder::new()
+    let runtime = builder
         .worker_threads(1)
         .with_timer_driver(TimerDriverHandle::with_virtual_clock(Arc::clone(&clock)))
         .browser_host_services(Arc::new(BrowserHostServices {
@@ -6945,6 +6955,49 @@ fn an_idle_browser_pump_arms_one_host_timer_for_its_next_deadline() {
     fire_after(&pump, &clock, 1);
     assert!(long.is_finished());
     assert_eq!(host_timer_calls(), "", "no deadline is left");
+}
+
+/// bi2462.313: nothing told an idle browser pump that its reactor had an event.
+#[cfg(unix)]
+#[test]
+fn readiness_that_the_host_reports_wakes_an_idle_browser_pump() {
+    use crate::runtime::reactor::{BrowserReactor, BrowserReactorConfig};
+
+    // One event per poll: a turn for two of them has to poll again.
+    let reactor = Arc::new(BrowserReactor::new(BrowserReactorConfig {
+        max_events_per_poll: 1,
+        ..BrowserReactorConfig::default()
+    }));
+    let io = IoDriverHandle::new(Arc::clone(&reactor) as Arc<dyn Reactor>);
+    let (runtime, pump, _clock) = pump_for(RuntimeBuilder::new().with_io_driver(io.clone()));
+    let tokens = Arc::new(Mutex::new(Vec::new()));
+    let waiting = [(); 2].map(|()| {
+        let (reactor, io, tokens) = (Arc::clone(&reactor), io.clone(), Arc::clone(&tokens));
+        let mut registered = false;
+        runtime.spawn_local(std::future::poll_fn(move |cx| {
+            if std::mem::replace(&mut registered, true) {
+                return Poll::Ready(());
+            }
+            let token = io.lock().register_waker(cx.waker().clone());
+            reactor
+                .register(&std::io::stdout(), token, Interest::READABLE)
+                .expect("a new token registers");
+            tokens.lock().push(token);
+            Poll::Pending
+        }))
+    });
+    pump.run_pump_turn();
+    let tokens = std::mem::take(&mut *tokens.lock());
+    assert_eq!(tokens.len(), 2);
+    assert!(!pump.scheduled.load(Ordering::SeqCst), "the pump is idle");
+
+    for token in tokens {
+        let queued = reactor.notify_ready(token, Interest::READABLE);
+        assert!(queued.expect("the reactor takes readiness"));
+    }
+    assert!(pump.scheduled.load(Ordering::SeqCst), "a turn is asked for");
+    pump.run_pump_turn();
+    assert!(waiting.iter().all(LocalJoinHandle::is_finished));
 }
 
 /// bi2462.313: in a browser nobody else drives the pump while a drain waits for it.

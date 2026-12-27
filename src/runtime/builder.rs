@@ -992,15 +992,20 @@ impl BrowserWorkerPump {
         self.pump_turns.load(Ordering::Relaxed)
     }
 
-    /// Installs the single worker and registers its wake notifier.
+    /// Installs the single worker. From now on its wakes, and readiness that the host
+    /// reports to its reactor, schedule the pump.
     fn install_worker(&self, worker: ThreeLaneWorker, runtime: &Arc<RuntimeInner>) {
         *self.runtime.lock() = Arc::downgrade(runtime);
         let weak_self = self.self_weak.lock().clone();
-        worker.set_wake_notifier(Arc::new(move || {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Some(pump) = weak_self.upgrade() {
                 pump.schedule_pump();
             }
-        }));
+        });
+        if let Some(io) = runtime.io_service.as_ref() {
+            io.register_readiness_notifier(Arc::downgrade(&wake));
+        }
+        worker.set_wake_notifier(wake);
         *self.worker.lock() = Some(worker);
     }
 
@@ -1132,7 +1137,9 @@ impl BrowserWorkerPump {
 
         let mut executed = 0;
         while executed < max_steps {
-            if !worker.run_pump_step() {
+            // With nothing to run, look into the reactor before going idle: the host
+            // may have reported readiness since the last turn.
+            if !worker.run_pump_step() && !worker.prepare_host_turn() {
                 if executed == 0 {
                     return PumpDrainOutcome::Idle;
                 }

@@ -30,6 +30,13 @@ artifacts.
     return `false` when another owner is left. A drain runs the tasks itself
     and reports `TimedOut` as soon as the rest waits for the page. Affected:
     v0.5.0 to v0.7.0.
+  - **A host event wakes an idle browser runtime (`asupersync-bi2462.313`)**:
+    a message on a port or channel that was registered with a `BrowserReactor`
+    stayed in the reactor's queue while the runtime was idle, and the task that
+    waited for it slept on. The reactor now wakes the runtimes that poll it. A
+    reactor of your own can do the same through the new method
+    `Reactor::register_readiness_notifier`, which does nothing by default.
+    Affected: v0.5.0 to v0.7.0.
   - **A Rust task in a browser wakes from a sleep (`asupersync-bi2462.217`)**:
     on `wasm32`, a runtime that had nothing left to run never asked the host for
     a timer. A task that only slept, or a timeout around a future that never
