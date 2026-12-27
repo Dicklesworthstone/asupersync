@@ -6,6 +6,14 @@
 > configured `(K, N)` arm for overhead/pacing decisions. Multi-arm exploration,
 > statistical guarantees and the proposed rollout below are distinct scope;
 > source wiring is not fleet-performance evidence.
+>
+> **Future work, not in the code** (checked 2026-12-24,
+> `asupersync-bi2462.232`): the conformal loss bound (§3.3), the UDP probe train
+> and the CVaR trough (§3.1, §3.3), the e-process changepoint test (§4.2), and
+> the `--adaptive` flag with its shadow and canary modes (§6.5). What
+> `transport_rq` has instead: for `p̄`, 1.75 times the larger of the last loss
+> sample and its moving average, itself smoothed; for `λ_lo`, the lowest
+> bandwidth sample, which recovers through a moving average.
 
 ## 0. Is adaptive block sizing a smart idea? Yes — and it is the highest-leverage knob.
 

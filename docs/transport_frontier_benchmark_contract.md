@@ -8,6 +8,8 @@ Validation-prep extension: `asupersync-1508v.8.7`
 
 This contract defines the feasibility harness, workload vocabulary, and benchmark schema for transport-frontier experiments. Every transport experiment (multipath, coded transport, receiver-driven RPC) must share deterministic workloads, comparable metrics, and structured benchmark logs before prototype work begins.
 
+**Status: nothing here has been measured.** No experiment of the catalog has a benchmark. Six of the eight smoke scenarios run this contract's own test file, and the other two run unit tests of the flow balance and of the path selection. None sends data through a transport, so a green smoke run says nothing about D1 to D5 (`asupersync-bi2462.232`).
+
 ## Contract Artifacts
 
 1. Canonical artifact: `artifacts/transport_frontier_benchmark_v1.json`

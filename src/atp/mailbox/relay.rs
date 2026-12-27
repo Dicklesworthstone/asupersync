@@ -229,7 +229,11 @@ impl RelayClient {
             .await
     }
 
-    /// Get relay capabilities.
+    /// Returns [`RelayFeatures::default`], whatever the relay can do.
+    ///
+    /// The relay is not asked, because [`RelayMessage`] has no question for it. So the result does
+    /// not say that a relay is there, or that it accepts what is listed. Use
+    /// [`test_connection`](Self::test_connection) for the first.
     pub async fn get_capabilities(&self) -> MailboxResult<RelayFeatures> {
         Ok(RelayFeatures::default())
     }

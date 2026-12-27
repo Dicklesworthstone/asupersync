@@ -14,8 +14,10 @@
 //! Given an online [`PathEstimate`] (RTT, loss, bandwidth median/trough, coding
 //! throughput), it chooses, per block:
 //! - the repair overhead `ε*(K, p̄, α)` that hits a calibrated decode-failure
-//!   target `α` against the *conformal upper bound* `p̄` (not the mean), with a
-//!   margin that shrinks as `1/√K` (concentration);
+//!   target `α` against a cautious loss `p̄` above the mean, with a margin that
+//!   shrinks as `1/√K` (concentration). The caller chooses `p̄`. The RQ sender
+//!   passes a smoothed multiple of the measured loss, which is no statistical
+//!   bound;
 //! - the source-symbol count `K*` at the crossing point where the
 //!   network-useful rate `λ/(1+ε)` equals the coding-throughput rate
 //!   `s·μ_code(K)` — i.e. grow the block while network-bound, stop when
@@ -77,11 +79,11 @@ pub struct PathEstimate {
     pub rtt_s: f64,
     /// Per-symbol erasure probability, point estimate.
     pub loss_p_hat: f64,
-    /// Per-symbol erasure probability, conformal upper bound used for sizing.
+    /// Per-symbol erasure probability used for sizing, a cautious value above the point estimate.
     pub loss_p_bar: f64,
     /// Median achievable aggregate goodput (bytes/s).
     pub bw_median_bps: f64,
-    /// Trough goodput (CVaR of instantaneous rate, bytes/s).
+    /// Trough goodput (a low recent rate, bytes/s).
     pub bw_trough_bps: f64,
     /// Measured encode throughput (source symbols/s at the reference K).
     pub enc_symbols_per_s: f64,
@@ -370,10 +372,9 @@ pub fn decode_fail_probability(k: u32, overhead: f64, loss: f64) -> f64 {
 
 /// Closed-form repair overhead `ε*(k, p̄, α)` that targets decode-failure `α`.
 ///
-/// Sized against the conformal loss upper bound `p̄` (§2.3): mean loss plus a
-/// `1/√K` concentration margin, then refined by a few bisection steps against
-/// the exact [`decode_fail_probability`]. Pure, monotone. Clamped to
-/// `[0, max_overhead]`.
+/// Sized against the loss `p̄` (§2.3) plus a `1/√K` concentration margin, then
+/// refined by a few bisection steps against the exact
+/// [`decode_fail_probability`]. Pure, monotone. Clamped to `[0, max_overhead]`.
 #[must_use]
 pub fn overhead_for_target(k: u32, loss_p_bar: f64, alpha: f64, max_overhead: f64) -> f64 {
     let base = decode_repair_overhead_for_target(k, loss_p_bar, alpha, max_overhead);
