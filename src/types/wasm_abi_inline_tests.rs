@@ -353,11 +353,11 @@ fn boundary_event_log_fields_include_contract_keys() {
     );
     assert_eq!(
         fields.get("compatibility_producer_minor"),
-        Some(&"0".to_string())
+        Some(&"1".to_string())
     );
     assert_eq!(
         fields.get("compatibility_consumer_minor"),
-        Some(&"0".to_string())
+        Some(&"1".to_string())
     );
     assert_eq!(
         fields.get("payload_shape"),

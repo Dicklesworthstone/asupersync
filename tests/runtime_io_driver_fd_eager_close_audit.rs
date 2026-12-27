@@ -386,7 +386,7 @@ fn io_driver_deregister_is_synchronous_under_lock() {
     } else if body.contains("self.deregister_detached(token)") {
         let detached = fn_body_global(
             &source,
-            "fn deregister_detached(&mut self, token: Token) -> (io::Result<()>, Option<Waker>) {",
+            "fn deregister_detached(&mut self, token: Token) -> (io::Result<()>, Option<Arc<Waker>>) {",
         );
         detached.contains("self.reactor.deregister(token)")
     } else {

@@ -1699,7 +1699,7 @@ fn only_a_client_reads_a_reset_token_and_only_one_of_16_bytes() {
 /// RFC 9000 section 10.3.1: the token from the server's transport parameters
 /// ends the connection of either owner, and nothing leaves afterwards. The
 /// datagrams arrive through the buffer of early packets, which both owners feed
-/// into their ordinary receive path, so output is certainly due before them.
+/// into their ordinary receive path. A PING is due when they take the reset.
 #[test]
 fn a_stateless_reset_ends_a_client_connection_without_another_packet() {
     async fn drain(cx: &Cx, socket: &mut QuicUdpEndpoint) -> usize {
@@ -1772,17 +1772,43 @@ fn a_stateless_reset_ends_a_client_connection_without_another_packet() {
                 assert!(connection.close_was_peer_initiated());
                 assert!(connection.was_stateless_reset());
             };
-            if managed {
+            let left_before = if managed {
                 let id = client.local_cid;
                 let config = ManagedEndpointConfig {
                     is_server: false,
                     ..ManagedEndpointConfig::default()
                 };
                 let mut endpoint = client.into_managed(&cx, config).unwrap();
+                let metrics = endpoint.udp_metrics();
+                let sent = || {
+                    metrics
+                        .packets_sent
+                        .load(crate::sync::atomic::Ordering::Relaxed)
+                };
+                let at_handover = sent();
+                // The loop may send what is queued before it looks at the reset. The application
+                // therefore queues a PING in each of its turns. It has one right before the loop
+                // takes the reset, and what it queued there must stay behind.
+                let mut at_last_ping = None;
+                let mut at_reset = None;
                 let mut ticks = 0;
                 let mut tick = Box::pin(crate::time::sleep(cx.now(), Duration::ZERO));
                 endpoint
-                    .run_event_loop_with_application(&cx, |cx, _, task| {
+                    .run_event_loop_with_application(&cx, |cx, endpoint, task| {
+                        let open = endpoint.with_connection_mut(cx, id, |held| {
+                            let open = held.can_send_app_data();
+                            if open {
+                                held.inner_mut().queue_ping(cx).unwrap();
+                            } else {
+                                ended(held);
+                            }
+                            open
+                        })?;
+                        if open {
+                            at_last_ping = Some(sent());
+                        } else if at_reset.is_none() {
+                            at_reset = Some(sent());
+                        }
                         while tick.as_mut().poll(task).is_ready() {
                             ticks += 1;
                             if ticks == 10 {
@@ -1799,6 +1825,10 @@ fn a_stateless_reset_ends_a_client_connection_without_another_packet() {
                     .with_connection_mut(&cx, id, |held| ended(held))
                     .expect("the application can still read why it ended");
                 endpoint.shutdown(&cx).await.unwrap();
+                assert!(at_reset.is_some(), "the loop never took the reset");
+                assert_eq!(at_last_ping, at_reset, "no PING was due at the reset");
+                assert_eq!(Some(sent()), at_reset, "a packet left after the reset");
+                usize::try_from(sent() - at_handover).unwrap()
             } else {
                 // The first pass takes the reset. The second one finds what the server had
                 // sent before, however much that is, and throws it away unanswered.
@@ -1813,10 +1843,11 @@ fn a_stateless_reset_ends_a_client_connection_without_another_packet() {
                     assert_eq!((progress.packets_received, progress.packets_sent), (0, 0));
                     ended(&client.connection);
                 }
-            }
+                0
+            };
             assert_eq!(
                 drain(&cx, &mut server.endpoint).await,
-                0,
+                left_before,
                 "the server no longer knows the connection"
             );
         }));

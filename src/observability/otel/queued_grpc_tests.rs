@@ -82,6 +82,9 @@ fn accept(listener: &TcpListener) -> TcpStream {
                 socket.set_nonblocking(false).unwrap();
                 socket.set_read_timeout(Some(WATCHDOG)).unwrap();
                 socket.set_write_timeout(Some(WATCHDOG)).unwrap();
+                // Tests drop the socket while the client's SETTINGS acknowledgement may lie
+                // unread in it. That close is a reset and discards what Nagle still holds back.
+                socket.set_nodelay(true).unwrap();
                 return socket;
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {

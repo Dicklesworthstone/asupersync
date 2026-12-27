@@ -11115,7 +11115,7 @@ fn create_task_with_auth_refuses_a_revoked_token() {
     // A set that follows an issuer has to have heard from it.
     let follower = RevocationSet::follower(
         root_key.clone(),
-        std::time::Duration::from_millis(5),
+        std::time::Duration::from_secs(60),
         RevocationLimits::default(),
     );
     state.set_spawn_revocations(Some(follower.clone()));
@@ -11126,7 +11126,8 @@ fn create_task_with_auth_refuses_a_revoked_token() {
     let epoch = issuer.sign_epoch(&root_key, 900).unwrap();
     let now = RevocationClocks {
         issuer_ms: 900,
-        verifier_ms: 0,
+        // The clock of the check: it is as old as the process.
+        verifier_ms: state.current_runtime_time().as_millis(),
     };
     follower.accept_epoch(&epoch, now).unwrap();
     assert_eq!(refused_by(&mut state, &sibling), None);

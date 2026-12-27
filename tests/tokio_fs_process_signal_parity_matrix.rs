@@ -596,9 +596,12 @@ fn signal_fallback_contract_is_explicit_in_source() {
         );
     }
 
+    // `ctrl_c()` reports the refusal of `signal()`, whose text is checked above, as its cause.
     for token in [
         "#[cfg(not(any(unix, windows)))]",
-        "Ctrl+C handling is unavailable on this platform/build",
+        "Ctrl+C handling is unavailable: {}",
+        "CtrlCError::unavailable(err.to_string())",
+        "Self::new(io::ErrorKind::Unsupported, e)",
     ] {
         assert!(
             ctrl_c_src.contains(token),

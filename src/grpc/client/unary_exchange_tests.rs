@@ -841,6 +841,9 @@ fn one_request_peer(listener: &TcpListener) -> std::thread::JoinHandle<(u32, Byt
         socket.set_nonblocking(false).unwrap();
         socket.set_read_timeout(Some(WATCHDOG)).unwrap();
         socket.set_write_timeout(Some(WATCHDOG)).unwrap();
+        // This thread drops the socket while the client's SETTINGS acknowledgement may lie
+        // unread in it. That close is a reset and discards what Nagle still holds back.
+        socket.set_nodelay(true).unwrap();
         let mut preface = [0; CLIENT_PREFACE.len()];
         socket.read_exact(&mut preface).unwrap();
         assert_eq!(&preface, CLIENT_PREFACE);

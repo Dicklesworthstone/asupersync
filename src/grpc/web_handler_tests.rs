@@ -2450,9 +2450,13 @@ mod http_request_decoding {
                             }
                         }
                         assert!(wire.len() <= 65536);
-                        // Asked here: when this thread ends, the listener stops, and that may
-                        // replace the reason.
-                        assert_eq!(owner.cancel_reason().unwrap().kind, CancelKind::User);
+                        // The end of the request closes its region, which may already have
+                        // replaced our reason by its own, stronger one.
+                        let reason = owner.cancel_reason().unwrap().kind;
+                        assert!(
+                            matches!(reason, CancelKind::User | CancelKind::ParentCancelled),
+                            "{reason:?}"
+                        );
                         owner
                     },
                 );

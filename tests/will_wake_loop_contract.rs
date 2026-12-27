@@ -24,6 +24,7 @@ const REVIEWED: &[(&str, &str, usize)] = &[
     ("src/channel/oneshot.rs", "poll_closed", 2),
     ("src/channel/watch.rs", "refresh_waker", 1),
     ("src/channel/watch.rs", "register_waker", 1),
+    ("src/grpc/client.rs", "poll", 1),
     ("src/io/duplex.rs", "poll_pipe", 1),
     ("src/io/stdio.rs", "poll", 1),
     ("src/net/tcp/virtual_tcp.rs", "lock_ready_half", 1),
@@ -33,6 +34,7 @@ const REVIEWED: &[(&str, &str, usize)] = &[
     ("src/sync/barrier.rs", "poll", 1),
     ("src/sync/semaphore.rs", "poll", 1),
     ("src/sync/semaphore.rs", "poll_with_registration", 1),
+    ("src/web/router.rs", "poll_outcome", 1),
 ];
 
 /// Replaces comments, strings and character literals by spaces.

@@ -94,6 +94,9 @@ fn collector(listener: &TcpListener, response: Vec<u8>) -> std::thread::JoinHand
         socket.set_nonblocking(false).unwrap();
         socket.set_read_timeout(Some(WATCHDOG)).unwrap();
         socket.set_write_timeout(Some(WATCHDOG)).unwrap();
+        // This thread drops the socket while the client's SETTINGS acknowledgement may lie
+        // unread in it. That close is a reset and discards what Nagle still holds back.
+        socket.set_nodelay(true).unwrap();
         let mut connection = Connection::server(Settings::server());
         connection.queue_initial_settings();
         flush(&mut socket, &mut connection);

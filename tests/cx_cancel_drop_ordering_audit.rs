@@ -420,8 +420,11 @@ fn region_close_future_poll_returns_ready_when_state_closed() {
         .map_or(source.len(), |o| start + impl_marker.len() + o);
     let body = &source[start..next_impl];
 
+    // The flag is read under the lock and answered after it: a waker is cloned and dropped
+    // without the region's lock, because both run foreign code.
     assert!(
-        body.contains("if state.closed {") && body.contains("Poll::Ready(())"),
+        body.contains("let closed = state.closed;")
+            && body.contains("if closed {\n            Poll::Ready(())"),
         "REGRESSION: RegionCloseFuture::poll no longer \
          checks state.closed for Ready. Either the await \
          returns prematurely or it never returns — both \

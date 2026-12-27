@@ -1024,11 +1024,19 @@ exit "$code"
         fs::create_dir(root.join("scripts")).expect("create scripts");
         copy_script(root, "e2e_suite_lib.sh");
         let rch = root.join("fake_rch.sh");
+        // The distributed suite wants an exact number of process tests. The stand-in reads it from
+        // that script, so a new scenario needs no second edit here.
         write_executable(
             &rch,
-            "#!/usr/bin/env bash\nprintf '%s\\n' 'running 3 tests' 'test one::a ... ok' \
-             'test one::b ... ok' 'test one::c ... ok' \
-             'test result: ok. 3 passed; 0 failed; 0 ignored'\n",
+            r#"#!/usr/bin/env bash
+tests=3
+case "$*" in *distributed_process_e2e*)
+    tests=$(sed -n 's/.*"$PROCESS_PASSED" -ne \([0-9]*\) .*/\1/p' scripts/test_distributed_e2e.sh)
+esac
+echo "running $tests tests"
+for ((test = 1; test <= tests; test++)); do echo "test one::t$test ... ok"; done
+echo "test result: ok. $tests passed; 0 failed; 0 ignored"
+"#,
         );
         for suite in [
             "database",

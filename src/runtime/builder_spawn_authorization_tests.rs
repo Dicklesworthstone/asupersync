@@ -23,7 +23,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MODES: [(bool, bool); 4] = [(true, false), (true, true), (false, false), (false, true)];
 
@@ -34,6 +34,16 @@ fn builder(current_thread: bool, sharded: bool) -> RuntimeBuilder {
         RuntimeBuilder::multi_thread().worker_threads(2)
     };
     builder.with_sharded_state(sharded)
+}
+
+/// `block_on` can return while a worker still puts away what the last task of a closed region
+/// has left, such as the region's heap. What is forgotten stays, and fails here.
+fn assert_becomes_quiescent(runtime: &Runtime) {
+    let limit = Instant::now() + Duration::from_secs(10);
+    while !runtime.is_quiescent() {
+        assert!(Instant::now() < limit, "the runtime still has work");
+        std::thread::yield_now();
+    }
 }
 
 fn token(key: &AuthKey, cx: &Cx) -> MacaroonToken {
@@ -211,7 +221,7 @@ fn scope_service_spawns_refuse_missing_or_invalid_authority_before_effects() {
             );
             assert_scope_service_refusals(&runtime, &wrong_operation, &expected);
         });
-        assert!(runtime.is_quiescent());
+        assert_becomes_quiescent(&runtime);
     }
 }
 
@@ -242,7 +252,7 @@ fn scope_service_spawns_cannot_escape_the_ambient_spawn_restriction() {
                     &SpawnError::RuntimeUnavailable,
                 );
             });
-            assert!(runtime.is_quiescent());
+            assert_becomes_quiescent(&runtime);
         }
     }
 }
@@ -334,7 +344,7 @@ fn scope_service_spawns_accept_valid_authority_and_preserve_legacy_mode() {
             assert_eq!(factories.load(Ordering::SeqCst), 1);
             // Init, one message and stop per service, plus the server policy.
             assert_eq!(callbacks.load(Ordering::SeqCst), 10);
-            assert!(runtime.is_quiescent());
+            assert_becomes_quiescent(&runtime);
         }
     }
 }
@@ -487,7 +497,7 @@ fn native_service_spawns_refuse_missing_or_invalid_authority_before_setup() {
             );
             assert_native_service_refusals(&wrong_operation, &expected);
         });
-        assert!(runtime.is_quiescent());
+        assert_becomes_quiescent(&runtime);
     }
 }
 
@@ -514,7 +524,7 @@ fn native_service_setup_cannot_escape_the_ambient_spawn_restriction() {
                 };
                 assert_native_service_refusals(&restricted, &SpawnError::RuntimeUnavailable);
             });
-            assert!(runtime.is_quiescent());
+            assert_becomes_quiescent(&runtime);
         }
     }
 }
@@ -604,7 +614,7 @@ fn native_service_spawns_accept_valid_authority_and_preserve_legacy_mode() {
             });
             assert_eq!(factories.load(Ordering::SeqCst), 1);
             assert_eq!(callbacks.load(Ordering::SeqCst), 10);
-            assert!(runtime.is_quiescent());
+            assert_becomes_quiescent(&runtime);
         }
     }
 }
@@ -666,7 +676,7 @@ fn managed_server_does_not_widen_a_callers_region_scoped_authority() {
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
         assert_eq!(Arc::strong_count(&factories), 1);
         assert_eq!(Arc::strong_count(&callbacks), 1);
-        assert!(runtime.is_quiescent());
+        assert_becomes_quiescent(&runtime);
     }
 }
 
@@ -725,7 +735,7 @@ fn strict_denial_precedes_ids_credits_factories_and_blocking_jobs() {
             denied(runtime.handle().try_spawn_with_cx(|_| async {}));
             denied(runtime.try_spawn_local(async {}));
         });
-        assert!(runtime.is_quiescent());
+        assert_becomes_quiescent(&runtime);
     }
 }
 
@@ -760,7 +770,7 @@ fn authorized_children_inherit_same_region_authority_and_batch_runs() {
             assert_eq!(outputs, [0, 1, 2, 3]);
             assert_eq!(cx.pending_spawn_counter_handle().unwrap().count(), 0);
         });
-        assert!(runtime.is_quiescent());
+        assert_becomes_quiescent(&runtime);
     }
 }
 
@@ -803,7 +813,7 @@ fn private_race_branches_keep_parent_authority_for_nested_work() {
                 .unwrap();
             assert_eq!(value, 23);
         });
-        assert!(runtime.is_quiescent());
+        assert_becomes_quiescent(&runtime);
     }
 }
 
@@ -881,7 +891,7 @@ fn strict_caveats_bind_runtime_clock_caller_target_resource_and_budget() {
                     ));
             denied(discharge_required.spawn(|_| async {}));
         });
-        assert!(runtime.is_quiescent());
+        assert_becomes_quiescent(&runtime);
     }
 }
 
@@ -924,7 +934,7 @@ fn a_child_region_requires_its_own_capability_and_real_finalizers_still_run() {
             child.close().await.unwrap();
         });
         assert_eq!(finalized.load(Ordering::SeqCst), 1);
-        assert!(runtime.is_quiescent());
+        assert_becomes_quiescent(&runtime);
     }
 }
 
@@ -951,7 +961,7 @@ fn local_spawns_require_authority_and_preserve_non_send_capture() {
             assert_eq!(task.join(&root).await.unwrap(), 19);
             assert_eq!(value.get(), 19);
         });
-        assert!(runtime.is_quiescent());
+        assert_becomes_quiescent(&runtime);
     }
 }
 
@@ -1001,7 +1011,7 @@ fn queued_send_and_local_spawns_recheck_expiry_before_factory_or_task_mint() {
                 assert_eq!(factories.load(Ordering::SeqCst), 0);
                 assert_eq!(cx.pending_spawn_counter_handle().unwrap().count(), 0);
             });
-            assert!(runtime.is_quiescent());
+            assert_becomes_quiescent(&runtime);
         }
     }
 }
@@ -1083,7 +1093,7 @@ fn a_revoked_token_starts_no_task_and_ends_none() {
             assert_eq!(running.join(&root).await.unwrap(), 7);
         });
         assert_eq!(factories.load(Ordering::SeqCst), 0);
-        assert!(runtime.is_quiescent());
+        assert_becomes_quiescent(&runtime);
     }
 }
 
@@ -1129,7 +1139,7 @@ fn a_token_that_is_revoked_while_its_spawn_is_queued_is_refused_at_admission() {
                 assert_eq!(factories.load(Ordering::SeqCst), 1);
                 assert_eq!(root.pending_spawn_counter_handle().unwrap().count(), 0);
             });
-            assert!(runtime.is_quiescent());
+            assert_becomes_quiescent(&runtime);
         }
     }
 }
@@ -1171,7 +1181,7 @@ fn a_runtime_that_hears_nothing_from_the_issuer_starts_nothing() {
             refused_at_admission(queued.join(&root).await, "stale revocations");
             refused_by(cx.spawn(|_| async {}), "stale revocations");
         });
-        assert!(runtime.is_quiescent());
+        assert_becomes_quiescent(&runtime);
     }
 }
 
@@ -1213,7 +1223,7 @@ fn a_builder_takes_revocations_only_with_a_key_that_asks_them() {
         let mut task = cx.spawn(|_| async { 6 }).unwrap();
         assert_eq!(task.join(&root).await.unwrap(), 6);
     });
-    assert!(runtime.is_quiescent());
+    assert_becomes_quiescent(&runtime);
 }
 
 #[test]
@@ -1232,7 +1242,7 @@ fn legacy_key_setting_and_explicit_disable_preserve_existing_spawns() {
             assert_eq!(task.join(&root).await.unwrap(), 5);
             assert_eq!(runtime.handle().try_spawn(async { 6 }).unwrap().await, 6);
         });
-        assert!(runtime.is_quiescent());
+        assert_becomes_quiescent(&runtime);
     }
     // Legacy configuration does not silently replace the separately selected
     // strict key; the last explicit strict selection wins.
@@ -1254,7 +1264,7 @@ fn legacy_key_setting_and_explicit_disable_preserve_existing_spawns() {
         let mut task = authorized.spawn(|_| async { 8 }).unwrap();
         assert_eq!(task.join(&root).await.unwrap(), 8);
     });
-    assert!(runtime.is_quiescent());
+    assert_becomes_quiescent(&runtime);
 }
 
 #[test]
@@ -1282,5 +1292,5 @@ fn strict_policy_is_installed_before_native_thread_start_callbacks() {
             "on_thread_start must not observe an unprotected runtime"
         );
     }
-    assert!(runtime.is_quiescent());
+    assert_becomes_quiescent(&runtime);
 }

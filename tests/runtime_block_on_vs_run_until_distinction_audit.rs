@@ -303,19 +303,35 @@ fn block_on_returns_future_output_not_step_count() {
     let body_end = source[pos..].find("\n    }\n").expect("block_on close");
     let body = &source[pos..pos + body_end];
 
+    // One call for a future that stays on the stack, one for a large one that moves to the heap.
     let compact: String = body.split_whitespace().collect();
-    assert!(
-        compact.contains("self.block_on_with_budget(Budget::INFINITE,future)"),
+    assert_eq!(
+        compact
+            .matches("self.block_on_root(Budget::INFINITE,")
+            .count(),
+        2,
         "block_on must preserve its unlimited root budget through the shared driver",
     );
 
     // The additive budgeted entry shares the future-driving path. Pin both
-    // the default delegation above and the actual F::Output driver below.
+    // delegations and the actual F::Output driver below them.
     let budgeted_marker = "pub fn block_on_with_budget<F: Future>";
     let pos = source.find(budgeted_marker).expect("budgeted block_on fn");
     let body_end = source[pos..]
         .find("\n    }\n")
         .expect("budgeted block_on close");
+    let compact: String = source[pos..pos + body_end].split_whitespace().collect();
+    assert_eq!(
+        compact.matches("self.block_on_root(budget,").count(),
+        2,
+        "block_on_with_budget must hand its budget to the shared driver",
+    );
+
+    let driver_marker = "fn block_on_root<F: Future>";
+    let pos = source.find(driver_marker).expect("shared block_on driver");
+    let body_end = source[pos..]
+        .find("\n    }\n")
+        .expect("shared block_on driver close");
     let compact: String = source[pos..pos + body_end].split_whitespace().collect();
     assert!(
         compact.contains("run_future_with_budget(future,"),
@@ -432,11 +448,14 @@ fn block_on_documented_as_production_future_driver() {
 
     let fn_marker = "pub fn block_on<F: Future>(&self, future: F) -> F::Output {";
     let pos = source.find(fn_marker).expect("block_on fn");
-    let preceding = &source[pos.saturating_sub(1500)..pos];
+    let mut docs = source[..pos]
+        .trim_end()
+        .lines()
+        .rev()
+        .take_while(|line| line.trim_start().starts_with("///"));
 
     assert!(
-        preceding.contains("Run a future to completion")
-            || preceding.contains("future to completion"),
+        docs.any(|line| line.contains("future to completion")),
         "REGRESSION: block_on docstring no longer documents \
          the future-driver semantic.",
     );

@@ -7,7 +7,7 @@
 #![cfg(all(feature = "full-runtime", not(target_arch = "wasm32")))]
 
 use std::collections::BTreeMap;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -20,7 +20,7 @@ use asupersync::cx::{ChildRegionSpec, Cx};
 use asupersync::lab::{LabConfig, LabRuntime};
 use asupersync::record::region::RegionLimits;
 use asupersync::runtime::{JoinError, RootDrainOutcome, RuntimeBuilder, TaskHandle, yield_now};
-use asupersync::types::{Budget, CancelReason, TaskId};
+use asupersync::types::{Budget, CancelReason, RegionId, TaskId};
 use asupersync::util::ArenaIndex;
 use serde::Serialize;
 
@@ -336,33 +336,74 @@ fn public_retirement_oracle_negative_control_minimizes_mismatch_and_emits_report
         step_index: usize,
     }
 
+    /// A task that waits at its gate, admitted through the spawn mailbox. Only such a task has
+    /// a retirement barrier; one of `RuntimeState::create_task` has none.
+    struct Admitted {
+        handle: TaskHandle<u64>,
+        gate: Arc<AtomicBool>,
+        retired: bool,
+    }
+
+    fn admit(lab: &mut LabRuntime, root: RegionId, value: u64) -> Admitted {
+        let gate = Arc::new(AtomicBool::new(false));
+        let spawned = Arc::new(Mutex::new(None));
+        let (task_gate, handle_slot) = (Arc::clone(&gate), Arc::clone(&spawned));
+        let (driver, _driver_handle) = lab
+            .state
+            .create_task(root, Budget::INFINITE, async move {
+                let cx = Cx::current().expect("a lab task has a Cx");
+                let handle = cx.spawn(move |_| {
+                    poll_fn(move |_| {
+                        if task_gate.load(Ordering::Acquire) {
+                            Poll::Ready(value)
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                });
+                *handle_slot.lock().unwrap() = Some(handle.expect("the mailbox takes the task"));
+            })
+            .expect("admit the driver");
+        lab.scheduler.lock().schedule(driver, 0);
+        lab.run_until_idle();
+        let handle = spawned.lock().unwrap().take();
+        Admitted {
+            handle: handle.expect("the driver has run"),
+            gate,
+            retired: false,
+        }
+    }
+
     fn execute_schedule(steps: &[Step]) -> Result<(), Violation> {
         let mut lab = LabRuntime::new(LabConfig::new(110_999));
         let root = lab.state.create_root_region(Budget::INFINITE);
-        let mut admitted: BTreeMap<usize, (TaskId, TaskHandle<u64>, bool)> = BTreeMap::new();
+        let mut admitted: BTreeMap<usize, Admitted> = BTreeMap::new();
         let mut noop_cx = Context::from_waker(Waker::noop());
         let observer_cx = Cx::for_testing();
 
         for (step_index, &step) in steps.iter().enumerate() {
             match step {
                 Step::Admit(logical) => {
-                    let (task_id, handle) = lab
-                        .state
-                        .create_task(root, Budget::INFINITE, async move { logical as u64 })
-                        .expect("admit task");
-                    admitted.insert(logical, (task_id, handle, false));
+                    admitted.insert(logical, admit(&mut lab, root, logical as u64));
                 }
                 Step::DeliverAndCheckPrematureJoin {
                     logical,
                     bypass_retirement,
                 } => {
-                    let Some((task_id, handle, retired)) = admitted.get_mut(&logical) else {
+                    let Some(task) = admitted.get_mut(&logical) else {
                         continue;
                     };
-                    let (task_id, retired) = (*task_id, *retired);
-                    if let Some(stored) = lab.state.get_stored_future(task_id) {
+                    let (task_id, retired) = (task.handle.task_id(), task.retired);
+                    if !retired {
+                        // Polled here and not by the lab, which would retire the record too.
+                        assert!(lab.state.task(task_id).is_some(), "the task is admitted");
+                        task.gate.store(true, Ordering::Release);
+                        let stored = lab.state.get_stored_future(task_id);
                         assert!(
-                            stored.poll(&mut noop_cx).is_ready(),
+                            stored
+                                .expect("the task waits at its gate")
+                                .poll(&mut noop_cx)
+                                .is_ready(),
                             "the task has sent its result"
                         );
                     }
@@ -389,7 +430,7 @@ fn public_retirement_oracle_negative_control_minimizes_mismatch_and_emits_report
                         // Positive control: the handle of the admitted record has its
                         // result, and must not show it while the record is unretired.
                         let mut poll_cx = Context::from_waker(Waker::noop());
-                        if handle.poll_join(&mut poll_cx).is_ready() && !retired {
+                        if task.handle.poll_join(&mut poll_cx).is_ready() && !retired {
                             return Err(Violation {
                                 logical,
                                 task_id,
@@ -399,11 +440,11 @@ fn public_retirement_oracle_negative_control_minimizes_mismatch_and_emits_report
                     }
                 }
                 Step::Retire(logical) => {
-                    if let Some((task_id, _, retired)) = admitted.get_mut(&logical)
-                        && !*retired
+                    if let Some(task) = admitted.get_mut(&logical)
+                        && !task.retired
                     {
-                        let _ = lab.state.task_completed(*task_id);
-                        *retired = true;
+                        let _ = lab.state.task_completed(task.handle.task_id());
+                        task.retired = true;
                     }
                 }
             }

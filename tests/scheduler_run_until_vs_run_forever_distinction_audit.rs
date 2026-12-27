@@ -256,9 +256,12 @@ fn runtime_block_on_drives_specific_future_to_completion() {
     let body_end = source[start..].find("\n    }\n").expect("block_on close");
     let body = &source[start..start + body_end];
     let compact: String = body.split_whitespace().collect();
-    assert!(
-        compact.contains("self.block_on_with_budget(Budget::INFINITE,future)"),
-        "Runtime::block_on must retain its unlimited root budget",
+    assert_eq!(
+        compact
+            .matches("self.block_on_root(Budget::INFINITE,")
+            .count(),
+        2,
+        "Runtime::block_on must retain its unlimited root budget, for a small and a large future",
     );
 
     let fn_marker = "pub fn block_on_with_budget<F: Future>";
@@ -266,6 +269,18 @@ fn runtime_block_on_drives_specific_future_to_completion() {
     let body_end = source[start..]
         .find("\n    }\n")
         .expect("budgeted block_on close");
+    let compact: String = source[start..start + body_end].split_whitespace().collect();
+    assert_eq!(
+        compact.matches("self.block_on_root(budget,").count(),
+        2,
+        "Runtime::block_on_with_budget must hand its budget to the shared driver",
+    );
+
+    let fn_marker = "fn block_on_root<F: Future>";
+    let start = source.find(fn_marker).expect("shared block_on driver");
+    let body_end = source[start..]
+        .find("\n    }\n")
+        .expect("shared block_on driver close");
     let compact: String = source[start..start + body_end].split_whitespace().collect();
 
     assert!(
