@@ -3200,6 +3200,8 @@ pub struct RuntimeBuilder {
     storage_bounds: Option<RuntimeStorageBounds>,
     #[cfg(feature = "full-runtime")]
     required_spawn_authorization: Option<crate::security::key::AuthKey>,
+    #[cfg(feature = "full-runtime")]
+    spawn_revocations: Option<crate::cx::macaroon::RevocationSet>,
     scoped_cpu_worker_limit: Option<usize>,
     reactor: Option<Arc<dyn Reactor>>,
     io_driver: Option<IoDriverHandle>,
@@ -3364,6 +3366,8 @@ impl RuntimeBuilder {
             storage_bounds: None,
             #[cfg(feature = "full-runtime")]
             required_spawn_authorization: None,
+            #[cfg(feature = "full-runtime")]
+            spawn_revocations: None,
             scoped_cpu_worker_limit: None,
             reactor: None,
             io_driver: None,
@@ -3922,7 +3926,8 @@ impl RuntimeBuilder {
     /// (`unlimited` if absent), and `deadline_ms` when finite. Max-use, rate,
     /// unknown custom and third-party caveats lack authority here and fail
     /// closed. This is admission authorization, not token-use accounting or
-    /// revocation of tasks already admitted.
+    /// revocation of tasks already admitted. To take a token back before it
+    /// expires, add [`Self::with_spawn_revocations`].
     /// Times use runtime-clock milliseconds, not Unix time. Region and task
     /// IDs are runtime-local: use distinct keys for independent runtime
     /// authority domains.
@@ -3938,11 +3943,36 @@ impl RuntimeBuilder {
     ///
     /// The legacy [`Self::with_spawn_authorization_key`] setting is independent
     /// and keeps its existing scope. [`Self::disable_spawn_authorization`]
-    /// clears both settings; the last call to this method selects the strict key.
+    /// clears every such setting; the last call to this method selects the strict key.
     #[cfg(feature = "full-runtime")]
     #[must_use]
     pub fn require_spawn_authorization(mut self, key: crate::security::key::AuthKey) -> Self {
         self.required_spawn_authorization = Some(key);
+        self
+    }
+
+    /// Refuse spawns whose token was revoked, or derived from a revoked one.
+    ///
+    /// Use it with [`Self::require_spawn_authorization`]. The set is asked at
+    /// the call and again when queued work is admitted, so a spawn that waits
+    /// while its token is revoked never starts. A task that was admitted
+    /// before goes on; to end it, cancel its region. The refusal names the
+    /// rule: `revoked`, `stale revocations` or `no expiry`, for example.
+    ///
+    /// Keep a clone of the set: what
+    /// [`revoke`](crate::cx::RevocationSet::revoke) or
+    /// [`accept_epoch`](crate::cx::RevocationSet::accept_epoch) changes on it
+    /// counts at once. This runtime reads `TimeBefore` caveats and the age of
+    /// epochs on its own clock, so
+    /// [`verifier_ms`](crate::cx::RevocationClocks::verifier_ms) is
+    /// `cx.now().as_millis()` here.
+    ///
+    /// The check of [`Self::with_spawn_authorization_key`] uses the set too.
+    /// Without either key nothing would ask it, so `build` refuses that.
+    #[cfg(feature = "full-runtime")]
+    #[must_use]
+    pub fn with_spawn_revocations(mut self, revocations: crate::cx::RevocationSet) -> Self {
+        self.spawn_revocations = Some(revocations);
         self
     }
 
@@ -3955,6 +3985,7 @@ impl RuntimeBuilder {
         {
             self.config.security.spawn_authorization_key = None;
             self.required_spawn_authorization = None;
+            self.spawn_revocations = None;
         }
         self
     }
@@ -4394,6 +4425,8 @@ impl RuntimeBuilder {
             storage_bounds,
             #[cfg(feature = "full-runtime")]
             required_spawn_authorization,
+            #[cfg(feature = "full-runtime")]
+            spawn_revocations,
             scoped_cpu_worker_limit,
             reactor,
             io_driver,
@@ -4428,6 +4461,17 @@ impl RuntimeBuilder {
         {
             return Err(Error::new(crate::error::ErrorKind::ConfigError)
                 .with_message("background_io_driver requires native thread host services"));
+        }
+        #[cfg(feature = "full-runtime")]
+        if spawn_revocations.is_some()
+            && required_spawn_authorization.is_none()
+            && config.security.spawn_authorization_key.is_none()
+        {
+            return Err(
+                Error::new(crate::error::ErrorKind::ConfigError).with_message(
+                    "with_spawn_revocations checks nothing without require_spawn_authorization",
+                ),
+            );
         }
         // br-asupersync-1ajbtl: default builds construct the platform reactor
         // so socket I/O uses readiness wakeups instead of the 1ms timer-paced
@@ -4497,7 +4541,10 @@ impl RuntimeBuilder {
             #[cfg(feature = "full-runtime")]
             scheduler_evidence_sink,
             #[cfg(feature = "full-runtime")]
-            required_spawn_authorization,
+            Some(SpawnAuthorization {
+                required_key: required_spawn_authorization,
+                revocations: spawn_revocations,
+            }),
             blocking_queue_policy,
             blocking_admission_policy,
             blocking_thread_stack_size,
@@ -5124,6 +5171,13 @@ impl DeadlineMonitoringBuilder {
     }
 }
 
+/// What the builder hands to the runtime for the check of spawns.
+#[cfg(feature = "full-runtime")]
+struct SpawnAuthorization {
+    required_key: Option<crate::security::key::AuthKey>,
+    revocations: Option<crate::cx::macaroon::RevocationSet>,
+}
+
 impl Default for RuntimeBuilder {
     fn default() -> Self {
         Self::new()
@@ -5632,9 +5686,7 @@ impl Runtime {
         #[cfg(feature = "full-runtime")] scheduler_evidence_sink: Option<
             Arc<dyn crate::evidence_sink::EvidenceSink>,
         >,
-        #[cfg(feature = "full-runtime")] required_spawn_authorization: Option<
-            crate::security::key::AuthKey,
-        >,
+        #[cfg(feature = "full-runtime")] required_spawn_authorization: Option<SpawnAuthorization>,
         blocking_queue_policy: BlockingQueuePolicy,
         blocking_admission_policy: BlockingAdmissionPolicy,
         blocking_thread_stack_size: Option<usize>,
@@ -5672,9 +5724,7 @@ impl Runtime {
         #[cfg(feature = "full-runtime")] scheduler_evidence_sink: Option<
             Arc<dyn crate::evidence_sink::EvidenceSink>,
         >,
-        #[cfg(feature = "full-runtime")] required_spawn_authorization: Option<
-            crate::security::key::AuthKey,
-        >,
+        #[cfg(feature = "full-runtime")] required_spawn_authorization: Option<SpawnAuthorization>,
         blocking_queue_policy: BlockingQueuePolicy,
         blocking_admission_policy: BlockingAdmissionPolicy,
         blocking_thread_stack_size: Option<usize>,
@@ -8494,17 +8544,29 @@ impl RuntimeInner {
     /// Must run before creating any RuntimeHandle or starting host workers:
     /// on_thread_start callbacks receive an ambient handle immediately.
     #[cfg(feature = "full-runtime")]
-    fn install_required_spawn_authorization(&self, key: Option<crate::security::key::AuthKey>) {
-        if let Some(key) = key {
-            let gateway = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn install_required_spawn_authorization(&self, authorization: Option<SpawnAuthorization>) {
+        let Some(SpawnAuthorization {
+            required_key,
+            revocations,
+        }) = authorization
+        else {
+            return;
+        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(key) = required_key {
+            let gateway = state
                 .spawn_gateway()
                 .expect("constructed runtime has a spawn gateway");
+            if let Some(revocations) = &revocations {
+                gateway.refuse_revoked_spawns(revocations.clone());
+            }
             gateway.require_spawn_authorization(key);
             assert!(self.required_spawn_authorization.set(()).is_ok());
         }
+        state.set_spawn_revocations(revocations);
     }
 
     fn check_unscoped_spawn_authority(&self) -> Result<(), SpawnError> {

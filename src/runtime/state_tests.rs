@@ -11065,6 +11065,75 @@ fn create_task_with_authorization_check() {
     crate::test_complete!("create_task_with_authorization_check");
 }
 
+/// bi2462.241: the older authorization check refuses revoked tokens as well.
+#[test]
+fn create_task_with_auth_refuses_a_revoked_token() {
+    use crate::cx::macaroon::{
+        CaveatPredicate, MacaroonToken, RevocationClocks, RevocationLimits, RevocationSet,
+    };
+
+    init_test("create_task_with_auth_refuses_a_revoked_token");
+    let root_key = crate::security::key::AuthKey::from_seed(2027);
+    let mut state = RuntimeState::new();
+    let region = state.create_root_region(Budget::INFINITE);
+    state.set_spawn_authorization_key(Some(root_key.clone()));
+    let name = RuntimeState::spawn_capability_identifier(region);
+    let holder = |id: u8| {
+        let token = MacaroonToken::mint(&root_key, &name, "runtime-test");
+        crate::cx::Cx::for_testing().with_macaroon(token.try_add_delegation_id([id; 16]).unwrap())
+    };
+    let [parent, sibling] = [1, 2].map(holder);
+    let child = parent.attenuate(CaveatPredicate::TimeBefore(u64::MAX)).unwrap();
+    let refused_by = |state: &mut RuntimeState, cx: &crate::cx::Cx| match state
+        .create_task_with_auth(cx, region, Budget::INFINITE, async {})
+    {
+        Ok(_) => None,
+        Err(SpawnError::AuthorizationDenied { cx_id, .. }) => Some(
+            cx_id
+                .split_once(", refused by: ")
+                .map_or_else(String::new, |(_, rule)| rule.to_string()),
+        ),
+        Err(error) => panic!("{error}"),
+    };
+    // Without a set the check knows neither the time nor delegation ids.
+    assert_eq!(refused_by(&mut state, &child).as_deref(), Some(""));
+    assert_eq!(refused_by(&mut state, &sibling).as_deref(), Some(""));
+
+    let issuer = RevocationSet::issuer(RevocationLimits::default());
+    state.set_spawn_revocations(Some(issuer.clone()));
+    for cx in [&parent, &child, &sibling] {
+        assert_eq!(refused_by(&mut state, cx), None);
+    }
+    issuer
+        .revoke(&root_key, parent.macaroon().unwrap())
+        .unwrap();
+    for cx in [&parent, &child] {
+        assert_eq!(refused_by(&mut state, cx).as_deref(), Some("revoked"));
+    }
+    assert_eq!(refused_by(&mut state, &sibling), None);
+
+    // A set that follows an issuer has to have heard from it.
+    let follower = RevocationSet::follower(
+        root_key.clone(),
+        std::time::Duration::from_millis(5),
+        RevocationLimits::default(),
+    );
+    state.set_spawn_revocations(Some(follower.clone()));
+    assert_eq!(
+        refused_by(&mut state, &sibling).as_deref(),
+        Some("stale revocations")
+    );
+    let epoch = issuer.sign_epoch(&root_key, 900).unwrap();
+    let now = RevocationClocks {
+        issuer_ms: 900,
+        verifier_ms: 0,
+    };
+    follower.accept_epoch(&epoch, now).unwrap();
+    assert_eq!(refused_by(&mut state, &sibling), None);
+    assert_eq!(refused_by(&mut state, &child).as_deref(), Some("revoked"));
+    crate::test_complete!("create_task_with_auth_refuses_a_revoked_token");
+}
+
 #[test]
 fn authorization_denial_error_format() {
     init_test("authorization_denial_error_format");

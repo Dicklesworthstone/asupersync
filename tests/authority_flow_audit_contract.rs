@@ -2,8 +2,16 @@
 
 #![allow(missing_docs)]
 
+use asupersync::cx::macaroon::AttenuationError;
+use asupersync::cx::{
+    CaveatPredicate, Cx, MacaroonToken, RevocationClocks, RevocationLimits, RevocationSet,
+    VerificationContext,
+};
+use asupersync::runtime::{RuntimeBuilder, SpawnError};
+use asupersync::security::key::AuthKey;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 const DOC_PATH: &str = "docs/authority_flow_audit_contract.md";
 const ARTIFACT_PATH: &str = "artifacts/authority_flow_audit_v1.json";
@@ -540,156 +548,350 @@ fn runner_script_exists_and_declares_modes() {
     );
 }
 
-// ── Functional: abuse scenario simulations ──────────────────────────
+// ── Functional: abuse scenarios and revocation drills with real tokens ──
+
+const SEAM_A: &str = "controller:seam-A";
+const SEAM_B: &str = "controller:seam-B";
+
+fn issuer_key() -> AuthKey {
+    AuthKey::from_seed(73)
+}
+
+fn grant() -> MacaroonToken {
+    MacaroonToken::mint(&issuer_key(), SEAM_A, "authority-flow-audit")
+}
+
+fn narrowed(token: &MacaroonToken, caveat: CaveatPredicate) -> MacaroonToken {
+    token.clone().try_add_caveat(caveat).unwrap()
+}
+
+fn action(name: &str) -> CaveatPredicate {
+    CaveatPredicate::Custom("action".into(), name.into())
+}
+
+fn no_revocations() -> RevocationSet {
+    RevocationSet::issuer(RevocationLimits::default())
+}
+
+/// What the holder of a seam does with a token. The error is the rule that refused it.
+fn verify_at(
+    seam: &str,
+    token: &MacaroonToken,
+    context: &VerificationContext,
+    revocations: &RevocationSet,
+) -> Result<(), &'static str> {
+    token
+        .verify_unrevoked_for_identifier(&issuer_key(), seam, context, &[], revocations)
+        .map_err(|error| error.rule())
+}
+
+/// Two tokens in the hands of an attacker: what one says, under the signature of the other.
+fn with_signature_of(fields: &MacaroonToken, signed: &MacaroonToken) -> MacaroonToken {
+    let signature = signed.signature().as_bytes();
+    let mut bytes = fields.to_binary();
+    let start = bytes.len() - signature.len();
+    bytes[start..].copy_from_slice(signature);
+    MacaroonToken::from_binary(&bytes).unwrap()
+}
 
 #[test]
 fn abuse_confused_deputy_denied() {
-    let token_seams: HashSet<&str> = HashSet::from(["seam-A"]);
-    let target_seam = "seam-B";
-
-    let verdict = if token_seams.contains(target_seam) {
-        "allow"
-    } else {
-        "deny"
-    };
-    assert_eq!(verdict, "deny", "confused deputy must be denied");
+    let (token, context, set) = (grant(), VerificationContext::new(), no_revocations());
+    assert_eq!(verify_at(SEAM_A, &token, &context, &set), Ok(()));
+    assert_eq!(
+        verify_at(SEAM_B, &token, &context, &set),
+        Err("identifier"),
+        "confused deputy must be denied"
+    );
+    let other_seam = MacaroonToken::mint(&AuthKey::from_seed(74), SEAM_B, "attacker");
+    let renamed = with_signature_of(&other_seam, &token);
+    assert_eq!(
+        verify_at(SEAM_B, &renamed, &context, &set),
+        Err("signature")
+    );
 }
 
 #[test]
 fn abuse_stale_token_denied() {
-    let token_expiry_epoch: u64 = 10;
-    let current_epoch: u64 = 15;
-
-    let verdict = if current_epoch > token_expiry_epoch {
-        "deny"
-    } else {
-        "allow"
-    };
-    assert_eq!(verdict, "deny", "stale token must be denied");
+    let token = narrowed(&grant(), CaveatPredicate::TimeBefore(10));
+    let set = no_revocations();
+    let at = |time| verify_at(SEAM_A, &token, &time, &set);
+    assert_eq!(at(VerificationContext::new().with_time(9)), Ok(()));
+    for late in [10, 15] {
+        assert_eq!(
+            at(VerificationContext::new().with_time(late)),
+            Err("caveat"),
+            "stale token must be denied"
+        );
+    }
+    // A verifier that cannot tell the time does not guess.
+    assert_eq!(at(VerificationContext::new()), Err("caveat"));
 }
 
 #[test]
 fn abuse_over_delegation_denied() {
-    let parent_caps: HashSet<&str> = HashSet::from(["CAP-DECIDE", "CAP-OBSERVE"]);
-    let child_caps: HashSet<&str> = HashSet::from(["CAP-ADMIN", "CAP-DECIDE"]);
+    let root = grant();
+    let parent = narrowed(&root, action("observe"));
+    let set = no_revocations();
+    let observe = VerificationContext::new().with_custom("action", "observe");
+    let administer = VerificationContext::new().with_custom("action", "administer");
+    assert_eq!(verify_at(SEAM_A, &parent, &observe, &set), Ok(()));
+    assert_eq!(verify_at(SEAM_A, &parent, &administer, &set), Err("caveat"));
 
-    let verdict = if child_caps.is_subset(&parent_caps) {
-        "allow"
-    } else {
-        "deny"
-    };
-    assert_eq!(verdict, "deny", "over-delegation must be denied");
+    // A caveat that grants more takes the rest away as well.
+    let child = narrowed(&parent, action("administer"));
+    for context in [&observe, &administer] {
+        assert_eq!(
+            verify_at(SEAM_A, &child, context, &set),
+            Err("caveat"),
+            "over-delegation must be denied"
+        );
+    }
+    // Without the restriction the signature does not fit, whichever it is taken from.
+    let exchanged = narrowed(&root, action("administer"));
+    for widened in [
+        with_signature_of(&root, &parent),
+        with_signature_of(&root, &child),
+        with_signature_of(&exchanged, &parent),
+        with_signature_of(&exchanged, &child),
+    ] {
+        assert_eq!(
+            verify_at(SEAM_A, &widened, &administer, &set),
+            Err("signature"),
+            "a restriction cannot be taken off"
+        );
+    }
 }
 
 #[test]
 fn abuse_replay_single_use_denied() {
-    let mut used_nonces: HashSet<u64> = HashSet::new();
-    let token_nonce: u64 = 42;
-
-    // First use: allowed
-    assert!(used_nonces.insert(token_nonce), "first use must succeed");
-
-    // Replay: denied
-    let verdict = if used_nonces.contains(&token_nonce) {
-        "deny"
-    } else {
-        "allow"
+    let token = narrowed(&grant(), CaveatPredicate::MaxUses(1));
+    let set = no_revocations();
+    let mut uses: HashMap<[u8; 32], u32> = HashMap::new();
+    let mut present = |token: &MacaroonToken| {
+        let count = uses.entry(token.replay_key()).or_default();
+        *count += 1;
+        let context = VerificationContext::new().with_use_count(*count);
+        verify_at(SEAM_A, token, &context, &set)
     };
-    assert_eq!(verdict, "deny", "replay must be denied");
+
+    assert_eq!(present(&token), Ok(()), "first use must succeed");
+    assert_eq!(present(&token), Err("caveat"), "replay must be denied");
+    // The location is not signed. Other bytes with another one are still the same token.
+    let mut bytes = token.to_binary();
+    let location = bytes
+        .windows(9)
+        .position(|window| window == b"authority")
+        .unwrap();
+    bytes[location] = b'A';
+    let disguised = MacaroonToken::from_binary(&bytes).unwrap();
+    assert_ne!(disguised.location(), token.location());
+    assert!(disguised.verify_signature(&issuer_key()));
+    assert_eq!(present(&disguised), Err("caveat"), "replay must be denied");
 }
 
 #[test]
 fn abuse_depth_bypass_denied() {
-    let max_depth: u32 = 5;
-    let proposed_depth: u32 = 6;
-
-    let verdict = if proposed_depth > max_depth {
-        "deny"
-    } else {
-        "allow"
+    let (context, set) = (VerificationContext::new(), no_revocations());
+    let mut deepest = grant();
+    let refusal = loop {
+        match deepest
+            .clone()
+            .try_add_caveat(CaveatPredicate::RegionScope(1))
+        {
+            Ok(child) => deepest = child,
+            Err(refusal) => break refusal,
+        }
     };
-    assert_eq!(verdict, "deny", "depth bypass must be denied");
+    let max = deepest.caveat_count();
+    assert_eq!(
+        refusal,
+        AttenuationError::TooManyCaveats {
+            actual: max + 1,
+            max
+        }
+    );
+    let region = VerificationContext::new().with_region(1);
+    assert_eq!(verify_at(SEAM_A, &deepest, &region, &set), Ok(()));
+
+    // The unchecked function goes deeper. The chain is right, and it does not help.
+    let deeper = deepest.add_caveat(CaveatPredicate::RegionScope(1));
+    assert!(deeper.verify_signature(&issuer_key()));
+    for context in [&region, &context] {
+        assert_eq!(
+            verify_at(SEAM_A, &deeper, context, &set),
+            Err("signature"),
+            "depth bypass must be denied"
+        );
+    }
+    assert!(MacaroonToken::from_binary(&deeper.to_binary()).is_none());
 }
 
 #[test]
 fn abuse_ambient_authority_denied() {
-    let has_token = false;
-
-    let verdict = if has_token { "allow" } else { "deny" };
-    assert_eq!(verdict, "deny", "ambient authority must be denied");
+    let runtime = RuntimeBuilder::current_thread()
+        .require_spawn_authorization(issuer_key())
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let root = Cx::current().unwrap();
+        assert!(
+            matches!(
+                root.spawn(|_| async {}),
+                Err(SpawnError::AuthorizationDenied { .. })
+            ),
+            "ambient authority must be denied"
+        );
+        let identifier = format!("spawn:region_{}", root.region_id().as_u64());
+        let token = MacaroonToken::mint(&issuer_key(), &identifier, "authority-flow-audit");
+        let holder = root.clone().with_macaroon(token);
+        let mut task = holder.spawn(|_| async { 7 }).unwrap();
+        assert_eq!(task.join(&root).await.unwrap(), 7);
+    });
 }
 
-// ── Functional: revocation drill simulations ────────────────────────
+#[test]
+fn drill_forged_token_denied() {
+    let token = narrowed(&grant(), CaveatPredicate::TimeBefore(100));
+    let context = VerificationContext::new().with_time(50);
+    let set = no_revocations();
+    let bytes = token.to_binary();
+    let mut accepted = 0;
+    for at in 0..bytes.len() {
+        let mut forged = bytes.clone();
+        forged[at] ^= 1;
+        let Some(forged) = MacaroonToken::from_binary(&forged) else {
+            continue;
+        };
+        if verify_at(SEAM_A, &forged, &context, &set).is_ok() {
+            assert_eq!(
+                (forged.identifier(), forged.caveats(), forged.signature()),
+                (token.identifier(), token.caveats(), token.signature()),
+                "byte {at} is signed"
+            );
+            accepted += 1;
+        }
+    }
+    // Only the location, which is a hint.
+    assert_eq!(accepted, token.location().len());
+
+    let foreign = MacaroonToken::mint(&AuthKey::from_seed(74), SEAM_A, "attacker");
+    assert_eq!(
+        verify_at(SEAM_A, &foreign, &context, &set),
+        Err("signature")
+    );
+}
 
 #[test]
 fn drill_single_revoke_immediate() {
-    let mut revoked_tokens: HashSet<&str> = HashSet::new();
-    let token_id = "tok-123";
+    let (context, set) = (VerificationContext::new(), no_revocations());
+    let token = grant().try_add_delegation_id([1; 16]).unwrap();
+    let other = grant().try_add_delegation_id([2; 16]).unwrap();
+    assert_eq!(verify_at(SEAM_A, &token, &context, &set), Ok(()));
 
-    // Before revocation: allowed
-    let pre_verdict = if revoked_tokens.contains(token_id) {
-        "deny"
-    } else {
-        "allow"
-    };
-    assert_eq!(pre_verdict, "allow");
-
-    // Revoke
-    revoked_tokens.insert(token_id);
-
-    // After revocation: denied
-    let post_verdict = if revoked_tokens.contains(token_id) {
-        "deny"
-    } else {
-        "allow"
-    };
-    assert_eq!(post_verdict, "deny");
+    set.revoke(&issuer_key(), &token).unwrap();
+    assert_eq!(verify_at(SEAM_A, &token, &context, &set), Err("revoked"));
+    assert_eq!(verify_at(SEAM_A, &other, &context, &set), Ok(()));
+    let copy = MacaroonToken::from_binary(&token.to_binary()).unwrap();
+    assert_eq!(verify_at(SEAM_A, &copy, &context, &set), Err("revoked"));
 }
 
 #[test]
 fn drill_cascade_revoke_descendants() {
-    let mut revoked: HashSet<&str> = HashSet::new();
-    let parent_map = [("child", "root"), ("grandchild", "child")];
+    let context = VerificationContext::new()
+        .with_time(1)
+        .with_region(1)
+        .with_custom("action", "observe");
+    let root = grant().try_add_delegation_id([1; 16]).unwrap();
+    let child = narrowed(&root, action("observe"));
+    let grandchild = narrowed(&child, CaveatPredicate::RegionScope(1));
+    let other = narrowed(&grant(), action("observe"));
 
-    // Revoke root
-    revoked.insert("root");
+    let issuer = no_revocations();
+    issuer.revoke(&issuer_key(), &root).unwrap();
+    // The set names the root alone. A verifier in another process learns of it by an epoch.
+    assert_eq!(issuer.len(), 1);
+    let epoch = issuer.sign_epoch(&issuer_key(), 1).unwrap();
+    let remote = RevocationSet::follower(
+        issuer_key(),
+        Duration::from_secs(1),
+        RevocationLimits::default(),
+    );
+    let now = RevocationClocks {
+        issuer_ms: 1,
+        verifier_ms: 1,
+    };
+    remote.accept_epoch(&epoch, now).unwrap();
 
-    // Cascade
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (child, parent) in &parent_map {
-            if revoked.contains(parent) && revoked.insert(child) {
-                changed = true;
-            }
-        }
+    for set in [&issuer, &remote] {
+        let verify = |token| verify_at(SEAM_A, token, &context, set);
+        assert_eq!(verify(&root), Err("revoked"));
+        assert_eq!(verify(&child), Err("revoked"), "child must be revoked");
+        assert_eq!(
+            verify(&grandchild),
+            Err("revoked"),
+            "grandchild must be revoked"
+        );
+        // Neither does it help to derive another one now.
+        let later = narrowed(&grandchild, CaveatPredicate::TimeBefore(9));
+        assert_eq!(verify(&later), Err("revoked"));
+        assert_eq!(verify(&other), Ok(()), "another grant must stay valid");
     }
-
-    assert!(revoked.contains("child"), "child must be revoked");
-    assert!(revoked.contains("grandchild"), "grandchild must be revoked");
 }
 
 #[test]
 fn drill_expiry_auto_deny() {
-    let token_expiry: u64 = 100;
-    let mut current_epoch: u64 = 50;
+    let set = no_revocations();
+    let token = narrowed(&grant(), CaveatPredicate::TimeBefore(100));
+    // A child cannot outlive its parent.
+    let child = narrowed(&token, CaveatPredicate::TimeBefore(1_000));
+    for token in [&token, &child] {
+        assert_eq!(token.expires_before_ms(), Some(100));
+        for (time, expected) in [(50, Ok(())), (99, Ok(())), (100, Err("caveat"))] {
+            let context = VerificationContext::new().with_time(time);
+            assert_eq!(verify_at(SEAM_A, token, &context, &set), expected);
+        }
+    }
 
-    // Before expiry: allowed
-    let pre = if current_epoch > token_expiry {
-        "deny"
-    } else {
-        "allow"
-    };
-    assert_eq!(pre, "allow");
+    // A revocation is not forgotten while the token could still be used.
+    set.revoke(&issuer_key(), &token).unwrap();
+    assert_eq!(set.forget_expired(99), 0);
+    let context = VerificationContext::new().with_time(99);
+    assert_eq!(verify_at(SEAM_A, &child, &context, &set), Err("revoked"));
+    assert_eq!(set.forget_expired(100), 1);
+}
 
-    // Advance past expiry
-    current_epoch = 101;
-    let post = if current_epoch > token_expiry {
-        "deny"
-    } else {
-        "allow"
+#[test]
+fn drill_revocation_survives_a_restart() {
+    let context = VerificationContext::new().with_time(1);
+    let token = grant().try_add_delegation_id([1; 16]).unwrap();
+    let issuer = no_revocations();
+    issuer.revoke(&issuer_key(), &token).unwrap();
+    let last_epoch = issuer.sign_epoch(&issuer_key(), 1).unwrap();
+    drop(issuer);
+
+    // A verifier that comes back refuses everybody until it has heard from the issuer.
+    let verifier = RevocationSet::follower(
+        issuer_key(),
+        Duration::from_secs(1),
+        RevocationLimits::default(),
+    );
+    assert_eq!(
+        verify_at(SEAM_A, &grant(), &context, &verifier),
+        Err("stale revocations")
+    );
+    let issuer =
+        RevocationSet::resume(&issuer_key(), &last_epoch, RevocationLimits::default()).unwrap();
+    let now = RevocationClocks {
+        issuer_ms: 2,
+        verifier_ms: 1,
     };
-    assert_eq!(post, "deny");
+    let epoch = issuer.sign_epoch(&issuer_key(), 2).unwrap();
+    verifier.accept_epoch(&epoch, now).unwrap();
+    for set in [&issuer, &verifier] {
+        assert_eq!(verify_at(SEAM_A, &token, &context, set), Err("revoked"));
+        assert_eq!(verify_at(SEAM_A, &grant(), &context, set), Ok(()));
+    }
 }
 
 // ── Functional: cross-artifact consistency ──────────────────────────

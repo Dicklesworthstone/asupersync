@@ -46,7 +46,7 @@
         "attenuable_to": ["CAP-PROMOTE", "CAP-ROLLBACK", "CAP-DECIDE", "CAP-OBSERVE"]
       }
     ],
-    "max_attenuation_depth": 5
+    "max_attenuation_depth": 64
   },
   "attenuation_model": {
     "description": "Delegation must be monotonically attenuating: a child token cannot grant more authority than its parent.",
@@ -61,7 +61,7 @@
       },
       {
         "rule_id": "ATT-DEPTH",
-        "description": "Attenuation depth must be strictly increasing (parent.depth < child.depth)."
+        "description": "Every child has one caveat more than its parent; a token has at most max_attenuation_depth caveats."
       },
       {
         "rule_id": "ATT-CAVEAT-UNION",
@@ -100,7 +100,7 @@
     "mechanisms": [
       {
         "mechanism_id": "REV-EXPLICIT",
-        "description": "Issuer explicitly revokes a token by ID."
+        "description": "Issuer explicitly revokes a token by its replay_key."
       },
       {
         "mechanism_id": "REV-CASCADE",
@@ -108,11 +108,12 @@
       },
       {
         "mechanism_id": "REV-EXPIRY",
-        "description": "Token automatically revoked when expiry_epoch is reached."
+        "description": "Token refused from its earliest TimeBefore caveat on; its revocation may be forgotten only then."
       }
     ],
     "revocation_log_required": true,
-    "grace_period_epochs": 0
+    "grace_period_epochs": 0,
+    "remote_staleness": "A process that learns of revocations by signed epochs accepts a revoked token until the epoch arrives, but no longer than the max_age of its set; after that it refuses every token."
   },
   "threat_model": {
     "scenarios": [
@@ -124,17 +125,17 @@
       {
         "scenario_id": "TM-REPLAY",
         "description": "Attacker replays a previously used token.",
-        "mitigation": "Nonce field and single-use caveat prevent replay."
+        "mitigation": "A verifier that counts uses per replay_key refuses a token beyond its MaxUses caveat."
       },
       {
         "scenario_id": "TM-STALE-REVOCATION",
         "description": "Attacker uses a revoked token before revocation propagates.",
-        "mitigation": "Revocation is synchronous; zero grace period."
+        "mitigation": "Synchronous at the issuer, zero grace period; elsewhere see remote_staleness."
       },
       {
         "scenario_id": "TM-DEPTH-ESCAPE",
         "description": "Attacker creates token chain deeper than max_attenuation_depth.",
-        "mitigation": "Depth checked at mint time; tokens exceeding depth are rejected."
+        "mitigation": "Checked when a caveat is added, when a token is decoded, and by verification with revocations."
       }
     ]
   },

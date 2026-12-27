@@ -55,6 +55,13 @@
 //! [signature: 32 bytes]
 //! ```
 //!
+//! # Revocation
+//!
+//! A caveat ends the life of a token at a time that was fixed when it was issued. To take a token
+//! back before that, together with everything that was derived from it, put it into a
+//! [`RevocationSet`] and verify with [`MacaroonToken::verify_unrevoked_for_identifier`]. The other
+//! `verify*` functions do not know of revoked tokens.
+//!
 //! # Evidence Logging
 //!
 //! Capability verification events are logged to an
@@ -71,6 +78,11 @@ use crate::security::key::{AUTH_KEY_SIZE, AuthKey};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::fmt;
+
+mod revocation;
+pub use revocation::{
+    RevocableVerificationError, RevocationClocks, RevocationError, RevocationLimits, RevocationSet,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -90,6 +102,9 @@ const PROTECTED_VID_TAG_SIZE: usize = 16;
 const PROTECTED_VID_SIZE: usize =
     1 + PROTECTED_VID_NONCE_SIZE + AUTH_KEY_SIZE + PROTECTED_VID_TAG_SIZE;
 const MAX_TOKEN_CAVEATS: usize = 64;
+
+/// Key of the `Custom` caveat that [`MacaroonToken::try_add_delegation_id`] adds.
+const DELEGATION_ID_KEY: &str = "asupersync.delegation-id";
 
 #[cfg(not(target_arch = "wasm32"))]
 const PROTECTED_VID_KEY_DOMAIN: &[u8] = b"asupersync-macaroon-protected-vid-key-v1\0";
@@ -733,6 +748,9 @@ struct DischargeWalk {
     /// under the same key reuses the result: verifying it again for every
     /// reference made fan-out discharge chains exponential (s45073 M1).
     verified: std::collections::HashSet<(u64, [u8; AUTH_KEY_SIZE])>,
+    /// With revocation: the names of every token and discharge that this walk
+    /// has verified, and of their ancestors.
+    lineages: Option<Vec<revocation::Lineage>>,
 }
 
 impl MacaroonToken {
@@ -808,6 +826,43 @@ impl MacaroonToken {
         self.validate_wire_fields()?;
         validate_predicate_wire_field(&predicate, self.caveats.len())?;
         Ok(self.add_caveat(predicate))
+    }
+
+    /// Derive a child that can be told from its siblings, so that it can be
+    /// revoked alone.
+    ///
+    /// Two children with the same caveats are the same token, and so are two
+    /// tokens that were minted for the same identifier. `id` makes the
+    /// difference: take 16 fresh random bytes, or use
+    /// [`Cx::attenuate_delegation`](crate::cx::Cx::attenuate_delegation). It
+    /// restricts nothing. It is stored as a [`CaveatPredicate::Custom`] with
+    /// the key `asupersync.delegation-id`, which is reserved for this.
+    ///
+    /// Only [`Self::verify_unrevoked_for_identifier`] accepts such a token by
+    /// itself. The other functions, and earlier versions, refuse it unless
+    /// their context has the same entry.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_add_caveat`].
+    pub fn try_add_delegation_id(self, id: [u8; 16]) -> Result<Self, AttenuationError> {
+        self.try_add_caveat(delegation_id(id))
+    }
+
+    /// The time from which the token is certainly expired: the earliest of its
+    /// [`CaveatPredicate::TimeBefore`] caveats, or `None` without one.
+    ///
+    /// Anybody can write any time into a token. Rely on this only after
+    /// [`Self::verify_signature`].
+    #[must_use]
+    pub fn expires_before_ms(&self) -> Option<u64> {
+        self.caveats
+            .iter()
+            .filter_map(|caveat| match caveat.predicate() {
+                Some(CaveatPredicate::TimeBefore(deadline)) => Some(*deadline),
+                _ => None,
+            })
+            .min()
     }
 
     /// Returns true if `self` is exactly `parent` attenuated by one
@@ -960,7 +1015,6 @@ impl MacaroonToken {
         Ok(self)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn has_encodable_wire_fields(&self) -> bool {
         self.validate_wire_fields().is_ok()
     }
@@ -1045,6 +1099,9 @@ impl MacaroonToken {
     /// [`verify_for_identifier`](Self::verify_for_identifier) so a token minted
     /// for one identifier cannot be replayed as a different capability.
     ///
+    /// Revoked tokens are not refused here; use
+    /// [`Self::verify_unrevoked_for_identifier`] for that.
+    ///
     /// # Errors
     ///
     /// Returns a `VerificationError` describing what failed.
@@ -1063,6 +1120,9 @@ impl MacaroonToken {
     /// then verifies the signature chain and first-party caveats. As with
     /// [`Self::verify`], a third-party caveat fails with
     /// [`VerificationError::MissingDischarge`].
+    ///
+    /// Revoked tokens are not refused here; use
+    /// [`Self::verify_unrevoked_for_identifier`] for that.
     pub fn verify_for_identifier(
         &self,
         root_key: &AuthKey,
@@ -1077,6 +1137,9 @@ impl MacaroonToken {
     ///
     /// Each discharge must be bound to this token via
     /// [`bind_for_request`](Self::bind_for_request) before calling.
+    ///
+    /// Revoked tokens are not refused here; use
+    /// [`Self::verify_unrevoked_for_identifier`] for that.
     ///
     /// # Errors
     ///
@@ -1094,6 +1157,9 @@ impl MacaroonToken {
 
     /// Verify the token for a specific capability identifier, including any
     /// supplied third-party discharges.
+    ///
+    /// Revoked tokens are not refused here; use
+    /// [`Self::verify_unrevoked_for_identifier`] for that.
     pub fn verify_with_discharges_for_identifier(
         &self,
         root_key: &AuthKey,
@@ -1130,6 +1196,9 @@ impl MacaroonToken {
     /// [`MacaroonKeyRing::verify`] compares signatures only and is not a
     /// substitute for this complete capability check.
     ///
+    /// Revoked tokens are not refused here; use
+    /// [`Self::verify_unrevoked_for_identifier`] for that.
+    ///
     /// # Errors
     ///
     /// Returns [`VerificationError::InvalidSignature`] for a top-level legacy
@@ -1155,6 +1224,52 @@ impl MacaroonToken {
         };
         self.verify_with_discharges_inner(root_key, context, discharges, None, None, &mut walk)
             .map(|_| ())
+    }
+
+    /// Authorize an exact capability, and refuse it if it was revoked.
+    ///
+    /// A token is refused if it, one of its ancestors, one of the discharges
+    /// that it needs or an ancestor of one of those is in `revocations`. The
+    /// set is read once, after every other check has passed. So a revocation
+    /// that had returned before this call began is always seen, and one that
+    /// comes while the call runs either refuses the token or counts as later.
+    ///
+    /// Legacy third-party envelopes are refused, as in
+    /// `verify_with_protected_discharges_for_identifier`: whoever knows their
+    /// caveat key can cut a token back to an ancestor and derive a sibling
+    /// that is not revoked. So are tokens beyond the limits of
+    /// [`Self::try_add_caveat`]. On wasm32 every third-party caveat is refused.
+    ///
+    /// # Errors
+    ///
+    /// [`RevocableVerificationError::Token`] for everything that the other
+    /// functions refuse. The other variants say what `revocations` refused; a
+    /// token gets that far only if it is genuine and its caveats hold.
+    pub fn verify_unrevoked_for_identifier(
+        &self,
+        root_key: &AuthKey,
+        expected_identifier: &str,
+        context: &VerificationContext,
+        discharges: &[Self],
+        revocations: &RevocationSet,
+    ) -> Result<(), RevocableVerificationError> {
+        if self.identifier != expected_identifier {
+            return Err(VerificationError::UnexpectedIdentifier {
+                expected: expected_identifier.to_string(),
+                actual: self.identifier.clone(),
+            }
+            .into());
+        }
+        let mut walk = DischargeWalk {
+            require_protected: true,
+            lineages: Some(Vec::new()),
+            ..DischargeWalk::default()
+        };
+        self.verify_with_discharges_inner(root_key, context, discharges, None, None, &mut walk)?;
+        revocations.judge(
+            context.current_time_ms,
+            &walk.lineages.take().unwrap_or_default(),
+        )
     }
 
     /// Maximum nesting depth for recursive third-party discharge verification.
@@ -1188,7 +1303,6 @@ impl MacaroonToken {
         auth_unbound_signature: Option<&MacaroonSignature>,
         walk: &mut DischargeWalk,
     ) -> Result<MacaroonSignature, VerificationError> {
-        #[cfg(not(target_arch = "wasm32"))]
         if walk.require_protected && !self.has_encodable_wire_fields() {
             return Err(VerificationError::InvalidSignature);
         }
@@ -1264,6 +1378,10 @@ impl MacaroonToken {
         walk: &mut DischargeWalk,
     ) -> Result<(), VerificationError> {
         let mut sig = hmac_compute(root_key, self.identifier.as_bytes());
+        let mut lineage = walk.lineages.is_some().then(revocation::Lineage::default);
+        if let Some(lineage) = &mut lineage {
+            lineage.add(&self.identifier, &sig, None);
+        }
         let mut third_party = ThirdPartyVerification {
             context,
             discharges,
@@ -1272,6 +1390,12 @@ impl MacaroonToken {
         };
         for (index, caveat) in self.caveats.iter().enumerate() {
             sig = match caveat {
+                // It restricts nothing, and a context has no value to compare it with.
+                Caveat::FirstParty { predicate }
+                    if lineage.is_some() && is_delegation_id(predicate) =>
+                {
+                    hmac_compute(&sig, &predicate.to_bytes())
+                }
                 Caveat::FirstParty { predicate } => {
                     Self::advance_first_party_caveat(index, predicate, context, &sig)?
                 }
@@ -1281,6 +1405,12 @@ impl MacaroonToken {
                     ..
                 } => Self::advance_third_party_caveat(index, tp_id, vid, &sig, &mut third_party)?,
             };
+            if let Some(lineage) = &mut lineage {
+                lineage.add(&self.identifier, &sig, Some(caveat));
+            }
+        }
+        if let Some(lineages) = &mut third_party.walk.lineages {
+            lineages.extend(lineage);
         }
 
         Ok(())
@@ -1478,13 +1608,13 @@ impl MacaroonToken {
     /// so tokens with equal keys carry the same capability. The key is a hash
     /// because the signature is the bearer secret: a key stored in a shared
     /// cache or written to a log must not be enough to rebuild the token.
+    ///
+    /// A [`RevocationSet`] names tokens by this key. A discharge that
+    /// [`Self::bind_for_request`] has bound has another key than before; the
+    /// set knows discharges by the key of the unbound one.
     #[must_use]
     pub fn replay_key(&self) -> [u8; 32] {
-        use sha2::Digest;
-        let mut hasher = Sha256::new();
-        hasher.update(self.identifier.as_bytes());
-        hasher.update(self.signature.as_bytes());
-        hasher.finalize().into()
+        token_key(&self.identifier, self.signature.as_bytes())
     }
 
     /// Serialize to binary format (schema v2).
@@ -2107,6 +2237,24 @@ fn hmac_compute(key: &AuthKey, message: &[u8]) -> AuthKey {
         .expect("HMAC-SHA256 output should pass entropy validation")
 }
 
+/// Bytes as lower-case hexadecimal digits.
+pub(crate) struct Hex<'a>(pub(crate) &'a [u8]);
+
+impl fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+/// [`MacaroonToken::replay_key`] of the token with this identifier and signature.
+fn token_key(identifier: &str, signature: &[u8; AUTH_KEY_SIZE]) -> [u8; 32] {
+    use sha2::Digest;
+    let mut hasher = Sha256::new();
+    hasher.update(identifier.as_bytes());
+    hasher.update(signature);
+    hasher.finalize().into()
+}
+
 /// XOR-pad two byte slices of equal length. Used for encrypting/decrypting
 /// third-party caveat verification keys.
 fn xor_pad(a: &[u8], b: &[u8]) -> Vec<u8> {
@@ -2209,6 +2357,22 @@ fn glob_match_parts(pat: &[&str], path: &[&str]) -> bool {
     }
 
     p == pat.len()
+}
+
+/// The caveat that [`MacaroonToken::try_add_delegation_id`] adds.
+pub(crate) fn delegation_id(id: [u8; 16]) -> CaveatPredicate {
+    CaveatPredicate::Custom(DELEGATION_ID_KEY.to_string(), Hex(&id).to_string())
+}
+
+/// Whether this is what [`delegation_id`] makes.
+fn is_delegation_id(predicate: &CaveatPredicate) -> bool {
+    matches!(
+        predicate,
+        CaveatPredicate::Custom(key, value)
+            if key == DELEGATION_ID_KEY
+                && value.len() == 32
+                && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    )
 }
 
 /// Check a single caveat predicate against a verification context.

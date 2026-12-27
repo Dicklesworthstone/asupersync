@@ -18,6 +18,27 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Capability tokens can be revoked (`asupersync-bi2462.241`)**: the contract of
+    the token model promised revocation that cascades to descendants, and there was
+    no code for it. A leaked token was good until it expired, or for ever, and the
+    only remedy was a new root key. `RevocationSet` now names tokens that are refused
+    with everything that was derived from them.
+    `MacaroonToken::verify_unrevoked_for_identifier` and
+    `Cx::verify_unrevoked_capability` ask it. The other verification functions behave
+    as before and do not know of revocations, which their documentation now says.
+  - `RuntimeBuilder::with_spawn_revocations` applies a set to the spawns of a runtime
+    that has a spawn key, at the call and again when queued work is admitted. Tasks
+    that were admitted before go on (`asupersync-bi2462.241`).
+  - Other processes learn of revocations by signed epochs: `RevocationSet::sign_epoch`,
+    `accept_epoch` and `resume`. One whose newest epoch is older than the age it
+    allows refuses every token (`asupersync-bi2462.241`).
+  - `MacaroonToken::try_add_delegation_id` and `Cx::attenuate_delegation` make children
+    of one token that can be revoked one by one. Without it, children with equal
+    caveats are the same token (`asupersync-bi2462.241`).
+  - The contract of the token model named a depth of 5, which nothing enforced. The
+    limit is the 64 caveats of `MacaroonToken::try_add_caveat`. The security drills of
+    two contract tests compared variables that they had set themselves; they now
+    forge, replay, widen and revoke real tokens (`asupersync-bi2462.241`).
   - **`CapabilityBudget` declares limits and does not enforce them
     (`asupersync-bi2462.285`)**: the documentation called its fields envelopes, and
     the module of the swarm pressure governor spoke of "budget tracking and

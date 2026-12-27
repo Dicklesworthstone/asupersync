@@ -3373,6 +3373,9 @@ pub struct RuntimeState {
     /// Optional root key used to verify spawn capability macaroons.
     #[cfg(feature = "full-runtime")]
     spawn_authorization_key: Option<crate::security::key::AuthKey>,
+    /// Revoked tokens that the check with this key refuses.
+    #[cfg(feature = "full-runtime")]
+    spawn_revocations: Option<crate::cx::macaroon::RevocationSet>,
     /// Optional observability configuration for runtime contexts.
     observability: Option<RuntimeObservability>,
     /// Blocking pool handle for offloading synchronous work.
@@ -3711,6 +3714,8 @@ impl RuntimeState {
             entropy_source: Arc::new(OsEntropy),
             #[cfg(feature = "full-runtime")]
             spawn_authorization_key: None,
+            #[cfg(feature = "full-runtime")]
+            spawn_revocations: None,
             observability: None,
             blocking_pool: None,
             spawn_gateway: None,
@@ -5931,6 +5936,14 @@ impl RuntimeState {
         self.spawn_authorization_key = key;
     }
 
+    /// Configure the revoked tokens that spawn authorization with
+    /// [`Self::set_spawn_authorization_key`] refuses, with everything that
+    /// was derived from them.
+    #[cfg(feature = "full-runtime")]
+    pub fn set_spawn_revocations(&mut self, revocations: Option<crate::cx::RevocationSet>) {
+        self.spawn_revocations = revocations;
+    }
+
     #[cfg(feature = "full-runtime")]
     fn spawn_capability_identifier(region: RegionId) -> String {
         format!("spawn:region_{}", region.as_u64())
@@ -5961,6 +5974,24 @@ impl RuntimeState {
         };
 
         let spawn_capability = Self::spawn_capability_identifier(region);
+        if let Some(revocations) = &self.spawn_revocations {
+            // The age of an epoch needs the time. Without a set this check never had one, and
+            // tokens with a time caveat still fail there.
+            let context = crate::cx::macaroon::VerificationContext::new()
+                .with_time(self.current_runtime_time().as_millis());
+            return caller_cx
+                .verify_unrevoked_capability(
+                    root_key,
+                    &spawn_capability,
+                    &context,
+                    &[],
+                    revocations,
+                )
+                .map_err(|error| SpawnError::AuthorizationDenied {
+                    region,
+                    cx_id: format!("{:?}, refused by: {}", caller_cx.task_id(), error.rule()),
+                });
+        }
         let verification_context = crate::cx::macaroon::VerificationContext::new();
         caller_cx
             .verify_capability(root_key, &spawn_capability, &verification_context)

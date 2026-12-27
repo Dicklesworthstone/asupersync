@@ -138,7 +138,8 @@ pub use fiber::{FiberHandle, FiberScope, LocalFiberScope};
 pub use io_gate::{IoCapabilityDenied, WithAmbient};
 #[cfg(feature = "full-runtime")]
 pub use macaroon::{
-    BindError, CaveatPredicate, MacaroonKeyRing, MacaroonToken, VerificationContext,
+    BindError, CaveatPredicate, MacaroonKeyRing, MacaroonToken, RevocableVerificationError,
+    RevocationClocks, RevocationError, RevocationLimits, RevocationSet, VerificationContext,
     VerificationError,
 };
 pub use policy_region::{

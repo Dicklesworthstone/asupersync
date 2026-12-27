@@ -4,7 +4,8 @@
 //! runtime, and so is the node that takes the region over. Each scenario prints rows behind
 //! `E2E_ROW `, one JSON object per step. Suite: asupersync-bi2462.294.11; its other scenarios join
 //! this file together with the repairs that they prove. E2E-DIST-01 is about the symbol router and
-//! needs sockets, but no second process.
+//! needs sockets, but no second process. In E2E-DIST-05 the other process is a worker that
+//! learns from signed epochs which capability tokens are revoked.
 //!
 //! `E2E_DIST_PLANT=old_sync` puts `RegionBridge::sync`, which sends nothing, in the place of
 //! `RegionBridge::sync_replicas`. E2E-DIST-02 and E2E-DIST-03 must fail then.
@@ -20,6 +21,7 @@
 #![recursion_limit = "256"]
 
 use asupersync::Cx;
+use asupersync::cx::{MacaroonToken, RevocationClocks, RevocationLimits, RevocationSet};
 use asupersync::distributed::distribution::{DistributionConfig, SymbolDistributor};
 use asupersync::distributed::symbol_service::checkpoint::{
     CheckpointConfig, CheckpointError, ManifestLimits, RecoveryManifest, ReplicatedCheckpoint,
@@ -44,7 +46,7 @@ use asupersync::remote::{
     RemoteComputationService, RemoteComputationServiceConfig, RemotePeerAdmissionPolicy,
     RemoteProtocolVersion,
 };
-use asupersync::runtime::RuntimeBuilder;
+use asupersync::runtime::{JoinError, RuntimeBuilder, SpawnError, TaskHandle};
 use asupersync::security::{AuthKey, SecurityContext};
 use asupersync::tls::{
     Certificate, CertificateChain, CertificatePin, CertificatePinSet, ClientAuth, PrivateKey,
@@ -60,9 +62,10 @@ use std::io::{self, BufRead, Read, Write};
 use std::net::{SocketAddr, TcpListener, UdpSocket as StdUdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CERT: &[u8] = include_bytes!("fixtures/tls/server.crt");
 const KEY: &[u8] = include_bytes!("fixtures/tls/server.key");
@@ -72,6 +75,8 @@ const NOW: Time = Time::from_secs(10);
 const PATIENT: Duration = Duration::from_secs(20);
 /// Only for a call that has to miss its acknowledgements.
 const IMPATIENT: Duration = Duration::from_secs(3);
+/// How old the newest epoch of a worker may be. No scenario takes this long.
+const MAX_AGE: Duration = Duration::from_secs(1800);
 const ORIGIN_ID: u64 = 77;
 const EPOCH: u64 = 5;
 
@@ -246,6 +251,7 @@ fn other_process() {
     match variable("ASUP_DIST_ROLE").as_str() {
         "replica" => replica(&variable("ASUP_DIST_ID")),
         "heir" => heir(),
+        "worker" => worker(),
         role => panic!("unknown role {role}"),
     }
 }
@@ -316,6 +322,135 @@ fn heir() {
     assert!(runtime.shutdown_timeout(Duration::from_secs(5)));
 }
 
+fn token_key() -> AuthKey {
+    AuthKey::from_seed(241)
+}
+
+/// The clock that the issuer of epochs and its followers share.
+fn wall_clock() -> Duration {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
+}
+
+/// Starts tasks only with tokens that the epochs of the test process leave valid. Every line that
+/// it reads is one step: whether the epoch comes while the spawns are queued, and the epoch. It
+/// answers with rules and numbers, never with a token, a key or an epoch.
+fn worker() {
+    let follower = RevocationSet::follower(token_key(), MAX_AGE, RevocationLimits::default());
+    let runtime = RuntimeBuilder::current_thread()
+        .require_spawn_authorization(token_key())
+        .with_spawn_revocations(follower.clone())
+        .build()
+        .unwrap();
+    let (steps, mut next_step) = asupersync::channel::mpsc::channel(4);
+    let stdin = thread::spawn(move || {
+        for line in io::stdin().lines() {
+            steps.try_send(line.unwrap()).unwrap();
+        }
+    });
+    let offer = |cx: &Cx, epoch: Option<Vec<u8>>| {
+        let Some(epoch) = epoch else {
+            return "no epoch".to_owned();
+        };
+        let now = RevocationClocks {
+            issuer_ms: wall_clock().as_millis().try_into().unwrap(),
+            verifier_ms: cx.now().as_millis(),
+        };
+        match follower.accept_epoch(&epoch, now) {
+            Ok(number) => format!("epoch {number}"),
+            Err(error) => format!("{error:?}"),
+        }
+    };
+    runtime.block_on(async {
+        let cx = Cx::current().unwrap();
+        say("REGION", &cx.region_id().as_u64().to_string());
+        let tokens: [Vec<u8>; 2] =
+            serde_json::from_str(&next_step.recv(&cx).await.unwrap()).unwrap();
+        let holders = tokens.map(|token| {
+            let token = MacaroonToken::from_binary(&token).unwrap();
+            cx.clone().with_macaroon(token)
+        });
+        let ran = Arc::new(AtomicU64::new(0));
+        let spawn = |holder: &Cx| {
+            let ran = Arc::clone(&ran);
+            holder.spawn(move |_| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                async {}
+            })
+        };
+        let beats = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut earlier = None;
+        while let Ok(step) = next_step.recv(&cx).await {
+            let (queued, epoch): (bool, Option<Vec<u8>>) = serde_json::from_str(&step).unwrap();
+            // This thread is the runtime's only worker. It admits nothing before it is given back.
+            let early = queued.then(|| holders.each_ref().map(spawn));
+            let mut said = vec![offer(&cx, epoch)];
+            let tasks = early.unwrap_or_else(|| holders.each_ref().map(spawn));
+            let before = ran.swap(0, Ordering::SeqCst);
+            assert_eq!(before, 0, "nothing was admitted yet");
+            let mut admitted = 0;
+            for (name, task) in ["child", "sibling"].into_iter().zip(tasks) {
+                let fate = fate(&cx, task).await;
+                admitted += u64::from(fate == "ran");
+                said.push(format!("{name} {fate}"));
+            }
+            assert_eq!(ran.swap(0, Ordering::SeqCst), admitted);
+            if earlier.is_none() && admitted == 2 {
+                let (beats, stop) = (Arc::clone(&beats), Arc::clone(&stop));
+                let work = holders[0].spawn(move |cx| async move {
+                    while !stop.load(Ordering::SeqCst) {
+                        beats.fetch_add(1, Ordering::SeqCst);
+                        asupersync::time::sleep(cx.now(), Duration::from_millis(2)).await;
+                    }
+                });
+                earlier = Some(work.unwrap());
+            }
+            let work = match &earlier {
+                None => "no earlier task",
+                Some(_) if goes_on(&cx, &beats).await => "earlier task goes on",
+                Some(_) => "earlier task stands still",
+            };
+            said.push(work.to_owned());
+            say("STEP", &said.join("; "));
+        }
+        stop.store(true, Ordering::SeqCst);
+        earlier.unwrap().join(&cx).await.unwrap();
+    });
+    stdin.join().unwrap();
+    assert!(runtime.is_quiescent());
+    assert!(runtime.shutdown_timeout(Duration::from_secs(5)));
+}
+
+/// What became of a spawn, with the rule that refused it.
+async fn fate(cx: &Cx, task: Result<TaskHandle<()>, SpawnError>) -> String {
+    let rule = |text: &str| {
+        let (_, rule) = text.split_once("refused by: ").expect("a rule");
+        rule.split_once(')').expect("its end").0.to_owned()
+    };
+    match task {
+        Err(error) => format!("refused at the call: {}", rule(&error.to_string())),
+        Ok(mut task) => match task.join(cx).await {
+            Ok(()) => "ran".to_owned(),
+            Err(JoinError::Cancelled(reason)) => {
+                format!("refused at admission: {}", rule(&reason.message.unwrap()))
+            }
+            Err(error) => panic!("{error}"),
+        },
+    }
+}
+
+async fn goes_on(cx: &Cx, beats: &AtomicU64) -> bool {
+    let before = beats.load(Ordering::SeqCst);
+    let limit = Instant::now() + PATIENT;
+    while beats.load(Ordering::SeqCst) < before + 3 {
+        if Instant::now() > limit {
+            return false;
+        }
+        asupersync::time::sleep(cx.now(), Duration::from_millis(2)).await;
+    }
+    true
+}
+
 struct Process {
     child: Child,
     input: Option<ChildStdin>,
@@ -350,6 +485,11 @@ impl Process {
             pump: Some(pump),
             messages,
         }
+    }
+
+    /// One line for the process to read.
+    fn tell(&mut self, line: &str) {
+        writeln!(self.input.as_mut().unwrap(), "{line}").expect("it still reads");
     }
 
     /// The rest of the next message, which must begin with WORD.
@@ -964,4 +1104,93 @@ fn e2e_dist_03_no_level_says_synced_without_a_replica() {
             }
         }
     });
+}
+
+/// The test process hands out tokens and signs epochs. The worker is another process: it learns
+/// only from an epoch that the parent of one of its tokens was revoked.
+#[test]
+fn e2e_dist_05_a_revoked_parent_stops_new_work_in_another_process() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = token_key();
+    let issuer = RevocationSet::issuer(RevocationLimits::default());
+    let mut worker = Process::start("worker", &[]);
+    let region = worker.hear("REGION");
+    let root = MacaroonToken::mint(&key, &format!("spawn:region_{region}"), "tests/issuer");
+    let derive = |token: &MacaroonToken, id| token.clone().try_add_delegation_id([id; 16]).unwrap();
+    let parent = derive(&root, 1);
+    let tokens = [derive(&parent, 2), derive(&root, 3)].map(|token| token.to_binary());
+    worker.tell(&serde_json::to_string(&tokens).unwrap());
+
+    let sign = |set: &RevocationSet, key: &AuthKey, age: Duration| {
+        let issued_at = (wall_clock() - age).as_millis().try_into().unwrap();
+        set.sign_epoch(key, issued_at).unwrap()
+    };
+    let mut step = |name: &str, queued: bool, epoch: Option<&[u8]>, expected: &str| {
+        let started = Instant::now();
+        worker.tell(&serde_json::to_string(&(queued, epoch)).unwrap());
+        let observed = worker.hear("STEP");
+        let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
+        println!(
+            "E2E_ROW {{\"schema_version\":1,\"bead_id\":\"asupersync-bi2462.241\",\
+             \"scenario_id\":\"E2E-DIST-05\",\"step\":\"{name}\",\"commit\":\"{commit}\",\
+             \"process\":\"worker\",\"pid\":{},\"expected_outcome\":\"{expected}\",\
+             \"observed_outcome\":\"{observed}\",\"duration_ms\":{}}}",
+            worker.child.id(),
+            started.elapsed().as_millis()
+        );
+        assert_eq!(observed, expected, "{name}");
+    };
+    let stale = "refused at the call: stale revocations";
+    step(
+        "no epoch yet",
+        false,
+        None,
+        &format!("no epoch; child {stale}; sibling {stale}; no earlier task"),
+    );
+    let first = sign(&issuer, &key, Duration::ZERO);
+    let all_run = "epoch 1; child ran; sibling ran; earlier task goes on";
+    step("nothing is revoked", false, Some(&first), all_run);
+
+    issuer.revoke(&key, &parent).unwrap();
+    let second = sign(&issuer, &key, Duration::ZERO);
+    step(
+        "the parent is revoked while a spawn for each token is queued",
+        true,
+        Some(&second),
+        "epoch 2; child refused at admission: revoked; sibling ran; earlier task goes on",
+    );
+    let since = "child refused at the call: revoked; sibling ran; earlier task goes on";
+    step("a new call", false, None, &format!("no epoch; {since}"));
+    step(
+        "the first epoch once more",
+        false,
+        Some(&first),
+        &format!("NotNewer {{ offered: 1, current: 2 }}; {since}"),
+    );
+    // Somebody else's third epoch: its number is right and it is fresh.
+    let stranger = RevocationSet::issuer(RevocationLimits::default());
+    let [_, _, forged] = [(); 3].map(|()| sign(&stranger, &symbol_key(), Duration::ZERO));
+    step(
+        "an epoch with a wrong signature",
+        false,
+        Some(&forged),
+        &format!("WrongSignature; {since}"),
+    );
+    let held_back = sign(&issuer, &key, MAX_AGE * 2);
+    step(
+        "an epoch that was held back for too long",
+        false,
+        Some(&held_back),
+        &format!(
+            "epoch 3; child refused at the call: revoked; sibling {stale}; earlier task goes on"
+        ),
+    );
+    let fourth = sign(&issuer, &key, Duration::ZERO);
+    step(
+        "a fresh epoch",
+        false,
+        Some(&fourth),
+        &format!("epoch 4; {since}"),
+    );
+    worker.finish();
 }

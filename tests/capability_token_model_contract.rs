@@ -2,6 +2,11 @@
 
 #![allow(missing_docs)]
 
+use asupersync::cx::macaroon::AttenuationError;
+use asupersync::cx::{
+    CaveatPredicate, MacaroonToken, RevocationLimits, RevocationSet, VerificationContext,
+};
+use asupersync::security::key::AuthKey;
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -455,117 +460,153 @@ fn attenuation_admin_can_reach_observe() {
     );
 }
 
-// ── Functional: token validation logic ──────────────────────────────
+// ── Functional: the rules with real tokens ──────────────────────────
+
+const IDENTIFIER: &str = "controller:seam";
+
+fn issuer_key() -> AuthKey {
+    AuthKey::from_seed(71)
+}
+
+fn grant() -> MacaroonToken {
+    MacaroonToken::mint(&issuer_key(), IDENTIFIER, "token-model")
+}
+
+fn narrowed(token: &MacaroonToken, caveat: CaveatPredicate) -> MacaroonToken {
+    token.clone().try_add_caveat(caveat).unwrap()
+}
+
+/// The error is the rule that refused the token.
+fn verify(
+    token: &MacaroonToken,
+    context: &VerificationContext,
+    revocations: &RevocationSet,
+) -> Result<(), &'static str> {
+    token
+        .verify_unrevoked_for_identifier(&issuer_key(), IDENTIFIER, context, &[], revocations)
+        .map_err(|error| error.rule())
+}
+
+fn no_revocations() -> RevocationSet {
+    RevocationSet::issuer(RevocationLimits::default())
+}
 
 #[test]
 fn attenuation_child_subset_enforced() {
-    let parent_caps: HashSet<&str> = ["CAP-DECIDE", "CAP-OBSERVE"].into_iter().collect();
-    let valid_child: HashSet<&str> = HashSet::from(["CAP-OBSERVE"]);
-    let invalid_child: HashSet<&str> = ["CAP-DECIDE", "CAP-PROMOTE"].into_iter().collect();
-
-    assert!(
-        valid_child.is_subset(&parent_caps),
-        "valid child must be subset of parent"
-    );
-    assert!(
-        !invalid_child.is_subset(&parent_caps),
-        "child with CAP-PROMOTE must not be subset of parent"
-    );
+    let set = no_revocations();
+    let parent = narrowed(&grant(), CaveatPredicate::ResourceScope("jobs/*".into()));
+    let child = narrowed(&parent, CaveatPredicate::ResourceScope("jobs/7".into()));
+    let wider = narrowed(&child, CaveatPredicate::ResourceScope("**".into()));
+    let at = |token, path| {
+        let context = VerificationContext::new().with_resource(path);
+        verify(token, &context, &set)
+    };
+    assert_eq!(at(&parent, "jobs/7"), Ok(()));
+    assert_eq!(at(&parent, "jobs/8"), Ok(()));
+    assert_eq!(at(&parent, "keys/7"), Err("caveat"));
+    for token in [&child, &wider] {
+        assert_eq!(at(token, "jobs/7"), Ok(()));
+        for path in ["jobs/8", "keys/7"] {
+            assert_eq!(
+                at(token, path),
+                Err("caveat"),
+                "a child must be a subset of its parent"
+            );
+        }
+    }
 }
 
 #[test]
 fn attenuation_expiry_enforced() {
-    let parent_expiry: u64 = 100;
-    let valid_child_expiry: u64 = 50;
-    let invalid_child_expiry: u64 = 150;
-
-    assert!(
-        valid_child_expiry <= parent_expiry,
-        "valid child expiry must be <= parent"
-    );
-    assert!(
-        invalid_child_expiry > parent_expiry,
-        "invalid child expiry exceeds parent"
-    );
+    let set = no_revocations();
+    let parent = narrowed(&grant(), CaveatPredicate::TimeBefore(100));
+    let sooner = narrowed(&parent, CaveatPredicate::TimeBefore(50));
+    let later = narrowed(&parent, CaveatPredicate::TimeBefore(150));
+    for (token, expiry) in [(&parent, 100), (&sooner, 50), (&later, 100)] {
+        assert_eq!(token.expires_before_ms(), Some(expiry));
+        let at = |time| verify(token, &VerificationContext::new().with_time(time), &set);
+        assert_eq!(at(expiry - 1), Ok(()));
+        assert_eq!(
+            at(expiry),
+            Err("caveat"),
+            "a child must not outlive its parent"
+        );
+    }
 }
 
 #[test]
 fn attenuation_depth_enforced() {
-    let parent_depth: u32 = 2;
-    let max_depth: u32 = 5;
-
-    let child_depth = parent_depth + 1;
-    assert!(child_depth > parent_depth, "child depth must exceed parent");
-    assert!(child_depth <= max_depth, "child depth must not exceed max");
-
-    let deep_child_depth: u32 = 6;
-    assert!(
-        deep_child_depth > max_depth,
-        "depth exceeding max must be rejected"
+    let max = load_artifact()["token_structure"]["max_attenuation_depth"]
+        .as_u64()
+        .unwrap();
+    let max = usize::try_from(max).unwrap();
+    let mut token = grant();
+    for depth in 1..=max {
+        token = narrowed(&token, CaveatPredicate::RegionScope(1));
+        assert_eq!(token.caveat_count(), depth);
+    }
+    let context = VerificationContext::new().with_region(1);
+    assert_eq!(verify(&token, &context, &no_revocations()), Ok(()));
+    assert_eq!(
+        token
+            .try_add_caveat(CaveatPredicate::RegionScope(1))
+            .unwrap_err(),
+        AttenuationError::TooManyCaveats {
+            actual: max + 1,
+            max
+        },
+        "the document and the code must state the same depth"
     );
+    assert!(load_doc().contains(&format!("at most {max} caveats")));
 }
 
 // ── Functional: revocation cascade ──────────────────────────────────
 
+/// root -> child 1 -> grandchild, root -> child 2
+fn family() -> [MacaroonToken; 4] {
+    let root = grant();
+    let child1 = root.clone().try_add_delegation_id([1; 16]).unwrap();
+    let child2 = root.clone().try_add_delegation_id([2; 16]).unwrap();
+    let grandchild = narrowed(&child1, CaveatPredicate::RegionScope(1));
+    [root, child1, grandchild, child2]
+}
+
 #[test]
 fn revocation_cascade_revokes_descendants() {
-    // Token tree: root -> child1 -> grandchild, root -> child2
-    let mut revoked: HashSet<&str> = HashSet::new();
-
-    // Revoke root
-    revoked.insert("root");
-
-    // Cascade: find all descendants
-    let parent_map: Vec<(&str, &str)> = vec![
-        ("child1", "root"),
-        ("child2", "root"),
-        ("grandchild", "child1"),
-    ];
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (child, parent) in &parent_map {
-            if revoked.contains(parent) && revoked.insert(child) {
-                changed = true;
-            }
-        }
+    let (family, set) = (family(), no_revocations());
+    let context = VerificationContext::new().with_region(1);
+    for token in &family {
+        assert_eq!(verify(token, &context, &set), Ok(()));
     }
-
-    assert!(revoked.contains("child1"));
-    assert!(revoked.contains("child2"));
-    assert!(revoked.contains("grandchild"));
-    assert_eq!(revoked.len(), 4, "root + 3 descendants must be revoked");
+    set.revoke(&issuer_key(), &family[0]).unwrap();
+    for token in &family {
+        assert_eq!(
+            verify(token, &context, &set),
+            Err("revoked"),
+            "root + 3 descendants must be revoked"
+        );
+    }
 }
 
 #[test]
 fn revocation_does_not_affect_siblings_parent() {
-    let mut revoked: HashSet<&str> = HashSet::new();
-
-    // Revoke only child1, not root
-    revoked.insert("child1");
-
-    let parent_map: Vec<(&str, &str)> = vec![
-        ("child1", "root"),
-        ("child2", "root"),
-        ("grandchild", "child1"),
-    ];
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (child, parent) in &parent_map {
-            if revoked.contains(parent) && revoked.insert(child) {
-                changed = true;
-            }
-        }
-    }
-
-    assert!(revoked.contains("child1"));
-    assert!(
-        revoked.contains("grandchild"),
+    let ([root, child1, grandchild, child2], set) = (family(), no_revocations());
+    let context = VerificationContext::new().with_region(1);
+    set.revoke(&issuer_key(), &child1).unwrap();
+    assert_eq!(verify(&child1, &context, &set), Err("revoked"));
+    assert_eq!(
+        verify(&grandchild, &context, &set),
+        Err("revoked"),
         "grandchild must be cascaded"
     );
-    assert!(!revoked.contains("root"), "parent must not be revoked");
-    assert!(!revoked.contains("child2"), "sibling must not be revoked");
+    assert_eq!(
+        verify(&root, &context, &set),
+        Ok(()),
+        "parent must not be revoked"
+    );
+    assert_eq!(
+        verify(&child2, &context, &set),
+        Ok(()),
+        "sibling must not be revoked"
+    );
 }

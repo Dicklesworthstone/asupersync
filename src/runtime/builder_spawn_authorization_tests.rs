@@ -2,7 +2,10 @@
 
 use super::{Runtime, RuntimeBuilder};
 use crate::actor::{Actor, ManagedActorConfig, ManagedActorSpawnError};
-use crate::cx::macaroon::{CaveatPredicate, MacaroonToken};
+use crate::channel::oneshot;
+use crate::cx::macaroon::{
+    CaveatPredicate, MacaroonToken, RevocationClocks, RevocationLimits, RevocationSet,
+};
 use crate::cx::{ChildRegionSpec, Cx, SpawnBatchError};
 use crate::gen_server::{
     CastOverflowPolicy, GenServer, ManagedGenServerConfig, ManagedGenServerSpawnError, Reply,
@@ -1001,6 +1004,216 @@ fn queued_send_and_local_spawns_recheck_expiry_before_factory_or_task_mint() {
             assert!(runtime.is_quiescent());
         }
     }
+}
+
+/// bi2462.241: a refusal names its rule, so that a revoked token can be told from an expired one.
+fn refused_by<T>(result: Result<T, SpawnError>, rule: &str) {
+    let Err(SpawnError::AuthorizationDenied { cx_id, .. }) = result else {
+        panic!("the spawn must be refused");
+    };
+    assert!(
+        cx_id.ends_with(&format!(", refused by: {rule}")),
+        "{cx_id}, not {rule}"
+    );
+}
+
+/// The same for a request that was refused at admission.
+fn refused_at_admission<T>(result: Result<T, JoinError>, rule: &str) {
+    let Err(JoinError::Cancelled(reason)) = result else {
+        panic!("the queued request must fail admission");
+    };
+    let message = reason.message.unwrap_or_default();
+    assert!(
+        message.contains(&format!("refused by: {rule})")),
+        "{message}, not {rule}"
+    );
+}
+
+/// Two children of one token that can be revoked one by one.
+fn siblings(key: &AuthKey, cx: &Cx) -> [Cx; 2] {
+    let holder = cx.clone().with_macaroon(token(key, cx));
+    [(); 2].map(|()| holder.attenuate_delegation().unwrap())
+}
+
+#[test]
+fn a_revoked_token_starts_no_task_and_ends_none() {
+    for (current_thread, sharded) in MODES {
+        let key = AuthKey::from_seed(62);
+        let revocations = RevocationSet::issuer(RevocationLimits::default());
+        let runtime = builder(current_thread, sharded)
+            .require_spawn_authorization(key.clone())
+            .with_spawn_revocations(revocations.clone())
+            .build()
+            .unwrap();
+        let factories = Arc::new(AtomicUsize::new(0));
+        runtime.block_on(async {
+            let root = Cx::current().unwrap();
+            let [parent, sibling] = siblings(&key, &root);
+            let child = parent.attenuate_delegation().unwrap();
+            let (started, mut has_started) = oneshot::channel();
+            let (release, mut released) = oneshot::channel();
+            let mut running = child
+                .spawn(move |cx| async move {
+                    started.send(&cx, ()).unwrap();
+                    released.recv(&cx).await.unwrap();
+                    // It goes on, but its token starts nothing more.
+                    refused_by(cx.spawn(|_| async {}), "revoked");
+                    7
+                })
+                .unwrap();
+            has_started.recv(&root).await.unwrap();
+
+            revocations
+                .revoke(&key, parent.macaroon().unwrap())
+                .unwrap();
+            for cx in [&parent, &child] {
+                let count = Arc::clone(&factories);
+                let task = cx.spawn(move |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    async {}
+                });
+                refused_by(task, "revoked");
+                let count = Arc::clone(&factories);
+                let job = cx.spawn_blocking(move |_| count.fetch_add(1, Ordering::SeqCst));
+                refused_by(job, "revoked");
+            }
+            let mut other = sibling.spawn(|_| async { 5 }).unwrap();
+            assert_eq!(other.join(&root).await.unwrap(), 5);
+            release.send(&root, ()).unwrap();
+            assert_eq!(running.join(&root).await.unwrap(), 7);
+        });
+        assert_eq!(factories.load(Ordering::SeqCst), 0);
+        assert!(runtime.is_quiescent());
+    }
+}
+
+#[test]
+fn a_token_that_is_revoked_while_its_spawn_is_queued_is_refused_at_admission() {
+    for sharded in [false, true] {
+        for local in [false, true] {
+            let key = AuthKey::from_seed(63);
+            let revocations = RevocationSet::issuer(RevocationLimits::default());
+            let runtime = builder(true, sharded)
+                .require_spawn_authorization(key.clone())
+                .with_spawn_revocations(revocations.clone())
+                .build()
+                .unwrap();
+            let factories = Arc::new(AtomicUsize::new(0));
+            runtime.block_on(async {
+                let root = Cx::current().unwrap();
+                let [parent, sibling] = siblings(&key, &root);
+                let child = parent.attenuate_delegation().unwrap();
+                let [mut refused, mut admitted] = [&child, &sibling].map(|cx| {
+                    let count = Arc::clone(&factories);
+                    let factory = move |_: Cx| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        async { 1 }
+                    };
+                    let task = if local {
+                        cx.spawn_local(factory)
+                    } else {
+                        cx.spawn(factory)
+                    };
+                    task.unwrap()
+                });
+                assert_eq!(
+                    root.pending_spawn_counter_handle().unwrap().count(),
+                    2,
+                    "caller still owns the only worker, so the requests are queued"
+                );
+                revocations
+                    .revoke(&key, parent.macaroon().unwrap())
+                    .unwrap();
+                refused_at_admission(refused.join(&root).await, "revoked");
+                assert_eq!(admitted.join(&root).await.unwrap(), 1);
+                assert_eq!(factories.load(Ordering::SeqCst), 1);
+                assert_eq!(root.pending_spawn_counter_handle().unwrap().count(), 0);
+            });
+            assert!(runtime.is_quiescent());
+        }
+    }
+}
+
+#[test]
+fn a_runtime_that_hears_nothing_from_the_issuer_starts_nothing() {
+    for sharded in [false, true] {
+        let key = AuthKey::from_seed(64);
+        let issuer = RevocationSet::issuer(RevocationLimits::default());
+        let follower = RevocationSet::follower(
+            key.clone(),
+            Duration::from_millis(50),
+            RevocationLimits::default(),
+        );
+        let clock = Arc::new(VirtualClock::starting_at(Time::from_millis(100)));
+        let runtime = builder(true, sharded)
+            .with_timer_driver(TimerDriverHandle::with_virtual_clock(Arc::clone(&clock)))
+            .require_spawn_authorization(key.clone())
+            .with_spawn_revocations(follower.clone())
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = Cx::current().unwrap();
+            let cx = root.clone().with_macaroon(token(&key, &root));
+            refused_by(cx.spawn(|_| async {}), "stale revocations");
+
+            let epoch = issuer.sign_epoch(&key, 7_000).unwrap();
+            let now = RevocationClocks {
+                issuer_ms: 7_000,
+                verifier_ms: root.now().as_millis(),
+            };
+            assert_eq!(now.verifier_ms, 100);
+            follower.accept_epoch(&epoch, now).unwrap();
+            clock.advance_to(Time::from_millis(150));
+            let mut in_time = cx.spawn(|_| async { 3 }).unwrap();
+            assert_eq!(in_time.join(&root).await.unwrap(), 3);
+            let mut queued = cx.spawn(|_| async { 4 }).unwrap();
+            clock.advance_to(Time::from_millis(151));
+            refused_at_admission(queued.join(&root).await, "stale revocations");
+            refused_by(cx.spawn(|_| async {}), "stale revocations");
+        });
+        assert!(runtime.is_quiescent());
+    }
+}
+
+#[test]
+fn a_builder_takes_revocations_only_with_a_key_that_asks_them() {
+    let key = AuthKey::from_seed(65);
+    let revocations = RevocationSet::issuer(RevocationLimits::default());
+    let new = || RuntimeBuilder::current_thread().with_spawn_revocations(revocations.clone());
+    let error = new().build().err().expect("nothing would ask the set");
+    assert!(
+        error.to_string().contains("require_spawn_authorization"),
+        "{error}"
+    );
+
+    let runtime = new()
+        .require_spawn_authorization(key.clone())
+        .disable_spawn_authorization()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let root = Cx::current().unwrap();
+        let mut task = root.spawn(|_| async { 5 }).unwrap();
+        assert_eq!(task.join(&root).await.unwrap(), 5);
+    });
+
+    // The older key has a check of its own. It gets the set, and `Cx::spawn` goes on without.
+    let runtime = new()
+        .with_spawn_authorization_key(key.clone())
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let root = Cx::current().unwrap();
+        let cx = root.clone().with_macaroon(token(&key, &root));
+        revocations.revoke(&key, cx.macaroon().unwrap()).unwrap();
+        let mut state = runtime.inner.state.lock().unwrap();
+        let task = state.create_task_with_auth(&cx, root.region_id(), Budget::INFINITE, async {});
+        drop(state);
+        refused_by(task, "revoked");
+        let mut task = cx.spawn(|_| async { 6 }).unwrap();
+        assert_eq!(task.join(&root).await.unwrap(), 6);
+    });
+    assert!(runtime.is_quiescent());
 }
 
 #[test]

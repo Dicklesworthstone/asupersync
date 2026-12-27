@@ -2778,6 +2778,9 @@ pub struct SpawnGateway {
     /// Installed once by the explicit strict builder, before exposing runtime.
     #[cfg(feature = "full-runtime")]
     required_spawn_key: OnceLock<crate::security::key::AuthKey>,
+    /// Installed before the key, if the builder has one.
+    #[cfg(feature = "full-runtime")]
+    spawn_revocations: OnceLock<crate::cx::macaroon::RevocationSet>,
 }
 
 /// Only crate-owned spawn producers can attach this immutable caller proof.
@@ -2824,6 +2827,8 @@ impl SpawnGateway {
             reply_history: None,
             #[cfg(feature = "full-runtime")]
             required_spawn_key: OnceLock::new(),
+            #[cfg(feature = "full-runtime")]
+            spawn_revocations: OnceLock::new(),
         }
     }
 
@@ -2832,6 +2837,16 @@ impl SpawnGateway {
         assert!(
             self.required_spawn_key.set(key).is_ok(),
             "spawn authorization must be installed only once before runtime exposure"
+        );
+    }
+
+    /// Refuses revoked tokens too. Must come before
+    /// [`Self::require_spawn_authorization`], which puts the check into force.
+    #[cfg(feature = "full-runtime")]
+    pub(crate) fn refuse_revoked_spawns(&self, revocations: crate::cx::macaroon::RevocationSet) {
+        assert!(
+            !self.spawn_authorization_required() && self.spawn_revocations.set(revocations).is_ok(),
+            "spawn revocations must be installed only once, before the key"
         );
     }
 
@@ -2927,9 +2942,18 @@ impl SpawnGateway {
             if let Some(deadline) = budget.deadline {
                 context = context.with_custom("deadline_ms", deadline.as_millis().to_string());
             }
+            let identifier = format!("spawn:region_{}", region.as_u64());
+            let Some(revocations) = self.spawn_revocations.get() else {
+                return token
+                    .verify_for_identifier(key, &identifier, &context)
+                    .map_err(|_| denied());
+            };
             token
-                .verify_for_identifier(key, &format!("spawn:region_{}", region.as_u64()), &context)
-                .map_err(|_| denied())
+                .verify_unrevoked_for_identifier(key, &identifier, &context, &[], revocations)
+                .map_err(|error| SpawnError::AuthorizationDenied {
+                    region,
+                    cx_id: format!("{:?}, refused by: {}", authority.caller, error.rule()),
+                })
         }
         #[cfg(not(feature = "full-runtime"))]
         {

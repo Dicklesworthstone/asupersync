@@ -7,7 +7,7 @@
     clippy::future_not_send
 )]
 use super::*;
-use crate::cx::macaroon::CaveatPredicate;
+use crate::cx::macaroon::{CaveatPredicate, RevocationLimits};
 #[cfg(feature = "messaging-fabric")]
 use crate::messaging::capability::{CommandFamily, FabricCapability, FabricCapabilityScope};
 #[cfg(feature = "messaging-fabric")]
@@ -2722,6 +2722,87 @@ fn cx_verify_emits_evidence() {
     let entries = sink.entries();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[1].action, "verify_fail_signature");
+}
+
+#[test]
+fn cx_verify_unrevoked_capability_names_its_refusal_in_the_evidence() {
+    use crate::evidence_sink::CollectorSink;
+
+    let key = test_root_key();
+    let sink = Arc::new(CollectorSink::new());
+    let root = test_cx()
+        .with_macaroon(MacaroonToken::mint(&key, "spawn:r1", "cx/scheduler"))
+        .with_evidence_sink(Some(sink.clone() as Arc<dyn EvidenceSink>));
+    let parent = root.attenuate_delegation().unwrap();
+    let child = parent.attenuate_delegation().unwrap();
+    let limits = RevocationLimits::default();
+    let ctx = VerificationContext::new();
+    let verify = |cx: &Cx, set: &RevocationSet| {
+        cx.verify_unrevoked_capability(&key, "spawn:r1", &ctx, &[], set)
+    };
+
+    let set = RevocationSet::issuer(limits);
+    assert_eq!(verify(&child, &set), Ok(()));
+    set.revoke(&key, parent.macaroon().unwrap()).unwrap();
+    assert_eq!(
+        verify(&child, &set),
+        Err(RevocableVerificationError::Revoked {
+            token_key: parent.macaroon().unwrap().replay_key()
+        })
+    );
+    assert_eq!(verify(&root, &set), Ok(()));
+    let unheard = RevocationSet::follower(key.clone(), std::time::Duration::from_secs(1), limits);
+    assert_eq!(
+        verify(&root, &unheard),
+        Err(RevocableVerificationError::Stale { epoch: 0 })
+    );
+    let strict = RevocationSet::issuer(RevocationLimits {
+        max_revoked_without_expiry: 0,
+        ..limits
+    });
+    assert_eq!(
+        verify(&root, &strict),
+        Err(RevocableVerificationError::NoExpiry)
+    );
+    let invalid = Err(VerificationError::InvalidSignature.into());
+    let other_key = crate::security::key::AuthKey::from_seed(99);
+    assert_eq!(
+        root.verify_unrevoked_capability(&other_key, "spawn:r1", &ctx, &[], &set),
+        invalid
+    );
+    let actions: Vec<_> = sink
+        .entries()
+        .iter()
+        .map(|entry| entry.action.clone())
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "verify_success",
+            "verify_fail_revoked",
+            "verify_success",
+            "verify_fail_stale_revocations",
+            "verify_fail_no_expiry",
+            "verify_fail_signature",
+        ]
+    );
+
+    // Without a token there is nothing to name.
+    assert_eq!(verify(&test_cx(), &set), invalid);
+}
+
+#[test]
+fn cx_attenuate_delegation_makes_siblings_with_names_of_their_own() {
+    assert!(test_cx().attenuate_delegation().is_none());
+    let key = test_root_key();
+    let root = test_cx().with_macaroon(MacaroonToken::mint(&key, "spawn:r1", "cx/scheduler"));
+    let names = [(); 2].map(|()| {
+        let sibling = root.attenuate_delegation().unwrap();
+        let token = sibling.macaroon().unwrap();
+        assert_eq!(token.caveat_count(), 1);
+        token.replay_key()
+    });
+    assert_ne!(names[0], names[1]);
 }
 
 #[test]

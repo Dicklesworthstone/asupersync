@@ -56,7 +56,10 @@
 
 use super::cap;
 #[cfg(feature = "full-runtime")]
-use super::macaroon::{MacaroonToken, VerificationContext, VerificationError};
+use super::macaroon::{
+    MacaroonToken, RevocableVerificationError, RevocationSet, VerificationContext,
+    VerificationError,
+};
 use super::registry::RegistryHandle;
 use crate::combinator::select::SelectAll;
 #[cfg(feature = "full-runtime")]
@@ -2639,6 +2642,28 @@ impl<Caps> Cx<Caps> {
         self.attenuate(super::macaroon::CaveatPredicate::TimeBefore(deadline_ms))
     }
 
+    /// Attenuate with a random delegation id, so that this child of the token
+    /// can be revoked without its siblings.
+    ///
+    /// See [`MacaroonToken::try_add_delegation_id`]: only
+    /// [`Self::verify_unrevoked_capability`] and a runtime with
+    /// [`with_spawn_revocations`](crate::runtime::RuntimeBuilder::with_spawn_revocations)
+    /// accept such a token by itself.
+    ///
+    /// Returns `None` if no macaroon is attached or it cannot take another
+    /// caveat.
+    #[cfg(feature = "full-runtime")]
+    #[must_use]
+    pub fn attenuate_delegation(&self) -> Option<Self>
+    where
+        Caps: cap::HasRandom,
+    {
+        let _ = self.handles.macaroon.as_ref()?;
+        let mut id = [0; 16];
+        self.random_bytes(&mut id);
+        self.attenuate(super::macaroon::delegation_id(id))
+    }
+
     /// Attenuate with a resource scope restriction.
     ///
     /// The `pattern` uses simple glob syntax: `*` matches any single segment,
@@ -2693,6 +2718,8 @@ impl<Caps> Cx<Caps> {
     ///
     /// Checks the HMAC chain integrity and evaluates all caveat predicates.
     /// Emits evidence to the attached sink on both success and failure.
+    /// Revoked tokens are not refused here; use
+    /// [`Self::verify_unrevoked_capability`] for that.
     ///
     /// Returns `Ok(())` if the token is valid and all caveats pass.
     ///
@@ -2797,6 +2824,62 @@ impl<Caps> Cx<Caps> {
         result
     }
 
+    /// Verify the attached capability token as [`Self::verify_capability`]
+    /// does, and refuse it if it, or a token that it was derived from, was
+    /// revoked. The attached token may need `discharges`.
+    ///
+    /// Emits evidence to the attached sink. The log names the token by
+    /// [`MacaroonToken::replay_key`] and says which rule refused it.
+    ///
+    /// # Errors
+    ///
+    /// As [`MacaroonToken::verify_unrevoked_for_identifier`]. Without an
+    /// attached macaroon it is `VerificationError::InvalidSignature`.
+    #[cfg(feature = "full-runtime")]
+    pub fn verify_unrevoked_capability(
+        &self,
+        root_key: &crate::security::key::AuthKey,
+        expected_identifier: &str,
+        context: &VerificationContext,
+        discharges: &[MacaroonToken],
+        revocations: &RevocationSet,
+    ) -> Result<(), RevocableVerificationError> {
+        let Some(token) = self.handles.macaroon.as_ref() else {
+            warn!(
+                task_id = ?self.task_id(),
+                region_id = ?self.region_id(),
+                "capability verification failed: no macaroon attached"
+            );
+            return Err(VerificationError::InvalidSignature.into());
+        };
+
+        let result = token.verify_unrevoked_for_identifier(
+            root_key,
+            expected_identifier,
+            context,
+            discharges,
+            revocations,
+        );
+        self.emit_macaroon_decision(token, || match &result {
+            Ok(()) => ("verify_success".to_string(), 0.0),
+            Err(RevocableVerificationError::Token(error)) => macaroon_refusal(error),
+            Err(RevocableVerificationError::Revoked { .. }) => {
+                ("verify_fail_revoked".to_string(), 1.0)
+            }
+            Err(RevocableVerificationError::NoExpiry) => ("verify_fail_no_expiry".to_string(), 1.0),
+            Err(RevocableVerificationError::Stale { .. }) => {
+                ("verify_fail_stale_revocations".to_string(), 1.0)
+            }
+        });
+        info!(
+            token_key = %super::macaroon::Hex(&token.replay_key()),
+            refused_by = result.as_ref().err().map(RevocableVerificationError::rule),
+            epoch = revocations.epoch(),
+            "capability token checked against revocations"
+        );
+        result
+    }
+
     /// Emit evidence for a macaroon verification decision.
     #[cfg(feature = "full-runtime")]
     fn emit_macaroon_evidence(
@@ -2804,34 +2887,25 @@ impl<Caps> Cx<Caps> {
         token: &MacaroonToken,
         result: &Result<(), VerificationError>,
     ) {
+        self.emit_macaroon_decision(token, || match result {
+            Ok(()) => ("verify_success".to_string(), 0.0),
+            Err(error) => macaroon_refusal(error),
+        });
+    }
+
+    /// Asks for the decision's name and loss only if a sink is attached.
+    #[cfg(feature = "full-runtime")]
+    fn emit_macaroon_decision(
+        &self,
+        token: &MacaroonToken,
+        decision: impl FnOnce() -> (String, f64),
+    ) {
         let Some(ref sink) = self.handles.evidence_sink else {
             return;
         };
 
         let now_ms = wall_clock_now().as_millis();
-
-        let (action, loss) = match result {
-            Ok(()) => ("verify_success".to_string(), 0.0),
-            Err(VerificationError::InvalidSignature) => ("verify_fail_signature".to_string(), 1.0),
-            Err(VerificationError::UnexpectedIdentifier { .. }) => {
-                ("verify_fail_identifier".to_string(), 1.0)
-            }
-            Err(VerificationError::CaveatFailed { index, .. }) => {
-                (format!("verify_fail_caveat_{index}"), 0.5)
-            }
-            Err(VerificationError::MissingDischarge { index, .. }) => {
-                (format!("verify_fail_missing_discharge_{index}"), 0.8)
-            }
-            Err(VerificationError::DischargeInvalid { index, .. }) => {
-                (format!("verify_fail_discharge_invalid_{index}"), 0.9)
-            }
-            Err(VerificationError::DischargeChainTooDeep { depth }) => {
-                (format!("verify_fail_discharge_chain_too_deep_{depth}"), 1.0)
-            }
-            Err(VerificationError::WeakCaveatKey) => {
-                ("verify_fail_weak_caveat_key".to_string(), 1.0)
-            }
-        };
+        let (action, loss) = decision();
 
         let entry = franken_evidence::EvidenceLedger {
             ts_unix_ms: now_ms,
@@ -8065,6 +8139,30 @@ impl<Caps> Cx<Caps> {
         }
         // Otherwise the target, now holding a no-op Waker, drops here and
         // runs no user code under the guard.
+    }
+}
+
+/// Name and loss of a refused macaroon in the evidence ledger.
+#[cfg(feature = "full-runtime")]
+fn macaroon_refusal(error: &VerificationError) -> (String, f64) {
+    match error {
+        VerificationError::InvalidSignature => ("verify_fail_signature".to_string(), 1.0),
+        VerificationError::UnexpectedIdentifier { .. } => {
+            ("verify_fail_identifier".to_string(), 1.0)
+        }
+        VerificationError::CaveatFailed { index, .. } => {
+            (format!("verify_fail_caveat_{index}"), 0.5)
+        }
+        VerificationError::MissingDischarge { index, .. } => {
+            (format!("verify_fail_missing_discharge_{index}"), 0.8)
+        }
+        VerificationError::DischargeInvalid { index, .. } => {
+            (format!("verify_fail_discharge_invalid_{index}"), 0.9)
+        }
+        VerificationError::DischargeChainTooDeep { depth } => {
+            (format!("verify_fail_discharge_chain_too_deep_{depth}"), 1.0)
+        }
+        VerificationError::WeakCaveatKey => ("verify_fail_weak_caveat_key".to_string(), 1.0),
     }
 }
 
