@@ -826,3 +826,53 @@ fn service_config_controls_restart_retention_and_log_redaction() {
     assert!(restored.session(transfer_nonce).is_none());
     assert!(!restored.config().retain_state_on_restart());
 }
+
+/// Every branch that asks for I/O authority, on the context of a real task.
+///
+/// A native task carries no virtual I/O provider, so asking for one answered
+/// "denied" for relay and IPv6 on every native context.
+#[test]
+fn a_native_task_decides_by_its_io_authority() {
+    use crate::cx::Cx;
+    use crate::cx::cap::{CapSet, CapSetRuntimeMask};
+
+    // Every capability except IO: spawn, time, random, remote.
+    type NoIo = CapSet<true, true, true, false, true>;
+    const RELAY: &str = "relay.example.net:443";
+    const PUBLIC_IPV6: &str = "[2606:4700:4700::1111]:443";
+
+    let runtime = crate::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("native runtime");
+    runtime.block_on(async {
+        let native = Cx::current().expect("root context");
+        assert!(native.capabilities().io, "the task may do I/O");
+        assert!(!native.has_io(), "and has no virtual provider");
+        let restricted = {
+            let _no_io = Cx::push_restriction(<NoIo as CapSetRuntimeMask>::MASK);
+            Cx::current().expect("restricted context")
+        };
+        assert!(!restricted.capabilities().io);
+
+        let granted = CapabilityContext::from_cx(&native, "native")
+            .await
+            .expect("a context with I/O authority");
+        // No byte budget is set, so each destination is checked on its own.
+        assert_eq!(granted.relay_capability, RelayCapability::Conditional);
+        assert_eq!(granted.ipv6_capability, Ipv6Capability::Conditional);
+        assert!(granted.check_relay_to(&native, RELAY).await);
+        assert!(granted.check_ipv6_direct_to(&native, PUBLIC_IPV6).await);
+        // The destination policy still applies to a task that may do I/O.
+        assert!(!granted.check_relay_to(&native, "127.0.0.1:443").await);
+        assert!(!granted.check_ipv6_direct_to(&native, "[::1]:443").await);
+
+        let refused = CapabilityContext::from_cx(&restricted, "restricted")
+            .await
+            .expect("a context without I/O authority");
+        assert_eq!(refused.relay_capability, RelayCapability::Denied);
+        assert_eq!(refused.ipv6_capability, Ipv6Capability::Denied);
+        // Grants derived elsewhere do not lend the asking task any authority.
+        assert!(!granted.check_relay_to(&restricted, RELAY).await);
+        assert!(!granted.check_ipv6_direct_to(&restricted, PUBLIC_IPV6).await);
+    });
+}

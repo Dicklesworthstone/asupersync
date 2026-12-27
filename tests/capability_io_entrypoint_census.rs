@@ -13,9 +13,21 @@
 //! refusal counts only when it carries `[ASUP-E009]`; any other error is
 //! recorded as `Failed`. `--nocapture` prints both tables with each error.
 //!
-//! Not covered: TLS connectors (behind the `tls` feature). The DNS
+//! The TLS handshakes need the `tls` feature and `IoUringFile` needs
+//! `io-uring` on Linux; without the feature their rows are absent. The DNS
 //! `Resolver` is covered hermetically: it queries a name server on loopback
 //! that answers one made-up name.
+//!
+//! Not listed: `io::stdin` and its siblings, because the allowed run would use
+//! the terminal of the test, and functions that take an open descriptor or
+//! stream (`from_std`, `from_raw_fd`, `pair`), because they reach nothing that
+//! their caller does not hold already. A TLS handshake over a stream that the
+//! caller holds is listed all the same: it sends and receives by itself.
+
+// The census is one future that awaits every entry point. Whether it is `Send`
+// is a question deeper than the default limit of 128 levels; the crate itself
+// sets the same limit.
+#![recursion_limit = "256"]
 
 use asupersync::Cx;
 use asupersync::cx::IoCapabilityDenied;
@@ -56,26 +68,83 @@ fn verdict<T, E: std::fmt::Display>(result: Result<T, E>) -> (Verdict, String) {
 /// The entry points, in census order.
 const ENTRY_POINTS: &[&str] = &[
     "net::lookup_all",
+    "net::lookup_one",
     "net::dns::Resolver::lookup_ip",
     "net::TcpStream::connect",
     "net::TcpStream::connect_timeout",
+    "net::TcpSocket::connect",
+    "net::happy_eyeballs_connect",
     "net::TcpListener::bind",
+    "net::TcpSocket::listen",
     "net::UdpSocket::bind",
     #[cfg(unix)]
     "net::UnixListener::bind",
     #[cfg(unix)]
     "net::UnixStream::connect",
+    #[cfg(unix)]
+    "net::unix::UnixDatagram::bind",
+    #[cfg(unix)]
+    "net::unix::UnixDatagram::connect",
+    #[cfg(unix)]
+    "net::unix::UnixDatagram::send_to",
+    #[cfg(target_os = "linux")]
+    "net::UnixListener::bind_abstract",
+    #[cfg(target_os = "linux")]
+    "net::UnixStream::connect_abstract",
+    #[cfg(target_os = "linux")]
+    "net::unix::UnixDatagram::bind_abstract",
+    #[cfg(target_os = "linux")]
+    "net::unix::UnixDatagram::connect_abstract",
+    #[cfg(feature = "tls")]
+    "tls::TlsConnector::connect",
+    #[cfg(feature = "tls")]
+    "tls::TlsAcceptor::accept",
+    #[cfg(feature = "tls")]
+    "tls::TlsAcceptor::accept_with_early_data",
     "fs::File::create",
     "fs::File::open",
     "fs::File::create_new",
+    "fs::OpenOptions::open",
     "fs::write",
+    "fs::write_atomic",
+    "fs::write_atomic_offloaded",
+    "fs::stage_write_atomic",
     "fs::read",
+    "fs::read_to_string",
+    "fs::copy",
     "fs::metadata",
+    "fs::symlink_metadata",
+    "fs::try_exists",
+    "fs::canonicalize",
+    #[cfg(unix)]
+    "fs::set_permissions",
     "fs::read_dir",
     "fs::rename",
+    "fs::hard_link",
+    #[cfg(unix)]
+    "fs::symlink",
+    #[cfg(unix)]
+    "fs::read_link",
     "fs::remove_file",
+    "fs::create_dir",
+    "fs::create_dir_all",
+    "fs::remove_dir",
+    "fs::remove_dir_all",
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    "fs::IoUringFile::open",
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    "fs::IoUringFile::create",
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    "fs::IoUringFile::open_owned",
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    "fs::IoUringFile::create_owned",
     #[cfg(any(not(feature = "slim-runtime-profile"), feature = "process"))]
     "process::Command::spawn",
+    #[cfg(all(
+        feature = "full-platform",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    "process::ExactImageCommand::spawn",
     #[cfg(unix)]
     "signal::signal",
     "http::Client::send_get",
@@ -154,6 +223,35 @@ struct Fixtures {
     name_server: SocketAddr,
     #[cfg(unix)]
     unix_peer: PathBuf,
+    #[cfg(unix)]
+    datagram_peer: PathBuf,
+    #[cfg(target_os = "linux")]
+    abstract_peer: Vec<u8>,
+    #[cfg(target_os = "linux")]
+    abstract_datagram_peer: Vec<u8>,
+    #[cfg(feature = "tls")]
+    tls: (asupersync::tls::TlsConnector, asupersync::tls::TlsAcceptor),
+}
+
+/// A client and a server that trust the certificate of the test fixtures.
+#[cfg(feature = "tls")]
+fn tls_peers() -> (asupersync::tls::TlsConnector, asupersync::tls::TlsAcceptor) {
+    use asupersync::tls::{
+        Certificate, CertificateChain, PrivateKey, TlsAcceptorBuilder, TlsConnectorBuilder,
+    };
+    const CERT: &[u8] = include_bytes!("fixtures/tls/server.crt");
+    const KEY: &[u8] = include_bytes!("fixtures/tls/server.key");
+    let connector = TlsConnectorBuilder::new()
+        .add_root_certificates(Certificate::from_pem(CERT).expect("fixture certificate"))
+        .build()
+        .expect("TLS client");
+    let acceptor = TlsAcceptorBuilder::new(
+        CertificateChain::from_pem(CERT).expect("fixture chain"),
+        PrivateKey::from_pem(KEY).expect("fixture key"),
+    )
+    .build()
+    .expect("TLS server");
+    (connector, acceptor)
 }
 
 async fn census(cx: Cx, fx: Fixtures) -> Vec<(&'static str, Verdict, String)> {
@@ -166,6 +264,10 @@ async fn census(cx: Cx, fx: Fixtures) -> Vec<(&'static str, Verdict, String)> {
     record(
         "net::lookup_all",
         verdict(asupersync::net::lookup_all("localhost:80").await),
+    );
+    record(
+        "net::lookup_one",
+        verdict(asupersync::net::lookup_one("localhost:80").await),
     );
     let resolver = Resolver::with_config(ResolverConfig {
         nameservers: vec![fx.name_server],
@@ -189,10 +291,30 @@ async fn census(cx: Cx, fx: Fixtures) -> Vec<(&'static str, Verdict, String)> {
                 .await,
         ),
     );
+    let socket = asupersync::net::TcpSocket::new_v4().expect("socket options");
+    record(
+        "net::TcpSocket::connect",
+        verdict(socket.connect(fx.tcp_target).await),
+    );
+    record(
+        "net::happy_eyeballs_connect",
+        verdict(
+            asupersync::net::happy_eyeballs_connect(
+                &[fx.tcp_target],
+                &asupersync::net::HappyEyeballsConfig::default(),
+            )
+            .await,
+        ),
+    );
     record(
         "net::TcpListener::bind",
         verdict(asupersync::net::TcpListener::bind("127.0.0.1:0").await),
     );
+    let socket = asupersync::net::TcpSocket::new_v4().expect("socket options");
+    socket
+        .bind("127.0.0.1:0".parse().expect("loopback"))
+        .expect("bind only records the address");
+    record("net::TcpSocket::listen", verdict(socket.listen(1)));
     record(
         "net::UdpSocket::bind",
         verdict(asupersync::net::UdpSocket::bind("127.0.0.1:0").await),
@@ -206,6 +328,65 @@ async fn census(cx: Cx, fx: Fixtures) -> Vec<(&'static str, Verdict, String)> {
         record(
             "net::UnixStream::connect",
             verdict(asupersync::net::UnixStream::connect(&fx.unix_peer).await),
+        );
+        use asupersync::net::unix::UnixDatagram;
+        record(
+            "net::unix::UnixDatagram::bind",
+            verdict(UnixDatagram::bind(dir.join("datagram.sock"))),
+        );
+        let datagram = UnixDatagram::unbound().expect("an unbound socket reaches nobody");
+        record(
+            "net::unix::UnixDatagram::connect",
+            verdict(datagram.connect(&fx.datagram_peer)),
+        );
+        let mut datagram = UnixDatagram::unbound().expect("an unbound socket reaches nobody");
+        record(
+            "net::unix::UnixDatagram::send_to",
+            verdict(datagram.send_to(b"census", &fx.datagram_peer).await),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use asupersync::net::unix::UnixDatagram;
+        let own_name = |kind: &str| format!("{}-own-{kind}", dir.display()).into_bytes();
+        record(
+            "net::UnixListener::bind_abstract",
+            verdict(asupersync::net::UnixListener::bind_abstract(&own_name("stream")).await),
+        );
+        record(
+            "net::UnixStream::connect_abstract",
+            verdict(asupersync::net::UnixStream::connect_abstract(&fx.abstract_peer).await),
+        );
+        record(
+            "net::unix::UnixDatagram::bind_abstract",
+            verdict(UnixDatagram::bind_abstract(&own_name("datagram"))),
+        );
+        let datagram = UnixDatagram::unbound().expect("an unbound socket reaches nobody");
+        record(
+            "net::unix::UnixDatagram::connect_abstract",
+            verdict(datagram.connect_abstract(&fx.abstract_datagram_peer)),
+        );
+    }
+    #[cfg(feature = "tls")]
+    {
+        let (connector, acceptor) = &fx.tls;
+        let (client_io, server_io) = asupersync::io::duplex(16 * 1024);
+        let (connected, accepted) = futures_lite::future::zip(
+            connector.connect("localhost", client_io),
+            acceptor.accept(server_io),
+        )
+        .await;
+        record("tls::TlsConnector::connect", verdict(connected));
+        record("tls::TlsAcceptor::accept", verdict(accepted));
+        let (client_io, server_io) = asupersync::io::duplex(16 * 1024);
+        let (_, accepted) = futures_lite::future::zip(
+            connector.connect("localhost", client_io),
+            acceptor.accept_with_early_data(server_io),
+        )
+        .await;
+        record(
+            "tls::TlsAcceptor::accept_with_early_data",
+            verdict(accepted),
         );
     }
 
@@ -222,16 +403,68 @@ async fn census(cx: Cx, fx: Fixtures) -> Vec<(&'static str, Verdict, String)> {
         verdict(asupersync::fs::File::create_new(dir.join("created_new")).await),
     );
     record(
+        "fs::OpenOptions::open",
+        verdict(
+            asupersync::fs::OpenOptions::new()
+                .read(true)
+                .open(dir.join("existing"))
+                .await,
+        ),
+    );
+    record(
         "fs::write",
         verdict(asupersync::fs::write(dir.join("written"), b"census").await),
+    );
+    record(
+        "fs::write_atomic",
+        verdict(asupersync::fs::write_atomic(dir.join("replaced"), b"census").await),
+    );
+    record(
+        "fs::write_atomic_offloaded",
+        verdict(asupersync::fs::write_atomic_offloaded(dir.join("replaced"), b"census").await),
+    );
+    record(
+        "fs::stage_write_atomic",
+        verdict(asupersync::fs::stage_write_atomic(dir.join("staged"), b"census").await),
     );
     record(
         "fs::read",
         verdict(asupersync::fs::read(dir.join("existing")).await),
     );
     record(
+        "fs::read_to_string",
+        verdict(asupersync::fs::read_to_string(dir.join("existing")).await),
+    );
+    record(
+        "fs::copy",
+        verdict(asupersync::fs::copy(dir.join("existing"), dir.join("copied")).await),
+    );
+    record(
         "fs::metadata",
         verdict(asupersync::fs::metadata(dir.join("existing")).await),
+    );
+    record(
+        "fs::symlink_metadata",
+        verdict(asupersync::fs::symlink_metadata(dir.join("existing")).await),
+    );
+    record(
+        "fs::try_exists",
+        verdict(asupersync::fs::try_exists(dir.join("existing")).await),
+    );
+    record(
+        "fs::canonicalize",
+        verdict(asupersync::fs::canonicalize(dir.join("existing")).await),
+    );
+    #[cfg(unix)]
+    record(
+        "fs::set_permissions",
+        verdict(
+            asupersync::fs::set_permissions(
+                dir.join("existing"),
+                asupersync::fs::Permissions::from_mode(0o600),
+            )
+            .await,
+        ),
     );
     record(
         "fs::read_dir",
@@ -242,9 +475,60 @@ async fn census(cx: Cx, fx: Fixtures) -> Vec<(&'static str, Verdict, String)> {
         verdict(asupersync::fs::rename(dir.join("to_rename"), dir.join("renamed")).await),
     );
     record(
+        "fs::hard_link",
+        verdict(asupersync::fs::hard_link(dir.join("existing"), dir.join("linked")).await),
+    );
+    #[cfg(unix)]
+    {
+        record(
+            "fs::symlink",
+            verdict(asupersync::fs::symlink(dir.join("existing"), dir.join("symlink")).await),
+        );
+        record(
+            "fs::read_link",
+            verdict(asupersync::fs::read_link(dir.join("existing_symlink")).await),
+        );
+    }
+    record(
         "fs::remove_file",
         verdict(asupersync::fs::remove_file(dir.join("to_remove")).await),
     );
+    record(
+        "fs::create_dir",
+        verdict(asupersync::fs::create_dir(dir.join("made")).await),
+    );
+    record(
+        "fs::create_dir_all",
+        verdict(asupersync::fs::create_dir_all(dir.join("made_all/below")).await),
+    );
+    record(
+        "fs::remove_dir",
+        verdict(asupersync::fs::remove_dir(dir.join("empty_dir")).await),
+    );
+    record(
+        "fs::remove_dir_all",
+        verdict(asupersync::fs::remove_dir_all(dir.join("full_dir")).await),
+    );
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    {
+        use asupersync::fs::IoUringFile;
+        record(
+            "fs::IoUringFile::open",
+            verdict(IoUringFile::open(dir.join("existing"))),
+        );
+        record(
+            "fs::IoUringFile::create",
+            verdict(IoUringFile::create(dir.join("ring_created"))),
+        );
+        record(
+            "fs::IoUringFile::open_owned",
+            verdict(IoUringFile::open_owned(dir.join("existing")).await),
+        );
+        record(
+            "fs::IoUringFile::create_owned",
+            verdict(IoUringFile::create_owned(dir.join("ring_created_owned")).await),
+        );
+    }
 
     #[cfg(any(not(feature = "slim-runtime-profile"), feature = "process"))]
     {
@@ -254,6 +538,17 @@ async fn census(cx: Cx, fx: Fixtures) -> Vec<(&'static str, Verdict, String)> {
             let _ = child.wait();
         });
         record("process::Command::spawn", verdict(spawned));
+    }
+    #[cfg(all(
+        feature = "full-platform",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    {
+        let spawned = asupersync::process::ExactImageCommand::new("/usr/bin/true").spawn();
+        let spawned = spawned.map(|mut child| {
+            let _ = child.wait();
+        });
+        record("process::ExactImageCommand::spawn", verdict(spawned));
     }
 
     #[cfg(unix)]
@@ -283,10 +578,36 @@ fn run_census(runtime: Runtime, label: &str, restricted: bool) {
     for file in ["existing", "to_rename", "to_remove"] {
         std::fs::write(dir.path().join(file), b"fixture").expect("create fixture");
     }
+    for folder in ["empty_dir", "full_dir/below"] {
+        std::fs::create_dir_all(dir.path().join(folder)).expect("create fixture");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("existing", dir.path().join("existing_symlink"))
+        .expect("create fixture");
     #[cfg(unix)]
     let unix_peer = dir.path().join("peer.sock");
     #[cfg(unix)]
     let _unix_listener = std::os::unix::net::UnixListener::bind(&unix_peer).expect("bind peer");
+    #[cfg(unix)]
+    let datagram_peer = dir.path().join("datagram_peer.sock");
+    #[cfg(unix)]
+    let _datagram_peer =
+        std::os::unix::net::UnixDatagram::bind(&datagram_peer).expect("bind datagram peer");
+    #[cfg(target_os = "linux")]
+    let (abstract_peer, abstract_datagram_peer, _abstract_sockets) = {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener};
+        // The folder's name makes these unique on the machine.
+        let stream = format!("{}-stream", dir.path().display()).into_bytes();
+        let datagram = format!("{}-datagram", dir.path().display()).into_bytes();
+        let sockets = (
+            UnixListener::bind_addr(&SocketAddr::from_abstract_name(&stream).expect("name"))
+                .expect("bind abstract peer"),
+            UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(&datagram).expect("name"))
+                .expect("bind abstract datagram peer"),
+        );
+        (stream, datagram, sockets)
+    };
     let target = std::net::TcpListener::bind("127.0.0.1:0").expect("bind connect target");
     let fx = Fixtures {
         dir: dir.path().to_path_buf(),
@@ -295,6 +616,14 @@ fn run_census(runtime: Runtime, label: &str, restricted: bool) {
         name_server: loopback_name_server(),
         #[cfg(unix)]
         unix_peer,
+        #[cfg(unix)]
+        datagram_peer,
+        #[cfg(target_os = "linux")]
+        abstract_peer,
+        #[cfg(target_os = "linux")]
+        abstract_datagram_peer,
+        #[cfg(feature = "tls")]
+        tls: tls_peers(),
     };
 
     let rows = runtime.block_on(async move {
@@ -321,7 +650,8 @@ fn run_census(runtime: Runtime, label: &str, restricted: bool) {
         };
         handle.join(&cx).await.expect("the census task completes")
     });
-    drop(target);
+    // A refusal must come before the effect: nobody knocked on this port.
+    assert_eq!(somebody_connected(&target), !restricted, "{label}");
 
     println!(
         "capability IO census ({label}), task Cx {}:",
@@ -342,6 +672,89 @@ fn run_census(runtime: Runtime, label: &str, restricted: bool) {
         "an I/O entry point changed how it treats the task's IO capability; see the \
          owner decision (kpmoy5.5.2) and the gate (kpmoy5.5.3)"
     );
+}
+
+/// Whether a connection to `listener` is waiting. On loopback it is as soon as
+/// the client's `connect` has returned.
+fn somebody_connected(listener: &std::net::TcpListener) -> bool {
+    listener.set_nonblocking(true).expect("nonblocking");
+    match listener.accept() {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(error) => panic!("accept: {error}"),
+    }
+}
+
+/// The gate asks the task's context and not the runtime, so a task of the
+/// deterministic runtime is refused as well, and it can open what an equal
+/// task with IO can. Connecting is tried only without IO: the virtual reactor
+/// of this runtime never reports a real socket as ready.
+#[test]
+fn a_lab_task_without_io_is_refused_a_socket_and_a_file() {
+    use asupersync::lab::{LabConfig, LabRuntime};
+    use asupersync::types::Budget;
+    use std::sync::{Arc, Mutex};
+
+    for restricted in [true, false] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("existing");
+        std::fs::write(&file, b"fixture").expect("create fixture");
+        let target = std::net::TcpListener::bind("127.0.0.1:0").expect("bind connect target");
+        let address = target.local_addr().expect("connect target addr");
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&rows);
+
+        let mut lab = LabRuntime::new(LabConfig::new(0x2501).max_steps(10_000));
+        let root = lab.state.create_root_region(Budget::INFINITE);
+        let (task, _handle) = lab
+            .state
+            .create_task(root, Budget::INFINITE, async move {
+                let cx = Cx::current().expect("lab task cx");
+                let mut child = {
+                    let _no_io =
+                        restricted.then(|| Cx::push_restriction(<NoIo as CapSetRuntimeMask>::MASK));
+                    Cx::current()
+                        .expect("ambient cx")
+                        .spawn(move |task_cx| async move {
+                            assert_eq!(task_cx.capabilities().io, !restricted);
+                            let mut rows = vec![
+                                verdict(asupersync::net::TcpListener::bind("127.0.0.1:0").await),
+                                verdict(asupersync::net::UdpSocket::bind("127.0.0.1:0").await),
+                                verdict(asupersync::fs::read(&file).await),
+                                verdict(asupersync::fs::File::open(&file).await),
+                                verdict(
+                                    task_cx
+                                        .with_ambient(asupersync::fs::File::open(&file))
+                                        .await,
+                                ),
+                            ];
+                            if restricted {
+                                rows.push(verdict(
+                                    asupersync::net::TcpStream::connect(address).await,
+                                ));
+                            }
+                            rows
+                        })
+                        .expect("spawn the census task")
+                };
+                let observed = child.join(&cx).await.expect("the census task completes");
+                *sink.lock().expect("rows") = observed;
+            })
+            .expect("create the lab task");
+        lab.scheduler.lock().schedule(task, 0);
+        lab.run_until_quiescent();
+
+        let rows = std::mem::take(&mut *rows.lock().expect("rows"));
+        println!("lab census, restricted={restricted}: {rows:?}");
+        let expected = if restricted {
+            vec![Verdict::Refused; 6]
+        } else {
+            vec![Verdict::Allowed; 5]
+        };
+        let observed: Vec<Verdict> = rows.iter().map(|(verdict, _)| *verdict).collect();
+        assert_eq!(observed, expected, "restricted={restricted}: {rows:?}");
+        assert!(!somebody_connected(&target));
+    }
 }
 
 #[test]
@@ -501,9 +914,13 @@ fn with_ambient_checks_against_the_supplied_context() {
             let _no_io = Cx::push_restriction(<NoIo as CapSetRuntimeMask>::MASK);
             Cx::current()
                 .expect("narrowed ambient cx")
-                .spawn(move |_| async move {
+                .spawn(move |task_cx| async move {
                     let own = asupersync::net::TcpListener::bind("127.0.0.1:0").await;
                     assert!(own.is_err(), "the task itself has no IO");
+                    let own = task_cx
+                        .with_ambient(asupersync::net::TcpListener::bind("127.0.0.1:0"))
+                        .await;
+                    assert!(own.is_err(), "its own context grants it none either");
                     // The full context it was handed carries IO.
                     full.with_ambient(asupersync::net::TcpListener::bind("127.0.0.1:0"))
                         .await

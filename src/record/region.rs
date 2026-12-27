@@ -602,6 +602,11 @@ struct RegionInner {
     descendant_panic: Option<crate::types::PanicPayload>,
     limits: RegionLimits,
     pending_obligations: usize,
+    /// The part of `pending_obligations` this region answers for itself:
+    /// operations the kernel may still be running. They hold its close, but
+    /// their holder may end first, and they take nothing from
+    /// `max_obligations`.
+    region_held_obligations: usize,
     /// Accepted checked obligations whose terminal lifecycle has not yet been
     /// applied to the arena. This is a close barrier, not a second quota.
     unapplied_obligations: usize,
@@ -616,6 +621,27 @@ struct RegionInner {
     /// Capability revocation is permanent even after the acknowledgement
     /// clears the pending barrier and before the terminal transition publishes.
     heap_retirement_started: bool,
+}
+
+impl RegionInner {
+    /// The obligations that count against `max_obligations`.
+    fn charged_obligations(&self) -> usize {
+        self.pending_obligations
+            .saturating_sub(self.region_held_obligations)
+    }
+}
+
+/// How an obligation is admitted to its region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmissionMode {
+    /// The caller applies the reservation to the arena itself.
+    Direct,
+    /// A checked credit the runtime applies to the arena later.
+    Checked,
+    /// A checked credit the region answers for, not its holder. It is accepted
+    /// until the region has closed, because a task may still write while its
+    /// region drains, and the kernel then owns that task's buffer as well.
+    RegionHeld,
 }
 
 /// Keeps admission-owned payloads alive until an adapter releases its locks.
@@ -810,6 +836,17 @@ impl ObligationAdmissionHandle {
         self.region
     }
 
+    /// Whether the holder has ended and its region takes no new work, so that
+    /// no task of this region can still collect what the holder left behind.
+    #[cfg(any(test, all(target_os = "linux", feature = "io-uring")))]
+    pub(crate) fn is_orphaned(&self) -> bool {
+        !self.is_live()
+            && self
+                .state
+                .upgrade()
+                .is_none_or(|state| !state.load().can_accept_work())
+    }
+
     /// Keep region payload destruction outside a caller's primitive lock.
     /// A retained region is not evidence that admission remains open or live.
     #[must_use]
@@ -853,11 +890,9 @@ impl ObligationAdmissionHandle {
             }
             if !shared {
                 if let Some(limit) = target.limits.max_obligations {
-                    if target.pending_obligations >= limit {
-                        return Err(Error::Destination(Admission::LimitReached {
-                            limit,
-                            live: target.pending_obligations,
-                        }));
+                    let live = target.charged_obligations();
+                    if live >= limit {
+                        return Err(Error::Destination(Admission::LimitReached { limit, live }));
                     }
                 }
                 target
@@ -911,13 +946,20 @@ impl ObligationAdmissionHandle {
     /// `publish` must contain only ownership setup and queue publication. In
     /// particular it must not notify, trace, drop user values, or acquire a
     /// runtime/table/primitive lock. Revocation cannot pass a published credit.
+    /// `region_held` admits an operation the kernel brings to its end.
     pub(crate) fn admit(
         &self,
         holder: TaskId,
         region: RegionId,
+        region_held: bool,
         publish: impl FnOnce(),
     ) -> Result<(), crate::runtime::obligation_mailbox::ObligationAdmissionError> {
-        self.admit_inner(holder, region, true, publish)
+        let mode = if region_held {
+            AdmissionMode::RegionHeld
+        } else {
+            AdmissionMode::Checked
+        };
+        self.admit_inner(holder, region, mode, publish)
     }
 
     pub(crate) fn reserve_direct(
@@ -925,14 +967,14 @@ impl ObligationAdmissionHandle {
         holder: TaskId,
         region: RegionId,
     ) -> Result<(), crate::runtime::obligation_mailbox::ObligationAdmissionError> {
-        self.admit_inner(holder, region, false, || {})
+        self.admit_inner(holder, region, AdmissionMode::Direct, || {})
     }
 
     fn admit_inner(
         &self,
         holder: TaskId,
         region: RegionId,
-        pending_application: bool,
+        mode: AdmissionMode,
         publish: impl FnOnce(),
     ) -> Result<(), crate::runtime::obligation_mailbox::ObligationAdmissionError> {
         use crate::runtime::obligation_mailbox::ObligationAdmissionError as Error;
@@ -945,10 +987,10 @@ impl ObligationAdmissionHandle {
         // Only the checked credit protocol carries terminal application
         // ownership through cleanup. Preserve direct/legacy Open-only
         // admission instead of widening those older registration contracts.
-        let accepts_work = if pending_application {
-            self.accepts_checked_admission(state.load())
-        } else {
-            state.load().can_accept_work()
+        let accepts_work = match mode {
+            AdmissionMode::Direct => state.load().can_accept_work(),
+            AdmissionMode::Checked => self.accepts_checked_admission(state.load()),
+            AdmissionMode::RegionHeld => !state.load().is_terminal(),
         };
         if !inner.obligation_handles_live || !accepts_work {
             return Err(Error::RegionClosed);
@@ -956,12 +998,13 @@ impl ObligationAdmissionHandle {
         if !self.live.load(Ordering::Acquire) {
             return Err(Error::HolderNotLive);
         }
-        if let Some(limit) = inner.limits.max_obligations {
-            if inner.pending_obligations >= limit {
-                return Err(Error::LimitReached {
-                    limit,
-                    live: inner.pending_obligations,
-                });
+        let region_held = mode == AdmissionMode::RegionHeld;
+        if let Some(limit) = inner.limits.max_obligations
+            && !region_held
+        {
+            let live = inner.charged_obligations();
+            if live >= limit {
+                return Err(Error::LimitReached { limit, live });
             }
         }
         let pending = inner
@@ -970,9 +1013,11 @@ impl ObligationAdmissionHandle {
             .ok_or(Error::CapacityExhausted)?;
         let unapplied = inner
             .unapplied_obligations
-            .checked_add(usize::from(pending_application))
+            .checked_add(usize::from(mode != AdmissionMode::Direct))
             .ok_or(Error::CapacityExhausted)?;
         inner.pending_obligations = pending;
+        // A part of `pending`, so it cannot overflow where `pending` did not.
+        inner.region_held_obligations += usize::from(region_held);
         inner.unapplied_obligations = unapplied;
         publish();
         Ok(())
@@ -980,7 +1025,8 @@ impl ObligationAdmissionHandle {
 
     /// Claim a terminal outcome and release live quota under the same gate as
     /// admission. The callback owns the credit's exactly-once state transition.
-    pub(crate) fn settle(&self, claim: impl FnOnce() -> bool) -> bool {
+    /// `region_held` says how the credit was admitted.
+    pub(crate) fn settle(&self, region_held: bool, claim: impl FnOnce() -> bool) -> bool {
         let Some(inner) = self.inner.upgrade() else {
             return claim();
         };
@@ -997,6 +1043,9 @@ impl ObligationAdmissionHandle {
                 debug_assert!(false, "accepted obligation quota released more than once");
                 inner.pending_obligations = 0;
             }
+        }
+        if region_held {
+            inner.region_held_obligations = inner.region_held_obligations.saturating_sub(1);
         }
         true
     }
@@ -1284,6 +1333,7 @@ impl RegionRecord {
             descendant_panic: None,
             limits: RegionLimits::UNLIMITED,
             pending_obligations: 0,
+            region_held_obligations: 0,
             unapplied_obligations: 0,
             obligation_handles_live: true,
             heap: RegionHeap::new(),
@@ -1836,11 +1886,12 @@ impl RegionRecord {
         }
 
         if let Some(limit) = inner.limits.max_obligations {
-            if inner.pending_obligations >= limit {
+            let live = inner.charged_obligations();
+            if live >= limit {
                 return Err(AdmissionError::LimitReached {
                     kind: AdmissionKind::Obligation,
                     limit,
-                    live: inner.pending_obligations,
+                    live,
                 });
             }
         }

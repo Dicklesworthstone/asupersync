@@ -142,6 +142,13 @@ items or state are not `Unpin` (`asupersync-bi2462.300`). They have explicit
 impls again, each bounded by exactly the pinned fields. The inventory now has
 149 rows and 1,099 operations.
 
+`asupersync-bi2462.250.1` added 2 operations to the row of `src/fs/uring.rs`. A
+worker that waits for a pipe or a terminal now calls `libc::poll` on the
+descriptor of the ring, in short steps, and pushes a cancel entry when nobody
+wants the result any more. The `pollfd` is a local variable, and the entry names
+its target by number and points at no memory. The buffer of the cancelled
+request stays borrowed until the ring has reported its terminal completion.
+
 ## Row Schema
 
 Each `sites[]` row must include:

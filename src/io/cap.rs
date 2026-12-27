@@ -1,25 +1,14 @@
-//! I/O capability trait for explicit capability-based I/O access.
+//! Providers of I/O that does not go to the operating system.
 //!
-//! The [`IoCap`] trait defines the capability boundary for I/O operations.
-//! Tasks can only perform I/O if they have access to an `IoCap` implementation.
+//! An [`IoCap`] describes what such a provider can do and counts its operations.
+//! [`LabIoCap`] is the one of the lab, and [`BrowserFetchIoCap`] and its siblings
+//! put the interfaces of a browser behind the same trait. `Cx::io` returns the
+//! provider of a context.
 //!
-//! # Design Rationale
-//!
-//! Asupersync uses explicit capability security - no ambient authority. I/O operations
-//! are only available when the runtime provides an `IoCap` implementation:
-//!
-//! - Production runtime provides a real I/O capability backed by the reactor
-//! - Lab runtime provides a virtual I/O capability for deterministic testing
-//! - Tests can verify that code correctly handles "no I/O" scenarios
-//!
-//! # Two-Phase I/O Model
-//!
-//! I/O operations in Asupersync follow a two-phase commit model:
-//!
-//! 1. **Submit**: Create an I/O operation (returns a handle/obligation)
-//! 2. **Complete**: Wait for completion or cancel
-//!
-//! This model allows for proper cancellation tracking and budget accounting.
+//! A native runtime attaches none. Its sockets and files are ordinary entry
+//! points of the `net` and `fs` modules, which ask for the I/O capability of the
+//! context (`cx.capabilities().io`) and refuse with
+//! [`IoCapabilityDenied`](crate::cx::IoCapabilityDenied) without it.
 
 use crate::sync::atomic::{AtomicU64, Ordering};
 use std::fmt::Debug;

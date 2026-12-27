@@ -173,7 +173,9 @@ impl CapabilityContext {
     /// Construct a capability context from a `Cx`.
     ///
     /// The derived context admits relay and IPv6 candidates only when the
-    /// caller has I/O authority and a non-exhausted resource envelope. Tight
+    /// caller has I/O authority ([`Cx::capabilities`], not the optional
+    /// virtual provider that [`Cx::has_io`] reports: a native task has none)
+    /// and a non-exhausted resource envelope. Tight
     /// envelopes downgrade broad authority to per-destination conditional
     /// checks rather than granting unbounded network reachability.
     ///
@@ -220,7 +222,7 @@ impl CapabilityContext {
 
     /// Query relay capability from Cx.
     async fn query_relay_capability(cx: &Cx) -> Result<RelayCapability, Error> {
-        if !cx.has_io() {
+        if !cx.capabilities().io {
             return Ok(RelayCapability::Denied);
         }
 
@@ -243,7 +245,7 @@ impl CapabilityContext {
 
     /// Query IPv6 capability from Cx.
     async fn query_ipv6_capability(cx: &Cx) -> Result<Ipv6Capability, Error> {
-        if !cx.has_io() {
+        if !cx.capabilities().io {
             return Ok(Ipv6Capability::Denied);
         }
 
@@ -338,7 +340,9 @@ impl CapabilityContext {
         match &self.relay_capability {
             RelayCapability::Allowed => true,
             RelayCapability::Denied => false,
-            RelayCapability::Conditional => cx.has_io() && relay_destination_allowed(destination),
+            RelayCapability::Conditional => {
+                cx.capabilities().io && relay_destination_allowed(destination)
+            }
         }
     }
 
@@ -350,7 +354,9 @@ impl CapabilityContext {
         match &self.ipv6_capability {
             Ipv6Capability::Allowed => true,
             Ipv6Capability::Denied => false,
-            Ipv6Capability::Conditional => cx.has_io() && ipv6_direct_endpoint_allowed(endpoint),
+            Ipv6Capability::Conditional => {
+                cx.capabilities().io && ipv6_direct_endpoint_allowed(endpoint)
+            }
         }
     }
 }

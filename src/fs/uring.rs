@@ -21,8 +21,8 @@
 //!   truncate effect completes before the function returns
 //! - `read`/`read_at`/`write`/`write_at` and `sync_data`/`sync_all`: lazy
 //!   futures whose poll drives one request through its terminal completion and
-//!   returns `Ready`; dropping an unpolled future has no effect, and async
-//!   cancellation cannot interleave inside that synchronous poll
+//!   returns `Ready`; dropping an unpolled future has no effect. On a regular
+//!   file async cancellation cannot interleave inside that synchronous poll
 //! - tracked operations used by teardown tests: cancellation is only a request;
 //!   drop drains their terminal completions before releasing kernel-owned data
 //! - async traits: owned buffers and file state survive a dropped borrowing
@@ -39,12 +39,38 @@
 //!   completion even if the waiting future is dropped. Its effects may commit
 //!   after cancellation, including creation, truncation, cursor changes, and
 //!   permissions. Keep the future when its result must be recovered.
+//!
+//! # Region close and interrupted waits
+//!
+//! From submission to completion the kernel owns the buffer of a read or a
+//! write. While a worker waits for it, the region of the task that asked for it
+//! answers for the operation and does not finish closing before the completion.
+//! The task itself may end first, for example after a read under a timeout.
+//! `open`, `seek`, `set_len`, `metadata` and `set_permissions` hold no region:
+//! they are plain system calls and lend the kernel nothing.
+//!
+//! A pipe, a terminal or another character device, or a socket can keep a
+//! request waiting for as long as its peer likes. There the waiting thread looks
+//! about every 20 milliseconds whether somebody still wants the result. It asks
+//! the kernel to give the request up when the task has been cancelled (and does
+//! not mask it), when the file or the owned operation was dropped, or when the
+//! task has ended and its region closes. The kernel's answer still ends the wait.
+//! A cancelled task then reads the error `ECANCELED`; a request that was given
+//! up for another reason took no effect, and the next use of the file starts it
+//! again. A request on a regular file or a block device is never given up: it
+//! ends by itself.
+//!
+//! One ring serves one file, one request at a time: a second positioned
+//! operation on the same pipe waits for the first.
 
 #![cfg(all(target_os = "linux", feature = "io-uring"))]
 #![allow(unsafe_code)]
 
+use crate::cx::Cx;
 use crate::fs::metadata::{Metadata, Permissions};
 use crate::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
+use crate::record::ObligationAbortReason;
+use crate::runtime::obligation_mailbox::ObligationToken;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use io_uring::{IoUring, opcode, types};
 use parking_lot::Mutex;
@@ -53,6 +79,7 @@ use std::future::Future;
 use std::io::{self, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -60,6 +87,10 @@ use std::task::{Context, Poll, Wake, Waker};
 
 /// Default io_uring queue size for file operations.
 const DEFAULT_ENTRIES: u32 = 64;
+
+/// How long a worker waits for a pipe or a terminal before it looks whether
+/// somebody still wants the result.
+const INTEREST_CHECK_MS: i32 = 20;
 
 /// High bits reserved for operation kind tags in io_uring `user_data`.
 const USER_DATA_KIND_SHIFT: u32 = 56;
@@ -74,6 +105,8 @@ enum OpKind {
     Fsync = 3,
     Fdatasync = 4,
     Close = 5,
+    /// Asks the kernel to give up the request of the same sequence number.
+    Cancel = 6,
 }
 
 impl OpKind {
@@ -88,6 +121,7 @@ impl OpKind {
             3 => Some(Self::Fsync),
             4 => Some(Self::Fdatasync),
             5 => Some(Self::Close),
+            6 => Some(Self::Cancel),
             _ => None,
         }
     }
@@ -114,6 +148,9 @@ struct IoUringFileInner {
     ring: Mutex<IoUring>,
     /// The open file descriptor.
     fd: OwnedFd,
+    /// A request can wait for as long as a peer likes, as on a pipe or a
+    /// terminal, so the kernel may be asked to give it up.
+    interruptible: bool,
     /// Logical file position for sequential read/write.
     position: AtomicU64,
     /// Serializes implicit-cursor operations and logical seeks.
@@ -208,7 +245,7 @@ fn mark_tracked_op_complete(inner: &IoUringFileInner, user_data: u64, result: i3
         Some(OpKind::Fsync | OpKind::Fdatasync) => {
             mark_op_complete(&inner.sync_state, user_data, result)
         }
-        Some(OpKind::Close) | None => false,
+        Some(OpKind::Close | OpKind::Cancel) | None => false,
     }
 }
 
@@ -280,6 +317,229 @@ fn drain_tracked_until_quiescent(
     }
 }
 
+/// Why a request ended without having taken effect: the kernel gave it up
+/// because nobody wanted its result any more.
+#[derive(Debug)]
+struct GivenUp;
+
+impl std::fmt::Display for GivenUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the io_uring request was given up before it took effect")
+    }
+}
+
+impl std::error::Error for GivenUp {}
+
+fn given_up_error() -> io::Error {
+    io::Error::other(GivenUp)
+}
+
+fn is_given_up(error: &io::Error) -> bool {
+    let inner = error.get_ref();
+    inner.is_some_and(<dyn std::error::Error + Send + Sync>::is::<GivenUp>)
+}
+
+fn cancelled_error() -> io::Error {
+    io::Error::from_raw_os_error(libc::ECANCELED)
+}
+
+/// The error a caller sees for a request that was given up.
+fn report_given_up(error: io::Error) -> io::Error {
+    if is_given_up(&error) {
+        cancelled_error()
+    } else {
+        error
+    }
+}
+
+/// What the current task does with a request of this file that was given up:
+/// an error if it is cancelled itself, else it may start the request again.
+fn retry_given_up() -> io::Result<()> {
+    if Requester::CurrentTask.is_cancelled() {
+        Err(cancelled_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Who waits for the result of a request.
+#[derive(Clone, Copy)]
+enum Requester<'a> {
+    /// The task that polls, which blocks its own thread until the completion.
+    CurrentTask,
+    /// A task whose request a worker carries out; it may go away meanwhile.
+    Offloaded(&'a RegionOperation),
+}
+
+impl Requester<'_> {
+    /// Nobody is left to take the result.
+    fn is_gone(self) -> bool {
+        match self {
+            Self::CurrentTask => false,
+            Self::Offloaded(operation) => operation.is_abandoned(),
+        }
+    }
+
+    /// Marks the request as about to reach the kernel, unless nobody waits.
+    fn start(self) -> bool {
+        match self {
+            Self::CurrentTask => true,
+            Self::Offloaded(operation) => operation.start(),
+        }
+    }
+
+    /// The task has a cancel request that it does not mask.
+    fn is_cancelled(self) -> bool {
+        let cancelled = |cx: &Cx| cx.observable_cancel_reason().is_some();
+        match self {
+            Self::CurrentTask => Cx::with_current(cancelled).unwrap_or(false),
+            Self::Offloaded(operation) => operation.cx.as_ref().is_some_and(cancelled),
+        }
+    }
+}
+
+/// A request that a worker carries out for a task.
+///
+/// The kernel owns its buffer from submission to completion, and the task may
+/// be gone long before that: a read under a timeout drops its future and the
+/// task ends normally. So the task's region answers for the request, and the
+/// worker settles that obligation after the kernel's completion.
+struct RegionOperation {
+    /// The context of the task that asked; `None` outside a task.
+    cx: Option<Cx>,
+    claim: Mutex<OperationClaim>,
+}
+
+struct OperationClaim {
+    /// The request goes to the kernel. Until then giving up needs no kernel.
+    started: bool,
+    /// The file or the future that would have taken the result was dropped.
+    dropped: bool,
+    /// `None` without a runtime, and once settled.
+    obligation: Option<ObligationToken>,
+}
+
+impl RegionOperation {
+    /// Registers a request of the current task. The worker's half settles the
+    /// obligation; dropping the other half tells the worker that nobody waits.
+    fn begin() -> (OperationWorker, OperationWaiter) {
+        let cx = Cx::current();
+        let obligation = cx.as_ref().and_then(Cx::register_kernel_io);
+        let operation = Arc::new(Self {
+            cx,
+            claim: Mutex::new(OperationClaim {
+                started: false,
+                dropped: false,
+                obligation,
+            }),
+        });
+        (
+            OperationWorker(Arc::clone(&operation)),
+            OperationWaiter(operation),
+        )
+    }
+
+    fn start(&self) -> bool {
+        let mut claim = self.claim.lock();
+        claim.started = !claim.dropped;
+        claim.started
+    }
+
+    fn is_abandoned(&self) -> bool {
+        let claim = self.claim.lock();
+        claim.dropped
+            || claim
+                .obligation
+                .as_ref()
+                .is_some_and(ObligationToken::is_orphaned)
+    }
+
+    /// Takes the obligation out, so that it is settled outside this lock.
+    fn take_obligation(&self) -> Option<ObligationToken> {
+        self.claim.lock().obligation.take()
+    }
+}
+
+struct OperationWorker(Arc<RegionOperation>);
+
+impl OperationWorker {
+    /// Runs the request unless its waiter has gone before it began.
+    ///
+    /// On a file whose requests can wait for a peer it begins only when it has
+    /// the ring: until then it may wait behind another task's request, and its
+    /// region must not have to wait for that one too.
+    fn run<T>(
+        self,
+        file: &IoUringFile,
+        request: impl FnOnce(Requester<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let requester = Requester::Offloaded(&self.0);
+        let wanted = if file.inner.interruptible {
+            !requester.is_gone()
+        } else {
+            requester.start()
+        };
+        if !wanted {
+            return Err(given_up_error());
+        }
+        let result = request(requester);
+        if !result.as_ref().is_err_and(is_given_up)
+            && let Some(obligation) = self.0.take_obligation()
+        {
+            let _ = obligation.commit();
+        }
+        result
+    }
+}
+
+impl Drop for OperationWorker {
+    /// Reached with an open obligation only if the request was given up, never
+    /// ran, or panicked. The kernel holds nothing then either.
+    fn drop(&mut self) {
+        if let Some(obligation) = self.0.take_obligation() {
+            let _ = obligation.abort(ObligationAbortReason::Cancel);
+        }
+    }
+}
+
+struct OperationWaiter(Arc<RegionOperation>);
+
+impl Drop for OperationWaiter {
+    fn drop(&mut self) {
+        let unstarted = {
+            let mut claim = self.0.claim.lock();
+            claim.dropped = true;
+            if claim.started {
+                None
+            } else {
+                claim.obligation.take()
+            }
+        };
+        // The request may stay queued behind other blocking work or another
+        // request for long. The kernel has not seen it, so the region need not
+        // wait for that.
+        if let Some(obligation) = unstarted {
+            let _ = obligation.abort(ObligationAbortReason::Cancel);
+        }
+    }
+}
+
+/// Waits at most `timeout_ms` for a completion in the ring, without taking it.
+fn wait_for_completion(ring: &IoUring, timeout_ms: i32) -> io::Result<bool> {
+    let mut ready = libc::pollfd {
+        fd: ring.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `ready` is one initialized pollfd that outlives the call, and the
+    // ring keeps its descriptor open.
+    let count = unsafe { libc::poll(&raw mut ready, 1, timeout_ms) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(count > 0)
+}
+
 /// Armed guard for a synchronous SQE that may reference caller-owned memory.
 ///
 /// The guard is created immediately after publishing the SQE and is disarmed
@@ -289,17 +549,48 @@ struct SubmittedOperationGuard<'a> {
     file: &'a IoUringFile,
     ring: &'a mut IoUring,
     expected_user_data: u64,
+    requester: Requester<'a>,
+    /// The kernel has been asked to give the request up.
+    giving_up: bool,
     completed: bool,
 }
 
 impl<'a> SubmittedOperationGuard<'a> {
-    fn new(file: &'a IoUringFile, ring: &'a mut IoUring, expected_user_data: u64) -> Self {
+    fn new(
+        file: &'a IoUringFile,
+        ring: &'a mut IoUring,
+        expected_user_data: u64,
+        requester: Requester<'a>,
+    ) -> Self {
         Self {
             file,
             ring,
             expected_user_data,
+            requester,
+            giving_up: false,
             completed: false,
         }
+    }
+
+    /// Submits what is queued and waits a short while. If nothing came and
+    /// nobody wants the result any more, queues a cancel request, which the next
+    /// round submits. The request may be between two states of the kernel where
+    /// a cancel does not find it, so every later round asks again.
+    fn wait_while_wanted(&mut self) -> io::Result<usize> {
+        self.ring.submit()?;
+        if !wait_for_completion(self.ring, INTEREST_CHECK_MS)?
+            && (self.requester.is_gone() || self.requester.is_cancelled())
+        {
+            let cancel = opcode::AsyncCancel::new(self.expected_user_data)
+                .build()
+                .user_data(OpKind::Cancel.encode(self.expected_user_data));
+            // SAFETY: A cancel request names its target by number and points at
+            // no memory.
+            if unsafe { self.ring.submission().push(&cancel) }.is_ok() {
+                self.giving_up = true;
+            }
+        }
+        Ok(0)
     }
 
     fn drain_to_completion(&mut self) -> i32 {
@@ -311,7 +602,11 @@ impl<'a> SubmittedOperationGuard<'a> {
                 return (Ok(0), Some(result));
             }
 
-            let wait_result = self.ring.submit_and_wait(1);
+            let wait_result = if self.file.inner.interruptible {
+                self.wait_while_wanted()
+            } else {
+                self.ring.submit_and_wait(1)
+            };
             let completion = self
                 .file
                 .drain_completions_locked(self.ring, Some(self.expected_user_data));
@@ -319,10 +614,15 @@ impl<'a> SubmittedOperationGuard<'a> {
         })
     }
 
-    fn wait(mut self) -> i32 {
+    fn wait(mut self) -> io::Result<i32> {
         let result = self.drain_to_completion();
         self.completed = true;
-        result
+        // A request that already runs in a kernel worker is interrupted there
+        // and reports that. Any other result is the request's own: it won.
+        if self.giving_up && (result == -libc::ECANCELED || result == -libc::EINTR) {
+            return Err(given_up_error());
+        }
+        Ok(result)
     }
 }
 
@@ -470,14 +770,24 @@ impl IoUringFile {
 
         // SAFETY: fd is a newly opened file descriptor that we own.
         let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        Self::with_descriptor(owned_fd, 0)
+    }
 
+    fn with_descriptor(fd: OwnedFd, position: u64) -> io::Result<Self> {
+        // `File` only lends its metadata call here; the descriptor comes back.
+        let file = std::fs::File::from(fd);
+        let interruptible = file.metadata().is_ok_and(|metadata| {
+            let kind = metadata.file_type();
+            kind.is_fifo() || kind.is_char_device() || kind.is_socket()
+        });
         let ring = IoUring::new(DEFAULT_ENTRIES)?;
 
         Ok(Self {
             inner: Arc::new(IoUringFileInner {
                 ring: Mutex::new(ring),
-                fd: owned_fd,
-                position: AtomicU64::new(0),
+                fd: OwnedFd::from(file),
+                interruptible,
+                position: AtomicU64::new(position),
                 cursor_lock: Mutex::new(()),
                 read_state: Mutex::new(OpState::Idle),
                 write_state: Mutex::new(OpState::Idle),
@@ -498,21 +808,7 @@ impl IoUringFile {
         // SAFETY: caller guarantees fd is valid and not used elsewhere
         let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let position = Self::current_fd_position(owned_fd.as_raw_fd())?;
-        let ring = IoUring::new(DEFAULT_ENTRIES)?;
-
-        Ok(Self {
-            inner: Arc::new(IoUringFileInner {
-                ring: Mutex::new(ring),
-                fd: owned_fd,
-                position: AtomicU64::new(position),
-                cursor_lock: Mutex::new(()),
-                read_state: Mutex::new(OpState::Idle),
-                write_state: Mutex::new(OpState::Idle),
-                sync_state: Mutex::new(OpState::Idle),
-                next_user_data: AtomicU64::new(1),
-            }),
-            trait_io: Mutex::new(TraitIoState::default()),
-        })
+        Self::with_descriptor(owned_fd, position)
     }
 
     /// Reads bytes from the file at the current position.
@@ -548,7 +844,8 @@ impl IoUringFile {
     ///
     /// Polling the returned future drives one `IORING_OP_WRITE` through its
     /// terminal completion and returns `Ready`. Dropping it before its first
-    /// poll has no effect; cancellation cannot interleave inside the poll.
+    /// poll has no effect. On a regular file
+    /// cancellation cannot interleave inside the poll.
     #[must_use]
     pub fn write<'a>(&'a self, buf: &'a [u8]) -> WriteFuture<'a> {
         WriteFuture {
@@ -764,17 +1061,27 @@ impl IoUringFile {
         &self,
         entry: &io_uring::squeue::Entry,
         expected_user_data: u64,
+        requester: Requester<'_>,
     ) -> io::Result<i32> {
         let mut ring = self.inner.ring.lock();
+        // The wait for the ring can have been long. A read that nobody takes
+        // would swallow bytes of a pipe.
+        if self.inner.interruptible && (requester.is_gone() || !requester.start()) {
+            return Err(given_up_error());
+        }
         let _ = self.drain_completions_locked(&mut ring, None);
         self.push_entry_with_recovery(&mut ring, entry)?;
 
-        let submitted = SubmittedOperationGuard::new(self, &mut ring, expected_user_data);
-        Ok(submitted.wait())
+        SubmittedOperationGuard::new(self, &mut ring, expected_user_data, requester).wait()
     }
 
     /// Blocking read using io_uring (for poll-based async trait).
-    fn blocking_read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    fn blocking_read_at(
+        &self,
+        buf: &mut [u8],
+        offset: u64,
+        requester: Requester<'_>,
+    ) -> io::Result<usize> {
         let offset = Self::checked_io_offset(offset)?;
         let fd = self.inner.fd.as_raw_fd();
         let user_data = self.allocate_user_data(OpKind::Read);
@@ -787,7 +1094,7 @@ impl IoUringFile {
         .build()
         .user_data(user_data);
 
-        let result = self.submit_and_wait(&entry, user_data)?;
+        let result = self.submit_and_wait(&entry, user_data, requester)?;
         if result < 0 {
             Err(io::Error::from_raw_os_error(-result))
         } else {
@@ -796,7 +1103,12 @@ impl IoUringFile {
     }
 
     /// Blocking write using io_uring (for poll-based async trait).
-    fn blocking_write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
+    fn blocking_write_at(
+        &self,
+        buf: &[u8],
+        offset: u64,
+        requester: Requester<'_>,
+    ) -> io::Result<usize> {
         let offset = Self::checked_io_offset(offset)?;
         let fd = self.inner.fd.as_raw_fd();
         let user_data = self.allocate_user_data(OpKind::Write);
@@ -809,7 +1121,7 @@ impl IoUringFile {
         .build()
         .user_data(user_data);
 
-        let result = self.submit_and_wait(&entry, user_data)?;
+        let result = self.submit_and_wait(&entry, user_data, requester)?;
         if result < 0 {
             Err(io::Error::from_raw_os_error(-result))
         } else {
@@ -818,7 +1130,7 @@ impl IoUringFile {
     }
 
     /// Blocking sync using io_uring.
-    fn blocking_sync(&self, datasync: bool) -> io::Result<()> {
+    fn blocking_sync(&self, datasync: bool, requester: Requester<'_>) -> io::Result<()> {
         let fd = self.inner.fd.as_raw_fd();
         let kind = if datasync {
             OpKind::Fdatasync
@@ -832,7 +1144,7 @@ impl IoUringFile {
         }
         let entry = builder.build().user_data(user_data);
 
-        let result = self.submit_and_wait(&entry, user_data)?;
+        let result = self.submit_and_wait(&entry, user_data, requester)?;
         if result < 0 {
             Err(io::Error::from_raw_os_error(-result))
         } else {
@@ -1242,7 +1554,13 @@ impl std::future::Future for ReadFuture<'_> {
         }
         let result = this
             .file
-            .read_synchronously(this.buf, this.offset, this.update_position);
+            .read_synchronously(
+                this.buf,
+                this.offset,
+                this.update_position,
+                Requester::CurrentTask,
+            )
+            .map_err(report_given_up);
         this.done = true;
         Poll::Ready(result)
     }
@@ -1267,7 +1585,13 @@ impl std::future::Future for WriteFuture<'_> {
         }
         let result = this
             .file
-            .write_synchronously(this.buf, this.offset, this.update_position);
+            .write_synchronously(
+                this.buf,
+                this.offset,
+                this.update_position,
+                Requester::CurrentTask,
+            )
+            .map_err(report_given_up);
         this.done = true;
         Poll::Ready(result)
     }
@@ -1292,7 +1616,11 @@ impl std::future::Future for SyncFuture<'_> {
         let result = this
             .file
             .prepare_synchronous_operation(false, false)
-            .and_then(|()| this.file.blocking_sync(this.datasync));
+            .and_then(|()| {
+                this.file
+                    .blocking_sync(this.datasync, Requester::CurrentTask)
+            })
+            .map_err(report_given_up);
         this.done = true;
         Poll::Ready(result)
     }
@@ -1304,6 +1632,7 @@ impl IoUringFile {
         buf: &mut [u8],
         offset: Option<u64>,
         update_position: bool,
+        requester: Requester<'_>,
     ) -> io::Result<usize> {
         if let Some(offset) = offset {
             Self::checked_io_offset(offset)?;
@@ -1312,7 +1641,7 @@ impl IoUringFile {
         if update_position {
             let _cursor_guard = self.inner.cursor_lock.lock();
             let offset = self.inner.position.load(Ordering::Relaxed);
-            let result = self.blocking_read_at(buf, offset);
+            let result = self.blocking_read_at(buf, offset, requester);
             if let Ok(count) = result {
                 self.inner
                     .position
@@ -1323,6 +1652,7 @@ impl IoUringFile {
             self.blocking_read_at(
                 buf,
                 offset.ok_or_else(|| missing_explicit_offset_error("read"))?,
+                requester,
             )
         }
     }
@@ -1332,6 +1662,7 @@ impl IoUringFile {
         buf: &[u8],
         offset: Option<u64>,
         update_position: bool,
+        requester: Requester<'_>,
     ) -> io::Result<usize> {
         if let Some(offset) = offset {
             Self::checked_io_offset(offset)?;
@@ -1342,7 +1673,7 @@ impl IoUringFile {
         if update_position {
             let _cursor_guard = self.inner.cursor_lock.lock();
             let offset = self.inner.position.load(Ordering::Relaxed);
-            let result = self.blocking_write_at(buf, offset);
+            let result = self.blocking_write_at(buf, offset, requester);
             if let Ok(count) = result {
                 self.inner
                     .position
@@ -1353,6 +1684,7 @@ impl IoUringFile {
             self.blocking_write_at(
                 buf,
                 offset.ok_or_else(|| missing_explicit_offset_error("write"))?,
+                requester,
             )
         }
     }
@@ -1379,8 +1711,13 @@ impl IoUringFile {
     /// worker claims the request, dropping the future discards its result, but
     /// the worker retains the file and buffer until terminal kernel completion;
     /// the cursor may still advance. Keep the future and resume polling it when
-    /// the result must survive a cancelled wait. This is not region-drain or
-    /// hard-cancellation enforcement.
+    /// the result must survive a cancelled wait. The region of the calling task
+    /// does not finish closing before that completion.
+    ///
+    /// On a pipe, a terminal or another descriptor that waits for a peer, the
+    /// worker asks the kernel to give the request up once the future is dropped
+    /// or the task is cancelled. A cancelled task gets its buffer back with an
+    /// `ECANCELED` error. See the [module documentation](self).
     ///
     /// ```no_run
     /// use asupersync::fs::uring::IoUringFile;
@@ -1394,8 +1731,8 @@ impl IoUringFile {
     /// }
     /// ```
     pub async fn read_owned(self: Arc<Self>, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
-        self.run_owned_buffer_io(buffer, |file, bytes| {
-            file.read_synchronously(bytes, None, true)
+        self.run_owned_buffer_io(buffer, |file, bytes, requester| {
+            file.read_synchronously(bytes, None, true, requester)
         })
         .await
     }
@@ -1409,8 +1746,8 @@ impl IoUringFile {
         buffer: Vec<u8>,
         offset: u64,
     ) -> (io::Result<usize>, Vec<u8>) {
-        self.run_owned_buffer_io(buffer, move |file, bytes| {
-            file.read_synchronously(bytes, Some(offset), false)
+        self.run_owned_buffer_io(buffer, move |file, bytes, requester| {
+            file.read_synchronously(bytes, Some(offset), false, requester)
         })
         .await
     }
@@ -1423,8 +1760,8 @@ impl IoUringFile {
     /// request, dropping the future does not undo bytes already written or stop
     /// the kernel from completing the write.
     pub async fn write_owned(self: Arc<Self>, buffer: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
-        self.run_owned_buffer_io(buffer, |file, bytes| {
-            file.write_synchronously(bytes, None, true)
+        self.run_owned_buffer_io(buffer, |file, bytes, requester| {
+            file.write_synchronously(bytes, None, true, requester)
         })
         .await
     }
@@ -1438,8 +1775,8 @@ impl IoUringFile {
         buffer: Vec<u8>,
         offset: u64,
     ) -> (io::Result<usize>, Vec<u8>) {
-        self.run_owned_buffer_io(buffer, move |file, bytes| {
-            file.write_synchronously(bytes, Some(offset), false)
+        self.run_owned_buffer_io(buffer, move |file, bytes, requester| {
+            file.write_synchronously(bytes, Some(offset), false, requester)
         })
         .await
     }
@@ -1519,23 +1856,27 @@ impl IoUringFile {
     async fn run_owned_buffer_io(
         self: Arc<Self>,
         buffer: Vec<u8>,
-        operation: impl FnOnce(&Self, &mut [u8]) -> io::Result<usize> + Send + 'static,
+        operation: impl FnOnce(&Self, &mut [u8], Requester<'_>) -> io::Result<usize> + Send + 'static,
     ) -> (io::Result<usize>, Vec<u8>) {
         // Admission refusal must return the user's allocation. The worker
         // removes it only after claiming the closure, and retains it on its own
         // stack through submit_and_wait's terminal-completion guard.
         let retained = Arc::new(Mutex::new(Some(buffer)));
         let worker_buffer = Arc::clone(&retained);
+        let (worker, waiter) = RegionOperation::begin();
         let result = self
             .run_owned_io(move |file| {
                 let mut buffer = worker_buffer
                     .lock()
                     .take()
                     .expect("owned io_uring buffer is claimed once");
-                let result = operation(file, &mut buffer);
+                let result = worker
+                    .run(file, |requester| operation(file, &mut buffer, requester))
+                    .map_err(report_given_up);
                 Ok((result, buffer))
             })
             .await;
+        drop(waiter);
         match result {
             Ok(completed) => completed,
             Err(error) => (
@@ -1549,11 +1890,19 @@ impl IoUringFile {
     }
 
     async fn run_owned_sync(self: Arc<Self>, datasync: bool) -> io::Result<()> {
-        self.run_owned_io(move |file| {
-            file.prepare_synchronous_operation(false, false)?;
-            file.blocking_sync(datasync)
-        })
-        .await
+        let (worker, waiter) = RegionOperation::begin();
+        let result = self
+            .run_owned_io(move |file| {
+                worker
+                    .run(file, |requester| {
+                        file.prepare_synchronous_operation(false, false)?;
+                        file.blocking_sync(datasync, requester)
+                    })
+                    .map_err(report_given_up)
+            })
+            .await;
+        drop(waiter);
+        result
     }
 }
 
@@ -1710,6 +2059,8 @@ impl TraitIoState {
                     self.pending = Some(TraitOperation::Read { future, start });
                     Poll::Pending
                 }
+                // Its reader starts it again; the observer has seen no failure.
+                Poll::Ready(Err(error)) if is_given_up(&error) => Poll::Ready(Ok(())),
                 Poll::Ready(result) => {
                     let bytes = result?;
                     if !bytes.is_empty() {
@@ -1736,6 +2087,8 @@ impl TraitIoState {
                         });
                         Poll::Pending
                     }
+                    // Nothing was written, so there is no credit to keep.
+                    Poll::Ready(Err(error)) if is_given_up(&error) => Poll::Ready(Ok(())),
                     Poll::Ready(result) => {
                         if !retryable {
                             return Poll::Ready(result.map(|_| ()));
@@ -1754,6 +2107,7 @@ impl TraitIoState {
                     self.pending = Some(TraitOperation::Sync(future));
                     Poll::Pending
                 }
+                Poll::Ready(Err(error)) if is_given_up(&error) => Poll::Ready(Ok(())),
                 Poll::Ready(result) => Poll::Ready(result),
             },
             TraitOperation::Seek {
@@ -1851,6 +2205,23 @@ impl IoUringFile {
             None => Box::pin(std::future::ready(run())),
         }
     }
+
+    /// [`Self::submit_trait_io`] for a request whose buffer the kernel owns
+    /// until its completion: the region of the current task answers for it.
+    fn submit_trait_transfer<T: Send + 'static>(
+        inner: &Arc<IoUringFileInner>,
+        request: impl FnOnce(&Self, Requester<'_>) -> io::Result<T> + Send + 'static,
+    ) -> TraitIoFuture<T> {
+        let (worker, waiter) = RegionOperation::begin();
+        let result = Self::submit_trait_io(inner, move |file| {
+            worker.run(file, |requester| request(file, requester))
+        });
+        Box::pin(async move {
+            let result = result.await;
+            drop(waiter);
+            result
+        })
+    }
 }
 
 impl AsyncRead for IoUringFile {
@@ -1884,6 +2255,9 @@ impl AsyncRead for IoUringFile {
                                 state.pending = Some(TraitOperation::Read { future, start });
                                 return Poll::Pending;
                             }
+                            Poll::Ready(Err(error)) if is_given_up(&error) => {
+                                retry_given_up()?;
+                            }
                             Poll::Ready(result) => {
                                 let bytes = result?;
                                 if bytes.is_empty() {
@@ -1896,10 +2270,10 @@ impl AsyncRead for IoUringFile {
                     None => {
                         let length = buf.remaining().min(TRAIT_IO_CHUNK_BYTES);
                         let start = inner.position.load(Ordering::Relaxed);
-                        let future = Self::submit_trait_io(inner, move |file| {
+                        let future = Self::submit_trait_transfer(inner, move |file, requester| {
                             let mut bytes = vec![0; length];
                             let offset = file.inner.position.load(Ordering::Relaxed);
-                            let count = file.blocking_read_at(&mut bytes, offset)?;
+                            let count = file.blocking_read_at(&mut bytes, offset, requester)?;
                             file.inner
                                 .position
                                 .store(offset.saturating_add(count as u64), Ordering::Relaxed);
@@ -1954,6 +2328,10 @@ impl AsyncWrite for IoUringFile {
                                 });
                                 Poll::Pending
                             }
+                            Poll::Ready(Err(error)) if is_given_up(&error) => {
+                                retry_given_up()?;
+                                continue;
+                            }
                             Poll::Ready(result) => Poll::Ready(result),
                         };
                     }
@@ -1961,9 +2339,9 @@ impl AsyncWrite for IoUringFile {
                         state.rewind_read_ahead(inner)?;
                         let chunk = Arc::new(buf[..buf.len().min(TRAIT_IO_CHUNK_BYTES)].to_vec());
                         let submitted = Arc::clone(&chunk);
-                        let future = Self::submit_trait_io(inner, move |file| {
+                        let future = Self::submit_trait_transfer(inner, move |file, requester| {
                             let offset = file.inner.position.load(Ordering::Relaxed);
-                            let written = file.blocking_write_at(&submitted, offset)?;
+                            let written = file.blocking_write_at(&submitted, offset, requester)?;
                             file.inner
                                 .position
                                 .store(offset.saturating_add(written as u64), Ordering::Relaxed);
@@ -1999,14 +2377,18 @@ impl AsyncWrite for IoUringFile {
                                 state.pending = Some(TraitOperation::Sync(future));
                                 Poll::Pending
                             }
+                            Poll::Ready(Err(error)) if is_given_up(&error) => {
+                                retry_given_up()?;
+                                continue;
+                            }
                             Poll::Ready(result) => Poll::Ready(result),
                         };
                     }
                     None => {
-                        state.pending =
-                            Some(TraitOperation::Sync(Self::submit_trait_io(inner, |file| {
-                                file.blocking_sync(true)
-                            })));
+                        let future = Self::submit_trait_transfer(inner, |file, requester| {
+                            file.blocking_sync(true, requester)
+                        });
+                        state.pending = Some(TraitOperation::Sync(future));
                     }
                     other => {
                         state.pending = other;

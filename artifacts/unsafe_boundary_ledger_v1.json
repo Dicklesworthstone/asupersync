@@ -46,7 +46,8 @@
       "asupersync-bi2462.251 (2026-12-23) adds no unsafe site: a child enters its cgroup in the pre-exec hook that exists. It puts the 40 locators of src/process.rs, most of which had moved, back on their lines.",
       "asupersync-bi2462.177 (2026-12-23) removes two poll locators from src/runtime/reactor/completion.rs (three polls become one helper), re-locates the other ten, and corrects the safety invariant: teardown closes the duplicated descriptors, and a descriptor that cannot be duplicated refuses the operation.",
       "asupersync-7tg3di (2026-12-25) adds no unsafe site. The libc::waitid site of src/process.rs can now also wait for the exit (without WNOHANG), and on macOS the exact-image child uses it too, so that its group is killed while the unreaped leader still reserves the number. Both locators at the end of the file move with the code.",
-      "asupersync-bi2462.194 (2026-12-25) matches every locator again, by exact statement text and order: 416 positions were stale and 565 sites had no locator at their line. New are the reviewed rows for the 26 files with hand-written pin projections of 7ea11dd6a, the CPU affinity calls, two test wakers and one benchmark allocator, the rows of 14 files into which test modules were split, and the category pin-projection. This is source alignment and a source review, not an executed contract or a platform safety receipt."
+      "asupersync-bi2462.194 (2026-12-25) matches every locator again, by exact statement text and order: 416 positions were stale and 565 sites had no locator at their line. New are the reviewed rows for the 26 files with hand-written pin projections of 7ea11dd6a, the CPU affinity calls, two test wakers and one benchmark allocator, the rows of 14 files into which test modules were split, and the category pin-projection. This is source alignment and a source review, not an executed contract or a platform safety receipt.",
+      "asupersync-bi2462.250.1 adds 2 reviewed places in src/fs/uring.rs (the wait for a completion and the cancel request of a blocked pipe) and moves the lines of 13 others. This is a source review, not an executed contract."
     ]
   },
   "required_row_fields": [
@@ -387,10 +388,10 @@
   },
   "summary": {
     "boundary_rows": 149,
-    "operation_count": 1099,
+    "operation_count": 1101,
     "operation_kind_counts": {
       "allow_unsafe_code": 163,
-      "unsafe_block": 796,
+      "unsafe_block": 798,
       "unsafe_fn": 116,
       "unsafe_impl": 24,
       "unsafe_trait": 0
@@ -2047,7 +2048,7 @@
       "scope": "file-or-item-boundary",
       "feature_or_platform_gate": "see source cfg attributes and Cargo feature gates",
       "why_safe_rust_is_insufficient": "Initial inventory row: this path contains one or more unsafe operations or unsafe-code allow scopes. UNSAFE-2 must enforce exact live-site matching and may split this row into narrower item rows where useful.",
-      "safety_invariant": "Raw file descriptors and platform handles must be validated before wrapping; ownership transfer into OwnedFd/handle wrappers must occur exactly once.",
+      "safety_invariant": "Raw file descriptors and platform handles must be validated before wrapping; ownership transfer into OwnedFd/handle wrappers must occur exactly once. A buffer that a submitted read or write names stays borrowed until the ring has reported that entry's terminal completion, also while the entry is being cancelled. The wait polls one initialized pollfd with the descriptor of the ring that the caller holds, and a cancel entry names its target by number and points at no memory.",
       "expected_evidence": "Category-specific evidence is defined in docs/unsafe_boundary_ledger.md; this inventory row records the current boundary and must be refined before closing UNSAFE-2 if exact per-block enforcement needs a narrower row.",
       "explicit_no_claims": [
         "This row is an inventory and schema baseline, not fresh execution proof for every platform path.",
@@ -2056,57 +2057,67 @@
       "operation_locators": [
         {
           "kind": "allow_unsafe_code",
-          "line": 44,
+          "line": 67,
           "pattern": "#![allow(unsafe_code)]"
         },
         {
           "kind": "unsafe_block",
-          "line": 383,
+          "line": 536,
+          "pattern": "let count = unsafe { libc::poll(&raw mut ready, 1, timeout_ms) };"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 589,
+          "pattern": "if unsafe { self.ring.submission().push(&cancel) }.is_ok() {"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 683,
           "pattern": "let result = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 466,
+          "line": 766,
           "pattern": "let fd = unsafe { libc::openat(libc::AT_FDCWD, c_path.as_ptr(), flags, mode) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 472,
+          "line": 772,
           "pattern": "let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };"
         },
         {
           "kind": "unsafe_fn",
-          "line": 497,
+          "line": 807,
           "pattern": "pub unsafe fn from_raw_fd(fd: RawFd) -> io::Result<Self> {"
         },
         {
           "kind": "unsafe_block",
-          "line": 499,
+          "line": 809,
           "pattern": "let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 675,
+          "line": 972,
           "pattern": "let result = unsafe { libc::ftruncate(fd, size_off) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 691,
+          "line": 988,
           "pattern": "let std_file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });"
         },
         {
           "kind": "unsafe_block",
-          "line": 698,
+          "line": 995,
           "pattern": "let std_file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });"
         },
         {
           "kind": "unsafe_block",
-          "line": 743,
+          "line": 1040,
           "pattern": "let push_result = unsafe { ring.submission().push(entry) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 879,
+          "line": 1191,
           "pattern": "unsafe {"
         }
       ]
@@ -8320,12 +8331,12 @@
       "operation_locators": [
         {
           "kind": "allow_unsafe_code",
-          "line": 2376,
+          "line": 2692,
           "pattern": "#[allow(unsafe_code)]"
         },
         {
           "kind": "unsafe_block",
-          "line": 2386,
+          "line": 2702,
           "pattern": "ManuallyDrop::new(unsafe { Waker::from_raw(raw) })"
         }
       ]

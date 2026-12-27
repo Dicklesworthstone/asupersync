@@ -2920,3 +2920,444 @@ fn test_uring_owned_seek_without_a_pool_yields_while_the_cursor_is_locked() {
     }
     crate::test_complete!("test_uring_owned_seek_without_a_pool_yields_while_the_cursor_is_locked");
 }
+
+/// A named pipe. `peer` keeps both ends open and never blocks, so that a read
+/// through the ring waits for as long as the test wants.
+struct Fifo {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+    peer: std::fs::File,
+}
+
+impl Fifo {
+    fn new() -> Self {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("pipe");
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let peer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        Self {
+            _dir: dir,
+            path,
+            peer,
+        }
+    }
+
+    /// The pipe behind a ring of its own, and the descriptor of that ring.
+    fn open(&self) -> (IoUringFile, RawFd) {
+        let file = IoUringFile::open_with_flags(&self.path, libc::O_RDWR, 0).unwrap();
+        assert!(file.inner.interruptible);
+        let ring = file.inner.ring.lock().as_raw_fd();
+        (file, ring)
+    }
+
+    fn send(&self, bytes: &[u8]) {
+        io::Write::write_all(&mut &self.peer, bytes).unwrap();
+    }
+
+    fn fill(&self) -> usize {
+        let mut filled = 0;
+        loop {
+            match io::Write::write(&mut &self.peer, &[b'f'; 4096]) {
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return filled,
+                Err(error) => panic!("fill the pipe: {error}"),
+            }
+        }
+    }
+
+    /// Takes out whatever is in the pipe now.
+    fn take(&self) -> Vec<u8> {
+        let mut taken = Vec::new();
+        match io::Read::read_to_end(&mut &self.peer, &mut taken) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => taken,
+            other => panic!("a pipe with a writer has no end: {other:?}"),
+        }
+    }
+}
+
+fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !condition() {
+        assert!(std::time::Instant::now() < deadline, "never came: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// How many requests of this ring the kernel has taken and not answered yet.
+fn requests_in_the_kernel(ring: RawFd) -> u32 {
+    let found = std::cell::Cell::new(None);
+    // The kernel leaves the counters out while somebody else uses the ring.
+    wait_until("the counters of the ring (Linux 5.16)", || {
+        let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{ring}")).unwrap();
+        let field = |name: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(name)?.trim().parse::<u32>().ok())
+        };
+        let taken = field("CachedSqHead:");
+        let answered = field("CachedCqTail:");
+        found.set(taken.zip(answered).map(|(a, b)| a.wrapping_sub(b)));
+        found.get().is_some()
+    });
+    found.get().unwrap()
+}
+
+fn wait_for_requests(ring: RawFd, expected: u32) {
+    wait_until("the expected number of requests in the kernel", || {
+        requests_in_the_kernel(ring) == expected
+    });
+}
+
+/// Polls once, which hands the request to a worker.
+async fn begin(future: &mut (impl Future + Unpin)) {
+    let pending =
+        std::future::poll_fn(|task| Poll::Ready(Pin::new(&mut *future).poll(task).is_pending()));
+    assert!(pending.await, "nothing can have come through the pipe yet");
+}
+
+fn test_context(pool: &crate::runtime::BlockingPool) -> crate::cx::Cx {
+    crate::cx::Cx::for_testing().with_blocking_pool_handle(Some(pool.handle()))
+}
+
+fn two_worker_runtime() -> crate::runtime::Runtime {
+    crate::runtime::RuntimeBuilder::multi_thread()
+        .worker_threads(2)
+        .blocking_threads(2, 2)
+        .build()
+        .unwrap()
+}
+
+fn assert_drains(runtime: &crate::runtime::Runtime) {
+    let report = runtime.shutdown_drained(std::time::Duration::from_secs(10));
+    assert_eq!(
+        report.outcome,
+        crate::runtime::RootDrainOutcome::Quiescent,
+        "{report:?}"
+    );
+}
+
+async fn child_region(root: &crate::cx::Cx) -> crate::cx::ChildRegion<crate::cx::cap::All> {
+    root.open_child_region(crate::cx::ChildRegionSpec::inherit())
+        .await
+        .unwrap()
+}
+
+#[test]
+fn test_uring_region_closes_after_a_read_that_its_task_left_behind() {
+    init_test("test_uring_region_closes_after_a_read_that_its_task_left_behind");
+    for owned in [false, true] {
+        let fifo = Fifo::new();
+        let (mut file, ring) = fifo.open();
+        // Like a device that answers late and that nobody can interrupt.
+        Arc::get_mut(&mut file.inner).unwrap().interruptible = false;
+        let runtime = two_worker_runtime();
+        runtime.block_on(async {
+            let root = crate::cx::Cx::current().unwrap();
+            let region = child_region(&root).await;
+            let mut reader = region
+                .cx()
+                .spawn(move |cx| async move {
+                    let limit = std::time::Duration::from_millis(10);
+                    // A request that no worker has claimed ends with its future,
+                    // so the time starts when the kernel has it.
+                    if owned {
+                        let mut read = Box::pin(Arc::new(file).read_owned(vec![0; 8]));
+                        begin(&mut read).await;
+                        wait_for_requests(ring, 1);
+                        assert!(crate::time::timeout(cx.now(), limit, read).await.is_err());
+                    } else {
+                        let mut bytes = [0; 8];
+                        let mut read = std::future::poll_fn(|task| {
+                            Pin::new(&mut file).poll_read(task, &mut ReadBuf::new(&mut bytes))
+                        });
+                        begin(&mut read).await;
+                        wait_for_requests(ring, 1);
+                        assert!(crate::time::timeout(cx.now(), limit, read).await.is_err());
+                    }
+                })
+                .unwrap();
+            reader.join(&root).await.expect("the task ends normally");
+
+            let mut close = Box::pin(region.close());
+            let limit = std::time::Duration::from_millis(100);
+            let early = crate::time::timeout(root.now(), limit, close.as_mut()).await;
+            assert!(early.is_err(), "closed while the kernel owned the buffer");
+            assert_eq!(requests_in_the_kernel(ring), 1);
+
+            fifo.send(b"late");
+            let limit = std::time::Duration::from_secs(10);
+            crate::time::timeout(root.now(), limit, close)
+                .await
+                .expect("the completion lets the region close")
+                .unwrap();
+        });
+        assert_eq!(fifo.take(), b"", "that read has taken the bytes");
+        assert_drains(&runtime);
+    }
+    crate::test_complete!("test_uring_region_closes_after_a_read_that_its_task_left_behind");
+}
+
+#[test]
+fn test_uring_cancelled_pipe_read_gives_the_buffer_back_after_the_kernel() {
+    init_test("test_uring_cancelled_pipe_read_gives_the_buffer_back_after_the_kernel");
+    for way in ["trait", "borrowed", "owned"] {
+        let fifo = Fifo::new();
+        let (file, ring) = fifo.open();
+        let mut file = Arc::new(file);
+        let pool = crate::runtime::BlockingPool::new(1, 1);
+        let cx = test_context(&pool);
+        let _current = crate::cx::Cx::set_current(Some(cx.clone()));
+        let canceller = std::thread::spawn(move || {
+            wait_for_requests(ring, 1);
+            cx.cancel_fast(crate::types::CancelKind::User);
+        });
+        let mut bytes = vec![0; 8];
+        let result = match way {
+            "trait" => read_via_trait(Arc::get_mut(&mut file).unwrap(), &mut bytes),
+            "borrowed" => futures_lite::future::block_on(file.read(&mut bytes)),
+            _ => {
+                let address = bytes.as_ptr();
+                let read = Arc::clone(&file).read_owned(bytes);
+                let (result, back) = futures_lite::future::block_on(read);
+                assert_eq!(back.as_ptr(), address, "the caller's own allocation");
+                bytes = back;
+                result
+            }
+        };
+        canceller.join().unwrap();
+        assert_eq!(
+            result.unwrap_err().raw_os_error(),
+            Some(libc::ECANCELED),
+            "{way}"
+        );
+        assert_eq!(requests_in_the_kernel(ring), 0, "{way}");
+
+        // Whoever has the buffer back may use it: nothing arrives in it later,
+        // and nothing is taken out of the pipe.
+        bytes.fill(0xA5);
+        fifo.send(b"next");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(bytes, [0xA5; 8], "{way}");
+        assert_eq!(fifo.take(), b"next", "{way}");
+    }
+    crate::test_complete!("test_uring_cancelled_pipe_read_gives_the_buffer_back_after_the_kernel");
+}
+
+#[test]
+fn test_uring_cancelled_write_into_a_full_pipe_writes_nothing() {
+    init_test("test_uring_cancelled_write_into_a_full_pipe_writes_nothing");
+    let fifo = Fifo::new();
+    let (mut file, ring) = fifo.open();
+    let filled = fifo.fill();
+    let pool = crate::runtime::BlockingPool::new(1, 1);
+    let cx = test_context(&pool);
+    let _current = crate::cx::Cx::set_current(Some(cx.clone()));
+    let canceller = std::thread::spawn(move || {
+        wait_for_requests(ring, 1);
+        cx.cancel_fast(crate::types::CancelKind::User);
+    });
+    let result = futures_lite::future::block_on(std::future::poll_fn(|task| {
+        Pin::new(&mut file).poll_write(task, b"written")
+    }));
+    canceller.join().unwrap();
+    assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ECANCELED));
+    assert_eq!(requests_in_the_kernel(ring), 0);
+    let left = fifo.take();
+    assert_eq!(left.len(), filled);
+    assert!(left.iter().all(|byte| *byte == b'f'));
+    crate::test_complete!("test_uring_cancelled_write_into_a_full_pipe_writes_nothing");
+}
+
+#[test]
+fn test_uring_masked_cancellation_does_not_end_a_pipe_read() {
+    init_test("test_uring_masked_cancellation_does_not_end_a_pipe_read");
+    let fifo = Fifo::new();
+    let (mut file, ring) = fifo.open();
+    let pool = crate::runtime::BlockingPool::new(1, 1);
+    let cx = test_context(&pool);
+    let _current = crate::cx::Cx::set_current(Some(cx.clone()));
+    let mut bytes = [0; 8];
+    let result = std::thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            wait_for_requests(ring, 1);
+            cx.cancel_fast(crate::types::CancelKind::User);
+            // Several rounds of the worker that looks for a reason to stop.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let waiting = requests_in_the_kernel(ring);
+            fifo.send(b"last");
+            waiting
+        });
+        let result = cx.masked(|| read_via_trait(&mut file, &mut bytes));
+        assert_eq!(peer.join().unwrap(), 1);
+        result
+    });
+    assert_eq!(result.unwrap(), 4);
+    assert_eq!(&bytes[..4], b"last");
+    crate::test_complete!("test_uring_masked_cancellation_does_not_end_a_pipe_read");
+}
+
+#[test]
+fn test_uring_next_user_does_not_inherit_a_given_up_pipe_read() {
+    init_test("test_uring_next_user_does_not_inherit_a_given_up_pipe_read");
+    let fifo = Fifo::new();
+    let (mut file, ring) = fifo.open();
+    let pool = crate::runtime::BlockingPool::new(1, 1);
+    let first = test_context(&pool);
+    let mut bytes = [0; 8];
+    {
+        let _current = crate::cx::Cx::set_current(Some(first.clone()));
+        let mut task = Context::from_waker(Waker::noop());
+        let mut read = ReadBuf::new(&mut bytes);
+        assert!(
+            Pin::new(&mut file)
+                .poll_read(&mut task, &mut read)
+                .is_pending()
+        );
+    }
+    wait_for_requests(ring, 1);
+    first.cancel_fast(crate::types::CancelKind::User);
+    wait_for_requests(ring, 0);
+
+    let _current = crate::cx::Cx::set_current(Some(test_context(&pool)));
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            wait_for_requests(ring, 1);
+            fifo.send(b"mine");
+        });
+        read_via_trait(&mut file, &mut bytes)
+    });
+    assert_eq!(result.unwrap(), 4);
+    assert_eq!(&bytes[..4], b"mine");
+    crate::test_complete!("test_uring_next_user_does_not_inherit_a_given_up_pipe_read");
+}
+
+#[test]
+fn test_uring_cancelled_task_still_uses_a_regular_file() {
+    init_test("test_uring_cancelled_task_still_uses_a_regular_file");
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("regular.txt");
+    std::fs::write(&path, b"content").unwrap();
+    let mut file = IoUringFile::open_with_flags(&path, libc::O_RDWR, 0).unwrap();
+    assert!(!file.inner.interruptible);
+    let pool = crate::runtime::BlockingPool::new(1, 1);
+    let cx = test_context(&pool);
+    cx.cancel_fast(crate::types::CancelKind::User);
+    let _current = crate::cx::Cx::set_current(Some(cx));
+    let mut bytes = [0; 7];
+    assert_eq!(read_via_trait(&mut file, &mut bytes).unwrap(), 7);
+    assert_eq!(&bytes, b"content");
+    bytes.fill(0);
+    assert_eq!(
+        futures_lite::future::block_on(file.read_at(&mut bytes, 0)).unwrap(),
+        7
+    );
+    assert_eq!(&bytes, b"content");
+    futures_lite::future::block_on(file.sync_all()).unwrap();
+    crate::test_complete!("test_uring_cancelled_task_still_uses_a_regular_file");
+}
+
+#[test]
+fn test_uring_region_does_not_wait_for_another_tasks_read_of_the_same_pipe() {
+    init_test("test_uring_region_does_not_wait_for_another_tasks_read_of_the_same_pipe");
+    let fifo = Fifo::new();
+    let (file, ring) = fifo.open();
+    let file = Arc::new(file);
+    let runtime = two_worker_runtime();
+    let limit = std::time::Duration::from_secs(10);
+    runtime.block_on(async {
+        let root = crate::cx::Cx::current().unwrap();
+        let reading = Arc::clone(&file);
+        let mut reader = root
+            .spawn(move |_cx| async move { reading.read_owned(vec![0; 8]).await })
+            .unwrap();
+        wait_for_requests(ring, 1);
+
+        let region = child_region(&root).await;
+        let waiting = Arc::clone(&file);
+        let mut second = region
+            .cx()
+            .spawn(move |cx| async move {
+                let mut read = Box::pin(waiting.read_owned(vec![0; 8]));
+                begin(&mut read).await;
+                // Both workers are taken: one has a request in the kernel, the
+                // other waits behind it with the request of this task.
+                let pool = cx.blocking_pool_handle_for_inheritance().unwrap();
+                wait_until("the second worker", || pool.busy_threads() == 2);
+            })
+            .unwrap();
+        second.join(&root).await.unwrap();
+        crate::time::timeout(root.now(), limit, Box::pin(region.close()))
+            .await
+            .expect("the kernel has nothing of this region")
+            .unwrap();
+        assert_eq!(requests_in_the_kernel(ring), 1);
+
+        fifo.send(b"first");
+        let (result, bytes) = reader.join(&root).await.unwrap();
+        assert_eq!(result.unwrap(), 5);
+        assert_eq!(&bytes[..5], b"first");
+    });
+    assert_drains(&runtime);
+    fifo.send(b"second");
+    assert_eq!(fifo.take(), b"second", "the abandoned read never ran");
+    crate::test_complete!(
+        "test_uring_region_does_not_wait_for_another_tasks_read_of_the_same_pipe"
+    );
+}
+
+#[test]
+fn test_uring_closing_region_ends_the_read_of_a_file_that_outlives_it() {
+    init_test("test_uring_closing_region_ends_the_read_of_a_file_that_outlives_it");
+    let fifo = Fifo::new();
+    let (file, ring) = fifo.open();
+    let shared = Arc::new(Mutex::new(file));
+    let runtime = two_worker_runtime();
+    let limit = std::time::Duration::from_secs(10);
+    runtime.block_on(async {
+        let root = crate::cx::Cx::current().unwrap();
+        let region = child_region(&root).await;
+        let of_the_task = Arc::clone(&shared);
+        let mut reader = region
+            .cx()
+            .spawn(move |_cx| async move {
+                std::future::poll_fn(|task| {
+                    let mut bytes = [0; 8];
+                    let mut file = of_the_task.lock();
+                    let read = Pin::new(&mut *file).poll_read(task, &mut ReadBuf::new(&mut bytes));
+                    Poll::Ready(read.is_pending())
+                })
+                .await
+            })
+            .unwrap();
+        assert!(reader.join(&root).await.unwrap());
+        wait_for_requests(ring, 1);
+        // While the region is open, one of its other tasks may still come for
+        // the result, so the request goes on.
+        crate::time::sleep(root.now(), std::time::Duration::from_millis(100)).await;
+        assert_eq!(requests_in_the_kernel(ring), 1);
+
+        crate::time::timeout(root.now(), limit, Box::pin(region.close()))
+            .await
+            .expect("nobody is left to take the result")
+            .unwrap();
+        assert_eq!(requests_in_the_kernel(ring), 0);
+
+        fifo.send(b"next");
+        let mut bytes = [0; 8];
+        let mut read = ReadBuf::new(&mut bytes);
+        let next =
+            std::future::poll_fn(|task| Pin::new(&mut *shared.lock()).poll_read(task, &mut read));
+        crate::time::timeout(root.now(), limit, next)
+            .await
+            .expect("another task starts the read again")
+            .unwrap();
+        assert_eq!(read.filled(), b"next");
+    });
+    assert_drains(&runtime);
+    crate::test_complete!("test_uring_closing_region_ends_the_read_of_a_file_that_outlives_it");
+}

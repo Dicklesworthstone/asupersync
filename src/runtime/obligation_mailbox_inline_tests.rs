@@ -4485,3 +4485,231 @@ fn a_posted_reservation_keeps_the_region_from_looking_quiescent_until_applied() 
     assert_eq!(post_credits(&runtime), 0, "credit released with the token");
     assert!(runtime.is_quiescent());
 }
+
+/// What a region does while the kernel still runs an operation of a task that
+/// has ended: it reports no leak, and it does not close before the settlement.
+/// Every leak would panic here.
+#[test]
+fn a_kernel_operation_outlives_its_task_and_holds_the_region() {
+    for (completion, reserve_applied_first) in [
+        (crate::types::Outcome::Ok(()), true),
+        (crate::types::Outcome::Ok(()), false),
+        (
+            crate::types::Outcome::Cancelled(crate::types::CancelReason::user("stop")),
+            true,
+        ),
+        (
+            crate::types::Outcome::Cancelled(crate::types::CancelReason::user("stop")),
+            false,
+        ),
+    ] {
+        let (mut runtime, region, holder, cx) = checked_holder(4);
+        runtime
+            .state
+            .set_obligation_leak_response(ObligationLeakResponse::Panic);
+        let mailbox = mailbox_of(&runtime);
+        let token = cx.register_kernel_io().expect("a live task in a runtime");
+        assert_eq!(token.kind(), ObligationKind::IoOp);
+        if reserve_applied_first {
+            assert_eq!(runtime.state.drain_obligation_posts(64), 1);
+        }
+
+        assert!(
+            !token.is_orphaned(),
+            "its task can still collect the result"
+        );
+        assert!(runtime.state.complete_task(holder, completion.clone()));
+        let _effects = runtime.state.task_completed(holder);
+        assert!(runtime.state.task(holder).is_none());
+        assert_eq!(runtime.state.pending_obligation_count(), 1);
+        assert!(
+            !token.is_orphaned(),
+            "another task of the open region may still collect the result"
+        );
+        assert_eq!(runtime.check_invariants(), vec![], "{completion:?}");
+
+        assert!(runtime.state.region(region).unwrap().begin_close(None));
+        runtime.state.advance_region_state(region);
+        let record = runtime.state.region(region).expect("the region waits");
+        assert_eq!(
+            record.state(),
+            crate::record::region::RegionState::Finalizing
+        );
+        assert_eq!(record.pending_obligations(), 1);
+        assert!(token.is_orphaned());
+        assert!(!runtime.is_quiescent());
+        // Nothing but the settlement ends the wait, however often it is asked.
+        runtime.state.advance_region_state(region);
+        assert!(runtime.state.region(region).is_some());
+
+        assert!(token.commit());
+        assert!(
+            runtime.state.region(region).is_some(),
+            "the runtime has not applied the settlement yet"
+        );
+        runtime.state.drain_obligation_posts(64);
+        assert!(runtime.state.region(region).is_none(), "closed at last");
+        assert_eq!(runtime.state.leak_count(), 0);
+        let stats = mailbox.stats();
+        assert_eq!((stats.reserved, stats.committed), (1, 1), "{stats:?}");
+        assert_eq!((stats.leaked, stats.refused), (0, 0), "{stats:?}");
+        assert_eq!(mailbox.open_tickets(), 0);
+        assert_eq!(runtime.state.pending_obligation_count(), 0);
+        assert!(runtime.is_quiescent());
+    }
+}
+
+/// The same task end with an ordinary obligation is the leak it always was.
+#[test]
+fn an_ordinary_obligation_beside_a_kernel_operation_still_leaks() {
+    let (mut runtime, region, holder, cx) = checked_holder(4);
+    let kernel = cx.register_kernel_io().expect("a live task in a runtime");
+    let ordinary = cx
+        .try_register_obligation_checked(ObligationKind::SendPermit, holder)
+        .unwrap()
+        .unwrap();
+    complete_transfer_holder(&mut runtime, holder);
+    assert_eq!(runtime.state.leak_count(), 1);
+    assert!(!ordinary.commit(), "the task's end has settled it");
+    assert_eq!(runtime.state.pending_obligation_count(), 1);
+    assert_eq!(
+        runtime.state.region(region).unwrap().pending_obligations(),
+        1
+    );
+    assert!(kernel.commit());
+    runtime.state.drain_obligation_posts(64);
+    assert_eq!(runtime.state.leak_count(), 1);
+    assert_eq!(runtime.state.pending_obligation_count(), 0);
+    assert_eq!(mailbox_of(&runtime).stats().refused, 0);
+}
+
+#[test]
+fn a_kernel_operation_takes_nothing_from_the_obligation_limit() {
+    let (mut runtime, region, holder, cx) = checked_holder(1);
+    let first = cx.register_kernel_io().expect("below the limit");
+    let second = cx.register_kernel_io().expect("beside the limit");
+    let ordinary = cx
+        .try_register_obligation_checked(ObligationKind::Lease, holder)
+        .expect("the whole limit is left")
+        .unwrap();
+    let third = cx.register_kernel_io().expect("above the limit");
+    assert_eq!(
+        cx.try_register_obligation_checked(ObligationKind::Lease, holder)
+            .unwrap_err(),
+        ObligationAdmissionError::LimitReached { limit: 1, live: 1 }
+    );
+    let live = |runtime: &LabRuntime| runtime.state.region(region).unwrap().pending_obligations();
+    assert_eq!(live(&runtime), 4);
+    assert!(first.commit());
+    assert!(second.abort(ObligationAbortReason::Cancel));
+    assert_eq!(live(&runtime), 2);
+    assert!(ordinary.commit());
+    let again = cx
+        .try_register_obligation_checked(ObligationKind::Lease, holder)
+        .expect("only the ordinary one had used the limit")
+        .unwrap();
+    assert!(third.commit());
+    assert!(again.commit());
+    assert_eq!(live(&runtime), 0);
+    runtime.state.drain_obligation_posts(64);
+    let stats = mailbox_of(&runtime).stats();
+    assert_eq!(
+        (stats.reserved, stats.committed, stats.aborted),
+        (5, 4, 1),
+        "{stats:?}"
+    );
+    assert_eq!((stats.leaked, stats.refused), (0, 0), "{stats:?}");
+}
+
+/// A task that writes while its region drains gives the kernel a buffer too.
+#[test]
+fn a_draining_region_accepts_a_kernel_operation_of_a_live_task_only() {
+    let (mut runtime, region, holder, cx) = checked_holder(4);
+    let record = runtime.state.region(region).unwrap();
+    assert!(record.begin_close(None));
+    assert!(record.begin_drain());
+    assert_eq!(
+        cx.try_register_obligation_checked(ObligationKind::SendPermit, holder)
+            .unwrap_err(),
+        ObligationAdmissionError::RegionClosed
+    );
+    let token = cx.register_kernel_io().expect("cleanup may still write");
+    complete_transfer_holder(&mut runtime, holder);
+    assert!(
+        cx.register_kernel_io().is_none(),
+        "a retained context of a task that has ended starts nothing"
+    );
+    assert!(token.is_orphaned());
+    assert!(runtime.state.region(region).is_some(), "the region waits");
+    assert!(token.abort(ObligationAbortReason::Cancel));
+    runtime.state.drain_obligation_posts(64);
+    assert!(runtime.state.region(region).is_none());
+    assert_eq!(runtime.state.leak_count(), 0);
+    assert!(
+        cx.register_kernel_io().is_none(),
+        "the region has closed, and the context still names it"
+    );
+}
+
+#[test]
+fn a_kernel_operation_stays_with_its_region() {
+    let (mut runtime, region, _holder, cx) = checked_holder(4);
+    let (_target, destination) = transfer_holder(&mut runtime, region);
+    let token = cx.register_kernel_io().expect("a live task in a runtime");
+    let (reason, token) = token.try_transfer(&destination).unwrap_err().into_parts();
+    assert_eq!(reason, ObligationTransferError::SourceNotChecked);
+    assert!(token.commit());
+    runtime.state.drain_obligation_posts(64);
+    assert_eq!(runtime.state.pending_obligation_count(), 0);
+    assert!(Cx::for_testing().register_kernel_io().is_none());
+}
+
+/// A task that waits for the kernel is no futurelock: another task cannot free
+/// it, and the detector would panic in every lab run that waits long enough.
+#[test]
+fn waiting_for_the_kernel_is_no_futurelock() {
+    for kernel in [true, false] {
+        let mut runtime = LabRuntime::new(
+            LabConfig::new(0xD1_0002)
+                .max_steps(4_096)
+                .futurelock_max_idle_steps(8)
+                .panic_on_futurelock(false),
+        );
+        let root = runtime.state.create_root_region(Budget::INFINITE);
+        let (waiting, _handle) = runtime
+            .state
+            .create_task(root, Budget::INFINITE, async move {
+                let cx = Cx::current().expect("lab task has a current cx");
+                let _held = if kernel {
+                    cx.register_kernel_io()
+                } else {
+                    cx.try_register_obligation_checked(ObligationKind::SendPermit, cx.task_id())
+                        .unwrap()
+                };
+                std::future::pending::<()>().await;
+            })
+            .expect("create task");
+        let (busy, _handle) = runtime
+            .state
+            .create_task(root, Budget::INFINITE, async {
+                for _ in 0..64 {
+                    crate::runtime::yield_now().await;
+                }
+            })
+            .expect("create task");
+        runtime.scheduler.lock().schedule(waiting, 0);
+        runtime.scheduler.lock().schedule(busy, 0);
+        runtime.run_until_idle();
+        let futurelocks = runtime
+            .check_invariants()
+            .into_iter()
+            .filter(|violation| {
+                matches!(
+                    violation,
+                    crate::lab::runtime::InvariantViolation::Futurelock { task, .. } if *task == waiting
+                )
+            })
+            .count();
+        assert_eq!(futurelocks, usize::from(!kernel));
+    }
+}

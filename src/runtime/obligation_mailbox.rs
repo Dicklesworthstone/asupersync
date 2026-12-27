@@ -203,9 +203,16 @@ pub(crate) struct AdmittedObligation {
     settlement_started: Arc<AtomicBool>,
     predecessor: Weak<AdmittedObligation>,
     application_finished: AtomicBool,
+    /// The region answers for this credit, not its holder: the kernel may
+    /// still run the operation after the holder has ended.
+    region_held: bool,
 }
 
 impl AdmittedObligation {
+    pub(crate) fn is_region_held(&self) -> bool {
+        self.region_held
+    }
+
     pub(crate) fn fence_transfers(&self) {
         self.settlement_started.store(true, Ordering::SeqCst);
     }
@@ -214,7 +221,7 @@ impl AdmittedObligation {
         if !self.active.load(Ordering::Acquire) {
             return false;
         }
-        self.handle.settle(|| {
+        self.handle.settle(self.region_held, || {
             let mut terminal = self
                 .resolution
                 .lock()
@@ -662,6 +669,32 @@ impl ObligationGateway {
         region: RegionId,
         handle: &Arc<crate::record::region::ObligationAdmissionHandle>,
     ) -> Result<ObligationToken, ObligationAdmissionError> {
+        self.register_with(kind, holder, region, handle, false)
+    }
+
+    /// Registers an operation that the kernel brings to its end, not `holder`.
+    ///
+    /// The region's close waits for the settlement. The holder may end before
+    /// it without a leak: whoever watches the operation keeps the token.
+    #[cfg(any(test, all(target_os = "linux", feature = "io-uring")))]
+    pub(crate) fn register_region_held(
+        self: &Arc<Self>,
+        kind: ObligationKind,
+        holder: TaskId,
+        region: RegionId,
+        handle: &Arc<crate::record::region::ObligationAdmissionHandle>,
+    ) -> Result<ObligationToken, ObligationAdmissionError> {
+        self.register_with(kind, holder, region, handle, true)
+    }
+
+    fn register_with(
+        self: &Arc<Self>,
+        kind: ObligationKind,
+        holder: TaskId,
+        region: RegionId,
+        handle: &Arc<crate::record::region::ObligationAdmissionHandle>,
+        region_held: bool,
+    ) -> Result<ObligationToken, ObligationAdmissionError> {
         let _liveness = self
             .runtime_liveness
             .upgrade()
@@ -679,6 +712,7 @@ impl ObligationGateway {
             settlement_started: Arc::new(AtomicBool::new(false)),
             predecessor: Weak::new(),
             application_finished: AtomicBool::new(false),
+            region_held,
         });
         // Ownership is installed before publication and before arbitrary notify.
         let mut token = ObligationToken {
@@ -692,7 +726,7 @@ impl ObligationGateway {
             admission: Some(Arc::clone(&admission)),
             abort_on_drop: true,
         };
-        handle.admit(holder, region, || {
+        handle.admit(holder, region, region_held, || {
             admission.active.store(true, Ordering::Release);
             self.mailbox.push_admitted(
                 ObligationPost {
@@ -772,6 +806,14 @@ impl ObligationToken {
         self.gateway.upgrade()
     }
 
+    /// Whether the holder has ended and its region takes no new work.
+    #[cfg(any(test, all(target_os = "linux", feature = "io-uring")))]
+    pub(crate) fn is_orphaned(&self) -> bool {
+        self.admission
+            .as_ref()
+            .is_some_and(|admission| admission.handle.is_orphaned())
+    }
+
     /// Keep the checked source region alive across an adapter's lock.
     #[must_use]
     pub(crate) fn retain_region(
@@ -837,7 +879,12 @@ impl ObligationToken {
         destination: &crate::cx::Cx<Caps>,
     ) -> Result<(Self, Arc<ObligationGateway>), ObligationTransferError> {
         use ObligationTransferError as Error;
-        let source = self.admission.as_ref().ok_or(Error::SourceNotChecked)?;
+        // A region cannot hand on an operation the kernel runs for it.
+        let source = self
+            .admission
+            .as_ref()
+            .filter(|admission| !admission.region_held)
+            .ok_or(Error::SourceNotChecked)?;
         let source_gateway = self.gateway.upgrade().ok_or(Error::RuntimeUnavailable)?;
         let _source_liveness = source_gateway
             .runtime_liveness
@@ -871,6 +918,7 @@ impl ObligationToken {
             settlement_started: Arc::clone(&source.settlement_started),
             predecessor: Arc::downgrade(source),
             application_finished: AtomicBool::new(false),
+            region_held: false,
         });
         let next = Self {
             ticket,

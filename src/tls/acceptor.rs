@@ -538,6 +538,9 @@ impl TlsAcceptor {
     /// [`Self::accept_with_early_data`] paired with
     /// [`Self::early_data_request_gate`].
     ///
+    /// Refuses with [`IoCapabilityDenied`](crate::cx::IoCapabilityDenied) in
+    /// [`TlsError::Io`] when the calling task's `Cx` lacks the IO capability.
+    ///
     /// # Cancel-Safety
     /// Handshake is NOT cancel-safe. If cancelled mid-handshake, drop the stream.
     #[cfg(feature = "tls")]
@@ -555,7 +558,8 @@ impl TlsAcceptor {
     /// Callers MUST attach [`Self::early_data_request_gate`] to their request
     /// boundary before dispatching any application handler. When 0-RTT is
     /// disabled on this acceptor, this behaves identically to [`Self::accept`]
-    /// and rejects early data at the TLS layer.
+    /// and rejects early data at the TLS layer. A task without the IO
+    /// capability is refused in the same way too.
     ///
     /// # Cancel-Safety
     /// Handshake is NOT cancel-safe. If cancelled mid-handshake, drop the stream.
@@ -576,6 +580,7 @@ impl TlsAcceptor {
     where
         IO: AsyncRead + AsyncWrite + Unpin,
     {
+        crate::cx::io_gate::require_ambient_io("tls::TlsAcceptor::accept")?;
         let mut conn = ServerConnection::new(Arc::clone(&self.config))
             .map_err(|e| TlsError::Configuration(e.to_string()))?;
         let mut stream = if allow_early_data {

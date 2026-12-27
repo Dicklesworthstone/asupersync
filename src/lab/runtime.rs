@@ -6331,7 +6331,10 @@ impl LabRuntime {
                 .region(obligation.region)
                 .is_none_or(|r| r.state().is_terminal());
 
-            if holder_terminal || region_closed {
+            // A kernel operation may outlast its holder, never its region.
+            let holder_must_settle = !self.state.obligation_is_region_held(obligation.id);
+
+            if (holder_terminal && holder_must_settle) || region_closed {
                 leaks.push(ObligationLeak {
                     obligation: obligation.id,
                     kind: obligation.kind,
@@ -6390,10 +6393,11 @@ impl LabRuntime {
 
         // One pass over the obligations, grouped by holder. `TaskId` orders by
         // arena slot, so holders come out in `tasks_iter` order and each
-        // `held` list keeps `obligations_iter` order.
+        // `held` list keeps `obligations_iter` order. A task that waits for
+        // the kernel is idle because of the kernel, not of what it holds.
         let mut held_by_holder = std::collections::BTreeMap::<TaskId, Vec<ObligationId>>::new();
         for (_, obligation) in self.state.obligations_iter() {
-            if obligation.is_pending() {
+            if obligation.is_pending() && !self.state.obligation_is_region_held(obligation.id) {
                 held_by_holder
                     .entry(obligation.holder)
                     .or_default()

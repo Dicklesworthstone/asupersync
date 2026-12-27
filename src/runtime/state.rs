@@ -8011,7 +8011,8 @@ impl RuntimeState {
     /// obligation table, reading through the completion obligation target
     /// (E2 S4b, br-asupersync-m9wsza) — the full-iter sibling of
     /// [`Self::collect_obligation_leaks_for_holder`], used by the region
-    /// Finalizing arm where no holder index applies.
+    /// Finalizing arm where no holder index applies. An operation the kernel
+    /// still runs is no leak: the region waits for its settlement.
     fn collect_obligation_leaks<F>(
         &self,
         obligations: &CompletionObligationTarget<'_>,
@@ -8025,12 +8026,23 @@ impl RuntimeState {
             .resolve_ref(&self.obligations)
             .iter()
             .filter_map(|(_, record)| {
-                if !record.is_pending() || !predicate(record) {
+                if !record.is_pending()
+                    || !predicate(record)
+                    || self.obligation_is_region_held(record.id)
+                {
                     return None;
                 }
                 Some(Self::leaked_obligation_info(now, record))
             })
             .collect()
+    }
+
+    /// Whether the region answers for this obligation instead of its holder:
+    /// the kernel may run the operation longer than the holder lives.
+    pub(crate) fn obligation_is_region_held(&self, obligation: ObligationId) -> bool {
+        self.admitted_obligations
+            .get(&obligation)
+            .is_some_and(|credit| credit.is_region_held())
     }
 
     /// Snapshot one pending obligation record as leak-audit input.
@@ -8062,7 +8074,7 @@ impl RuntimeState {
             .iter()
             .filter_map(|id| {
                 let record = table.get(id.arena_index())?;
-                if !record.is_pending() {
+                if !record.is_pending() || self.obligation_is_region_held(record.id) {
                     return None;
                 }
                 Some(Self::leaked_obligation_info(now, record))
@@ -11361,7 +11373,8 @@ impl RuntimeState {
     /// Completion phase (Shard C): aborts pending obligations still held by
     /// the completed task so orphaned obligations cannot block region close
     /// (deadlock). Uses the holder secondary index for
-    /// O(obligations_per_task) instead of O(arena_capacity).
+    /// O(obligations_per_task) instead of O(arena_capacity). An operation the
+    /// kernel still runs stays: whoever watches it settles it.
     ///
     /// Each abort runs through the settle core with the caller's targets
     /// and sink (E2 S4c-2c-iii): a guard-held completion buffers every
@@ -11379,6 +11392,9 @@ impl RuntimeState {
             .resolve_ref(&self.obligations)
             .sorted_pending_ids_for_holder(task_id);
         for ob_id in orphaned {
+            if self.obligation_is_region_held(ob_id) {
+                continue;
+            }
             if !matches!(
                 self.claim_obligation_resolution_in(
                     regions,

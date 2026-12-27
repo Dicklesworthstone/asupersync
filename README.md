@@ -1512,6 +1512,7 @@ Reactor and I/O paths are also hardened for long-lived production behavior:
 - `epoll` interest mapping supports edge-triggered and edge-oneshot modes plus explicit PRIORITY/HUP/ERROR propagation, so readiness semantics are carried with fewer implicit assumptions (`src/runtime/reactor/epoll.rs`).
 - `epoll` paths explicitly clean stale fd/token mappings on `ENOENT`/closed-fd conditions, including fd-reuse edge cases (`src/runtime/reactor/epoll.rs`).
 - `io_uring` poll handles timeout expiry (`ETIME`) as a timeout condition, not an operational failure, and ignores stale completions for deregistered tokens (`src/runtime/reactor/io_uring.rs`).
+- The reactors, `io_uring` included, only report that a source is ready. The task then makes an ordinary system call with its own buffer, so no kernel operation outlives it. `fs::uring::IoUringFile` is different: it lends the buffer of a read or a write to the kernel, and the region of the task finishes closing only after the kernel has completed the operation (`src/fs/uring.rs`).
 
 ### TCP
 
@@ -3060,7 +3061,7 @@ left; add `full-runtime` to get the rest back.
 | `debug-server` | Selects `full-runtime` and gates nothing itself; the debug HTTP server (`web::debug`) is in every default build | No |
 | `config-file` | TOML config file loading for `RuntimeBuilder` | No |
 | `lock-metrics` | Contended mutex wait/hold metrics | No |
-| `io-uring` | Linux io_uring reactor (kernel 5.1+) | No |
+| `io-uring` | Linux io_uring reactor (kernel 5.1+) and the file type `fs::uring::IoUringFile` (kernel 5.6+) | No |
 | `tls` | TLS support via rustls | No |
 | `tls-ring` | The same as `tls`: TLS with the ring crypto provider | No |
 | `tls-core` | TLS code without a crypto provider; the application supplies one | No |

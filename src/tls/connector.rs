@@ -129,6 +129,9 @@ impl TlsConnector {
 
     /// Establish a TLS connection over the provided I/O stream.
     ///
+    /// Refuses with [`IoCapabilityDenied`](crate::cx::IoCapabilityDenied) in
+    /// [`TlsError::Io`] when the calling task's `Cx` lacks the IO capability.
+    ///
     /// # Cancel-Safety
     /// Handshake is NOT cancel-safe. If cancelled mid-handshake, drop the stream.
     #[cfg(feature = "tls")]
@@ -136,6 +139,7 @@ impl TlsConnector {
     where
         IO: AsyncRead + AsyncWrite + Unpin,
     {
+        crate::cx::io_gate::require_ambient_io("tls::TlsConnector::connect")?;
         let server_name = ServerName::try_from(domain.to_string())
             .map_err(|_| TlsError::InvalidDnsName(domain.to_string()))?;
         let conn = ClientConnection::new(Arc::clone(&self.config), server_name)

@@ -101,6 +101,26 @@ artifacts.
   - A `PbftTransport` that checks what it receives can implement the new method
     `receive_checked`, which tells a refused message from the end of the transport. By default
     every error of `receive` still means the end (`asupersync-bi2462.183`).
+  - **A region waits for the file operations that the kernel still runs
+    (`asupersync-bi2462.250.1`)**: `fs::uring::IoUringFile` (Linux, feature `io-uring`)
+    lends its buffer to the kernel. When a task gave a read up, for example at a timeout,
+    the buffer was kept until the kernel was done with it, but the region of the task could
+    close before that. It now closes only after the completion. This is no leak of the task,
+    and it takes nothing from the obligation limit of the region.
+  - A read or a write of `IoUringFile` on a pipe, a terminal or another character device
+    held its thread until the other side moved, also when nobody wanted the result any
+    more, and a read that was given up could swallow the next bytes. The request is now
+    taken back: a cancelled task gets the error `ECANCELED`, and the next use of the file
+    starts anew (`asupersync-bi2462.250.1`).
+  - **Relay and IPv6 candidates on a native runtime (`asupersync-bi2462.250.1`)**:
+    `CapabilityContext` of `net::atp::rendezvous` asked for the provider of virtual I/O,
+    which no native task has, and so denied relays and direct IPv6 to all of them. It now
+    asks for the I/O capability of the context. Affects 0.4.3 to 0.7.0.
+  - `TlsConnector::connect` and `TlsAcceptor::accept` refuse a task that may do no I/O, as
+    sockets and files do (`asupersync-bi2462.250.1`).
+  - The documentation of `io::IoCap`, `Cx::io` and `Cx::has_io` said that a task does its
+    I/O through an `IoCap`. No native runtime attaches one. It now says what decides, and
+    which operations can outlive a task (`asupersync-bi2462.250.1`).
   - **Capability tokens can be revoked (`asupersync-bi2462.241`)**: the contract of
     the token model promised revocation that cascades to descendants, and there was
     no code for it. A leaked token was good until it expired, or for ever, and the

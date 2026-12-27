@@ -220,11 +220,15 @@ impl Owned {
 
     /// Waits for the child until `CHILD_LIMIT` after `started`.
     fn succeeds(&mut self, scenario: &Scenario, started: Instant) {
+        self.succeeds_within(CHILD_LIMIT, scenario, started);
+    }
+
+    fn succeeds_within(&mut self, limit: Duration, scenario: &Scenario, started: Instant) {
         let status = loop {
             if let Some(status) = self.0.try_wait().unwrap() {
                 break Some(status);
             }
-            if started.elapsed() >= CHILD_LIMIT {
+            if started.elapsed() >= limit {
                 break None;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -1885,6 +1889,318 @@ mod rt17_io_uring_completion_e2e {
             panic!("{events:?}");
         };
         assert_eq!(raw_os_error, Some(libc::EBADF));
+    }
+}
+
+/// E2E-RT-18. A read of a pipe stays in the kernel for as long as nobody writes. The task that
+/// asked for it leaves first, because its time is over or because it is cancelled, and then its
+/// region closes. The kernel may hold nothing of the read after that: it would write into memory
+/// for which nobody answers, and would take the next message out of the pipe.
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+mod rt18_io_uring_region_close_e2e {
+    use super::{CHILD_RUN, Owned, RootDrainOutcome, Scenario, WORKERS};
+    use asupersync::Cx;
+    use asupersync::cx::ChildRegionSpec;
+    use asupersync::fs::IoUringFile;
+    use asupersync::observability::{MetricsProvider, OutcomeKind};
+    use asupersync::runtime::RuntimeBuilder;
+    use asupersync::time::{sleep, timeout};
+    use asupersync::types::{CancelKind, RegionId, TaskId};
+    use std::collections::BTreeSet;
+    use std::future::{Future, poll_fn};
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::Poll;
+    use std::time::{Duration, Instant};
+
+    const RT_18: Scenario = Scenario {
+        id: "E2E-RT-18",
+        bead: "asupersync-bi2462.250.1",
+    };
+    const RUNS: usize = 1_000;
+    /// Pipes in use at the same time. A read that is given up costs up to 20 ms.
+    const PIPES: usize = 8;
+    const LIMIT: Duration = Duration::from_secs(90);
+    const POISON: u8 = 0xA5;
+
+    /// How the task leaves its read behind.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Ending {
+        TimeIsOver,
+        Cancelled,
+    }
+
+    /// A named pipe, read through a ring. `peer` holds both ends open.
+    struct Pipe {
+        file: Arc<IoUringFile>,
+        ring: String,
+        peer: std::fs::File,
+    }
+
+    /// The rings of this process, by descriptor.
+    fn rings() -> BTreeSet<String> {
+        let open = std::fs::read_dir("/proc/self/fd").expect("procfs");
+        open.filter_map(|entry| {
+            let entry = entry.ok()?;
+            let target = std::fs::read_link(entry.path()).ok()?;
+            let is_ring = target.to_string_lossy().contains("io_uring");
+            is_ring.then(|| entry.file_name().to_string_lossy().into_owned())
+        })
+        .collect()
+    }
+
+    impl Pipe {
+        /// Nothing else may open a ring meanwhile.
+        fn create(path: &Path) -> Self {
+            nix::unistd::mkfifo(path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+            let peer = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .unwrap();
+            let before = rings();
+            let file = IoUringFile::open_with_flags(path, libc::O_RDWR, 0)
+                .expect("io_uring is not available");
+            let mut new = rings().difference(&before).cloned().collect::<Vec<_>>();
+            assert_eq!(new.len(), 1, "{new:?}");
+            Self {
+                file: Arc::new(file),
+                ring: new.remove(0),
+                peer,
+            }
+        }
+
+        /// How many requests of the ring the kernel has taken and not answered yet.
+        fn in_the_kernel(&self) -> u32 {
+            let started = Instant::now();
+            loop {
+                let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", self.ring));
+                let text = text.expect("the ring is open");
+                let field = |name: &str| {
+                    text.lines()
+                        .find_map(|line| line.strip_prefix(name)?.trim().parse::<u32>().ok())
+                };
+                // The kernel leaves them out while somebody else uses the ring.
+                if let (Some(taken), Some(answered)) =
+                    (field("CachedSqHead:"), field("CachedCqTail:"))
+                {
+                    return taken.wrapping_sub(answered);
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "Linux describes its rings since 5.16: {text}"
+                );
+            }
+        }
+
+        /// Sends a message and says whether it is still there.
+        fn keeps_a_message(&self) -> bool {
+            (&self.peer).write_all(b"message").unwrap();
+            let mut found = [0; 16];
+            match (&self.peer).read(&mut found) {
+                Ok(count) => &found[..count] == b"message",
+                Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+                Err(error) => panic!("read the message back: {error}"),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Tally {
+        closed_after_the_kernel: AtomicUsize,
+        messages_kept: AtomicUsize,
+        buffers_untouched: AtomicUsize,
+    }
+
+    /// One read, one task and one region. False if the region does not close.
+    async fn leave_a_read_behind(
+        root: &Cx,
+        pipe: &Arc<Pipe>,
+        ending: Ending,
+        tally: &Tally,
+    ) -> bool {
+        let opening = root.open_child_region(ChildRegionSpec::inherit());
+        let region = opening.await.unwrap();
+        let returned = Arc::new(Mutex::new(None));
+        let (own_pipe, own_returned) = (Arc::clone(pipe), Arc::clone(&returned));
+        let mut reader = region
+            .cx()
+            .spawn(move |cx| async move {
+                let mut read = Box::pin(Arc::clone(&own_pipe.file).read_owned(vec![0; 16]));
+                let waits = poll_fn(|task| Poll::Ready(read.as_mut().poll(task).is_pending()));
+                assert!(waits.await, "nobody has written yet");
+                if ending == Ending::TimeIsOver {
+                    while own_pipe.in_the_kernel() == 0 {
+                        sleep(cx.now(), Duration::from_millis(1)).await;
+                    }
+                    let result = timeout(cx.now(), Duration::from_millis(1), read).await;
+                    assert!(result.is_err(), "nobody has written yet");
+                } else {
+                    let (result, mut buffer) = read.await;
+                    assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ECANCELED));
+                    buffer.fill(POISON);
+                    *own_returned.lock().unwrap() = Some(buffer);
+                }
+            })
+            .unwrap();
+        if ending == Ending::Cancelled {
+            while pipe.in_the_kernel() == 0 {
+                sleep(root.now(), Duration::from_millis(1)).await;
+            }
+            reader.abort();
+        } else {
+            reader
+                .join(root)
+                .await
+                .expect("a timeout is a normal ending");
+        }
+
+        let closing = timeout(root.now(), Duration::from_secs(10), region.close());
+        let closed = closing.await.is_ok_and(|closed| closed.is_ok());
+        if closed && pipe.in_the_kernel() == 0 {
+            tally
+                .closed_after_the_kernel
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if pipe.keeps_a_message() {
+            tally.messages_kept.fetch_add(1, Ordering::Relaxed);
+        }
+        if !closed {
+            // Ends a read that nothing else ends, so that the rows below get printed.
+            let _ = (&pipe.peer).write_all(b"release");
+        }
+        let buffer = returned.lock().unwrap().take();
+        if buffer.is_some_and(|buffer| buffer == [POISON; 16]) {
+            tally.buffers_untouched.fetch_add(1, Ordering::Relaxed);
+        }
+        closed
+    }
+
+    #[derive(Clone, Default)]
+    struct Obligations(Arc<[AtomicUsize; 3]>);
+
+    #[rustfmt::skip]
+    impl MetricsProvider for Obligations {
+        fn task_spawned(&self, _: RegionId, _: TaskId) {}
+        fn task_completed(&self, _: TaskId, _: OutcomeKind, _: Duration) {}
+        fn region_created(&self, _: RegionId, _: Option<RegionId>) {}
+        fn region_closed(&self, _: RegionId, _: Duration) {}
+        fn cancellation_requested(&self, _: RegionId, _: CancelKind) {}
+        fn drain_completed(&self, _: RegionId, _: Duration) {}
+        fn deadline_set(&self, _: RegionId, _: Duration) {}
+        fn deadline_exceeded(&self, _: RegionId) {}
+        fn deadline_warning(&self, _: &str, _: &'static str, _: Duration) {}
+        fn deadline_violation(&self, _: &str, _: Duration) {}
+        fn deadline_remaining(&self, _: &str, _: Duration) {}
+        fn checkpoint_interval(&self, _: &str, _: Duration) {}
+        fn task_stuck_detected(&self, _: &str) {}
+        fn obligation_created(&self, _: RegionId) { self.0[0].fetch_add(1, Ordering::SeqCst); }
+        fn obligation_discharged(&self, _: RegionId) { self.0[1].fetch_add(1, Ordering::SeqCst); }
+        fn obligation_leaked(&self, _: RegionId) { self.0[2].fetch_add(1, Ordering::SeqCst); }
+        fn scheduler_tick(&self, _: usize, _: Duration) {}
+        fn wants_scheduler_ticks(&self) -> bool { false }
+    }
+
+    fn in_the_child(workers: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let pipes = (0..PIPES)
+            .map(|index| Arc::new(Pipe::create(&dir.path().join(format!("pipe{index}")))))
+            .collect::<Vec<_>>();
+        let obligations = Obligations::default();
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(workers)
+            .blocking_threads(PIPES, PIPES)
+            .metrics(obligations.clone())
+            .build()
+            .unwrap();
+        let mut wrong = Vec::new();
+        for ending in [Ending::TimeIsOver, Ending::Cancelled] {
+            let started = Instant::now();
+            let tally = Arc::new(Tally::default());
+            runtime.block_on(async {
+                let root = Cx::current().unwrap();
+                let mut lanes = Vec::new();
+                for pipe in &pipes {
+                    let (pipe, tally) = (Arc::clone(pipe), Arc::clone(&tally));
+                    let lane = root.spawn(move |cx| async move {
+                        for _ in 0..RUNS / PIPES {
+                            if !leave_a_read_behind(&cx, &pipe, ending, &tally).await {
+                                break;
+                            }
+                        }
+                    });
+                    lanes.push(lane.unwrap());
+                }
+                for lane in &mut lanes {
+                    lane.join(&root).await.unwrap();
+                }
+            });
+            let account = |closed: usize, kept: usize, untouched: usize| {
+                // Only a cancelled task lives to get its buffer back.
+                let untouched = match ending {
+                    Ending::TimeIsOver => String::new(),
+                    Ending::Cancelled => format!(", {untouched} buffers untouched"),
+                };
+                format!(
+                    "{closed} of {RUNS} regions closed after the kernel, {kept} messages kept{untouched}"
+                )
+            };
+            let observed = account(
+                tally.closed_after_the_kernel.load(Ordering::Relaxed),
+                tally.messages_kept.load(Ordering::Relaxed),
+                tally.buffers_untouched.load(Ordering::Relaxed),
+            );
+            let expected = account(RUNS, RUNS, RUNS);
+            let step = match ending {
+                Ending::TimeIsOver => "read_under_a_timeout",
+                Ending::Cancelled => "cancelled_read",
+            };
+            RT_18.row(step, workers, &expected, &observed, started);
+            if observed != expected {
+                wrong.push(format!("{step}: {observed}"));
+            }
+        }
+
+        let started = Instant::now();
+        let report = runtime.shutdown_drained(Duration::from_secs(10));
+        let [reserved, settled, leaked] = &*obligations.0;
+        let reserved = reserved.load(Ordering::SeqCst);
+        let observed = format!(
+            "{:?}, {} reads answered for, {} open, {} leaked",
+            report.outcome,
+            reserved.min(2 * RUNS),
+            reserved - settled.load(Ordering::SeqCst),
+            leaked.load(Ordering::SeqCst),
+        );
+        let expected = format!(
+            "{:?}, {} reads answered for, 0 open, 0 leaked",
+            RootDrainOutcome::Quiescent,
+            2 * RUNS
+        );
+        RT_18.row("obligations", workers, &expected, &observed, started);
+        if observed != expected {
+            wrong.push(observed);
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn e2e_rt18_a_region_closes_after_the_last_completion() {
+        if let Ok(workers) = std::env::var(CHILD_RUN) {
+            in_the_child(workers.parse().unwrap());
+            return;
+        }
+        let test = "rt18_io_uring_region_close_e2e::\
+                    e2e_rt18_a_region_closes_after_the_last_completion";
+        for workers in WORKERS {
+            let started = Instant::now();
+            let mut child = Owned::start(test, CHILD_RUN, &workers.to_string());
+            child.succeeds_within(LIMIT, &RT_18, started);
+        }
     }
 }
 

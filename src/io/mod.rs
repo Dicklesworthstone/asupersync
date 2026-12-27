@@ -6,12 +6,28 @@
 //!
 //! # I/O Capability Model
 //!
-//! Asupersync uses explicit capability-based I/O access. The [`IoCap`] trait
-//! defines the I/O capability boundary - tasks can only perform I/O when they
-//! have access to an implementation:
+//! A task may do I/O when its context has the I/O capability
+//! (`cx.capabilities().io`). The entry points for sockets, files, processes and
+//! the standard streams ask for it, and without it they refuse with
+//! [`IoCapabilityDenied`](crate::cx::IoCapabilityDenied).
 //!
-//! - Production: Real I/O via reactor (epoll/kqueue/IOCP)
-//! - Lab: Virtual I/O for deterministic testing (see [`LabIoCap`])
+//! An [`IoCap`] is not that permission. It is a provider of I/O that does not go
+//! to the operating system: virtual I/O in the lab (see [`LabIoCap`]), or an
+//! interface of the browser such as `fetch`. A native task has none; its I/O
+//! goes through the reactor and the blocking pool of its runtime.
+//!
+//! # What can outlive a task
+//!
+//! - The reactors (epoll, kqueue, IOCP, the polls of io_uring, the browser) only
+//!   report that a source is ready. The task then makes an ordinary system call
+//!   with its own buffer. No such operation outlives the task, so its region has
+//!   nothing to wait for and keeps no obligation.
+//! - A blocking call on the pool, as of `fs::File`, owns its buffer and runs to
+//!   its end once it has begun, also when its future is dropped. A region waits
+//!   for it only if it was started through `fs::scoped::ScopedFs`.
+//! - `fs::uring::IoUringFile` (Linux, feature `io-uring`) lends the buffer of a
+//!   read or a write to the kernel. The region of the task finishes closing only
+//!   after the kernel has completed the operation.
 //!
 //! # Cancel Safety
 //!

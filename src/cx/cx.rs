@@ -2453,6 +2453,32 @@ impl<Caps> Cx<Caps> {
             .map(Some)
     }
 
+    /// Registers an operation of this task that the kernel brings to its end.
+    ///
+    /// The region's close waits until the token is settled, so a region cannot
+    /// be gone while the kernel still owns a buffer of one of its tasks. The
+    /// task itself may end first, as after a read under a timeout, and no leak
+    /// is reported: whoever watches the operation keeps the token and settles
+    /// it. Such an operation is accepted while the region drains and takes
+    /// nothing from the region's obligation limit.
+    ///
+    /// `None` without a runtime, or once this task has ended.
+    #[cfg(any(test, all(target_os = "linux", feature = "io-uring")))]
+    pub(crate) fn register_kernel_io(
+        &self,
+    ) -> Option<crate::runtime::obligation_mailbox::ObligationToken> {
+        let gateway = self.handles.obligation_gateway.as_ref()?;
+        let admission = self.handles.obligation_admission.as_ref()?.materialize();
+        gateway
+            .register_region_held(
+                crate::record::ObligationKind::IoOp,
+                self.task_id(),
+                self.region_id(),
+                admission,
+            )
+            .ok()
+    }
+
     pub(crate) fn obligation_transfer_destination(
         &self,
     ) -> Result<
@@ -3001,30 +3027,13 @@ impl<Caps> Cx<Caps> {
         self.handles.timer_driver.is_some()
     }
 
-    /// Returns the I/O capability, if one is configured.
+    /// Returns the provider of virtual I/O attached to this context, if any.
     ///
-    /// The I/O capability provides access to async I/O operations. If no capability
-    /// is configured, this returns `None` and I/O operations are not available.
-    ///
-    /// # Capability Model
-    ///
-    /// Asupersync uses explicit capability-based I/O:
-    /// - Production runtime configures real I/O capability (via reactor)
-    /// - Lab runtime can configure virtual I/O for deterministic testing
-    /// - Code that needs I/O must explicitly check for and use this capability
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// async fn read_data(cx: &Cx) -> io::Result<Vec<u8>> {
-    ///     let io = cx.io().ok_or_else(|| {
-    ///         io::Error::new(io::ErrorKind::Unsupported, "I/O not available")
-    ///     })?;
-    ///
-    ///     // Use io capability...
-    ///     Ok(vec![])
-    /// }
-    /// ```
+    /// The lab and a browser host can attach an [`IoCap`](crate::io::IoCap). A
+    /// native runtime attaches none, so `None` does not mean that this task may
+    /// do no I/O. Whether it may is the I/O capability of the context,
+    /// `self.capabilities().io`: sockets and files ask for it themselves and
+    /// refuse without it. This method returns `None` without it, too.
     #[inline]
     #[must_use]
     pub fn io(&self) -> Option<&dyn crate::io::IoCap>
@@ -3054,9 +3063,10 @@ impl<Caps> Cx<Caps> {
         self.handles.io_cap.clone()
     }
 
-    /// Returns true if I/O capability is available.
+    /// Returns true if a provider of virtual I/O is attached; see [`Self::io`].
     ///
-    /// Convenience method to check if I/O operations can be performed.
+    /// It is false on every native task. To ask whether a task may do I/O, use
+    /// `self.capabilities().io`.
     #[inline]
     #[must_use]
     pub fn has_io(&self) -> bool
