@@ -26,45 +26,14 @@
 
 use crate::distributed::encoding::PathQualitySnapshot;
 use crate::security::authenticated::AuthenticatedSymbol;
+use crate::transport::SharedChannel;
 use crate::transport::aggregator::PathId;
 use crate::transport::error::SinkError;
-use crate::transport::{ChannelWaiter, SharedChannel};
-use smallvec::SmallVec;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, Waker};
-
-fn upsert_channel_waiter(
-    wakers: &mut SmallVec<[ChannelWaiter; 2]>,
-    queued: &Arc<AtomicBool>,
-    waker: &Waker,
-) {
-    if let Some(existing) = wakers
-        .iter_mut()
-        .find(|entry| Arc::ptr_eq(&entry.queued, queued))
-    {
-        if !existing.waker.will_wake(waker) {
-            existing.waker.clone_from(waker);
-        }
-    } else {
-        wakers.push(ChannelWaiter {
-            waker: waker.clone(),
-            queued: Arc::clone(queued),
-        });
-    }
-}
-
-fn pop_next_queued_waiter(wakers: &mut SmallVec<[ChannelWaiter; 2]>) -> Option<ChannelWaiter> {
-    wakers.retain(|entry| entry.queued.load(Ordering::Acquire));
-    if wakers.is_empty() {
-        None
-    } else {
-        // Preserve FIFO wake order to avoid starving earlier waiters.
-        Some(wakers.remove(0))
-    }
-}
+use std::task::{Context, Poll};
 
 /// A sink for outgoing symbols.
 pub trait SymbolSink: Send + Unpin {
@@ -1190,10 +1159,7 @@ impl Drop for ChannelSink {
         };
 
         waiter.store(false, Ordering::Release);
-        {
-            let mut wakers = self.shared.send_wakers.lock();
-            wakers.retain(|entry| !Arc::ptr_eq(&entry.queued, waiter));
-        }
+        SharedChannel::unpark(&self.shared.send_wakers, waiter);
 
         // Pass the baton: if we were woken but dropped before consuming the
         // capacity, we must wake the next waiter to prevent a lost wakeup.
@@ -1203,14 +1169,7 @@ impl Drop for ChannelSink {
         };
 
         if has_capacity {
-            let next_waiter = {
-                let mut wakers = self.shared.send_wakers.lock();
-                pop_next_queued_waiter(&mut wakers)
-            };
-            if let Some(w) = next_waiter {
-                w.queued.store(false, Ordering::Release);
-                w.waker.wake();
-            }
+            SharedChannel::wake_next(&self.shared.send_wakers);
         }
     }
 }
@@ -1239,37 +1198,14 @@ impl SymbolSink for ChannelSink {
             // Only register waiter once to prevent unbounded queue growth.
             // If the same waiter is still queued, refresh its waker to avoid
             // stale wakeups after task context/executor migration.
-            let mut new_waiter = None;
-            let mut closed = false;
+            let waiter = this
+                .waiter
+                .get_or_insert_with(|| Arc::new(AtomicBool::new(false)));
+            if !this
+                .shared
+                .park(&this.shared.send_wakers, waiter, cx.waker())
             {
-                let mut wakers = this.shared.send_wakers.lock();
-                if this.shared.closed.load(Ordering::Acquire) {
-                    closed = true;
-                } else {
-                    match this.waiter.as_ref() {
-                        Some(waiter) if !waiter.load(Ordering::Acquire) => {
-                            // We were woken but capacity isn't available yet - re-register
-                            waiter.store(true, Ordering::Release);
-                            upsert_channel_waiter(&mut wakers, waiter, cx.waker());
-                        }
-                        Some(waiter) => {
-                            upsert_channel_waiter(&mut wakers, waiter, cx.waker());
-                        }
-                        None => {
-                            // First time waiting - create new waiter
-                            let waiter = Arc::new(AtomicBool::new(true));
-                            upsert_channel_waiter(&mut wakers, &waiter, cx.waker());
-                            new_waiter = Some(waiter);
-                        }
-                    }
-                }
-                drop(wakers);
-            }
-            if closed {
                 return Poll::Ready(Err(SinkError::Closed));
-            }
-            if let Some(waiter) = new_waiter {
-                this.waiter = Some(waiter);
             }
 
             // Re-check the queue after waiter registration to close a
@@ -1310,14 +1246,7 @@ impl SymbolSink for ChannelSink {
         }
 
         // Wake receiver.
-        let waiter = {
-            let mut wakers = this.shared.recv_wakers.lock();
-            pop_next_queued_waiter(&mut wakers)
-        };
-        if let Some(w) = waiter {
-            w.queued.store(false, Ordering::Release);
-            w.waker.wake();
-        }
+        SharedChannel::wake_next(&this.shared.recv_wakers);
 
         Poll::Ready(Ok(()))
     }

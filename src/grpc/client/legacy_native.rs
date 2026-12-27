@@ -28,6 +28,7 @@
 //! current when the call was started.
 
 use crate::sync::atomic::{AtomicU64, Ordering};
+use smallvec::SmallVec;
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -236,58 +237,107 @@ struct FanoutWakers {
     /// task keeps its wakeup. Every entry is taken when the response side is
     /// woken.
     responses: Vec<(u64, Waker)>,
+    /// The [`Turn`]s that are open.
+    turns: usize,
+    /// Wakers to wake when the next open turn ends.
+    due: SmallVec<[Waker; 2]>,
+}
+
+impl FanoutWakers {
+    /// Parks `waker` for `role`. Returns the waker that is not needed: the one
+    /// it replaces, or itself when an equal one is parked already.
+    fn park(&mut self, role: Role, waker: Waker) -> Option<Waker> {
+        let parked = match role {
+            Role::Sink => self.sink.as_mut(),
+            Role::Response(responder) => {
+                let mut responses = self.responses.iter_mut();
+                let own = responses.find(|(id, _)| *id == responder);
+                own.map(|(_, waker)| waker)
+            }
+        };
+        match parked {
+            Some(parked) if parked.will_wake(&waker) => Some(waker),
+            Some(parked) => Some(std::mem::replace(parked, waker)),
+            None => {
+                match role {
+                    Role::Sink => self.sink = Some(waker),
+                    Role::Response(responder) => self.responses.push((responder, waker)),
+                }
+                None
+            }
+        }
+    }
+
+    fn sink_is_due(&mut self) {
+        self.due.extend(self.sink.take());
+    }
+
+    /// Every parked response handle is due.
+    fn responses_are_due(&mut self) {
+        let responses = self.responses.drain(..);
+        self.due.extend(responses.map(|(_, waker)| waker));
+    }
+}
+
+/// One use of the call that locks its state: begun before the lock is taken,
+/// ended after it is released. The wakers of the handles are code of the caller,
+/// which may use the call right there, so none of them is cloned, woken or
+/// dropped in between.
+struct Turn<'a> {
+    fanout: &'a Fanout,
+    /// The waker of this poll, and once that is parked, the one it replaced.
+    waker: Option<Waker>,
+}
+
+impl Turn<'_> {
+    fn park(&mut self, role: Role) {
+        if let Some(waker) = self.waker.take() {
+            self.waker = lock_unpoisoned(&self.fanout.wakers).park(role, waker);
+        }
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let due = {
+            let mut wakers = lock_unpoisoned(&self.fanout.wakers);
+            wakers.turns -= 1;
+            std::mem::take(&mut wakers.due)
+        };
+        super::wake_response_waiters(due);
+    }
 }
 
 impl Fanout {
-    /// A waker this replaces is dropped after the lock is released: dropping
-    /// it can free a task whose future drops a handle of this call, which
-    /// takes this lock again.
-    fn register(&self, role: Role, waker: &Waker) {
-        // RawWaker clone/drop callbacks can close a response stream and wake
-        // this fanout. Declare the candidate before the guard so an unused
-        // clone is also dropped after the guard.
-        let incoming = waker.clone();
+    fn turn(&self, waker: Option<&Waker>) -> Turn<'_> {
+        let waker = waker.cloned();
+        lock_unpoisoned(&self.wakers).turns += 1;
+        Turn {
+            fanout: self,
+            waker,
+        }
+    }
+
+    /// Wakes the handles that `detach` makes due, at the end of an open turn if
+    /// there is one: its thread may be the one that wakes here, from inside the
+    /// transport, with the state of the call locked.
+    fn wake_due(&self, detach: impl FnOnce(&mut FanoutWakers)) {
         let mut wakers = lock_unpoisoned(&self.wakers);
-        let slot = match role {
-            Role::Sink => &mut wakers.sink,
-            Role::Response(responder) => {
-                let responses = &mut wakers.responses;
-                let replaced = match responses.iter_mut().find(|(id, _)| *id == responder) {
-                    Some((_, current)) if current.will_wake(waker) => None,
-                    Some((_, current)) => Some(std::mem::replace(current, incoming)),
-                    None => {
-                        responses.push((responder, incoming));
-                        None
-                    }
-                };
-                drop(wakers);
-                drop(replaced);
-                return;
-            }
-        };
-        if !slot
-            .as_ref()
-            .is_some_and(|current| current.will_wake(waker))
-        {
-            let replaced = slot.replace(incoming);
+        detach(&mut wakers);
+        if wakers.turns == 0 {
+            let due = std::mem::take(&mut wakers.due);
             drop(wakers);
-            drop(replaced);
+            super::wake_response_waiters(due);
         }
     }
 
     fn wake_sink(&self) {
-        let waker = lock_unpoisoned(&self.wakers).sink.take();
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        self.wake_due(FanoutWakers::sink_is_due);
     }
 
     /// Wake every parked response handle.
     fn wake_responses(&self) {
-        let responses = std::mem::take(&mut lock_unpoisoned(&self.wakers).responses);
-        for (_, waker) in responses {
-            waker.wake();
-        }
+        self.wake_due(FanoutWakers::responses_are_due);
     }
 }
 
@@ -297,11 +347,10 @@ impl Wake for Fanout {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        let FanoutWakers { sink, responses } = std::mem::take(&mut *lock_unpoisoned(&self.wakers));
-        let responses = responses.into_iter().map(|(_, waker)| waker);
-        for waker in sink.into_iter().chain(responses) {
-            waker.wake();
-        }
+        self.wake_due(|wakers| {
+            wakers.sink_is_due();
+            wakers.responses_are_due();
+        });
     }
 }
 
@@ -406,11 +455,11 @@ impl LegacyNativeCall {
     fn drive(
         &self,
         state: &mut CallState,
-        task: &mut Context<'_>,
+        turn: &mut Turn<'_>,
         role: Role,
         done: impl Fn(&CallState) -> bool,
     ) -> Poll<()> {
-        self.fanout.register(role, task.waker());
+        turn.park(role);
         let waker = Waker::from(Arc::clone(&self.fanout));
         let mut call_task = Context::from_waker(&waker);
         loop {
@@ -491,9 +540,10 @@ impl LegacyNativeCall {
         task: &mut Context<'_>,
         message: &mut Option<Box<dyn Any + Send>>,
     ) -> Poll<Result<(), Status>> {
+        let mut turn = self.fanout.turn(Some(task.waker()));
         let mut state = lock_unpoisoned(&self.state);
         if self
-            .drive(&mut state, task, Role::Sink, request_admitted)
+            .drive(&mut state, &mut turn, Role::Sink, request_admitted)
             .is_pending()
         {
             return Poll::Pending;
@@ -527,12 +577,13 @@ impl LegacyNativeCall {
 
     /// Half-close the request side once the request slot is free.
     pub(super) fn poll_close(&self, task: &mut Context<'_>) -> Poll<Result<(), Status>> {
+        let mut turn = self.fanout.turn(Some(task.waker()));
         let mut state = lock_unpoisoned(&self.state);
         if state.request_closed {
             return Poll::Ready(Ok(()));
         }
         if self
-            .drive(&mut state, task, Role::Sink, request_admitted)
+            .drive(&mut state, &mut turn, Role::Sink, request_admitted)
             .is_pending()
         {
             return Poll::Pending;
@@ -562,10 +613,11 @@ impl LegacyNativeCall {
         task: &mut Context<'_>,
         responder: u64,
     ) -> Poll<Option<Result<Box<dyn Any + Send>, Status>>> {
+        let mut turn = self.fanout.turn(Some(task.waker()));
         let mut state = lock_unpoisoned(&self.state);
         if state.responses.is_empty()
             && self
-                .drive(&mut state, task, Role::Response(responder), |state| {
+                .drive(&mut state, &mut turn, Role::Response(responder), |state| {
                     !state.responses.is_empty()
                 })
                 .is_pending()
@@ -591,9 +643,10 @@ impl LegacyNativeCall {
         task: &mut Context<'_>,
         responder: u64,
     ) -> Poll<Result<(Box<dyn Any + Send>, Metadata), Status>> {
+        let mut turn = self.fanout.turn(Some(task.waker()));
         let mut state = lock_unpoisoned(&self.state);
         if self
-            .drive(&mut state, task, Role::Response(responder), |_| false)
+            .drive(&mut state, &mut turn, Role::Response(responder), |_| false)
             .is_pending()
         {
             return Poll::Pending;
@@ -632,12 +685,10 @@ impl LegacyNativeCall {
 
     /// End the call locally with `status` unless it already ended.
     pub(super) fn cancel(&self, status: Status) {
-        let ended = {
-            let mut state = lock_unpoisoned(&self.state);
-            let open = state.finished.is_none();
-            state.fail(status);
-            open
-        };
+        let _turn = self.fanout.turn(None);
+        let mut state = lock_unpoisoned(&self.state);
+        let ended = state.finished.is_none();
+        state.fail(status);
         if ended {
             self.fanout.wake_sink();
             self.fanout.wake_responses();

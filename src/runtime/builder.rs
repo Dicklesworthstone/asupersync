@@ -7550,34 +7550,31 @@ impl<T> Future for JoinHandle<T> {
             !this.completed,
             "runtime::JoinHandle polled after completion"
         );
-        let mut guard = lock_state(&this.state);
-        match guard.result.take() {
-            None => {
-                if guard.cancel_reason.is_some() || Arc::strong_count(&this.state) == 1 {
-                    // The executor side was dropped without producing a result or panic payload
-                    // (e.g. the runtime was shut down and tasks were force-cancelled).
+        let mut incoming = None;
+        loop {
+            let mut guard = lock_state(&this.state);
+            match guard.result.take() {
+                None => {
+                    if guard.cancel_reason.is_some() || Arc::strong_count(&this.state) == 1 {
+                        // The executor side was dropped without producing a result or panic payload
+                        // (e.g. the runtime was shut down and tasks were force-cancelled).
+                        this.completed = true;
+                        drop(guard);
+                        panic!("task was dropped or cancelled before completion"); // ubs:ignore - runtime shutdown panic
+                    }
+                    if park_joiner(guard, &mut incoming, cx.waker()) {
+                        return Poll::Pending;
+                    }
+                }
+                Some(Ok(output)) => {
+                    this.completed = true;
+                    return Poll::Ready(output);
+                }
+                Some(Err(payload)) => {
                     this.completed = true;
                     drop(guard);
-                    panic!("task was dropped or cancelled before completion"); // ubs:ignore - runtime shutdown panic
+                    std::panic::resume_unwind(payload)
                 }
-
-                if !guard
-                    .waker
-                    .as_ref()
-                    .is_some_and(|w| w.will_wake(cx.waker()))
-                {
-                    guard.waker = Some(cx.waker().clone());
-                }
-                Poll::Pending
-            }
-            Some(Ok(output)) => {
-                this.completed = true;
-                Poll::Ready(output)
-            }
-            Some(Err(payload)) => {
-                this.completed = true;
-                drop(guard);
-                std::panic::resume_unwind(payload)
             }
         }
     }
@@ -7621,37 +7618,34 @@ impl<T> Future for LocalJoinHandle<T> {
         if this.completed {
             return Poll::Ready(Err(crate::runtime::JoinError::PolledAfterCompletion));
         }
-        let mut guard = lock_state(&this.state);
-        if let Some(reason) = guard.cancel_reason.take() {
-            this.completed = true;
-            return Poll::Ready(Err(crate::runtime::JoinError::Cancelled(reason)));
-        }
-        match guard.result.take() {
-            None => {
-                if Arc::strong_count(&this.state) == 1 {
+        let mut incoming = None;
+        loop {
+            let mut guard = lock_state(&this.state);
+            if let Some(reason) = guard.cancel_reason.take() {
+                this.completed = true;
+                return Poll::Ready(Err(crate::runtime::JoinError::Cancelled(reason)));
+            }
+            match guard.result.take() {
+                None => {
+                    if Arc::strong_count(&this.state) == 1 {
+                        this.completed = true;
+                        return Poll::Ready(Err(crate::runtime::JoinError::Cancelled(
+                            crate::types::CancelReason::shutdown(),
+                        )));
+                    }
+                    if park_joiner(guard, &mut incoming, cx.waker()) {
+                        return Poll::Pending;
+                    }
+                }
+                Some(Ok(output)) => {
                     this.completed = true;
-                    return Poll::Ready(Err(crate::runtime::JoinError::Cancelled(
-                        crate::types::CancelReason::shutdown(),
-                    )));
+                    return Poll::Ready(Ok(output));
                 }
-
-                if !guard
-                    .waker
-                    .as_ref()
-                    .is_some_and(|w| w.will_wake(cx.waker()))
-                {
-                    guard.waker = Some(cx.waker().clone());
+                Some(Err(payload)) => {
+                    this.completed = true;
+                    drop(guard);
+                    std::panic::resume_unwind(payload)
                 }
-                Poll::Pending
-            }
-            Some(Ok(output)) => {
-                this.completed = true;
-                Poll::Ready(Ok(output))
-            }
-            Some(Err(payload)) => {
-                this.completed = true;
-                drop(guard);
-                std::panic::resume_unwind(payload)
             }
         }
     }
@@ -9511,6 +9505,35 @@ fn lock_state<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state.lock()
 }
 
+/// Makes `waiter` the task that `state` wakes, and releases the lock.
+///
+/// Cloning and dropping a waker run user code, which may need this very state:
+/// a waker can own the last handle of the runtime, and dropping that cancels
+/// the joined task (asupersync-bi2462.281). So `false` means that the lock was
+/// given up for the clone, and the caller has to look at the state again.
+fn park_joiner<T>(
+    mut state: MutexGuard<'_, JoinState<T>>,
+    incoming: &mut Option<Waker>,
+    waiter: &Waker,
+) -> bool {
+    if state
+        .waker
+        .as_ref()
+        .is_some_and(|stored| stored.will_wake(waiter))
+    {
+        return true;
+    }
+    let Some(waker) = incoming.take() else {
+        drop(state);
+        *incoming = Some(waiter.clone());
+        return false;
+    };
+    let displaced = state.waker.replace(waker);
+    drop(state);
+    drop(displaced);
+    true
+}
+
 #[cfg(test)]
 fn complete_task<T>(state: &Arc<Mutex<JoinState<T>>>, output: std::thread::Result<T>) {
     let waker = {
@@ -9554,42 +9577,40 @@ impl<T> Future for CheckedJoinHandle<T> {
         if this.completed {
             return Poll::Ready(Err(crate::runtime::JoinError::PolledAfterCompletion));
         }
-        let mut guard = lock_state(&this.state);
-        if let Some(reason) = guard.cancel_reason.take() {
-            this.completed = true;
-            return Poll::Ready(Err(crate::runtime::JoinError::Cancelled(reason)));
-        }
-        match guard.result.take() {
-            None => {
-                if Arc::strong_count(&this.state) == 1 {
+        let mut incoming = None;
+        loop {
+            let mut guard = lock_state(&this.state);
+            if let Some(reason) = guard.cancel_reason.take() {
+                this.completed = true;
+                return Poll::Ready(Err(crate::runtime::JoinError::Cancelled(reason)));
+            }
+            match guard.result.take() {
+                None => {
+                    if Arc::strong_count(&this.state) == 1 {
+                        this.completed = true;
+                        return Poll::Ready(Err(crate::runtime::JoinError::Cancelled(
+                            crate::types::CancelReason::shutdown(),
+                        )));
+                    }
+                    if park_joiner(guard, &mut incoming, cx.waker()) {
+                        return Poll::Pending;
+                    }
+                }
+                Some(Ok(output)) => {
                     this.completed = true;
-                    return Poll::Ready(Err(crate::runtime::JoinError::Cancelled(
-                        crate::types::CancelReason::shutdown(),
+                    return Poll::Ready(Ok(output));
+                }
+                Some(Err(payload)) => {
+                    this.completed = true;
+                    let message = crate::cx::scope::payload_to_string(&payload);
+                    // A caught panic payload may itself have a panicking destructor.
+                    // Match the existing task-panic transport and retain only its
+                    // stable string representation at this boundary.
+                    std::mem::forget(payload);
+                    return Poll::Ready(Err(crate::runtime::JoinError::Panicked(
+                        crate::types::PanicPayload::new(message),
                     )));
                 }
-                if !guard
-                    .waker
-                    .as_ref()
-                    .is_some_and(|w| w.will_wake(cx.waker()))
-                {
-                    guard.waker = Some(cx.waker().clone());
-                }
-                Poll::Pending
-            }
-            Some(Ok(output)) => {
-                this.completed = true;
-                Poll::Ready(Ok(output))
-            }
-            Some(Err(payload)) => {
-                this.completed = true;
-                let message = crate::cx::scope::payload_to_string(&payload);
-                // A caught panic payload may itself have a panicking destructor.
-                // Match the existing task-panic transport and retain only its
-                // stable string representation at this boundary.
-                std::mem::forget(payload);
-                Poll::Ready(Err(crate::runtime::JoinError::Panicked(
-                    crate::types::PanicPayload::new(message),
-                )))
             }
         }
     }

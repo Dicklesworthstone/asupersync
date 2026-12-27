@@ -11,7 +11,7 @@ use crate::security::authenticated::AuthenticatedSymbol;
 use crate::security::tag::AuthenticationTag;
 use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::transport::sink::{SymbolSink, SymbolSinkExt};
-use crate::transport::{SymbolStreamExt, channel};
+use crate::transport::{ChannelWaiter, SymbolStreamExt, channel};
 use crate::types::{Symbol, SymbolId, SymbolKind};
 use futures_lite::future;
 use std::sync::Arc;

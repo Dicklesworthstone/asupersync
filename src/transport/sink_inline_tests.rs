@@ -9,10 +9,10 @@
 use super::*;
 use crate::security::authenticated::AuthenticatedSymbol;
 use crate::security::tag::AuthenticationTag;
-use crate::transport::SharedChannel;
 use crate::transport::channel;
 use crate::transport::stream::SymbolStream;
 use crate::transport::stream::SymbolStreamExt;
+use crate::transport::{ChannelWaiter, SharedChannel};
 use crate::types::{Symbol, SymbolId, SymbolKind};
 use futures_lite::future;
 use parking_lot::Mutex;

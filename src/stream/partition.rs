@@ -38,11 +38,43 @@ impl Lane {
     }
 }
 
-struct PartitionInner<S: Stream, P> {
+/// What the two halves share. The source and the predicate are code of the caller
+/// that may use either half, so they have a lock of their own: `state` is never
+/// locked while they run, and nobody waits for `source`.
+struct Shared<S: Stream, P> {
+    state: Mutex<PartitionInner<S::Item>>,
+    source: Mutex<Source<S, P>>,
+}
+
+struct Source<S, P> {
     stream: S,
     predicate: P,
-    matched: VecDeque<S::Item>,
-    unmatched: VecDeque<S::Item>,
+}
+
+impl<S, P> Source<S, P>
+where
+    S: Stream + Unpin,
+    P: FnMut(&S::Item) -> bool,
+{
+    /// Pulls one item, and finds the half it belongs to.
+    fn poll_routed(&mut self, cx: &mut Context<'_>) -> Poll<Option<(Lane, S::Item)>> {
+        let polled = Pin::new(&mut self.stream).poll_next(cx);
+        polled.map(|next| {
+            next.map(|item| {
+                let lane = if (self.predicate)(&item) {
+                    Lane::Matched
+                } else {
+                    Lane::Unmatched
+                };
+                (lane, item)
+            })
+        })
+    }
+}
+
+struct PartitionInner<T> {
+    matched: VecDeque<T>,
+    unmatched: VecDeque<T>,
     capacity: usize,
     done: bool,
     matched_waker: Option<Waker>,
@@ -51,9 +83,9 @@ struct PartitionInner<S: Stream, P> {
     unmatched_dropped: bool,
 }
 
-impl<S: Stream, P> PartitionInner<S, P> {
+impl<T> PartitionInner<T> {
     #[inline]
-    fn queue(&mut self, lane: Lane) -> &mut VecDeque<S::Item> {
+    fn queue(&mut self, lane: Lane) -> &mut VecDeque<T> {
         match lane {
             Lane::Matched => &mut self.matched,
             Lane::Unmatched => &mut self.unmatched,
@@ -77,22 +109,32 @@ impl<S: Stream, P> PartitionInner<S, P> {
     }
 
     #[inline]
-    fn take_waker(&mut self, lane: Lane) -> Option<Waker> {
+    fn waker_slot(&mut self, lane: Lane) -> &mut Option<Waker> {
         match lane {
-            Lane::Matched => self.matched_waker.take(),
-            Lane::Unmatched => self.unmatched_waker.take(),
+            Lane::Matched => &mut self.matched_waker,
+            Lane::Unmatched => &mut self.unmatched_waker,
         }
     }
 
     #[inline]
-    fn register_waker(&mut self, lane: Lane, waker: &Waker) {
-        let slot = match lane {
-            Lane::Matched => &mut self.matched_waker,
-            Lane::Unmatched => &mut self.unmatched_waker,
-        };
-        match slot {
-            Some(existing) if existing.will_wake(waker) => {}
-            _ => *slot = Some(waker.clone()),
+    fn take_waker(&mut self, lane: Lane) -> Option<Waker> {
+        self.waker_slot(lane).take()
+    }
+
+    #[inline]
+    fn has_waker(&mut self, lane: Lane, waker: &Waker) -> bool {
+        self.waker_slot(lane)
+            .as_ref()
+            .is_some_and(|existing| existing.will_wake(waker))
+    }
+
+    /// Leaves the clone of `waker` in `incoming` for `lane`, unless an equal one
+    /// is there. A displaced waker takes its place in `incoming`, where the
+    /// caller drops it after it has released the lock.
+    #[inline]
+    fn register_waker(&mut self, lane: Lane, waker: &Waker, incoming: &mut Option<Waker>) {
+        if !self.has_waker(lane, waker) {
+            std::mem::swap(self.waker_slot(lane), incoming);
         }
     }
 }
@@ -102,13 +144,13 @@ impl<S: Stream, P> PartitionInner<S, P> {
 /// Created by [`partition`]; see that function for the backpressure contract.
 #[must_use = "streams do nothing unless polled"]
 pub struct Partition<S: Stream, P> {
-    inner: Arc<Mutex<PartitionInner<S, P>>>,
+    shared: Arc<Shared<S, P>>,
     lane: Lane,
 }
 
 impl<S: Stream, P> fmt::Debug for Partition<S, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let inner = self.inner.lock();
+        let inner = self.shared.state.lock();
         f.debug_struct("Partition")
             .field("lane", &self.lane)
             .field("buffered", &inner.len_of(self.lane))
@@ -123,7 +165,7 @@ impl<S: Stream, P> Partition<S, P> {
     /// Number of items buffered for this half and not yet yielded.
     #[must_use]
     pub fn buffered_len(&self) -> usize {
-        self.inner.lock().len_of(self.lane)
+        self.shared.state.lock().len_of(self.lane)
     }
 
     /// Number of items buffered for the *other* half.
@@ -132,23 +174,18 @@ impl<S: Stream, P> Partition<S, P> {
     /// capacity, this half stops pulling from the source until the peer drains.
     #[must_use]
     pub fn peer_buffered_len(&self) -> usize {
-        self.inner.lock().len_of(self.lane.other())
+        self.shared.state.lock().len_of(self.lane.other())
     }
 }
 
 impl<S: Stream, P> Drop for Partition<S, P> {
     fn drop(&mut self) {
-        let mut inner = self.inner.lock();
+        let mut inner = self.shared.state.lock();
         match self.lane {
-            Lane::Matched => {
-                inner.matched_dropped = true;
-                inner.matched.clear();
-            }
-            Lane::Unmatched => {
-                inner.unmatched_dropped = true;
-                inner.unmatched.clear();
-            }
+            Lane::Matched => inner.matched_dropped = true,
+            Lane::Unmatched => inner.unmatched_dropped = true,
         }
+        let items = std::mem::take(inner.queue(self.lane));
         // The surviving half may be parked on this lane's capacity. Once this
         // half is gone its items are discarded instead of buffered, so the
         // capacity stall is over and the peer must be re-polled.
@@ -157,6 +194,8 @@ impl<S: Stream, P> Drop for Partition<S, P> {
         if let Some(waker) = peer {
             waker.wake();
         }
+        // The caller's items may use the other half when they are dropped.
+        drop(items);
     }
 }
 
@@ -170,7 +209,10 @@ where
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let lane = self.lane;
         let peer = lane.other();
-        let mut inner = self.inner.lock();
+        // Cloning, waking and dropping a waker run user code, which may use
+        // either half: none of it happens while `inner` is locked.
+        let mut incoming = None;
+        let mut inner = self.shared.state.lock();
 
         let mut routed_this_poll = 0usize;
         loop {
@@ -193,12 +235,21 @@ where
                 return Poll::Ready(None);
             }
 
+            // From here on this half may have to park. Clone its waker first,
+            // and look at the shared state again afterwards.
+            if incoming.is_none() && !inner.has_waker(lane, cx.waker()) {
+                drop(inner);
+                incoming = Some(cx.waker().clone());
+                inner = self.shared.state.lock();
+                continue;
+            }
+
             // 2. Backpressure. If the peer's buffer is full we must not pull,
             //    because the next item might belong to it and we would have
             //    nowhere to put it. A dropped peer is exempt: its items are
             //    discarded, so it can never stall us.
             if !inner.is_dropped(peer) && inner.len_of(peer) >= inner.capacity {
-                inner.register_waker(lane, cx.waker());
+                inner.register_waker(lane, cx.waker(), &mut incoming);
                 let peer_waker = inner.take_waker(peer);
                 drop(inner);
                 if let Some(waker) = peer_waker {
@@ -210,28 +261,30 @@ where
             // 3. Cooperative yield so one poll cannot route unboundedly many
             //    peer-bound items.
             if routed_this_poll >= PARTITION_COOPERATIVE_BUDGET {
-                inner.register_waker(lane, cx.waker());
+                inner.register_waker(lane, cx.waker(), &mut incoming);
                 drop(inner);
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
 
-            // 4. Pull one item from the shared source.
-            let polled = {
-                let inner = &mut *inner;
-                Pin::new(&mut inner.stream).poll_next(cx)
+            // 4. Pull one item from the shared source, unless the peer is doing
+            //    that right now. Then this half parks: the peer wakes it for an
+            //    item and for the end, and if the source has neither, it is the
+            //    peer whose waker the source has registered.
+            let Some(mut source) = self.shared.source.try_lock() else {
+                inner.register_waker(lane, cx.waker(), &mut incoming);
+                return Poll::Pending;
             };
+            drop(inner);
+            let polled = source.poll_routed(cx);
+            inner = self.shared.state.lock();
+            // Released with `state` locked: a poll of the peer that found the
+            // source taken has parked by now, and a later one finds it free.
+            // It also keeps the items of a lane in the order of the source.
+            drop(source);
             match polled {
-                Poll::Ready(Some(item)) => {
+                Poll::Ready(Some((target, item))) => {
                     routed_this_poll += 1;
-                    let target = {
-                        let inner = &mut *inner;
-                        if (inner.predicate)(&item) {
-                            Lane::Matched
-                        } else {
-                            Lane::Unmatched
-                        }
-                    };
                     if target == lane {
                         let peer_waker = inner.take_waker(peer);
                         drop(inner);
@@ -243,11 +296,17 @@ where
                     // Peer-bound. Drop it on the floor if the peer is gone,
                     // otherwise buffer it and make sure the peer is awake.
                     if inner.is_dropped(target) {
+                        drop(inner);
+                        drop(item);
+                        inner = self.shared.state.lock();
                         continue;
                     }
                     inner.queue(target).push_back(item);
                     if let Some(waker) = inner.take_waker(target) {
+                        // The peer may be polled right here.
+                        drop(inner);
                         waker.wake();
+                        inner = self.shared.state.lock();
                     }
                 }
                 Poll::Ready(None) => {
@@ -266,7 +325,7 @@ where
                     // half. The peer is parked on its own waker and would not
                     // be woken by the source, so leave ours registered here too
                     // and let whichever half is polled next drive the source.
-                    inner.register_waker(lane, cx.waker());
+                    inner.register_waker(lane, cx.waker(), &mut incoming);
                     return Poll::Pending;
                 }
             }
@@ -350,25 +409,26 @@ where
         lane_capacity > 0,
         "partition lane_capacity must be non-zero; a zero-capacity lane cannot buffer a peer-bound item"
     );
-    let inner = Arc::new(Mutex::new(PartitionInner {
-        stream,
-        predicate,
-        matched: VecDeque::new(),
-        unmatched: VecDeque::new(),
-        capacity: lane_capacity,
-        done: false,
-        matched_waker: None,
-        unmatched_waker: None,
-        matched_dropped: false,
-        unmatched_dropped: false,
-    }));
+    let shared = Arc::new(Shared {
+        state: Mutex::new(PartitionInner {
+            matched: VecDeque::new(),
+            unmatched: VecDeque::new(),
+            capacity: lane_capacity,
+            done: false,
+            matched_waker: None,
+            unmatched_waker: None,
+            matched_dropped: false,
+            unmatched_dropped: false,
+        }),
+        source: Mutex::new(Source { stream, predicate }),
+    });
     (
         Partition {
-            inner: Arc::clone(&inner),
+            shared: Arc::clone(&shared),
             lane: Lane::Matched,
         },
         Partition {
-            inner,
+            shared,
             lane: Lane::Unmatched,
         },
     )

@@ -1591,6 +1591,7 @@ fn admit_spawn_request_external_table_mints_externally() {
             parts,
             &mut target,
             &crate::runtime::state::AdmissionRegionTarget::Embedded,
+            None,
         )
     };
     let SpawnAdmission::Admitted {
@@ -1676,6 +1677,7 @@ fn admit_spawn_request_external_table_rollback_recycles_externally() {
             parts,
             &mut target,
             &crate::runtime::state::AdmissionRegionTarget::Embedded,
+            None,
         )
     };
     let SpawnAdmission::Denied { parts, error } = admission else {

@@ -933,6 +933,9 @@ impl LabAtpUdpNetworkSocket {
                 "lab UDP receive buffer must not be empty",
             )));
         }
+        // Cloned before the lock, and what is left here is dropped after it: both
+        // run code of the caller, which may use this network.
+        let mut candidate = Some(task_cx.waker().clone());
         let mut state = self.network.inner.lock();
         let Some(endpoint) = state.endpoints.get_mut(&self.local_addr) else {
             return Poll::Ready(Err(io::Error::new(
@@ -964,7 +967,7 @@ impl LabAtpUdpNetworkSocket {
             .as_ref()
             .is_none_or(|waker| !waker.will_wake(task_cx.waker()))
         {
-            endpoint.recv_waker = Some(task_cx.waker().clone());
+            std::mem::swap(&mut endpoint.recv_waker, &mut candidate);
         }
         Poll::Pending
     }
@@ -994,6 +997,8 @@ impl LabAtpUdpNetworkSocket {
             )));
         }
 
+        // Outside the lock, as in `poll_recv_from`.
+        let mut candidate = Some(task_cx.waker().clone());
         let mut state = self.network.inner.lock();
         let Some(endpoint) = state.endpoints.get_mut(&self.local_addr) else {
             return Poll::Ready(Err(io::Error::new(
@@ -1019,7 +1024,7 @@ impl LabAtpUdpNetworkSocket {
                 .as_ref()
                 .is_none_or(|waker| !waker.will_wake(task_cx.waker()))
             {
-                endpoint.recv_waker = Some(task_cx.waker().clone());
+                std::mem::swap(&mut endpoint.recv_waker, &mut candidate);
             }
             return Poll::Pending;
         }

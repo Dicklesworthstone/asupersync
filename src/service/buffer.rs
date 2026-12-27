@@ -117,10 +117,16 @@ struct CapacityWaiter {
     owners: Vec<Arc<()>>,
 }
 
-fn register_capacity_waiter(waiters: &mut Vec<CapacityWaiter>, owner: &Arc<()>, waker: &Waker) {
+/// Returns `waker` when an equal one is registered already. The caller drops it
+/// after unlocking, because dropping a waker runs user code.
+fn register_capacity_waiter(
+    waiters: &mut Vec<CapacityWaiter>,
+    owner: &Arc<()>,
+    waker: Waker,
+) -> Option<Waker> {
     if let Some(waiter) = waiters
         .iter_mut()
-        .find(|waiter| waiter.waker.will_wake(waker))
+        .find(|waiter| waiter.waker.will_wake(&waker))
     {
         if !waiter
             .owners
@@ -129,11 +135,13 @@ fn register_capacity_waiter(waiters: &mut Vec<CapacityWaiter>, owner: &Arc<()>, 
         {
             waiter.owners.push(Arc::clone(owner));
         }
+        Some(waker)
     } else {
         waiters.push(CapacityWaiter {
-            waker: waker.clone(),
+            waker,
             owners: vec![Arc::clone(owner)],
         });
+        None
     }
 }
 
@@ -159,10 +167,16 @@ impl SlotCounts {
     }
 }
 
-fn push_waker_if_new(wakers: &mut Vec<Waker>, waker: &Waker) {
+/// Clones `waker` before it takes the lock, and drops a clone that it does not
+/// need after it has released the lock: both run user code.
+fn push_waker_if_new(wakers: &Mutex<Vec<Waker>>, waker: &Waker) {
+    let mut candidate = Some(waker.clone());
+    let mut wakers = wakers.lock();
     if wakers.iter().all(|existing| !existing.will_wake(waker)) {
-        wakers.push(waker.clone());
+        wakers.extend(candidate.take());
     }
+    drop(wakers);
+    drop(candidate);
 }
 
 fn release_pending_capacity<S>(shared: &SharedBuffer<S>) {
@@ -493,10 +507,7 @@ where
             }
             Poll::Pending => {
                 drop(inner);
-                {
-                    let mut wakers = shared.inner_wakers.lock();
-                    push_waker_if_new(&mut wakers, cx.waker());
-                }
+                push_waker_if_new(&shared.inner_wakers, cx.waker());
                 self.state = BufferFutureState::WaitingForReady {
                     request,
                     shared,
@@ -632,25 +643,48 @@ where
         if *self.shared.closed.lock() {
             return Poll::Ready(Err(BufferError::Closed));
         }
-        // Lock ordering is slots -> ready_wakers everywhere to avoid inversion
-        // with completion/drop paths that release capacity then wake waiters.
-        let mut slots = self.shared.slots.lock();
-        if slots.occupied() >= self.shared.capacity {
-            let mut wakers = self.shared.ready_wakers.lock();
-            register_capacity_waiter(&mut wakers, &self.readiness_owner, cx.waker());
-            self.ready_waiting = true;
-            Poll::Pending
-        } else {
-            slots.reserved += 1;
-            self.ready_reserved = true;
-            self.ready_waiting = false;
-            let retired =
-                remove_capacity_waiter(&mut self.shared.ready_wakers.lock(), &self.readiness_owner);
-            drop(slots);
-            if !retired.is_empty() {
-                drop(super::ReadinessRelease::new(move || drop(retired)));
+        // Cloning and dropping a waker run user code, which may use this very
+        // buffer. So the locks are given up for the clone, and the state is
+        // read again afterwards.
+        let mut incoming = None;
+        loop {
+            // Lock ordering is slots -> ready_wakers everywhere to avoid inversion
+            // with completion/drop paths that release capacity then wake waiters.
+            let mut slots = self.shared.slots.lock();
+            if slots.occupied() < self.shared.capacity {
+                slots.reserved += 1;
+                self.ready_reserved = true;
+                self.ready_waiting = false;
+                let retired = remove_capacity_waiter(
+                    &mut self.shared.ready_wakers.lock(),
+                    &self.readiness_owner,
+                );
+                drop(slots);
+                if !retired.is_empty() {
+                    drop(super::ReadinessRelease::new(move || drop(retired)));
+                }
+                return Poll::Ready(Ok(()));
             }
-            Poll::Ready(Ok(()))
+            let Some(waker) = incoming.take() else {
+                drop(slots);
+                incoming = Some(cx.waker().clone());
+                continue;
+            };
+            let mut waiters = self.shared.ready_wakers.lock();
+            // `close` marks the buffer before it collects the waiters, so a
+            // buffer that is still open here will find this one.
+            if *self.shared.closed.lock() {
+                drop(waiters);
+                drop(slots);
+                drop(waker);
+                return Poll::Ready(Err(BufferError::Closed));
+            }
+            let unused = register_capacity_waiter(&mut waiters, &self.readiness_owner, waker);
+            self.ready_waiting = true;
+            drop(waiters);
+            drop(slots);
+            drop(unused);
+            return Poll::Pending;
         }
     }
 

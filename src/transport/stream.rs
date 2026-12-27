@@ -23,14 +23,13 @@ use crate::cx::Cx;
 use crate::security::authenticated::AuthenticatedSymbol;
 use crate::time::Sleep;
 use crate::transport::error::StreamError;
-use crate::transport::{ChannelWaiter, SharedChannel, SymbolSet};
+use crate::transport::{SharedChannel, SymbolSet};
 use crate::types::Time;
-use smallvec::SmallVec;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 fn wall_clock_now() -> Time {
@@ -51,36 +50,6 @@ const COLLECT_TO_SET_COOPERATIVE_BUDGET: usize = 1024;
 
 fn duration_to_nanos(duration: Duration) -> u64 {
     duration.as_nanos().min(u128::from(u64::MAX)) as u64
-}
-
-fn upsert_channel_waiter(
-    wakers: &mut SmallVec<[ChannelWaiter; 2]>,
-    queued: &Arc<AtomicBool>,
-    waker: &Waker,
-) {
-    if let Some(existing) = wakers
-        .iter_mut()
-        .find(|entry| Arc::ptr_eq(&entry.queued, queued))
-    {
-        if !existing.waker.will_wake(waker) {
-            existing.waker.clone_from(waker);
-        }
-    } else {
-        wakers.push(ChannelWaiter {
-            waker: waker.clone(),
-            queued: Arc::clone(queued),
-        });
-    }
-}
-
-fn pop_next_queued_waiter(wakers: &mut SmallVec<[ChannelWaiter; 2]>) -> Option<ChannelWaiter> {
-    wakers.retain(|entry| entry.queued.load(Ordering::Acquire));
-    if wakers.is_empty() {
-        None
-    } else {
-        // Preserve FIFO wake order to avoid starving earlier waiters.
-        Some(wakers.remove(0))
-    }
 }
 
 /// A stream of incoming symbols.
@@ -550,10 +519,7 @@ impl Drop for ChannelStream {
         };
 
         waiter.store(false, Ordering::Release);
-        {
-            let mut wakers = self.shared.recv_wakers.lock();
-            wakers.retain(|entry| !Arc::ptr_eq(&entry.queued, waiter));
-        }
+        SharedChannel::unpark(&self.shared.recv_wakers, waiter);
 
         // Pass the baton: if we were woken but dropped before consuming the
         // symbol, we must wake the next waiter to prevent a lost wakeup.
@@ -563,14 +529,7 @@ impl Drop for ChannelStream {
         };
 
         if has_items_or_closed {
-            let next_waiter = {
-                let mut wakers = self.shared.recv_wakers.lock();
-                pop_next_queued_waiter(&mut wakers)
-            };
-            if let Some(w) = next_waiter {
-                w.queued.store(false, Ordering::Release);
-                w.waker.wake();
-            }
+            SharedChannel::wake_next(&self.shared.recv_wakers);
         }
     }
 }
@@ -598,14 +557,7 @@ impl SymbolStream for ChannelStream {
                 waiter.store(false, Ordering::Release);
             }
             // Wake sender if we freed space.
-            let waiter = {
-                let mut wakers = this.shared.send_wakers.lock();
-                pop_next_queued_waiter(&mut wakers)
-            };
-            if let Some(w) = waiter {
-                w.queued.store(false, Ordering::Release);
-                w.waker.wake();
-            }
+            SharedChannel::wake_next(&this.shared.send_wakers);
             return Poll::Ready(Some(Ok(symbol)));
         }
 
@@ -616,37 +568,14 @@ impl SymbolStream for ChannelStream {
         // Only register waiter once to prevent unbounded queue growth.
         // If the same waiter is still queued, refresh its waker to avoid
         // stale wakeups after task context/executor migration.
-        let mut new_waiter = None;
-        let mut closed = false;
+        let waiter = this
+            .waiter
+            .get_or_insert_with(|| Arc::new(AtomicBool::new(false)));
+        if !this
+            .shared
+            .park(&this.shared.recv_wakers, waiter, cx.waker())
         {
-            let mut wakers = this.shared.recv_wakers.lock();
-            if this.shared.closed.load(Ordering::Acquire) {
-                closed = true;
-            } else {
-                match this.waiter.as_ref() {
-                    Some(waiter) if !waiter.load(Ordering::Acquire) => {
-                        // We were woken but no message yet - re-register
-                        waiter.store(true, Ordering::Release);
-                        upsert_channel_waiter(&mut wakers, waiter, cx.waker());
-                    }
-                    Some(waiter) => {
-                        upsert_channel_waiter(&mut wakers, waiter, cx.waker());
-                    }
-                    None => {
-                        // First time waiting - create new waiter
-                        let waiter = Arc::new(AtomicBool::new(true));
-                        upsert_channel_waiter(&mut wakers, &waiter, cx.waker());
-                        new_waiter = Some(waiter);
-                    }
-                }
-            }
-            drop(wakers);
-        }
-        if closed {
             return Poll::Ready(None);
-        }
-        if let Some(waiter) = new_waiter {
-            this.waiter = Some(waiter);
         }
 
         // Re-check the queue after waiter registration to close a lost-wakeup

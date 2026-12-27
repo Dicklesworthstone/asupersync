@@ -30,15 +30,21 @@ struct ReadinessWaiters {
 
 impl ReadinessWaiters {
     fn register(waiters: &Mutex<Self>, id: &mut Option<u64>, waker: &Waker) {
+        // Cloning and dropping a waker run user code, which may use this very
+        // backend: both happen without the lock.
+        let mut incoming = waker.clone();
         let mut guard = waiters.lock();
         let key = *id.get_or_insert_with(|| {
             guard.next_id = guard.next_id.wrapping_add(1);
             guard.next_id
         });
         match guard.wakers.iter_mut().find(|(entry, _)| *entry == key) {
-            Some((_, stored)) if stored.will_wake(waker) => {}
-            Some((_, stored)) => stored.clone_from(waker),
-            None => guard.wakers.push((key, waker.clone())),
+            Some((_, stored)) => {
+                std::mem::swap(stored, &mut incoming);
+                drop(guard);
+                drop(incoming);
+            }
+            None => guard.wakers.push((key, incoming)),
         }
     }
 

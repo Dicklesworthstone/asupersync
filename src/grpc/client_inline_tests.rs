@@ -1609,6 +1609,62 @@ fn dropping_a_parked_waker_that_owns_a_stream_clone_does_not_deadlock() {
     crate::test_complete!("dropping_a_parked_waker_that_owns_a_stream_clone_does_not_deadlock");
 }
 
+/// A waker is code of the caller, which may poll its handle right there. The
+/// handle that drove the call used to wake the others with the state of the call
+/// locked, so such a waker waited for itself (br-asupersync-bi2462.281).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_response_handle_may_be_polled_by_its_own_waker() {
+    #[derive(Default)]
+    struct ReadsWhenWoken {
+        responses: Mutex<Option<ResponseStream<u32>>>,
+        read: Mutex<Vec<u32>>,
+    }
+
+    impl Wake for ReadsWhenWoken {
+        fn wake(self: Arc<Self>) {
+            let Some(mut responses) = lock_unpoisoned(&self.responses).take() else {
+                return;
+            };
+            while let Poll::Ready(Some(Ok(message))) = poll_stream(&mut responses, Waker::noop()) {
+                lock_unpoisoned(&self.read).push(message);
+            }
+            *lock_unpoisoned(&self.responses) = Some(responses);
+        }
+    }
+
+    init_test("a_response_handle_may_be_polled_by_its_own_waker");
+    let (done, finished) = std::sync::mpsc::channel();
+    let poller = std::thread::spawn(move || {
+        let duplex = Arc::new(Mutex::new(Duplex {
+            request_pending: true,
+            window: usize::MAX,
+            ..Duplex::default()
+        }));
+        let call =
+            LegacyNativeCall::new(Box::new(DuplexCall(Arc::clone(&duplex))), LegacyShape::Bidi);
+        let mut sink = RequestSink::<u32>::native(Arc::clone(&call));
+        let mut responses = ResponseStream::<u32>::native(call);
+        let reader = Arc::new(ReadsWhenWoken::default());
+        let waker = Waker::from(Arc::clone(&reader));
+        assert!(poll_stream(&mut responses, &waker).is_pending());
+        *lock_unpoisoned(&reader.responses) = Some(responses);
+
+        // The sink waits for its request slot, and reads a response meanwhile.
+        lock_unpoisoned(&duplex).messages.push_back(7);
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(std::pin::pin!(sink.send(1)).poll(&mut task).is_pending());
+        let read = std::mem::take(&mut *lock_unpoisoned(&reader.read));
+        let _ = done.send(read);
+    });
+    let read = finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the waker waits for the poll that runs it");
+    poller.join().unwrap();
+    assert_eq!(read, vec![7]);
+    crate::test_complete!("a_response_handle_may_be_polled_by_its_own_waker");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn finished_native_response(
     status: Status,

@@ -91,20 +91,27 @@ impl<S: Unpin> Unpin for Merge<S> {}
 
 /// The waker a [`Merge`]'s children are polled with: it records that a child
 /// woke the merge, then wakes the merge's task.
+///
+/// Cloning, waking and dropping the task's waker run user code, which may wake
+/// this merge. The waker is shared, so that a child wake counts a reference
+/// under the lock and touches the waker itself only afterwards.
 #[derive(Debug, Default)]
 struct ChildWake {
     woken: AtomicBool,
-    task: crate::sync::pl::Mutex<Option<Waker>>,
+    task: crate::sync::pl::Mutex<Option<Arc<Waker>>>,
 }
 
 impl ChildWake {
     fn set_task(&self, waker: &Waker) {
-        let mut task = self.task.lock();
-        if !task
+        let known = self
+            .task
+            .lock()
             .as_ref()
-            .is_some_and(|current| current.will_wake(waker))
-        {
-            *task = Some(waker.clone());
+            .is_some_and(|current| current.will_wake(waker));
+        if !known {
+            let incoming = Arc::new(waker.clone());
+            let displaced = self.task.lock().replace(incoming);
+            drop(displaced);
         }
     }
 }
@@ -118,7 +125,7 @@ impl Wake for ChildWake {
         self.woken.store(true, Ordering::Release);
         let task = self.task.lock().clone();
         if let Some(task) = task {
-            task.wake();
+            task.wake_by_ref();
         }
     }
 }

@@ -46,7 +46,11 @@ pub(super) struct EntryWakes {
 
 struct WakeShared {
     /// The polling task's current waker; a child wake is forwarded to it.
-    parent: Mutex<Option<Waker>>,
+    ///
+    /// Cloning, waking and dropping it run user code, which may wake an entry.
+    /// It is shared, so that a child wake counts a reference under the lock and
+    /// touches the waker itself only afterwards.
+    parent: Mutex<Option<Arc<Waker>>>,
     /// Ids of the entries woken since the last poll took them.
     woken: Mutex<Vec<u64>>,
 }
@@ -69,7 +73,7 @@ impl Wake for EntryWake {
         lock(&self.shared.woken).push(self.id);
         let parent = lock(&self.shared.parent).clone();
         if let Some(parent) = parent {
-            parent.wake();
+            parent.wake_by_ref();
         }
     }
 }
@@ -87,12 +91,13 @@ impl EntryWakes {
 
     /// Makes `waker` (the polling task's) the target of every child wake.
     pub(super) fn set_parent(&self, waker: &Waker) {
-        let mut parent = lock(&self.shared.parent);
-        if !parent
+        let known = lock(&self.shared.parent)
             .as_ref()
-            .is_some_and(|current| current.will_wake(waker))
-        {
-            *parent = Some(waker.clone());
+            .is_some_and(|current| current.will_wake(waker));
+        if !known {
+            let incoming = Arc::new(waker.clone());
+            let displaced = lock(&self.shared.parent).replace(incoming);
+            drop(displaced);
         }
     }
 

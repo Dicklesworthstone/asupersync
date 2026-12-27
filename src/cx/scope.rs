@@ -240,13 +240,19 @@ impl Future for RegionCloseFuture {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        // Cloning and dropping a waker run user code, which may need this
+        // region's state: both happen without its lock.
+        let mut candidate = Some(cx.waker().clone());
         let mut state = self.state.lock();
-        if state.closed {
+        let closed = state.closed;
+        if !closed && !state.waiters.iter().any(|w| w.will_wake(cx.waker())) {
+            state.waiters.extend(candidate.take());
+        }
+        drop(state);
+        drop(candidate);
+        if closed {
             Poll::Ready(())
         } else {
-            if !state.waiters.iter().any(|w| w.will_wake(cx.waker())) {
-                state.waiters.push(cx.waker().clone());
-            }
             Poll::Pending
         }
     }

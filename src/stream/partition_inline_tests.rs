@@ -269,6 +269,95 @@ fn partition_rejects_zero_capacity() {
     let _ = partition(iter(Vec::<i32>::new()), |_: &i32| true, 0);
 }
 
+/// The source, the predicate and the waker of the other half are code of the
+/// caller, and each of them may poll that other half right there. That hung while
+/// one lock covered the source and both halves (br-asupersync-bi2462.281).
+#[test]
+fn partition_lets_callbacks_poll_the_other_half() {
+    struct Odds {
+        half: Box<dyn Stream<Item = i32> + Send + Unpin>,
+        seen: Vec<i32>,
+        ended: bool,
+    }
+
+    /// Holds the odd half while nobody polls it, and polls it when woken.
+    struct Slot(Mutex<Option<Odds>>);
+
+    impl Slot {
+        fn use_it(self: &Arc<Self>) {
+            let Some(mut odds) = self.0.lock().take() else {
+                return;
+            };
+            let waker = Waker::from(Arc::clone(self));
+            let half = Pin::new(&mut *odds.half);
+            match half.poll_next(&mut Context::from_waker(&waker)) {
+                Poll::Ready(Some(item)) => odds.seen.push(item),
+                Poll::Ready(None) => odds.ended = true,
+                Poll::Pending => {}
+            }
+            *self.0.lock() = Some(odds);
+        }
+    }
+
+    impl Wake for Slot {
+        fn wake(self: Arc<Self>) {
+            self.use_it();
+        }
+    }
+
+    /// `None` stands for a poll that finds nothing yet.
+    struct Source {
+        steps: VecDeque<Option<i32>>,
+        odds: Arc<Slot>,
+    }
+
+    impl Stream for Source {
+        type Item = i32;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<i32>> {
+            let this = self.get_mut();
+            this.odds.use_it();
+            match this.steps.pop_front() {
+                Some(None) => Poll::Pending,
+                Some(item) => Poll::Ready(item),
+                None => Poll::Ready(None),
+            }
+        }
+    }
+
+    init_test("partition_lets_callbacks_poll_the_other_half");
+    let (done, finished) = std::sync::mpsc::channel();
+    let poller = std::thread::spawn(move || {
+        let slot = Arc::new(Slot(Mutex::new(None)));
+        let source = Source {
+            steps: [None, Some(1), Some(3), Some(0), Some(5), Some(2)].into(),
+            odds: Arc::clone(&slot),
+        };
+        let in_predicate = Arc::clone(&slot);
+        let is_even = move |item: &i32| {
+            in_predicate.use_it();
+            item % 2 == 0
+        };
+        let (mut evens, odds) = partition(source, is_even, 8);
+        *slot.0.lock() = Some(Odds {
+            half: Box::new(odds),
+            seen: Vec::new(),
+            ended: false,
+        });
+        // Parks the odd half, so that the even one wakes it for 1 and 3.
+        slot.use_it();
+        let evens = drain_half(&mut evens);
+        let odds = slot.0.lock().take().expect("nobody polls it now");
+        let _ = done.send((evens, odds.seen, odds.ended));
+    });
+    let outcome = finished
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("a callback waits for the poll that runs it");
+    poller.join().unwrap();
+    assert_eq!(outcome, (vec![0, 2], vec![1, 3, 5], true));
+    crate::test_complete!("partition_lets_callbacks_poll_the_other_half");
+}
+
 /// Spec: the backpressure, head-of-line and wakeup contract documented on
 /// [`partition`], plus `PARTITION_COOPERATIVE_BUDGET`.
 mod partition_conformance {

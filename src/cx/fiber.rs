@@ -192,7 +192,9 @@ std::thread_local! {
 #[derive(Default)]
 struct ReadyQueue {
     ready: Mutex<Vec<usize>>,
-    parent: Mutex<Option<Waker>>,
+    /// Shared, so that a wake takes it along without cloning the waker of the
+    /// caller under the lock.
+    parent: Mutex<Option<Arc<Waker>>>,
 }
 
 impl ReadyQueue {
@@ -209,8 +211,21 @@ impl ReadyQueue {
     fn wake_parent(&self) {
         let parent = self.parent.lock().clone();
         if let Some(parent) = parent {
-            parent.wake();
+            parent.wake_by_ref();
         }
+    }
+
+    /// Records the waker of the task that polls the scope. That waker is cloned
+    /// and dropped outside the lock: both run code of the caller, which may wake
+    /// a fiber of this scope.
+    fn set_parent(&self, waker: &Waker) {
+        let known = |parent: &Arc<Waker>| parent.will_wake(waker);
+        if self.parent.lock().as_ref().is_some_and(known) {
+            return;
+        }
+        let parent = Arc::new(waker.clone());
+        let displaced = self.parent.lock().replace(parent);
+        drop(displaced);
     }
 
     /// Marks fiber `index` ready and makes sure the scope is polled again.
@@ -636,14 +651,26 @@ impl<T> Future for FiberHandle<T> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let completion = &self.completion;
+        // Cloned before the lock, and a displaced waker is dropped after it: both
+        // run code of the caller, which may ask this handle whether it finished.
+        let mut incoming = None;
         let mut state = completion.state.lock();
+        if let HandleState::Running(stored) = &*state
+            && !stored.as_ref().is_some_and(|w| w.will_wake(cx.waker()))
+        {
+            drop(state);
+            incoming = Some(cx.waker().clone());
+            state = completion.state.lock();
+        }
         match std::mem::replace(&mut *state, HandleState::Taken) {
-            HandleState::Running(waker) => {
-                let waker = match waker {
-                    Some(waker) if waker.will_wake(cx.waker()) => waker,
-                    _ => cx.waker().clone(),
+            HandleState::Running(stored) => {
+                let (waker, displaced) = match incoming {
+                    Some(waker) => (Some(waker), stored),
+                    None => (stored, None),
                 };
-                *state = HandleState::Running(Some(waker));
+                *state = HandleState::Running(waker);
+                drop(state);
+                drop(displaced);
                 Poll::Pending
             }
             HandleState::Finished(result) => {
@@ -851,12 +878,7 @@ impl<F: Future<Output = ()> + Unpin> ScopeState<F> {
     /// Records the polling task's waker and marks this thread as polling the
     /// scope until the returned guard drops.
     fn enter_poll(&self, cx: &Context<'_>) -> PollingHere {
-        {
-            let mut parent = self.queue.parent.lock();
-            if !parent.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-                *parent = Some(cx.waker().clone());
-            }
-        }
+        self.queue.set_parent(cx.waker());
         PollingHere::enter(&self.queue)
     }
 

@@ -8141,6 +8141,7 @@ impl ThreeLaneWorker {
                 crate::runtime::state::SpawnError,
             ); 4],
         > = SmallVec::new();
+        let mut region_observers = crate::runtime::state::LifecycleObserverBatch::default();
         {
             let mut state = self
                 .state
@@ -8167,6 +8168,7 @@ impl ThreeLaneWorker {
                     request.into_parts(),
                     &mut admission_tasks,
                     &crate::runtime::state::AdmissionRegionTarget::Embedded,
+                    Some(&mut region_observers),
                 ) {
                     crate::runtime::state::SpawnAdmission::Admitted {
                         task_id,
@@ -8182,8 +8184,12 @@ impl ThreeLaneWorker {
                 }
             }
         }
+        // A race branch's region is reported before its task can run. Later, a
+        // sibling could close the region first, and a provider that counts open
+        // regions would go below zero.
+        region_observers.dispatch();
 
-        // Publish every successfully admitted task before running any callback.
+        // Publish every successfully admitted task before running any other callback.
         // A cached cancellation Waker may reenter the scheduler and must see
         // the complete admission batch already visible in a runnable lane.
         let admitted_count = admitted.len();
@@ -8573,7 +8579,8 @@ impl ThreeLaneWorker {
             for command in commands.by_ref() {
                 match command {
                     crate::runtime::spawn_mailbox::RegionCommand::Create(request) => {
-                        let (slot, outcome) = state.open_child_region_command(request);
+                        let (slot, outcome) =
+                            state.open_child_region_command_deferred(request, &mut observers);
                         publications.push((slot, outcome));
                     }
                     crate::runtime::spawn_mailbox::RegionCommand::Watch(command) => {

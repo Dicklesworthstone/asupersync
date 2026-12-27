@@ -11701,10 +11701,10 @@ fn a_spawn_from_a_closed_branch_regions_context_goes_to_its_unsealed_ancestor() 
     let mut state = RuntimeState::new();
     let root = state.create_root_region(Budget::INFINITE);
     let outer = state
-        .create_race_branch_region(root)
+        .create_race_branch_region(root, None)
         .expect("outer branch region");
     let inner = state
-        .create_race_branch_region(outer)
+        .create_race_branch_region(outer, None)
         .expect("nested branch region");
     let fallback = |state: &RuntimeState, region: RegionId| {
         state
@@ -11746,7 +11746,7 @@ fn a_spawn_from_a_closed_branch_regions_context_goes_to_its_unsealed_ancestor() 
 
     // A sealed region with no work closes by itself and leaves the table.
     let gone = state
-        .create_race_branch_region(outer)
+        .create_race_branch_region(outer, None)
         .expect("a second branch region");
     state.advance_region_state(gone);
     assert!(

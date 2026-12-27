@@ -575,18 +575,23 @@ impl CallCancellation {
     /// wakes immediately so the caller re-polls and observes the terminal
     /// status (drain-then-cancel) instead of parking.
     fn register(&self, waker: &Waker) {
+        // Cloning and dropping a waker run user code, which may use this very
+        // call: both happen without the lock.
+        let mut candidate = Some(waker.clone());
         let mut state = self.lock();
-        if state.status.is_some() {
-            drop(state);
-            waker.wake_by_ref();
-            return;
-        }
-        if !state
-            .wakers
-            .iter()
-            .any(|existing| existing.will_wake(waker))
+        let cancelled = state.status.is_some();
+        if !cancelled
+            && !state
+                .wakers
+                .iter()
+                .any(|existing| existing.will_wake(waker))
         {
-            state.wakers.push(waker.clone());
+            state.wakers.extend(candidate.take());
+        }
+        drop(state);
+        drop(candidate);
+        if cancelled {
+            waker.wake_by_ref();
         }
     }
 

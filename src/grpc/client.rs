@@ -4741,18 +4741,32 @@ impl<T: Send> Future for ResponseFuture<T> {
             this.native = None;
             return Poll::Ready(output);
         }
-        let mut state = lock_unpoisoned(&this.state);
-        if state.close_state.is_open() {
-            if !state
+        // Cloning and dropping a waker run user code, which may use this very
+        // call. So the lock is given up for the clone, and the state is read
+        // again afterwards.
+        let mut incoming = None;
+        let mut state = loop {
+            let mut state = lock_unpoisoned(&this.state);
+            if !state.close_state.is_open() {
+                break state;
+            }
+            if state
                 .waiter
                 .as_ref()
                 .is_some_and(|w| w.will_wake(cx.waker()))
             {
-                state.waiter = Some(cx.waker().clone());
+                return Poll::Pending;
             }
+            let Some(waker) = incoming.take() else {
+                drop(state);
+                incoming = Some(cx.waker().clone());
+                continue;
+            };
+            let displaced = state.waiter.replace(waker);
             drop(state);
+            drop(displaced);
             return Poll::Pending;
-        }
+        };
         let Some(mut resolver) = this.resolver.take() else {
             drop(state);
             return Poll::Ready(Err(Status::failed_precondition(

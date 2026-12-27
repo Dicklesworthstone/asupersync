@@ -878,7 +878,12 @@ impl TcpStream {
             if flag.ready.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 return Poll::Ready(Ok(()));
             }
-            *flag.task.lock() = Some(cx.waker().clone());
+            // The displaced waker drops after the lock is released: it can own
+            // the last handle of its runtime, whose I/O driver wakes this very
+            // flag when it retires (asupersync-bi2462.281).
+            let waiter = cx.waker().clone();
+            let displaced = flag.task.lock().replace(waiter);
+            drop(displaced);
             let waker = std::task::Waker::from(Arc::clone(&flag));
             if self.registration.arm(&*self.inner, interest, &waker)? == Armed::SelfWake {
                 // No reactor reports readiness: report it after a backoff and

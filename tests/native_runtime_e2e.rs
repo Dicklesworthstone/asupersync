@@ -1353,3 +1353,1519 @@ mod rt17_io_uring_completion_e2e {
         assert_eq!(raw_os_error, Some(libc::EBADF));
     }
 }
+
+/// E2E-RT-13. The code of a user may touch the object that calls it: a waker that
+/// is cloned, woken or dropped, an observer, the destructor of a payload. An
+/// object that still holds its own lock then waits for itself, and the user sees
+/// a hang without a message.
+// Each case drives its futures on one thread, so none of them has to be `Send`.
+#[allow(clippy::future_not_send)]
+mod rt13_callbacks_e2e {
+    use super::{CHILD_RUN, Owned, Scenario};
+    use asupersync::Cx;
+    use asupersync::channel::{broadcast, mpsc, oneshot, watch};
+    use asupersync::cx::{ChildRegionSpec, fiber};
+    use asupersync::io::{AsyncRead, ReadBuf};
+    use asupersync::net::{TcpListener, TcpStream, UdpSocket};
+    use asupersync::observability::{MetricsProvider, OutcomeKind};
+    use asupersync::record::ObligationKind;
+    use asupersync::runtime::{Runtime, RuntimeBuilder, yield_now};
+    use asupersync::security::AuthenticatedSymbol;
+    use asupersync::security::tag::AuthenticationTag;
+    use asupersync::service::{Buffer, BufferError, Service, Steer};
+    use asupersync::stream::{Stream, StreamExt, iter, merge, partition};
+    use asupersync::sync::{
+        Barrier, GenericPool, Notify, OnceCell, Pool, PoolConfig, RwLock, Semaphore,
+    };
+    use asupersync::time::sleep;
+    use asupersync::transport::sink::ChannelSink;
+    use asupersync::transport::{self, SymbolSink, SymbolStream};
+    use asupersync::types::symbol::{ObjectId, Symbol, SymbolId, SymbolKind};
+    use asupersync::types::{CancelKind, RegionId, TaskId};
+    use std::any::Any;
+    use std::cell::Cell;
+    use std::collections::BTreeSet;
+    use std::convert::Infallible;
+    use std::future::{Future, Ready, pending, poll_fn, ready};
+    use std::io::Write;
+    use std::mem::ManuallyDrop;
+    use std::path::Path;
+    use std::pin::{Pin, pin};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Wake, Waker};
+    use std::time::{Duration, Instant};
+
+    const RT_13: Scenario = Scenario {
+        id: "E2E-RT-13",
+        bead: "asupersync-bi2462.281",
+    };
+    const CASE_LIMIT: Duration = Duration::from_secs(10);
+    const WAKE_LIMIT: Duration = Duration::from_secs(5);
+    /// One message may wake its waiter twice, but not again and again.
+    const MAX_WAKES: usize = 2;
+    const LOCAL: &str = "127.0.0.1:0";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Callback {
+        WakerClone,
+        WakerWake,
+        WakerDrop,
+        PayloadDrop,
+        Observer,
+        /// The waker of `block_on`, which can own the last handle of its runtime.
+        RootWaker,
+    }
+
+    use Callback::{Observer, PayloadDrop, RootWaker, WakerClone, WakerDrop, WakerWake};
+
+    thread_local! {
+        static INSIDE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    type Touch = Box<dyn Fn() + Send + Sync>;
+
+    /// Counts the callbacks of one case, and touches the object from one kind of them.
+    struct Trap {
+        armed: Callback,
+        touch: OnceLock<Touch>,
+        touched: AtomicUsize,
+        wakes: AtomicUsize,
+        /// The wakes among them that `touch` itself caused.
+        echoes: AtomicUsize,
+        seen: Mutex<BTreeSet<&'static str>>,
+        /// The observer's hooks that have not returned yet.
+        inside: Mutex<Vec<&'static str>>,
+    }
+
+    impl Trap {
+        fn run(&self, callback: Callback) {
+            if callback == WakerWake {
+                self.wakes.fetch_add(1, Ordering::AcqRel);
+                if INSIDE.get() {
+                    self.echoes.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+            let Some(touch) = self.touch.get() else {
+                return;
+            };
+            if callback != self.armed || INSIDE.replace(true) {
+                return;
+            }
+            touch();
+            INSIDE.set(false);
+            self.touched.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn wakes(&self) -> usize {
+            self.wakes.load(Ordering::Acquire)
+        }
+    }
+
+    /// The trap of every waker. The data pointer of a waker is its index here.
+    static TRAPS: Mutex<Vec<Arc<Trap>>> = Mutex::new(Vec::new());
+    static TABLE: RawWakerVTable =
+        RawWakerVTable::new(clone_waker, wake_waker, wake_by_ref, drop_waker);
+
+    fn run_trap(waker: *const (), callback: Callback) {
+        let trap = Arc::clone(&TRAPS.lock().unwrap()[waker.addr()]);
+        trap.run(callback);
+    }
+
+    fn clone_waker(waker: *const ()) -> RawWaker {
+        run_trap(waker, WakerClone);
+        RawWaker::new(waker, &TABLE)
+    }
+
+    fn wake_waker(waker: *const ()) {
+        run_trap(waker, WakerWake);
+        run_trap(waker, WakerDrop);
+    }
+
+    fn wake_by_ref(waker: *const ()) {
+        run_trap(waker, WakerWake);
+    }
+
+    fn drop_waker(waker: *const ()) {
+        run_trap(waker, WakerDrop);
+    }
+
+    /// A waker of its own, which no other one equals. It is never dropped here, so
+    /// that every drop the trap sees is one that the runtime did.
+    #[allow(unsafe_code)]
+    fn waker(trap: &Arc<Trap>) -> ManuallyDrop<Waker> {
+        let mut traps = TRAPS.lock().unwrap();
+        let index = traps.len();
+        traps.push(Arc::clone(trap));
+        drop(traps);
+        let raw = RawWaker::new(std::ptr::without_provenance(index), &TABLE);
+        // SAFETY: the data pointer is an index that no callback dereferences. The
+        // list that it points into only grows, and a mutex guards it, so every
+        // callback may run on any thread and after every drop.
+        ManuallyDrop::new(unsafe { Waker::from_raw(raw) })
+    }
+
+    #[derive(Clone)]
+    struct Payload(Arc<Trap>);
+
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            self.0.run(PayloadDrop);
+        }
+    }
+
+    struct Ground {
+        runtime: Runtime,
+        cx: Cx,
+        trap: Arc<Trap>,
+    }
+
+    impl Ground {
+        fn payload(&self) -> Payload {
+            Payload(Arc::clone(&self.trap))
+        }
+
+        fn touches(&self, touch: impl Fn() + Send + Sync + 'static) {
+            touches(&self.trap, &self.cx, touch);
+        }
+
+        /// Touches the runtime: its state, and a few times its spawn path.
+        fn touches_the_runtime(&self) {
+            let runtime = self.runtime.clone();
+            let spawned = AtomicUsize::new(0);
+            self.touches(move || {
+                let _ = runtime.is_quiescent();
+                if spawned.fetch_add(1, Ordering::AcqRel) < 8 {
+                    drop(runtime.handle().try_spawn(async {}));
+                }
+            });
+        }
+
+        /// Touches the I/O driver: arms a second socket of the same runtime again.
+        async fn touches_the_io_driver(&self) {
+            let socket = Mutex::new(UdpSocket::bind(LOCAL).await.unwrap());
+            let arm = move || {
+                let mut socket = socket.lock().unwrap();
+                let received =
+                    socket.poll_recv_from(&Context::from_waker(Waker::noop()), &mut [0; 1]);
+                received.is_pending()
+            };
+            assert!(arm(), "the second socket has to wait");
+            self.touches(move || {
+                let _ = arm();
+            });
+        }
+    }
+
+    /// What the armed callback does. It asks the context as well, because that holds
+    /// a waker of each waiter, and it runs with that context as the current one.
+    fn touches(trap: &Trap, cx: &Cx, touch: impl Fn() + Send + Sync + 'static) {
+        let cx = cx.clone();
+        let armed = trap.touch.set(Box::new(move || {
+            let _current = Cx::set_current(Some(cx.clone()));
+            let _ = cx.is_cancel_requested();
+            let _ = cx.checkpoint();
+            touch();
+        }));
+        assert!(armed.is_ok(), "a case arms its trap once");
+    }
+
+    /// Parks `future`, and drops it while it waits.
+    fn abandoned<F: Future>(ground: &Ground, future: F) {
+        let first = waker(&ground.trap);
+        let mut future = pin!(future);
+        let polled = future.as_mut().poll(&mut Context::from_waker(&first));
+        assert!(polled.is_pending(), "ready before its time");
+    }
+
+    /// Parks `future` with one waker and then with another, lets `complete` end the
+    /// wait, and polls again only after a wake.
+    async fn completed<F: Future>(
+        ground: &Ground,
+        future: F,
+        complete: impl FnOnce(),
+    ) -> F::Output {
+        let trap = &ground.trap;
+        let (first, second) = (waker(trap), waker(trap));
+        let mut future = pin!(future);
+        let mut seen = trap.wakes();
+        for waker in [&first, &second] {
+            let polled = future.as_mut().poll(&mut Context::from_waker(waker));
+            assert!(polled.is_pending(), "ready before its time");
+        }
+        // A wake that comes during a poll asks for another one.
+        while trap.wakes() > seen {
+            seen = trap.wakes();
+            let polled = future.as_mut().poll(&mut Context::from_waker(&second));
+            assert!(polled.is_pending(), "ready before its time");
+        }
+        let (before, echoes) = (trap.wakes(), trap.echoes.load(Ordering::Acquire));
+        complete();
+        let end = Instant::now() + WAKE_LIMIT;
+        let output = loop {
+            let wakes = trap.wakes();
+            if wakes > seen {
+                seen = wakes;
+                let polled = future.as_mut().poll(&mut Context::from_waker(&second));
+                if let Poll::Ready(output) = polled {
+                    break output;
+                }
+            }
+            assert!(Instant::now() < end, "{} wakes, not ready", wakes - before);
+            sleep(ground.cx.now(), Duration::from_millis(1)).await;
+        };
+        let echoes = trap.echoes.load(Ordering::Acquire) - echoes;
+        let wakes = trap.wakes() - before - echoes;
+        assert!(wakes <= MAX_WAKES, "{wakes} wakes for one message");
+        output
+    }
+
+    /// What a case hands out to be dropped after its runtime.
+    type Survivor = Option<Box<dyn Any>>;
+
+    async fn mpsc_receive(ground: Ground) -> Survivor {
+        let (sender, mut receiver) = mpsc::channel::<u32>(1);
+        let sender = Arc::new(sender);
+        let object = Arc::clone(&sender);
+        ground.touches(move || {
+            let _ = object.telemetry_snapshot(0);
+        });
+        abandoned(&ground, receiver.recv(&ground.cx));
+        let received = completed(&ground, receiver.recv(&ground.cx), || {
+            sender.try_send(7).unwrap();
+        });
+        assert_eq!(received.await.unwrap(), 7);
+        None
+    }
+
+    async fn mpsc_reserve(ground: Ground) -> Survivor {
+        let (sender, mut receiver) = mpsc::channel::<u32>(1);
+        let sender = Arc::new(sender);
+        let object = Arc::clone(&sender);
+        ground.touches(move || {
+            let _ = object.telemetry_snapshot(0);
+        });
+        sender.try_send(1).unwrap();
+        abandoned(&ground, sender.reserve(&ground.cx));
+        let permit = completed(&ground, sender.reserve(&ground.cx), || {
+            assert_eq!(receiver.try_recv().unwrap(), 1);
+        });
+        permit.await.unwrap().abort();
+        None
+    }
+
+    /// The abort of a task wakes its waiter from the cancellation path.
+    async fn mpsc_cancelled(ground: Ground) -> Survivor {
+        let (sender, mut receiver) = mpsc::channel::<u32>(1);
+        let trap = Arc::clone(&ground.trap);
+        let parked = Arc::new(AtomicBool::new(false));
+        let is_parked = Arc::clone(&parked);
+        let mut waiter = ground
+            .cx
+            .spawn(move |cx| async move {
+                touches(&trap, &cx, move || {
+                    let _ = sender.telemetry_snapshot(0);
+                });
+                let hostile = waker(&trap);
+                let mut receive = pin!(receiver.recv(&cx));
+                let polled = receive.as_mut().poll(&mut Context::from_waker(&hostile));
+                assert!(polled.is_pending(), "ready before its time");
+                is_parked.store(true, Ordering::Release);
+                poll_fn(|task| {
+                    if trap.wakes() > 0 {
+                        return Poll::Ready(());
+                    }
+                    task.waker().wake_by_ref();
+                    Poll::Pending
+                })
+                .await;
+                receive.await.is_err()
+            })
+            .unwrap();
+        while !parked.load(Ordering::Acquire) {
+            yield_now().await;
+        }
+        waiter.abort();
+        assert!(
+            waiter.join(&ground.cx).await.unwrap(),
+            "a cancelled receive"
+        );
+        None
+    }
+
+    async fn oneshot_receive(ground: Ground) -> Survivor {
+        let (sender, mut receiver) = oneshot::channel::<u32>();
+        // `send` consumes the sender, so nothing is left to touch in the wake.
+        let sender = Arc::new(Mutex::new(Some(sender)));
+        let object = Arc::clone(&sender);
+        ground.touches(move || {
+            if let Some(sender) = &*object.lock().unwrap() {
+                let _ = sender.telemetry_snapshot(0);
+            }
+        });
+        abandoned(&ground, receiver.recv(&ground.cx));
+        let received = completed(&ground, receiver.recv(&ground.cx), || {
+            let sender = sender.lock().unwrap().take().unwrap();
+            sender.send(&ground.cx, 7).unwrap();
+        });
+        assert_eq!(received.await.unwrap(), 7);
+        None
+    }
+
+    async fn broadcast_receive(ground: Ground) -> Survivor {
+        let (sender, mut receiver) = broadcast::channel::<u32>(2);
+        let sender = Arc::new(sender);
+        let object = Arc::clone(&sender);
+        ground.touches(move || {
+            let _ = object.telemetry_snapshot(0);
+        });
+        abandoned(&ground, receiver.recv(&ground.cx));
+        let received = completed(&ground, receiver.recv(&ground.cx), || {
+            assert_eq!(sender.send(&ground.cx, 7).unwrap(), 1);
+        });
+        assert_eq!(received.await.unwrap(), 7);
+        None
+    }
+
+    async fn watch_change(ground: Ground) -> Survivor {
+        let (sender, mut receiver) = watch::channel::<u32>(0);
+        let sender = Arc::new(sender);
+        let object = Arc::clone(&sender);
+        ground.touches(move || {
+            let _ = object.telemetry_snapshot(0);
+            let _ = *object.borrow();
+        });
+        abandoned(&ground, receiver.changed(&ground.cx));
+        let changed = completed(&ground, receiver.changed(&ground.cx), || {
+            sender.send(7).unwrap();
+        });
+        changed.await.unwrap();
+        assert_eq!(*receiver.borrow(), 7);
+        None
+    }
+
+    async fn mutex_lock(ground: Ground) -> Survivor {
+        let mutex = Arc::new(asupersync::sync::Mutex::new(0_u32));
+        let object = Arc::clone(&mutex);
+        ground.touches(move || {
+            let _ = object.waiters();
+        });
+        let held = mutex.try_lock().unwrap();
+        abandoned(&ground, mutex.lock(&ground.cx));
+        let locked = completed(&ground, mutex.lock(&ground.cx), || drop(held));
+        drop(locked.await.unwrap());
+        None
+    }
+
+    async fn rwlock_read(ground: Ground) -> Survivor {
+        let lock = Arc::new(RwLock::new(0_u32));
+        let object = Arc::clone(&lock);
+        ground.touches(move || drop(object.try_read()));
+        let held = lock.try_write().unwrap();
+        abandoned(&ground, lock.read(&ground.cx));
+        let locked = completed(&ground, lock.read(&ground.cx), || drop(held));
+        drop(locked.await.unwrap());
+        None
+    }
+
+    async fn rwlock_write(ground: Ground) -> Survivor {
+        let lock = Arc::new(RwLock::new(0_u32));
+        let object = Arc::clone(&lock);
+        ground.touches(move || drop(object.try_read()));
+        let held = lock.try_read().unwrap();
+        abandoned(&ground, lock.write(&ground.cx));
+        let locked = completed(&ground, lock.write(&ground.cx), || drop(held));
+        drop(locked.await.unwrap());
+        None
+    }
+
+    async fn semaphore_acquire(ground: Ground) -> Survivor {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let object = Arc::clone(&semaphore);
+        ground.touches(move || {
+            let _ = object.telemetry_snapshot(0);
+        });
+        let held = semaphore.try_acquire(1).unwrap();
+        abandoned(&ground, semaphore.acquire(&ground.cx, 1));
+        let acquired = completed(&ground, semaphore.acquire(&ground.cx, 1), || drop(held));
+        drop(acquired.await.unwrap());
+        None
+    }
+
+    async fn notify_wait(ground: Ground) -> Survivor {
+        let notify = Arc::new(Notify::new());
+        let object = Arc::clone(&notify);
+        ground.touches(move || {
+            let waiter = pin!(object.notified());
+            let _ = waiter.poll(&mut Context::from_waker(Waker::noop()));
+        });
+        abandoned(&ground, notify.notified());
+        let notified = completed(&ground, notify.notified(), || {
+            notify.notify_one();
+        });
+        notified.await;
+        None
+    }
+
+    async fn barrier_wait(ground: Ground) -> Survivor {
+        let barrier = Arc::new(Barrier::new(2));
+        let object = Arc::clone(&barrier);
+        ground.touches(move || {
+            let _ = object.telemetry_snapshot(0);
+        });
+        abandoned(&ground, barrier.wait(&ground.cx));
+        let passed = completed(&ground, barrier.wait(&ground.cx), || {
+            let last = pin!(barrier.wait(&ground.cx));
+            let polled = last.poll(&mut Context::from_waker(Waker::noop()));
+            assert!(polled.is_ready(), "the last one does not wait");
+        });
+        passed.await.unwrap();
+        None
+    }
+
+    async fn once_cell_wait(ground: Ground) -> Survivor {
+        let cell = Arc::new(OnceCell::<u32>::new());
+        let object = Arc::clone(&cell);
+        ground.touches(move || {
+            let _ = object.telemetry_snapshot(0);
+        });
+        abandoned(&ground, cell.wait(&ground.cx));
+        let waited = completed(&ground, cell.wait(&ground.cx), || cell.set(7).unwrap());
+        waited.await.unwrap();
+        None
+    }
+
+    async fn timer(ground: Ground) -> Survivor {
+        let driver = ground.cx.timer_driver().expect("a runtime has timers");
+        ground.touches(move || {
+            let later = driver.now().saturating_add_nanos(60_000_000_000);
+            let timer = driver.register(later, Waker::noop().clone());
+            driver.cancel(&timer);
+        });
+        let cx = &ground.cx;
+        abandoned(&ground, sleep(cx.now(), Duration::from_mins(1)));
+        completed(&ground, sleep(cx.now(), Duration::from_millis(200)), || ()).await;
+        None
+    }
+
+    async fn poll_read(stream: &mut TcpStream) -> usize {
+        let mut byte = [0_u8; 1];
+        poll_fn(|task| {
+            let mut buffer = ReadBuf::new(&mut byte);
+            let polled = Pin::new(&mut *stream).poll_read(task, &mut buffer);
+            polled.map(|read| read.map(|()| buffer.filled().len()).unwrap())
+        })
+        .await
+    }
+
+    async fn tcp_pair() -> (TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind(LOCAL).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(address).await.unwrap();
+        (stream, listener.accept().unwrap().0)
+    }
+
+    async fn tcp_read(ground: Ground) -> Survivor {
+        ground.touches_the_io_driver().await;
+        let (mut stream, mut peer) = tcp_pair().await;
+        let read = completed(&ground, poll_read(&mut stream), || {
+            peer.write_all(b"x").unwrap();
+        });
+        assert_eq!(read.await, 1);
+        abandoned(&ground, poll_read(&mut stream));
+        drop(stream);
+        None
+    }
+
+    async fn tcp_accept(ground: Ground) -> Survivor {
+        ground.touches_the_io_driver().await;
+        let listener = TcpListener::bind(LOCAL).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut peer = None;
+        let accepted = completed(&ground, poll_fn(|task| listener.poll_accept(task)), || {
+            peer = Some(std::net::TcpStream::connect(address).unwrap());
+        });
+        drop(accepted.await.unwrap());
+        abandoned(&ground, poll_fn(|task| listener.poll_accept(task)));
+        drop(listener);
+        None
+    }
+
+    async fn udp_receive(ground: Ground) -> Survivor {
+        ground.touches_the_io_driver().await;
+        let mut socket = UdpSocket::bind(LOCAL).await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let peer = std::net::UdpSocket::bind(LOCAL).unwrap();
+        let mut byte = [0_u8; 1];
+        let receive = poll_fn(|task| socket.poll_recv_from(task, &mut byte));
+        let received = completed(&ground, receive, || {
+            peer.send_to(b"x", address).unwrap();
+        });
+        assert_eq!(received.await.unwrap().0, 1);
+        let receive = poll_fn(|task| socket.poll_recv_from(task, &mut byte));
+        abandoned(&ground, receive);
+        drop(socket);
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn unix_accept(ground: Ground) -> Survivor {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixStream};
+
+        let name = format!("asupersync-rt13-{}", std::process::id());
+        let address = SocketAddr::from_abstract_name(&name).unwrap();
+        let listener = asupersync::net::UnixListener::bind_abstract(name.as_bytes()).await;
+        let listener = Arc::new(listener.unwrap());
+        let object = Arc::clone(&listener);
+        ground.touches(move || {
+            let _ = object.poll_accept(&mut Context::from_waker(Waker::noop()));
+        });
+        abandoned(&ground, listener.accept());
+        // The callback accepts as well, so one connection would not be enough.
+        let mut peers = Vec::new();
+        let accepted = completed(&ground, listener.accept(), || {
+            peers.extend((0..8).map(|_| UnixStream::connect_addr(&address).unwrap()));
+        });
+        drop(accepted.await.unwrap());
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn descriptor_readable(ground: Ground) -> Survivor {
+        let socket = std::net::UdpSocket::bind(LOCAL).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let address = socket.local_addr().unwrap();
+        let descriptor = Arc::new(asupersync::io::unix::AsyncFd::new(socket).unwrap());
+        let object = Arc::clone(&descriptor);
+        ground.touches(move || {
+            let _ = object.poll_read_ready(&mut Context::from_waker(Waker::noop()));
+        });
+        abandoned(&ground, descriptor.readable());
+        let readable = completed(&ground, descriptor.readable(), || {
+            let peer = std::net::UdpSocket::bind(LOCAL).unwrap();
+            peer.send_to(b"x", address).unwrap();
+        });
+        drop(readable.await.unwrap());
+        None
+    }
+
+    async fn pool_acquire(ground: Ground) -> Survivor {
+        let create = || async { Ok::<_, std::io::Error>(7_u32) };
+        let pool = Arc::new(GenericPool::new(create, PoolConfig::with_max_size(1)));
+        let object = Arc::clone(&pool);
+        ground.touches(move || {
+            let _ = object.stats();
+        });
+        let held = pool.acquire(&ground.cx).await.unwrap();
+        abandoned(&ground, pool.acquire(&ground.cx));
+        let acquired = completed(&ground, pool.acquire(&ground.cx), || held.return_to_pool());
+        acquired.await.unwrap().return_to_pool();
+        None
+    }
+
+    async fn task_join(ground: Ground) -> Survivor {
+        ground.touches_the_runtime();
+        let open = Arc::new(AtomicBool::new(false));
+        let is_open = Arc::clone(&open);
+        let mut task = ground
+            .cx
+            .spawn(move |_cx| async move {
+                while !is_open.load(Ordering::Acquire) {
+                    yield_now().await;
+                }
+                7
+            })
+            .unwrap();
+        abandoned(&ground, poll_fn(|waiter| task.poll_join(waiter)));
+        let joined = completed(&ground, poll_fn(|waiter| task.poll_join(waiter)), || {
+            open.store(true, Ordering::Release);
+        });
+        assert_eq!(joined.await.unwrap(), 7);
+        None
+    }
+
+    /// A wait that goes on until someone opens it, as a future and as a stream. It
+    /// keeps the waker of its last poll, which most combinators make themselves.
+    #[derive(Clone, Default)]
+    struct Gate(Arc<GateState>);
+
+    #[derive(Default)]
+    struct GateState {
+        open: AtomicBool,
+        waker: Mutex<Option<Waker>>,
+    }
+
+    impl Gate {
+        fn wake(&self) {
+            let waker = self.0.waker.lock().unwrap().clone();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+
+        fn open(&self) {
+            self.0.open.store(true, Ordering::Release);
+            self.wake();
+        }
+    }
+
+    impl Future for Gate {
+        type Output = u32;
+
+        fn poll(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<u32> {
+            if self.0.open.load(Ordering::Acquire) {
+                let finished = self.0.waker.lock().unwrap().take();
+                drop(finished);
+                return Poll::Ready(7);
+            }
+            let waker = task.waker().clone();
+            let displaced = self.0.waker.lock().unwrap().replace(waker);
+            drop(displaced);
+            Poll::Pending
+        }
+    }
+
+    impl Stream for Gate {
+        type Item = u32;
+
+        fn poll_next(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Option<u32>> {
+            Future::poll(self, task).map(Some)
+        }
+    }
+
+    async fn fiber_scope(ground: Ground) -> Survivor {
+        let gate = Gate::default();
+        let object = gate.clone();
+        ground.touches(move || object.wake());
+        let scope = || {
+            let gate = gate.clone();
+            fiber::scope(|fibers| async move { fibers.spawn(gate).await.unwrap() })
+        };
+        abandoned(&ground, scope());
+        let ended = completed(&ground, scope(), || gate.open());
+        assert_eq!(ended.await, 7);
+        None
+    }
+
+    async fn merged_streams(ground: Ground) -> Survivor {
+        let gate = Gate::default();
+        let object = gate.clone();
+        ground.touches(move || object.wake());
+        let mut merged = merge([gate.clone()]);
+        abandoned(
+            &ground,
+            poll_fn(|task| Pin::new(&mut merged).poll_next(task)),
+        );
+        let next = poll_fn(|task| Pin::new(&mut merged).poll_next(task));
+        let next = completed(&ground, next, || gate.open());
+        assert_eq!(next.await, Some(7));
+        None
+    }
+
+    async fn buffered_futures(ground: Ground) -> Survivor {
+        let gate = Gate::default();
+        let object = gate.clone();
+        ground.touches(move || object.wake());
+        let mut buffered = iter([gate.clone()]).buffered(1);
+        abandoned(
+            &ground,
+            poll_fn(|task| Pin::new(&mut buffered).poll_next(task)),
+        );
+        let next = poll_fn(|task| Pin::new(&mut buffered).poll_next(task));
+        let next = completed(&ground, next, || gate.open());
+        assert_eq!(next.await, Some(7));
+        None
+    }
+
+    /// The source is polled with the waker of the caller itself, and clones it.
+    async fn partition_half(ground: Ground) -> Survivor {
+        let gate = Gate::default();
+        let (mut matched, other) = partition(gate.clone(), |_: &u32| true, 4);
+        ground.touches(move || {
+            let _ = other.buffered_len();
+        });
+        abandoned(
+            &ground,
+            poll_fn(|task| Pin::new(&mut matched).poll_next(task)),
+        );
+        let next = poll_fn(|task| Pin::new(&mut matched).poll_next(task));
+        let next = completed(&ground, next, || gate.open());
+        assert_eq!(next.await, Some(7));
+        None
+    }
+
+    /// A service that is ready once its door is open.
+    #[derive(Clone, Default)]
+    struct Door(Arc<AtomicBool>);
+
+    impl Service<u32> for Door {
+        type Response = u32;
+        type Error = Infallible;
+        type Future = Ready<Result<u32, Infallible>>;
+
+        fn poll_ready(&mut self, _task: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            if self.0.load(Ordering::Acquire) {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn call(&mut self, request: u32) -> Self::Future {
+            ready(Ok(request))
+        }
+    }
+
+    async fn steered_request(ground: Ground) -> Survivor {
+        let door = Door::default();
+        let mut steer = Steer::new(vec![door.clone()], |_: &u32| 0);
+        // Keeps its requests: one that is given up wakes every waiter, and so the one
+        // that is just handing its waker over.
+        let object = Mutex::new((steer.clone(), Vec::new()));
+        ground.touches(move || {
+            let (steer, kept) = &mut *object.lock().unwrap();
+            kept.push(steer.call(1));
+        });
+        abandoned(&ground, steer.call(1));
+        let answered = completed(&ground, steer.call(7), || {
+            door.0.store(true, Ordering::Release);
+            // A request that is given up makes the others look again.
+            drop(steer.call(1));
+        });
+        assert_eq!(answered.await.unwrap(), 7);
+        None
+    }
+
+    fn reserve(
+        buffer: &mut Buffer<Door>,
+        task: &mut Context<'_>,
+    ) -> Poll<Result<(), BufferError<Infallible>>> {
+        Service::<u32>::poll_ready(buffer, task)
+    }
+
+    /// A buffer whose only slot is reserved, and the handle that reserved it.
+    fn full_buffer() -> (Buffer<Door>, Buffer<Door>) {
+        let mut holder = Buffer::new(Door::default(), 1);
+        let reserved = reserve(&mut holder, &mut Context::from_waker(Waker::noop()));
+        assert!(reserved.is_ready(), "the slot was free");
+        (holder.clone(), holder)
+    }
+
+    async fn buffer_capacity(ground: Ground) -> Survivor {
+        let (mut waiting, holder) = full_buffer();
+        let object = waiting.clone();
+        ground.touches(move || {
+            let _ = object.is_full();
+        });
+        let mut gone = waiting.clone();
+        abandoned(&ground, poll_fn(|task| reserve(&mut gone, task)));
+        drop(gone);
+        let reserved = poll_fn(|task| reserve(&mut waiting, task));
+        let reserved = completed(&ground, reserved, || drop(holder));
+        reserved.await.unwrap();
+        None
+    }
+
+    /// The buffer closes while a waiter hands its waker over. The waiter learns it.
+    async fn buffer_closes(ground: Ground) -> Survivor {
+        let (mut waiting, _holder) = full_buffer();
+        let object = waiting.clone();
+        ground.touches(move || object.close());
+        let first = waker(&ground.trap);
+        let reserved = reserve(&mut waiting, &mut Context::from_waker(&first));
+        assert!(
+            matches!(reserved, Poll::Ready(Err(BufferError::Closed))),
+            "waits for a slot of a closed buffer: {reserved:?}"
+        );
+        None
+    }
+
+    fn send_symbol(sink: &Mutex<ChannelSink>) {
+        let id = SymbolId::new(ObjectId::new(0, 1), 0, 0);
+        let symbol = Symbol::new(id, vec![7], SymbolKind::Source);
+        let symbol = AuthenticatedSymbol::from_parts(symbol, AuthenticationTag::zero());
+        let mut sink = sink.lock().unwrap();
+        let mut task = Context::from_waker(Waker::noop());
+        let sent = Pin::new(&mut *sink).poll_send(&mut task, symbol);
+        assert!(matches!(sent, Poll::Ready(Ok(()))), "there is room");
+    }
+
+    /// Only a call of the sender takes the lock of the waiting receiver, so here the
+    /// callback is what sends.
+    async fn transport_receive(ground: Ground) -> Survivor {
+        let (sink, mut stream) = transport::channel(8);
+        let sink = Mutex::new(sink);
+        ground.touches(move || send_symbol(&sink));
+        let (first, second) = (waker(&ground.trap), waker(&ground.trap));
+        let received = [&first, &second, &second].into_iter().any(|waker| {
+            let polled = Pin::new(&mut stream).poll_next(&mut Context::from_waker(waker));
+            matches!(polled, Poll::Ready(Some(Ok(_))))
+        });
+        assert!(received, "the callback sent a symbol");
+        None
+    }
+
+    async fn mpsc_payload(ground: Ground) -> Survivor {
+        let (sender, receiver) = mpsc::channel::<Payload>(2);
+        let sender = Arc::new(sender);
+        let object = Arc::clone(&sender);
+        ground.touches(move || {
+            let _ = object.telemetry_snapshot(0);
+        });
+        assert!(sender.try_send(ground.payload()).is_ok());
+        assert!(sender.try_send(ground.payload()).is_ok());
+        drop(receiver);
+        None
+    }
+
+    async fn broadcast_payload(ground: Ground) -> Survivor {
+        let (sender, mut receiver) = broadcast::channel::<Payload>(1);
+        let sender = Arc::new(sender);
+        let object = Arc::clone(&sender);
+        ground.touches(move || {
+            let _ = object.telemetry_snapshot(0);
+        });
+        // The second message pushes the first one out.
+        for _ in 0..2 {
+            assert!(sender.send(&ground.cx, ground.payload()).is_ok());
+        }
+        assert!(receiver.recv(&ground.cx).await.is_err(), "one was missed");
+        drop(receiver.recv(&ground.cx).await);
+        None
+    }
+
+    async fn watch_payload(ground: Ground) -> Survivor {
+        let (sender, receiver) = watch::channel(ground.payload());
+        let sender = Arc::new(sender);
+        let object = Arc::clone(&sender);
+        ground.touches(move || {
+            let _ = object.telemetry_snapshot(0);
+            drop(object.borrow());
+        });
+        assert!(sender.send(ground.payload()).is_ok());
+        let payload = ground.payload();
+        assert!(sender.send_modify(|value| *value = payload).is_ok());
+        drop(receiver);
+        None
+    }
+
+    async fn pool_payload(ground: Ground) -> Survivor {
+        let trap = Arc::clone(&ground.trap);
+        let create = move || {
+            let payload = Payload(Arc::clone(&trap));
+            async move { Ok::<_, std::io::Error>(payload) }
+        };
+        let pool = Arc::new(GenericPool::new(create, PoolConfig::with_max_size(1)));
+        let object = Arc::clone(&pool);
+        ground.touches(move || {
+            let _ = object.stats();
+        });
+        pool.acquire(&ground.cx).await.unwrap().discard();
+        assert_eq!(ground.trap.touched.load(Ordering::Acquire), 1, "discard");
+        pool.acquire(&ground.cx).await.unwrap().return_to_pool();
+        assert_eq!(pool.stats().idle, 1);
+        pool.close().await;
+        assert_eq!(ground.trap.touched.load(Ordering::Acquire), 2, "close");
+        None
+    }
+
+    /// A task's result that nobody takes, and a value that an aborted task owns.
+    async fn task_payload(ground: Ground) -> Survivor {
+        ground.touches_the_runtime();
+        let payload = ground.payload();
+        let unread = ground.cx.spawn(move |_cx| async move { payload });
+        drop(unread.unwrap());
+        let payload = ground.payload();
+        let mut aborted = ground
+            .cx
+            .spawn(move |cx| async move {
+                let _payload = payload;
+                while cx.checkpoint().is_ok() {
+                    yield_now().await;
+                }
+            })
+            .unwrap();
+        aborted.abort();
+        let _ = aborted.join(&ground.cx).await;
+        None
+    }
+
+    /// A value of a task that still waits when its runtime ends.
+    async fn task_payload_at_the_end(ground: Ground) -> Survivor {
+        // A `RuntimeHandle` would keep the runtime alive, a context does not.
+        let cx = ground.cx.clone();
+        ground.touches(move || drop(cx.spawn(|_cx| async {})));
+        let payload = ground.payload();
+        let waits = Arc::new(AtomicBool::new(false));
+        let is_waiting = Arc::clone(&waits);
+        let task = ground.runtime.handle().try_spawn(async move {
+            let _payload = payload;
+            is_waiting.store(true, Ordering::Release);
+            pending::<()>().await;
+        });
+        drop(task.unwrap());
+        while !waits.load(Ordering::Acquire) {
+            yield_now().await;
+        }
+        None
+    }
+
+    struct Watching(Arc<Trap>);
+
+    impl Watching {
+        fn sees(&self, event: &'static str) {
+            self.0.seen.lock().unwrap().insert(event);
+            self.0.inside.lock().unwrap().push(event);
+            self.0.run(Observer);
+            let mut inside = self.0.inside.lock().unwrap();
+            let at = inside.iter().rposition(|hook| *hook == event);
+            inside.remove(at.unwrap());
+        }
+    }
+
+    #[rustfmt::skip]
+    impl MetricsProvider for Watching {
+        fn task_spawned(&self, _: RegionId, _: TaskId) { self.sees("task_spawned"); }
+        fn task_completed(&self, _: TaskId, _: OutcomeKind, _: Duration) { self.sees("task_completed"); }
+        fn region_created(&self, _: RegionId, _: Option<RegionId>) { self.sees("region_created"); }
+        fn region_closed(&self, _: RegionId, _: Duration) { self.sees("region_closed"); }
+        fn cancellation_requested(&self, _: RegionId, _: CancelKind) { self.sees("cancellation_requested"); }
+        fn drain_completed(&self, _: RegionId, _: Duration) { self.sees("drain_completed"); }
+        fn deadline_set(&self, _: RegionId, _: Duration) { self.sees("deadline_set"); }
+        fn deadline_exceeded(&self, _: RegionId) { self.sees("deadline_exceeded"); }
+        fn deadline_warning(&self, _: &str, _: &'static str, _: Duration) { self.sees("deadline_warning"); }
+        fn deadline_violation(&self, _: &str, _: Duration) { self.sees("deadline_violation"); }
+        fn deadline_remaining(&self, _: &str, _: Duration) { self.sees("deadline_remaining"); }
+        fn checkpoint_interval(&self, _: &str, _: Duration) { self.sees("checkpoint_interval"); }
+        fn task_stuck_detected(&self, _: &str) { self.sees("task_stuck_detected"); }
+        fn obligation_created(&self, _: RegionId) { self.sees("obligation_created"); }
+        fn obligation_discharged(&self, _: RegionId) { self.sees("obligation_discharged"); }
+        fn obligation_leaked(&self, _: RegionId) { self.sees("obligation_leaked"); }
+        fn scheduler_tick(&self, _: usize, _: Duration) { self.sees("scheduler_tick"); }
+        fn wants_scheduler_ticks(&self) -> bool { true }
+        fn record_panic(&self, _: &'static str) { self.sees("record_panic"); }
+    }
+
+    async fn metrics_observer(ground: Ground) -> Survivor {
+        ground.touches_the_runtime();
+        let root = &ground.cx;
+        let opening = root.open_child_region(ChildRegionSpec::inherit());
+        let region = opening.await.unwrap();
+        let mut obliged = region
+            .cx()
+            .spawn(|cx| async move {
+                let token = cx.try_register_obligation_checked(ObligationKind::Lease, cx.task_id());
+                let _ = token.unwrap().expect("a runtime counts it").commit();
+            })
+            .unwrap();
+        obliged.join(root).await.unwrap();
+        let mut aborted = region
+            .cx()
+            .spawn(|cx| async move {
+                while cx.checkpoint().is_ok() {
+                    yield_now().await;
+                }
+            })
+            .unwrap();
+        aborted.abort();
+        let _ = aborted.join(root).await;
+        // A race opens a region for each of its branches, and returns after the loser has ended.
+        let loser = async {
+            while Cx::current().unwrap().checkpoint().is_ok() {
+                yield_now().await;
+            }
+        };
+        let branches: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> =
+            vec![Box::pin(async {}), Box::pin(loser)];
+        region.cx().race_drained(branches).await.unwrap();
+        region.close().await.unwrap();
+        let seen = ground.trap.seen.lock().unwrap().clone();
+        for event in ["region_created", "task_spawned", "task_completed"] {
+            assert!(seen.contains(event), "the observer saw only {seen:?}");
+        }
+        None
+    }
+
+    /// Parks an object of the I/O driver with the waker of `block_on`, then hands it
+    /// out: it is dropped after its runtime.
+    async fn tcp_stream_outlives(_ground: Ground) -> Survivor {
+        let (mut stream, peer) = tcp_pair().await;
+        poll_fn(|task| {
+            let read = pin!(poll_read(&mut stream));
+            assert!(read.poll(task).is_pending(), "ready before its time");
+            Poll::Ready(())
+        })
+        .await;
+        Some(Box::new((stream, peer)))
+    }
+
+    async fn tcp_listener_outlives(_ground: Ground) -> Survivor {
+        let listener = TcpListener::bind(LOCAL).await.unwrap();
+        poll_fn(|task| {
+            assert!(listener.poll_accept(task).is_pending(), "ready too early");
+            Poll::Ready(())
+        })
+        .await;
+        Some(Box::new(listener))
+    }
+
+    async fn udp_socket_outlives(_ground: Ground) -> Survivor {
+        let mut socket = UdpSocket::bind(LOCAL).await.unwrap();
+        poll_fn(|task| {
+            let received = socket.poll_recv_from(task, &mut [0; 1]);
+            assert!(received.is_pending(), "ready before its time");
+            Poll::Ready(())
+        })
+        .await;
+        Some(Box::new(socket))
+    }
+
+    /// The waker of an executor that keeps its runtime.
+    struct KeepsItsRuntime(Runtime);
+
+    impl Wake for KeepsItsRuntime {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.is_quiescent();
+        }
+    }
+
+    /// A wait that goes on somewhere else. Its first waker holds the last handle of
+    /// the runtime, so the poll with another waker ends that runtime.
+    struct GoesOn {
+        wait: Pin<Box<dyn Future<Output = std::io::Result<()>>>>,
+        keeper: Weak<KeepsItsRuntime>,
+    }
+
+    impl Drop for GoesOn {
+        fn drop(&mut self) {
+            assert_eq!(self.keeper.strong_count(), 1, "the wait holds its waker");
+            let wait = self.wait.as_mut();
+            let polled = wait.poll(&mut Context::from_waker(Waker::noop()));
+            assert!(polled.is_pending(), "ready before its time");
+            assert_eq!(self.keeper.strong_count(), 0, "the old waker is gone");
+        }
+    }
+
+    async fn tcp_readable_goes_on(ground: Ground) -> Survivor {
+        let (mut stream, peer) = tcp_pair().await;
+        let mut wait = Box::pin(async move {
+            let _peer = peer;
+            stream.readable().await
+        });
+        let keeper = Arc::new(KeepsItsRuntime(ground.runtime.clone()));
+        let goes_on = Arc::downgrade(&keeper);
+        let waker = Waker::from(keeper);
+        let polled = wait.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending(), "ready before its time");
+        Some(Box::new(GoesOn {
+            wait,
+            keeper: goes_on,
+        }))
+    }
+
+    type Run = fn(Ground) -> Pin<Box<dyn Future<Output = Survivor>>>;
+
+    const WAKER: &[Callback] = &[WakerClone, WakerWake, WakerDrop];
+    #[rustfmt::skip]
+    const CASES: &[(&str, &[Callback], Run)] = &[
+        ("mpsc receive", WAKER, |ground| Box::pin(mpsc_receive(ground))),
+        ("mpsc reserve", WAKER, |ground| Box::pin(mpsc_reserve(ground))),
+        ("mpsc cancelled", WAKER, |ground| Box::pin(mpsc_cancelled(ground))),
+        ("oneshot receive", WAKER, |ground| Box::pin(oneshot_receive(ground))),
+        ("broadcast receive", WAKER, |ground| Box::pin(broadcast_receive(ground))),
+        ("watch change", WAKER, |ground| Box::pin(watch_change(ground))),
+        ("mutex lock", WAKER, |ground| Box::pin(mutex_lock(ground))),
+        ("rwlock read", WAKER, |ground| Box::pin(rwlock_read(ground))),
+        ("rwlock write", WAKER, |ground| Box::pin(rwlock_write(ground))),
+        ("semaphore acquire", WAKER, |ground| Box::pin(semaphore_acquire(ground))),
+        ("notify wait", WAKER, |ground| Box::pin(notify_wait(ground))),
+        ("barrier wait", WAKER, |ground| Box::pin(barrier_wait(ground))),
+        ("once cell wait", WAKER, |ground| Box::pin(once_cell_wait(ground))),
+        ("timer", WAKER, |ground| Box::pin(timer(ground))),
+        ("tcp read", WAKER, |ground| Box::pin(tcp_read(ground))),
+        ("tcp accept", WAKER, |ground| Box::pin(tcp_accept(ground))),
+        ("udp receive", WAKER, |ground| Box::pin(udp_receive(ground))),
+        #[cfg(target_os = "linux")]
+        ("unix accept", WAKER, |ground| Box::pin(unix_accept(ground))),
+        #[cfg(target_os = "linux")]
+        ("descriptor readable", WAKER, |ground| Box::pin(descriptor_readable(ground))),
+        ("pool acquire", WAKER, |ground| Box::pin(pool_acquire(ground))),
+        ("task join", WAKER, |ground| Box::pin(task_join(ground))),
+        ("fiber scope", WAKER, |ground| Box::pin(fiber_scope(ground))),
+        ("merged streams", WAKER, |ground| Box::pin(merged_streams(ground))),
+        ("buffered futures", WAKER, |ground| Box::pin(buffered_futures(ground))),
+        ("partition half", WAKER, |ground| Box::pin(partition_half(ground))),
+        ("steered request", WAKER, |ground| Box::pin(steered_request(ground))),
+        ("buffer capacity", WAKER, |ground| Box::pin(buffer_capacity(ground))),
+        ("buffer closes", &[WakerClone], |ground| Box::pin(buffer_closes(ground))),
+        ("transport receive", &[WakerClone, WakerDrop], |ground| Box::pin(transport_receive(ground))),
+        ("mpsc message", &[PayloadDrop], |ground| Box::pin(mpsc_payload(ground))),
+        ("broadcast message", &[PayloadDrop], |ground| Box::pin(broadcast_payload(ground))),
+        ("watch value", &[PayloadDrop], |ground| Box::pin(watch_payload(ground))),
+        ("pool resource", &[PayloadDrop], |ground| Box::pin(pool_payload(ground))),
+        ("task value", &[PayloadDrop], |ground| Box::pin(task_payload(ground))),
+        ("task value at the end", &[PayloadDrop], |ground| Box::pin(task_payload_at_the_end(ground))),
+        ("runtime metrics", &[Observer], |ground| Box::pin(metrics_observer(ground))),
+        ("tcp stream after its runtime", &[RootWaker], |ground| Box::pin(tcp_stream_outlives(ground))),
+        ("tcp listener after its runtime", &[RootWaker], |ground| Box::pin(tcp_listener_outlives(ground))),
+        ("udp socket after its runtime", &[RootWaker], |ground| Box::pin(udp_socket_outlives(ground))),
+        ("tcp readable after its runtime", &[RootWaker], |ground| Box::pin(tcp_readable_goes_on(ground))),
+    ];
+
+    struct Case {
+        step: String,
+        callback: Callback,
+        workers: usize,
+        run: Run,
+    }
+
+    fn cases() -> Vec<Case> {
+        let mut cases = Vec::new();
+        for &(name, callbacks, run) in CASES {
+            for &callback in callbacks {
+                for workers in [1, 2] {
+                    cases.push(Case {
+                        step: format!("{name}, {callback:?}"),
+                        callback,
+                        workers,
+                        run,
+                    });
+                }
+            }
+        }
+        cases
+    }
+
+    fn in_the_child(case: &Case) {
+        let started = Instant::now();
+        let trap = Arc::new(Trap {
+            armed: case.callback,
+            touch: OnceLock::new(),
+            touched: AtomicUsize::new(0),
+            wakes: AtomicUsize::new(0),
+            echoes: AtomicUsize::new(0),
+            seen: Mutex::new(BTreeSet::new()),
+            inside: Mutex::new(Vec::new()),
+        });
+        if case.callback == Observer {
+            // Names the hook of a case that hangs, just before the parent ends it.
+            let trap = Arc::clone(&trap);
+            std::thread::spawn(move || {
+                std::thread::sleep(CASE_LIMIT.saturating_sub(Duration::from_secs(1)));
+                let seen = trap.seen.lock().unwrap().clone();
+                let inside = trap.inside.lock().unwrap().clone();
+                eprintln!("still inside {inside:?}, saw {seen:?}");
+            });
+        }
+        let mut builder = if case.workers == 1 {
+            RuntimeBuilder::current_thread()
+        } else {
+            RuntimeBuilder::multi_thread().worker_threads(case.workers)
+        };
+        if case.callback == Observer {
+            builder = builder.metrics(Watching(Arc::clone(&trap)));
+        }
+        let runtime = builder.build().unwrap();
+        let survivor = runtime.block_on(async {
+            let ground = Ground {
+                runtime: runtime.clone(),
+                cx: Cx::current().unwrap(),
+                trap: Arc::clone(&trap),
+            };
+            (case.run)(ground).await
+        });
+        drop(runtime);
+        drop(survivor);
+        let touched = trap.touched.load(Ordering::Acquire);
+        let observed = format!(
+            "ended, {touched} calls back, {} wakes {:?}",
+            trap.wakes(),
+            trap.seen.lock().unwrap()
+        );
+        assert!(
+            touched > 0 || case.callback == RootWaker,
+            "the callback never touched the object: {observed}"
+        );
+        let observed = observed.replace('"', "");
+        RT_13.row(&case.step, case.workers, "ended", &observed, started);
+    }
+
+    #[test]
+    fn e2e_rt13_callbacks_may_touch_the_object_that_calls_them() {
+        let cases = cases();
+        if let Ok(index) = std::env::var(CHILD_RUN) {
+            in_the_child(&cases[index.parse::<usize>().unwrap()]);
+            return;
+        }
+        let test = "rt13_callbacks_e2e::e2e_rt13_callbacks_may_touch_the_object_that_calls_them";
+        let mut failed = Vec::new();
+        for (index, case) in cases.iter().enumerate() {
+            let started = Instant::now();
+            let mut child = Owned::start(test, CHILD_RUN, &index.to_string());
+            let status = loop {
+                let status = child.0.try_wait().unwrap();
+                if status.is_some() || started.elapsed() >= CASE_LIMIT {
+                    break status;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            if status.is_some_and(|status| status.success()) {
+                continue;
+            }
+            let ended = status.map_or_else(
+                || "hangs, ended by the parent".to_owned(),
+                |status| status.to_string(),
+            );
+            RT_13.row(&case.step, case.workers, "ended", &ended, started);
+            failed.push(format!("{}, {} workers: {ended}", case.step, case.workers));
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// The types that keep the waker of a waiting caller, and the case that drives each.
+    #[rustfmt::skip]
+    const DRIVEN: &[(&str, &str, &str)] = &[
+        ("channel/broadcast.rs", "Shared", "broadcast receive"),
+        ("channel/mpsc.rs", "RegisteredWaker", "mpsc receive"),
+        ("channel/mpsc_cancel_registration.rs", "Registration", "mpsc cancelled"),
+        ("channel/oneshot.rs", "OneShotInner", "oneshot receive"),
+        ("channel/oneshot.rs", "RegisteredCancelWaker", "oneshot receive"),
+        ("channel/watch.rs", "WatchWaiter", "watch change"),
+        ("cx/fiber.rs", "ReadyQueue", "fiber scope"),
+        ("io/async_fd.rs", "FdWaiter", "descriptor readable"),
+        ("net/tcp/listener.rs", "AcceptWaiter", "tcp accept"),
+        ("net/tcp/stream.rs", "ReadinessFlag", "tcp readable after its runtime"),
+        ("net/unix/listener.rs", "AcceptWaiter", "unix accept"),
+        ("runtime/io_driver.rs", "IoDriver", "tcp read"),
+        ("runtime/reactor/token.rs", "TokenSlab", "tcp read"),
+        ("service/buffer.rs", "CapacityWaiter", "buffer capacity"),
+        ("service/steer.rs", "ReadinessWaiters", "steered request"),
+        ("stream/buffered.rs", "WakeShared", "buffered futures"),
+        ("stream/merge.rs", "ChildWake", "merged streams"),
+        ("stream/partition.rs", "PartitionInner", "partition half"),
+        ("sync/barrier.rs", "BarrierState", "barrier wait"),
+        ("sync/barrier.rs", "RegisteredCancelWaker", "barrier wait"),
+        ("sync/notify.rs", "WaiterEntry", "notify wait"),
+        ("sync/once_cell.rs", "InitWaiter", "once cell wait"),
+        ("sync/once_cell.rs", "OnceCellCancelWaker", "once cell wait"),
+        ("sync/semaphore.rs", "RegisteredWaker", "semaphore acquire"),
+        ("sync/waiter.rs", "QueuedWaker", "mutex lock"),
+        ("time/sleep.rs", "SleepState", "timer"),
+        ("time/wheel.rs", "TimerEntry", "timer"),
+        ("transport/mod.rs", "ChannelWaiter", "transport receive"),
+    ];
+
+    /// The other types with a waker in a field. Do not add to this list: give a new
+    /// type a case, or let it use one of the driven types. (`EventCategory` keeps no
+    /// waker, it has a variant of that name.)
+    #[rustfmt::skip]
+    const NOT_DRIVEN: &[(&str, &[&str])] = &[
+        ("atp/adapter/live.rs", &["BackpressureGateState", "LiveServerStop"]),
+        ("channel/broadcast.rs", &["CheckedSendNotifications"]),
+        ("channel/oneshot.rs", &["ReleasedOneshotWake"]),
+        ("combinator/join_set.rs", &["Member", "ReadyMembers"]),
+        ("combinator/join_set/collector.rs", &["CollectorWait"]),
+        ("cx/cancelled.rs", &["Registration"]),
+        ("cx/dynamic_service.rs", &["Reply", "Signal"]),
+        ("cx/dynamic_supervisor.rs", &["SharedRestartState"]),
+        ("cx/fiber.rs", &["FiberCtx", "FiberSlot", "HandleState", "Running"]),
+        ("cx/scoped_join.rs", &["BoundedBranch", "BoundedJoinReady", "BoundedJoinWait"]),
+        ("fs/file.rs", &["FileIoWaiters"]),
+        ("fs/uring.rs", &["OpState", "TraitWaiters"]),
+        ("gen_server.rs", &["SystemLaneInner"]),
+        ("grpc/client.rs", &["RequestSinkState", "ResponseStreamState"]),
+        ("grpc/client/legacy_native.rs", &["FanoutWakers", "Turn"]),
+        ("grpc/health.rs", &["HealthService"]),
+        ("grpc/native_upload/request_channel.rs", &["ControlState"]),
+        ("grpc/streaming.rs", &["CallCancellationState", "ResponseStream", "StreamingRequest"]),
+        ("http/h1/stream.rs", &["IncomingBodyShared", "OutgoingBodyChannelIdentity", "QueuedByteCancelWaker", "QueuedByteWaiter"]),
+        ("http/h2/client/session/streaming.rs", &["State"]),
+        ("http/h3_quic.rs", &["StreamingReceive"]),
+        ("http/h3_request_writer.rs", &["RequestWriterWake"]),
+        ("io/duplex.rs", &["Pipe"]),
+        ("io/owned_split.rs", &["ParkedHalves", "Shared", "State"]),
+        ("io/replay.rs", &["ReplayIo"]),
+        ("io/replay_group.rs", &["ReplaySlot"]),
+        ("io/replay_group/duplex.rs", &["Shared", "State"]),
+        ("io/replay_group_session/gate.rs", &["ReplaySlot"]),
+        ("io/replay_session/ordered/gate.rs", &["ReplayState"]),
+        ("io/stdio.rs", &["Completion"]),
+        ("lab/scenario_runner/lifecycle.rs", &["State"]),
+        ("lab/virtual_time_wheel.rs", &["ExpiredTimer", "VirtualTimer"]),
+        ("messaging/kafka.rs", &["DeliveryState"]),
+        ("messaging/kafka_consumer/owned.rs", &["LifetimeState"]),
+        ("monitor.rs", &["WatchApply", "WatchSlotInner"]),
+        ("net/atp/sdk/native/writer.rs", &["InputState"]),
+        ("net/atp/sdk/native_live/reader.rs", &["State"]),
+        ("net/atp/sdk/native_live/service.rs", &["ControlState"]),
+        ("net/atp/sdk/native_live/writer.rs", &["State"]),
+        ("net/atp/sdk/transfer.rs", &["TransferShared"]),
+        ("net/atp/udp/mod.rs", &["LabUdpEndpointState"]),
+        ("net/quic_native/connection.rs", &["ConnectionWaiter"]),
+        ("net/quic_native/managed_endpoint.rs", &["ManagedApplicationWake"]),
+        ("net/quic_native/streams.rs", &["StreamTable"]),
+        ("net/tcp/split.rs", &["DirectionWaiter"]),
+        ("net/tcp/virtual_tcp.rs", &["ChannelHalf"]),
+        ("net/udp.rs", &["SharedWaiter"]),
+        ("net/unix/split.rs", &["DirectionWaiter"]),
+        ("net/websocket/split.rs", &["WebSocketShared", "WriterWaiter"]),
+        ("observability/otel/queued_receipt.rs", &["CompletionState"]),
+        ("process/windows_pipe.rs", &["Signal"]),
+        ("record/region.rs", &["RegionCloseState", "RegionCloseWakes"]),
+        ("record/task.rs", &["TaskRecord"]),
+        ("runtime/blocking_pool.rs", &["BlockingTaskCompletion"]),
+        ("runtime/builder.rs", &["JoinState"]),
+        ("runtime/io_driver.rs", &["DispatchOnDrop"]),
+        ("runtime/io_driver/shared.rs", &["Rescue", "SlotState"]),
+        ("runtime/per_core.rs", &["JoinWaiters", "LocalTaskSlot", "TaskOutcomeState"]),
+        ("runtime/scheduler/three_lane.rs", &["CaptureWake"]),
+        ("runtime/scheduler/worker.rs", &["Worker"]),
+        ("runtime/spawn_blocking.rs", &["BlockingOneshotState", "DrainedBlockingInner"]),
+        ("runtime/spawn_blocking/fallback_admission.rs", &["AdmissionWake", "FallbackAdmission", "Registration"]),
+        ("runtime/spawn_mailbox.rs", &["AdmittedRegionSlot"]),
+        ("runtime/task_handle.rs", &["RetirementBarrier"]),
+        ("service/buffer.rs", &["SharedBuffer"]),
+        ("service/hedge.rs", &["HedgeStats"]),
+        ("service/load_balance.rs", &["Backend"]),
+        ("service/load_shed.rs", &["ReadinessProbe", "TrackWaker"]),
+        ("service/rate_limit.rs", &["RegisteredRateLimitWaker"]),
+        ("service/reconnect.rs", &["ReconnectSignal"]),
+        ("spork/managed_process_group.rs", &["WakeSlot"]),
+        ("stream/buffered.rs", &["BufferUnordered", "Buffered", "BufferedEntry", "UnorderedEntry"]),
+        ("stream/merge.rs", &["Merge"]),
+        ("stream/next.rs", &["NextRegistration"]),
+        ("stream/sink_forward.rs", &["ForwardRegistration"]),
+        ("stream/try_buffered.rs", &["TryBuffered", "TryBufferedEntry"]),
+        ("supervision.rs", &["ChildPublication"]),
+        ("sync/pool.rs", &["DetachedPoolWakers"]),
+        ("sync/waiter.rs", &["DeferredWake"]),
+        ("time/delay_queue.rs", &["DelayQueue"]),
+        ("time/intrusive_wheel.rs", &["TimerNode"]),
+        ("time/sleep.rs", &["ReadyWaker"]),
+        ("trace/filter.rs", &["EventCategory"]),
+        ("transport/mock.rs", &["SimWaiter"]),
+        ("types/task_context.rs", &["CancelWaker"]),
+        ("web/request_region.rs", &["RegisteredConnectionCancelWaker"]),
+        ("web/router.rs", &["NativeH3ProducerLifecycleState"]),
+    ];
+
+    fn words(text: &str) -> impl Iterator<Item = &str> {
+        text.split(|part: char| !part.is_alphanumeric() && part != '_')
+    }
+
+    /// The name of the type that a line of source code starts to declare.
+    fn declared(line: &str) -> Option<&str> {
+        let line = line.trim_start();
+        let line = match line.strip_prefix("pub") {
+            Some(rest) if rest.starts_with('(') => rest.split_once(')')?.1.trim_start(),
+            Some(rest) => rest.trim_start(),
+            None => line,
+        };
+        let name = line
+            .strip_prefix("struct ")
+            .or_else(|| line.strip_prefix("enum "))?;
+        words(name).next()
+    }
+
+    /// The types of one file that name `Waker` in a field, outside its test modules.
+    /// It relies on the layout of rustfmt: a block ends at the indentation of its start.
+    fn waker_stores(file: &str, source: &str) -> BTreeSet<String> {
+        let mut stores = BTreeSet::new();
+        let mut lines = source.lines();
+        let mut test_only = false;
+        while let Some(line) = lines.next() {
+            let indentation = &line[..line.len() - line.trim_start().len()];
+            let ends = |line: &str| {
+                let closing = line.strip_prefix(indentation);
+                closing.is_some_and(|rest| rest.starts_with(['}', ')']))
+            };
+            let open = !line.trim_end().ends_with([';', '}']);
+            if test_only && line.trim_end().ends_with('{') && words(line).any(|word| word == "mod")
+            {
+                lines.by_ref().find(|line| ends(line));
+            } else if let Some(name) = declared(line) {
+                let mut keeps_a_waker = false;
+                let mut row = Some(line);
+                while let Some(line) = row {
+                    let code = line.split("//").next().unwrap_or_default();
+                    keeps_a_waker |= words(code).any(|word| word == "Waker");
+                    row = if open { lines.next() } else { None };
+                    if row.is_some_and(ends) {
+                        break;
+                    }
+                }
+                if keeps_a_waker {
+                    stores.insert(format!("{file} {name}"));
+                }
+            }
+            let attribute = line.trim_start();
+            test_only =
+                attribute.starts_with("#[cfg(test)]") || (test_only && attribute.starts_with("#["));
+        }
+        stores
+    }
+
+    /// A file or folder with one of these words in its name holds only tests.
+    const ONLY_TESTS: &str = "test tests conformance metamorphic bench fuzz";
+
+    fn collect_waker_stores(root: &Path, folder: &Path, stores: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_waker_stores(root, &path, stores);
+                continue;
+            }
+            let file = path.strip_prefix(root).unwrap().to_str().unwrap();
+            let file = file.replace(std::path::MAIN_SEPARATOR, "/");
+            let mut parts = file.split(['/', '_', '.']);
+            let only_tests = parts.any(|part| words(ONLY_TESTS).any(|word| word == part));
+            if file.ends_with(".rs") && !only_tests {
+                let source = std::fs::read_to_string(&path).unwrap();
+                stores.extend(waker_stores(&file, &source));
+            }
+        }
+    }
+
+    /// A new type that keeps a waker fails here until somebody decides what drives it.
+    #[test]
+    fn e2e_rt13_every_type_that_keeps_a_waker_is_listed() {
+        let started = Instant::now();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stores = BTreeSet::new();
+        collect_waker_stores(&root, &root, &mut stores);
+
+        let driven = DRIVEN
+            .iter()
+            .map(|(file, name, _)| format!("{file} {name}"));
+        let others = NOT_DRIVEN
+            .iter()
+            .flat_map(|(file, names)| names.iter().map(move |name| format!("{file} {name}")));
+        let listed: BTreeSet<_> = driven.chain(others).collect();
+        let unlisted: Vec<_> = stores.difference(&listed).collect();
+        assert!(unlisted.is_empty(), "no case drives {unlisted:#?}");
+        let gone: Vec<_> = listed.difference(&stores).collect();
+        assert!(gone.is_empty(), "take these out of the lists: {gone:#?}");
+        for (file, name, step) in DRIVEN {
+            let has_a_case = CASES.iter().any(|(case, ..)| case == step);
+            assert!(
+                has_a_case || cfg!(not(target_os = "linux")),
+                "{file} {name}: there is no case `{step}`"
+            );
+        }
+
+        let planted = "mod inner {\n    pub(crate) struct Planted<T> {\n        value: T,\n        \
+                       parked: Option<Waker>,\n    }\n}\n";
+        stores.extend(waker_stores("sync/planted.rs", planted));
+        let unlisted: Vec<_> = stores.difference(&listed).collect();
+        assert_eq!(unlisted, ["sync/planted.rs Planted"], "a planted type");
+        let observed = format!("{} types listed, a planted one reported", listed.len());
+        RT_13.row(
+            "types that keep a waker",
+            0,
+            "all listed",
+            &observed,
+            started,
+        );
+    }
+}

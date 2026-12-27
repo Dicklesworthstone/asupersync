@@ -36,7 +36,7 @@ enum SlotState {
     // No wakers may remain here. Keep generations across driver incarnations:
     // delayed backend events and cleanup from an older driver must not name a
     // newly registered source, even when the caller retains the same reactor.
-    Vacant(TokenSlab),
+    Vacant(TokenSlab<Arc<Waker>>),
     Live(Weak<DriverOwner>),
 }
 
@@ -286,7 +286,7 @@ impl Reactor for ParticipantReactor {
 
 impl Drop for DriverOwner {
     fn drop(&mut self) {
-        let (vacant, tokens, mut wakers) = {
+        let (vacant, tokens, wakers) = {
             let mut driver = self.inner.lock();
             let mut vacant = std::mem::take(&mut driver.wakers);
             let tokens: Vec<_> = vacant.iter().map(|(token, _)| token).collect();
@@ -337,12 +337,10 @@ impl Drop for DriverOwner {
         // even though self.inner remains alive until this destructor returns.
         // Merely dropping the wakers would strand operations that can rebind
         // when polled by another executor (GH#85).
-        for waker in wakers.drain(..) {
-            if let Err(payload) =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()))
-            {
-                first_panic.get_or_insert(payload);
-            }
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake_each(wakers)))
+        {
+            first_panic.get_or_insert(payload);
         }
         if let Some(payload) = first_panic {
             std::panic::resume_unwind(payload);

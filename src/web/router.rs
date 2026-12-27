@@ -1271,18 +1271,31 @@ impl NativeH3ProducerLifecycle {
     }
 
     fn poll_outcome(&self, task_cx: &mut TaskContext<'_>) -> Poll<NativeH3ProducerOutcome> {
-        let mut state = self.state.lock();
-        if let Some(outcome) = state.outcome {
-            return Poll::Ready(outcome);
+        // Cloning and dropping a waker run user code: the lock is given up for
+        // the clone, and the state is read again afterwards.
+        let mut incoming = None;
+        loop {
+            let mut state = self.state.lock();
+            if let Some(outcome) = state.outcome {
+                return Poll::Ready(outcome);
+            }
+            if state
+                .waker
+                .as_ref()
+                .is_some_and(|waker| waker.will_wake(task_cx.waker()))
+            {
+                return Poll::Pending;
+            }
+            let Some(waker) = incoming.take() else {
+                drop(state);
+                incoming = Some(task_cx.waker().clone());
+                continue;
+            };
+            let displaced = state.waker.replace(waker);
+            drop(state);
+            drop(displaced);
+            return Poll::Pending;
         }
-        let should_replace = state
-            .waker
-            .as_ref()
-            .is_none_or(|waker| !waker.will_wake(task_cx.waker()));
-        if should_replace {
-            state.waker = Some(task_cx.waker().clone());
-        }
-        Poll::Pending
     }
 }
 

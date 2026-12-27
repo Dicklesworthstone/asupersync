@@ -5842,6 +5842,7 @@ impl RuntimeState {
     fn create_race_branch_region(
         &mut self,
         parent: RegionId,
+        observers: Option<&mut LifecycleObserverBatch>,
     ) -> Result<RegionId, RegionCreateError> {
         let now = self.current_runtime_time();
         let id = self.regions.create_child_with_capability_budget(
@@ -5862,6 +5863,7 @@ impl RuntimeState {
             .get(id.arena_index())
             .expect("the branch region was minted above")
             .seal(spawn_fallback);
+        let mut observers = observers.map(|batch| batch.for_metrics(&self.metrics));
         self.dispatch_region_lifecycle_effect(
             RegionLifecycleEffect::CreatedChild {
                 region_id: id,
@@ -5872,7 +5874,7 @@ impl RuntimeState {
                 capability_budget: CapabilityBudget::UNSPECIFIED,
                 register_envelope: false,
             },
-            &mut None,
+            &mut observers,
         );
         Ok(id)
     }
@@ -6480,6 +6482,7 @@ impl RuntimeState {
             parts,
             &mut AdmissionTaskTarget::Embedded,
             &AdmissionRegionTarget::Embedded,
+            None,
         )
     }
 
@@ -6493,11 +6496,15 @@ impl RuntimeState {
     /// epoch bookkeeping stay on `self`. The caller holds the unified
     /// state lock and passes the already-locked external table guard, so
     /// the acquisition order is the canonical B → A.
+    ///
+    /// `observers` receives the `region_created` observation of a race branch,
+    /// for delivery after both locks. Without a batch it is delivered here.
     pub(crate) fn admit_spawn_request_in(
         &mut self,
         mut parts: crate::runtime::spawn_mailbox::SpawnRequestParts,
         tasks: &mut AdmissionTaskTarget<'_>,
         regions: &AdmissionRegionTarget<'_>,
+        observers: Option<&mut LifecycleObserverBatch>,
     ) -> SpawnAdmission {
         if parts
             .admitted_slot
@@ -6525,7 +6532,7 @@ impl RuntimeState {
             return SpawnAdmission::Denied { parts, error };
         }
         let budget = parts.budget;
-        let branch = self.mint_branch_region_in(&parts, regions);
+        let branch = self.mint_branch_region_in(&parts, regions, observers);
         if let Some((child, _)) = &branch {
             // From here on the request belongs to the branch region: spawn
             // observers, the trace and a denial's region re-advance all name
@@ -6620,6 +6627,7 @@ impl RuntimeState {
         &mut self,
         parts: &crate::runtime::spawn_mailbox::SpawnRequestParts,
         regions: &AdmissionRegionTarget<'_>,
+        observers: Option<&mut LifecycleObserverBatch>,
     ) -> Option<(
         RegionId,
         Arc<crate::runtime::spawn_mailbox::BranchRegionSlot>,
@@ -6642,7 +6650,9 @@ impl RuntimeState {
                 .regions
                 .get(parts.region.arena_index())
                 .is_some_and(|record| !record.permits_spawn_fallback());
-        let child = self.create_race_branch_region(parts.region).ok()?;
+        let child = self
+            .create_race_branch_region(parts.region, observers)
+            .ok()?;
         if forbid_fallback {
             self.regions
                 .get(child.arena_index())
@@ -6836,9 +6846,37 @@ impl RuntimeState {
     /// the standard gateway path with the child's pending-spawn credits.
     /// Returns the caller-shared slot plus the mint outcome for publication
     /// once the runtime lock is released.
+    ///
+    /// Reports `region_created` to the metrics provider before it returns, so
+    /// a caller that holds the runtime lock uses
+    /// [`Self::open_child_region_command_deferred`].
     pub(crate) fn open_child_region_command(
         &mut self,
         request: crate::runtime::spawn_mailbox::CreateRegionRequest,
+    ) -> (
+        std::sync::Arc<crate::runtime::spawn_mailbox::AdmittedRegionSlot>,
+        Result<crate::runtime::spawn_mailbox::AdmittedRegion, RegionCreateError>,
+    ) {
+        self.open_child_region_command_with_observers(request, None)
+    }
+
+    /// Native open boundary: `region_created` goes to the caller's batch, which
+    /// is delivered after the runtime lock and before the slot is published.
+    pub(crate) fn open_child_region_command_deferred(
+        &mut self,
+        request: crate::runtime::spawn_mailbox::CreateRegionRequest,
+        observers: &mut LifecycleObserverBatch,
+    ) -> (
+        std::sync::Arc<crate::runtime::spawn_mailbox::AdmittedRegionSlot>,
+        Result<crate::runtime::spawn_mailbox::AdmittedRegion, RegionCreateError>,
+    ) {
+        self.open_child_region_command_with_observers(request, Some(observers))
+    }
+
+    fn open_child_region_command_with_observers(
+        &mut self,
+        request: crate::runtime::spawn_mailbox::CreateRegionRequest,
+        observers: Option<&mut LifecycleObserverBatch>,
     ) -> (
         std::sync::Arc<crate::runtime::spawn_mailbox::AdmittedRegionSlot>,
         Result<crate::runtime::spawn_mailbox::AdmittedRegion, RegionCreateError>,
@@ -6865,6 +6903,7 @@ impl RuntimeState {
             request.priority,
             request.principal_task_id,
             request.opener_task_id,
+            observers,
         );
         if let (Ok(child), Some(limits)) = (&outcome, request.limits) {
             // Both native and lab dispatch publish the returned slot only
@@ -7199,8 +7238,15 @@ impl RuntimeState {
         priority: RegionPriority,
         principal_task_id: TaskId,
         opener_task_id: TaskId,
+        observers: Option<&mut LifecycleObserverBatch>,
     ) -> Result<crate::runtime::spawn_mailbox::AdmittedRegion, RegionCreateError> {
-        let child_region = self.create_child_region_with_capability_budget_and_priority(
+        let mut effects = match observers {
+            Some(batch) => LifecycleEffectsSink::Completion(batch.for_metrics(&self.metrics)),
+            None => LifecycleEffectsSink::Inline,
+        };
+        let child_region = self.create_child_region_in(
+            &mut AdmissionRegionTarget::Embedded,
+            &mut effects,
             parent,
             budget,
             capability_budget,

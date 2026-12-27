@@ -18,6 +18,16 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Wakers that use the object they wait for (`asupersync-bi2462.281`)**: a
+    waker is code of the caller, and cloning, waking or dropping one could hang
+    its thread when it touched the object that did so, because that object still
+    held its own lock. This is repaired in the I/O driver, the join handles of
+    tasks, closing regions, fiber scopes, `merge`, `buffered`, `partition`,
+    `Steer`, `Buffer`, the symbol channel of `transport`, gRPC calls and the
+    producer side of HTTP/3 responses. While one half of a `partition` polls the
+    source, a poll of the other half now returns `Pending` and is woken, instead
+    of blocking its thread. `Buffer::poll_ready` reports a buffer that closes
+    while the call registers its waker.
   - **Finished QUIC streams leave the connection
     (`asupersync-bi2462.303`)**: a QUIC connection kept every stream that was
     ever opened on it, and went through all of them to compute the credit it
