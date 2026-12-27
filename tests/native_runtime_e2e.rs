@@ -1888,6 +1888,353 @@ mod rt17_io_uring_completion_e2e {
     }
 }
 
+/// E2E-RT-15. A resource is a file. Its release waits for a timer and for a thread of the
+/// blocking pool, and both stop at a cancellation that is not masked. `bracket_in` has to
+/// remove the file on every path. The old `bracket` loses the same release on two of them;
+/// those controls stay, because its behaviour stays.
+mod rt15_bracket_in_e2e {
+    use super::{CHILD_RUN, Owned, RootDrainOutcome, Scenario, WORKERS};
+    use asupersync::Cx;
+    use asupersync::channel::oneshot;
+    use asupersync::combinator::{bracket, bracket_in};
+    use asupersync::cx::ChildRegionSpec;
+    use asupersync::cx::resource_bracket::{BracketConfig, BracketUseFuture};
+    use asupersync::fs;
+    use asupersync::runtime::{Runtime, RuntimeBuilder};
+    use asupersync::time::sleep_cx;
+    use asupersync::types::{CancelReason, Outcome};
+    use std::future::{Future, poll_fn};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::PathBuf;
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const RT_15: Scenario = Scenario {
+        id: "E2E-RT-15",
+        bead: "asupersync-bi2462.250.3",
+    };
+    /// The polls of a release that `bracket_in` masks from cancellation.
+    const MASKED: u32 = 64;
+    const WAIT: Duration = Duration::from_millis(50);
+    /// Far longer than the old `bracket` polls a release in its drop, on any machine.
+    const NOT_IN_A_DROP: Duration = Duration::from_secs(60);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Way {
+        Success,
+        Error,
+        Panic,
+        CancelInUse,
+        CancelInRelease,
+        DropInUse,
+    }
+
+    #[derive(Clone)]
+    struct Release {
+        way: Way,
+        file: PathBuf,
+        wait: Duration,
+        polls: Arc<AtomicU32>,
+        ends: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Release {
+        fn new(way: Way, file: PathBuf, wait: Duration) -> Self {
+            Self {
+                way,
+                file,
+                wait,
+                polls: Arc::default(),
+                ends: Arc::default(),
+            }
+        }
+
+        /// Removes the file after a wait. In the case for it, the cancellation is there first.
+        async fn run(self, cx: Cx, begun: Option<oneshot::Sender<()>>) -> Result<(), String> {
+            let mut work = pin!(async {
+                if let Some(begun) = begun {
+                    begun.send_blocking(()).unwrap();
+                }
+                if self.way == Way::CancelInRelease {
+                    cx.cancelled().await;
+                }
+                let waited = sleep_cx(&cx, self.wait).await;
+                waited.map_err(|error| error.to_string())?;
+                let removed = fs::remove_file(&self.file).await;
+                removed.map_err(|error| error.to_string())
+            });
+            let result = poll_fn(|task| {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                work.as_mut().poll(task)
+            })
+            .await;
+            let end = if result.is_ok() { "removed" } else { "stopped" };
+            self.ends.lock().unwrap().push(end);
+            result
+        }
+
+        fn account(&self) -> String {
+            let ends = self.ends.lock().unwrap().join(" and ");
+            let ends = if ends.is_empty() {
+                "never ended"
+            } else {
+                &ends
+            };
+            let file = if self.file.exists() { "left" } else { "gone" };
+            format!("release {ends}, file {file}")
+        }
+    }
+
+    /// Runs one way through `bracket_in`, in a region of its own that then closes.
+    async fn through_bracket_in(cx: Cx, release: Release) -> String {
+        let way = release.way;
+        let region = cx
+            .open_child_region(ChildRegionSpec::inherit())
+            .await
+            .unwrap();
+        let (begun, mut reached) = oneshot::channel();
+        let (use_begun, release_begun) = match way {
+            Way::CancelInRelease => (None, Some(begun)),
+            _ => (Some(begun), None),
+        };
+        let steps = release.clone();
+        let held = release.file.clone();
+        let work = move |cx: Cx| async move {
+            bracket_in(
+                &cx,
+                BracketConfig::new(MASKED),
+                move |_| async move {
+                    match fs::write(&held, b"held").await {
+                        Ok(()) => Outcome::Ok(held),
+                        Err(error) => Outcome::Err(error.to_string()),
+                    }
+                },
+                move |cx: Cx, file: &mut PathBuf| -> BracketUseFuture<'_, (), String> {
+                    Box::pin(async move {
+                        assert!(file.exists(), "the use holds the file");
+                        if let Some(begun) = use_begun {
+                            begun.send_blocking(()).unwrap();
+                        }
+                        match way {
+                            Way::Success | Way::CancelInRelease => Outcome::Ok(()),
+                            Way::Error => Outcome::Err("the use failed".to_owned()),
+                            Way::Panic => panic!("the use panicked"),
+                            Way::CancelInUse | Way::DropInUse => {
+                                cx.cancelled().await;
+                                assert!(cx.checkpoint().is_err());
+                                Outcome::Cancelled(cx.cancel_reason().unwrap())
+                            }
+                        }
+                    })
+                },
+                move |cx, _file| async move {
+                    match steps.run(cx, release_begun).await {
+                        Ok(()) => Outcome::Ok(()),
+                        Err(error) => Outcome::Err(error),
+                    }
+                },
+            )
+            .await
+        };
+
+        let ended = if way == Way::DropInUse {
+            let mut running = Box::pin(work(region.cx().clone()));
+            let mut reached = pin!(reached.recv(&cx));
+            poll_fn(|task| {
+                assert!(running.as_mut().poll(task).is_pending());
+                reached.as_mut().poll(task)
+            })
+            .await
+            .unwrap();
+            drop(running);
+            "dropped".to_owned()
+        } else {
+            let mut caller = region.cx().spawn(work).unwrap();
+            if matches!(way, Way::CancelInUse | Way::CancelInRelease) {
+                reached.recv(&cx).await.unwrap();
+                caller.abort_with_reason(CancelReason::user("the caller stops"));
+            }
+            let report = caller.join(&cx).await.unwrap().unwrap();
+            let used = match report.usage.as_ref().map(|usage| &usage.outcome) {
+                Some(Outcome::Ok(())) => "use ok",
+                Some(Outcome::Err(_)) => "use failed",
+                Some(Outcome::Cancelled(_)) => "use cancelled",
+                Some(Outcome::Panicked(_)) => "use panicked",
+                None => "no use",
+            };
+            let reason = report.cancellation.and_then(|reason| reason.message);
+            reason.map_or_else(|| used.to_owned(), |reason| format!("{used}, {reason}"))
+        };
+        region.close().await.unwrap();
+        format!("{ended}, {}", release.account())
+    }
+
+    /// The same resource and the same release in the old `bracket`.
+    async fn through_bracket(cx: Cx, release: Release) -> String {
+        let way = release.way;
+        let (begun, mut reached) = oneshot::channel();
+        let (use_begun, release_begun) = match way {
+            Way::CancelInRelease => (None, Some(begun)),
+            _ => (Some(begun), None),
+        };
+        let steps = release.clone();
+        let held = release.file.clone();
+        let work = move |cx: Cx| async move {
+            let for_use = cx.clone();
+            bracket(
+                async move {
+                    let written = fs::write(&held, b"held").await;
+                    written.map(|()| held).map_err(|error| error.to_string())
+                },
+                move |_file| async move {
+                    if let Some(begun) = use_begun {
+                        begun.send_blocking(()).unwrap();
+                        for_use.cancelled().await;
+                    }
+                    Ok::<(), String>(())
+                },
+                move |_file| async move {
+                    // The old release cannot report a failure.
+                    let _ = steps.run(cx, release_begun).await;
+                },
+            )
+            .await
+        };
+
+        let ended = if way == Way::DropInUse {
+            let mut running = Box::pin(work(cx.clone()));
+            let mut reached = pin!(reached.recv(&cx));
+            poll_fn(|task| {
+                assert!(running.as_mut().poll(task).is_pending());
+                reached.as_mut().poll(task)
+            })
+            .await
+            .unwrap();
+            let lost = catch_unwind(AssertUnwindSafe(|| drop(running))).unwrap_err();
+            let lost = lost.downcast_ref::<&str>().unwrap();
+            assert!(lost.contains("drop-time cleanup poll budget"), "{lost}");
+            let polls = release.polls.load(Ordering::SeqCst);
+            format!("panic in the drop after {polls} polls")
+        } else {
+            let mut caller = cx.spawn(work).unwrap();
+            reached.recv(&cx).await.unwrap();
+            caller.abort_with_reason(CancelReason::user("the caller stops"));
+            // The caller is told that all went well.
+            caller.join(&cx).await.unwrap().unwrap();
+            "use ok".to_owned()
+        };
+        format!("{ended}, {}", release.account())
+    }
+
+    fn runtime(workers: usize) -> Runtime {
+        RuntimeBuilder::multi_thread()
+            .worker_threads(workers)
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn e2e_rt15_bracket_in_releases_once_on_every_path() {
+        let started = Instant::now();
+        if std::env::var_os(CHILD_RUN).is_none() {
+            let name = "rt15_bracket_in_e2e::e2e_rt15_bracket_in_releases_once_on_every_path";
+            Owned::start(name, CHILD_RUN, "1").succeeds(&RT_15, started);
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let mut wrong = Vec::new();
+        for workers in WORKERS {
+            let runtime = runtime(workers);
+            for (way, step, ended) in [
+                (Way::Success, "success", "use ok"),
+                (Way::Error, "error of the use", "use failed"),
+                (Way::Panic, "panic of the use", "use panicked"),
+                (
+                    Way::CancelInUse,
+                    "cancel during the use",
+                    "use cancelled, the caller stops",
+                ),
+                (
+                    Way::CancelInRelease,
+                    "cancel during the release",
+                    "use ok, the caller stops",
+                ),
+                (Way::DropInUse, "drop during the use", "dropped"),
+            ] {
+                let began = Instant::now();
+                let release = Release::new(way, folder.path().join(step), WAIT);
+                let steps = release.clone();
+                let observed =
+                    runtime.block_on(runtime.handle().spawn(async move {
+                        through_bracket_in(Cx::current().unwrap(), steps).await
+                    }));
+                let expected = format!("{ended}, release removed, file gone");
+                RT_15.row(step, workers, &expected, &observed, began);
+                let polls = release.polls.load(Ordering::SeqCst);
+                println!("{step}, {workers} workers: {polls} polls of the release");
+                if observed != expected || polls > MASKED {
+                    wrong.push(format!(
+                        "{step}, {workers} workers: {observed}, {polls} polls"
+                    ));
+                }
+            }
+            let report = runtime.shutdown_drained(Duration::from_secs(5));
+            assert_eq!(report.outcome, RootDrainOutcome::Quiescent, "{report:?}");
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let left: Vec<_> = std::fs::read_dir(folder.path()).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn e2e_rt15_control_the_old_bracket_loses_the_same_release() {
+        let started = Instant::now();
+        if std::env::var_os(CHILD_RUN).is_none() {
+            let name =
+                "rt15_bracket_in_e2e::e2e_rt15_control_the_old_bracket_loses_the_same_release";
+            Owned::start(name, CHILD_RUN, "1").succeeds(&RT_15, started);
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let mut wrong = Vec::new();
+        for workers in WORKERS {
+            let runtime = runtime(workers);
+            for (way, step, wait, expected) in [
+                (
+                    Way::CancelInRelease,
+                    "control: cancel during the old release",
+                    WAIT,
+                    "use ok, release stopped, file left",
+                ),
+                (
+                    Way::DropInUse,
+                    "control: drop during the old use",
+                    NOT_IN_A_DROP,
+                    "panic in the drop after 10000 polls, release never ended, file left",
+                ),
+            ] {
+                let began = Instant::now();
+                let file = folder.path().join(format!("{way:?} {workers}"));
+                let release = Release::new(way, file, wait);
+                let observed =
+                    runtime.block_on(runtime.handle().spawn(async move {
+                        through_bracket(Cx::current().unwrap(), release).await
+                    }));
+                RT_15.row(step, workers, expected, &observed, began);
+                if observed != expected {
+                    wrong.push(format!("{step}, {workers} workers: {observed}"));
+                }
+            }
+            let report = runtime.shutdown_drained(Duration::from_secs(5));
+            assert_eq!(report.outcome, RootDrainOutcome::Quiescent, "{report:?}");
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}
+
 /// E2E-RT-13. The code of a user may touch the object that calls it: a waker that
 /// is cloned, woken or dropped, an observer, the destructor of a payload. An
 /// object that still holds its own lock then waits for itself, and the user sees

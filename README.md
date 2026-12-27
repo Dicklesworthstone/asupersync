@@ -2225,7 +2225,7 @@ Beyond `join`, `race`, and `timeout`, the combinator library includes patterns f
 | **circuit_breaker** | `src/combinator/circuit_breaker.rs` | Failure detection, open/half-open/closed states |
 | **bulkhead** | `src/combinator/bulkhead.rs` | Concurrency isolation (bounded parallelism) |
 | **rate_limit** | `src/combinator/rate_limit.rs` | Token-bucket, sliding-window, and fixed-window throughput quotas with weighted admission |
-| **bracket** | `src/combinator/bracket.rs` | Acquire/use/release with guaranteed cleanup |
+| **bracket** | `bracket_in` / `bracket` (`src/combinator/bracket.rs`) | Acquire/use/release. `bracket_in` runs the release in a task of the caller's region, also after cancellation, a panic or a drop; `bracket` needs no `Cx`, and when dropped it only finishes a release that waits for nothing outside |
 | **retry** | `src/combinator/retry.rs` | Exponential backoff, budget-aware |
 | **scoped retry** | `Cx::retry_scoped` / `Cx::retry_scoped_with_budget` (`src/cx/scoped_retry.rs`) | Drain each attempt's entire private subtree before retrying; optionally share a retry budget across operations |
 

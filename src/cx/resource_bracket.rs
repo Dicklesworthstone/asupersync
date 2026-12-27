@@ -6,8 +6,9 @@
 //! away. A borrowing join can be dropped and resumed; dropping the handle requests
 //! cancellation without trying to poll asynchronous cleanup from `Drop`.
 //!
-//! This is additive to `combinator::bracket`, whose synchronous drop contract is
-//! unchanged. It is not a general finalizer-registration API or a durability
+//! `combinator::bracket_in` submits such a bracket and waits for its report in one
+//! call. This is additive to `combinator::bracket`, whose synchronous drop contract
+//! is unchanged. It is not a general finalizer-registration API or a durability
 //! protocol. Runtime hard-abort/process exit can still prevent release. All polls,
 //! callbacks and destructors must return, and child/finalizer/cleanup work must
 //! make progress. A poll-count mask is not a wall-clock completion guarantee.
@@ -194,6 +195,33 @@ impl<R, T, E, C> BracketHandle<R, T, E, C> {
     /// aborts the controller nor loses a report. Dropping the HANDLE requests stop.
     pub async fn join(&mut self) -> Result<BracketReport<R, T, E, C>, JoinError> {
         let terminal = poll_fn(|cx| self.task.poll_join(cx)).await;
+        self.report_with(terminal)
+    }
+
+    /// Joins on behalf of the task of `cx`. A cancellation of that task is passed on to
+    /// the controller, once and with its reason. The join still waits for the release.
+    pub(crate) async fn join_in(
+        &mut self,
+        cx: &Cx,
+    ) -> Result<BracketReport<R, T, E, C>, JoinError> {
+        let mut cancellation = Cancellation { cx, token: None };
+        let mut passed_on = false;
+        let terminal = poll_fn(|task_cx| {
+            cancellation.token = Some(cx.refresh_cancel_waker(cancellation.token, task_cx.waker()));
+            if !passed_on && cx.checkpoint().is_err() {
+                passed_on = true;
+                self.task.abort_with_reason(cancel_reason(cx));
+            }
+            self.task.poll_join(task_cx)
+        })
+        .await;
+        self.report_with(terminal)
+    }
+
+    fn report_with(
+        &self,
+        terminal: Result<(), JoinError>,
+    ) -> Result<BracketReport<R, T, E, C>, JoinError> {
         let report = self.report.lock().take();
         if let Some(mut report) = report {
             report.controller_task = terminal;

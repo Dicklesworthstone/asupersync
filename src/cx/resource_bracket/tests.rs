@@ -2,8 +2,10 @@
 
 use super::*;
 use crate::channel::oneshot;
+use crate::combinator::{BracketInError, bracket_in};
 use crate::lab::{LabConfig, LabRuntime};
 use crate::runtime::yield_now;
+use crate::types::CancelKind;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Waker};
@@ -637,6 +639,190 @@ fn aggregate_descendant_panic_cannot_be_reported_as_bracket_success() {
         cleanup_outcome: None,
     }));
     assert!(!report.is_success());
+}
+
+fn acquire_resource(_: Cx) -> std::future::Ready<Outcome<Resource, &'static str>> {
+    std::future::ready(Outcome::Ok(Resource(Cell::new(0))))
+}
+
+/// A use that says when it has begun and then waits for its cancellation.
+fn park_until_cancelled(
+    begun: oneshot::Sender<()>,
+) -> impl for<'a> FnOnce(Cx, &'a mut Resource) -> BracketUseFuture<'a, u32, &'static str> + Send {
+    move |cx, _| {
+        Box::pin(async move {
+            begun.send_blocking(()).unwrap();
+            cx.cancelled().await;
+            assert!(cx.checkpoint().is_err());
+            Outcome::Cancelled(cancel_reason(&cx))
+        })
+    }
+}
+
+#[test]
+fn bracket_in_keeps_the_outcome_of_the_use_and_releases_once() {
+    for stage in 0..3 {
+        run_case(move |cx| async move {
+            let releases = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&releases);
+            let report = bracket_in(
+                &cx,
+                BracketConfig::new(4),
+                acquire_resource,
+                move |_, _: &mut Resource| -> BracketUseFuture<'_, u32, &'static str> {
+                    Box::pin(async move {
+                        yield_now().await;
+                        match stage {
+                            0 => Outcome::Ok(7),
+                            1 => Outcome::Err("use failed"),
+                            _ => panic!("use panicked"),
+                        }
+                    })
+                },
+                move |_, _| async move {
+                    yield_now().await;
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Outcome::<(), ()>::Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            let usage = &report.usage.as_ref().unwrap().outcome;
+            match stage {
+                0 => assert!(matches!(usage, Outcome::Ok(7))),
+                1 => assert!(matches!(usage, Outcome::Err("use failed"))),
+                _ => assert!(matches!(usage, Outcome::Panicked(_))),
+            }
+            assert!(report.release.as_ref().unwrap().is_success());
+            assert_eq!(report.is_success(), stage == 0);
+            assert_eq!(releases.load(Ordering::SeqCst), 1);
+        });
+    }
+}
+
+#[test]
+fn a_cancelled_caller_of_bracket_in_gets_its_report_after_the_release() {
+    run_case(|cx| async move {
+        let (begun, mut use_begun) = oneshot::channel();
+        let releases = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&releases);
+        let mut caller = cx
+            .spawn(move |cx| async move {
+                bracket_in(
+                    &cx,
+                    BracketConfig::new(8),
+                    acquire_resource,
+                    park_until_cancelled(begun),
+                    move |release_cx: Cx, _| async move {
+                        yield_now().await;
+                        assert!(release_cx.is_cancel_requested());
+                        assert!(release_cx.checkpoint().is_ok(), "the release is masked");
+                        count.fetch_add(1, Ordering::SeqCst);
+                        Outcome::<(), ()>::Ok(())
+                    },
+                )
+                .await
+            })
+            .unwrap();
+        use_begun.recv(&cx).await.unwrap();
+        caller.abort_with_reason(CancelReason::user("the caller stops"));
+        let report = caller.join(&cx).await.unwrap().unwrap();
+        assert!(report.usage.as_ref().unwrap().outcome.is_cancelled());
+        assert!(report.release.as_ref().unwrap().is_success());
+        let reason = report.cancellation.as_ref().unwrap();
+        assert_eq!(reason.kind, CancelKind::User);
+        assert_eq!(reason.message.as_deref(), Some("the caller stops"));
+        assert!(!report.is_success());
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn a_dropped_bracket_in_still_releases_in_its_region() {
+    run_case(|cx| async move {
+        let (begun, mut use_begun) = oneshot::channel();
+        let releases = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&releases);
+        let mut bracket = Box::pin(bracket_in(
+            &cx,
+            BracketConfig::new(8),
+            acquire_resource,
+            park_until_cancelled(begun),
+            move |_, _| async move {
+                for _ in 0..3 {
+                    yield_now().await;
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                Outcome::<(), ()>::Ok(())
+            },
+        ));
+        let mut use_begun = std::pin::pin!(use_begun.recv(&cx));
+        poll_fn(|task_cx| {
+            assert!(bracket.as_mut().poll(task_cx).is_pending());
+            use_begun.as_mut().poll(task_cx)
+        })
+        .await
+        .unwrap();
+        drop(bracket);
+        assert_eq!(releases.load(Ordering::SeqCst), 0);
+        wait_count(&releases, 1).await;
+    });
+}
+
+#[test]
+fn bracket_in_polls_a_release_beyond_its_mask_allowance_to_the_end() {
+    run_case(|cx| async move {
+        let (begun, mut use_begun) = oneshot::channel();
+        let masked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&masked);
+        let mut caller = cx
+            .spawn(move |cx| async move {
+                bracket_in(
+                    &cx,
+                    BracketConfig::new(2),
+                    acquire_resource,
+                    park_until_cancelled(begun),
+                    move |release_cx: Cx, _| {
+                        poll_fn(move |task_cx| {
+                            let now = release_cx.checkpoint().is_ok();
+                            let polls = {
+                                let mut seen = seen.lock();
+                                seen.push(now);
+                                seen.len()
+                            };
+                            if polls == 5 {
+                                return Poll::Ready(Outcome::<(), ()>::Ok(()));
+                            }
+                            task_cx.waker().wake_by_ref();
+                            Poll::Pending
+                        })
+                    },
+                )
+                .await
+            })
+            .unwrap();
+        use_begun.recv(&cx).await.unwrap();
+        caller.abort();
+        let report = caller.join(&cx).await.unwrap().unwrap();
+        assert!(report.release.as_ref().unwrap().is_success());
+        assert_eq!(*masked.lock(), [true, true, false, false, false]);
+    });
+}
+
+#[test]
+fn bracket_in_without_a_runtime_acquires_nothing() {
+    let cx = Cx::for_testing();
+    let result = futures_lite::future::block_on(bracket_in(
+        &cx,
+        BracketConfig::new(0),
+        |_| -> std::future::Ready<Outcome<Resource, &'static str>> { panic!("acquired") },
+        use_resource,
+        |_, _| async { Outcome::<(), ()>::Ok(()) },
+    ));
+    assert!(matches!(
+        result,
+        Err(BracketInError::Spawn(SpawnError::RuntimeUnavailable))
+    ));
 }
 
 #[test]

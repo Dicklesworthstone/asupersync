@@ -12,9 +12,21 @@
 //! use or release phases. Release futures that can make progress under a
 //! noop waker complete during this drop path; futures that require external
 //! wakeups fail closed if they exhaust the bounded drop loop.
+//!
+//! `bracket_in` has no such limit: a task of the caller's region runs the release to
+//! its end, also after the returned future was dropped. The caller states how many of
+//! its polls are masked from cancellation.
 
 use crate::cx::Cx;
+#[cfg(feature = "full-runtime")]
+use crate::cx::resource_bracket::{BracketConfig, BracketReport, BracketUseFuture};
+#[cfg(feature = "full-runtime")]
+use crate::runtime::{JoinError, SpawnError};
+use crate::tracing_compat::error;
+#[cfg(feature = "full-runtime")]
+use crate::types::Outcome;
 use std::future::Future;
+use std::panic::Location;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
@@ -107,6 +119,8 @@ where
     state: BracketState<Res, T, E, A, UF, R, RF>,
     /// The use function (consumed when transitioning from Acquiring to Using).
     use_fn: Option<U>,
+    /// The caller that created the bracket, for the report of a lost release.
+    created_at: &'static Location<'static>,
 }
 
 // Bracket is Unpin because its pinned state lives behind Pin<Box<_>> and the
@@ -129,6 +143,7 @@ where
 {
     /// Creates a new cancel-safe bracket combinator.
     #[must_use]
+    #[track_caller]
     pub fn new(acquire: A, use_fn: U, release: R) -> Self {
         Self {
             state: BracketState {
@@ -138,6 +153,7 @@ where
                 use_result: None,
             },
             use_fn: Some(use_fn),
+            created_at: Location::caller(),
         }
     }
 
@@ -401,6 +417,11 @@ where
                 }
             }
         }
+        if cleanup_budget_exhausted {
+            // The panic below may give way to another one, or to an unwind that
+            // already runs. This event is then the only sign of the lost release.
+            report_lost_release(self.created_at);
+        }
 
         // During an existing unwind, cleanup still runs, but a secondary
         // catchable phase panic must not replace the caller's original panic.
@@ -420,6 +441,23 @@ where
     }
 }
 
+/// Reports a release that [`Bracket`] gave up while it was dropped. A panic of the
+/// subscriber stays here, because it would abort the process during an unwind.
+fn report_lost_release(created_at: &'static Location<'static>) {
+    let reported = std::panic::catch_unwind(|| {
+        // Without `tracing-integration`, the macro reads none of its arguments.
+        let _ = created_at;
+        error!(
+            bracket = %created_at,
+            polls = DROP_RELEASE_POLL_BUDGET,
+            "a dropped bracket gave up its unfinished release"
+        );
+    });
+    if let Err(payload) = reported {
+        std::mem::forget(payload);
+    }
+}
+
 // ============================================================================
 // bracket() Function - Convenience Constructor
 // ============================================================================
@@ -430,13 +468,21 @@ where
 /// and makes a bounded best-effort drop-time cleanup attempt if the future
 /// is cancelled after acquire succeeds.
 ///
+/// **Prefer `bracket_in` wherever a [`Cx`] is at hand and the closures, their futures
+/// and the resource are `Send + 'static`.** This function knows no `Cx`. A
+/// cancellation that arrives during the release therefore ends it at its next
+/// checkpoint, and a release that waits for a timer, a socket or another thread
+/// cannot finish once the future was dropped. It remains the choice for resources
+/// that are not `Send`, that borrow, or that are used outside a runtime.
+///
 /// # Cancel Safety
 ///
 /// This function attempts synchronous release during drop when cancellation
 /// interrupts the use or release phases. Release futures that can complete
 /// under the bounded noop-waker drop loop will be cleaned up; release
 /// futures that require external wakeups fail closed if they exhaust that
-/// bounded cleanup budget.
+/// bounded cleanup budget: the drop panics, unless the thread already unwinds,
+/// and an error event names the place that created the bracket.
 ///
 /// # Arguments
 /// * `acquire` - Future that acquires the resource
@@ -454,6 +500,7 @@ where
 ///     |file| Box::pin(async move { file.close().await }),
 /// ).await;
 /// ```
+#[track_caller]
 pub fn bracket<Res, T, E, A, U, UF, R, RF>(
     acquire: A,
     use_fn: U,
@@ -470,6 +517,100 @@ where
     Bracket::new(acquire, use_fn, release)
 }
 
+/// Why [`bracket_in`] returned no report.
+#[cfg(feature = "full-runtime")]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum BracketInError {
+    /// The runtime accepted no task for the bracket. Nothing was acquired.
+    #[error("the bracket was not started: {0}")]
+    Spawn(#[source] SpawnError),
+    /// The task of the bracket ended without a report.
+    #[error("the bracket ended without a report: {0}")]
+    Join(#[source] JoinError),
+}
+
+/// Acquires a resource, lends it to `use_resource` and releases it on every path:
+/// success, error, cancellation, panic, and drop of the returned future.
+///
+/// This calls [`Cx::spawn_bracket`] and waits for its report. Acquisition and use run
+/// in a child region. When that region is quiet, a task of the caller's region runs
+/// the release and can wait there for timers, sockets and other threads.
+///
+/// - **Cancellation of the caller** is passed on to the use, with its reason. This
+///   function still returns only after the release, with the report.
+/// - **Dropping the returned future** requests the same cancellation without waiting.
+///   The caller's region does not close before the release has ended.
+///
+/// `config` states how many polls of the release run with cancellation masked
+/// ([`BracketConfig::release_masked_polls`]). It limits the mask, not the release: later
+/// polls go on unmasked, and an operation of the release that observes cancellation can
+/// then end early.
+///
+/// The price compared with [`bracket`] is that the closures, their futures and the
+/// resource must be `Send + 'static`. The resource needs no `Clone`.
+///
+/// # Returns
+///
+/// A report, also when the work failed: it keeps the outcome of the use apart from
+/// that of the release. [`BracketReport::is_success`] covers all of it. When the runtime
+/// could not prove the child region quiet, the resource was not released and
+/// [`BracketReport::unreleased`] hands it back.
+///
+/// # Errors
+///
+/// [`BracketInError::Spawn`] if the runtime accepted no task, before anything was
+/// acquired. [`BracketInError::Join`] if the task ended without a report.
+///
+/// # Example
+///
+/// ```
+/// use asupersync::combinator::bracket_in;
+/// use asupersync::cx::resource_bracket::{BracketConfig, BracketUseFuture};
+/// use asupersync::{Cx, Outcome, main};
+///
+/// #[main]
+/// async fn main(cx: &Cx) {
+///     let report = bracket_in(
+///         cx,
+///         BracketConfig::new(64),
+///         |_| async { Outcome::<_, &'static str>::Ok(vec![1, 2, 3]) },
+///         |_, numbers: &mut Vec<i32>| -> BracketUseFuture<'_, i32, &'static str> {
+///             Box::pin(async move { Outcome::Ok(numbers.iter().sum()) })
+///         },
+///         |_, _numbers| async { Outcome::<(), &'static str>::Ok(()) },
+///     )
+///     .await
+///     .expect("a runtime is at hand");
+///     assert!(report.is_success(), "{report:?}");
+///     assert!(matches!(report.usage.unwrap().outcome, Outcome::Ok(6)));
+/// }
+/// ```
+#[cfg(feature = "full-runtime")]
+pub async fn bracket_in<R, T, E, C, A, AF, U, F, FF>(
+    cx: &Cx,
+    config: BracketConfig,
+    acquire: A,
+    use_resource: U,
+    release: F,
+) -> Result<BracketReport<R, T, E, C>, BracketInError>
+where
+    R: Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+    C: Send + 'static,
+    A: FnOnce(Cx) -> AF + Send + 'static,
+    AF: Future<Output = Outcome<R, E>> + Send + 'static,
+    U: for<'a> FnOnce(Cx, &'a mut R) -> BracketUseFuture<'a, T, E> + Send + 'static,
+    F: FnOnce(Cx, R) -> FF + Send + 'static,
+    FF: Future<Output = Outcome<(), C>> + Send + 'static,
+{
+    let mut handle = cx
+        .spawn_bracket(config, acquire, use_resource, release)
+        .map_err(BracketInError::Spawn)?;
+    handle.join_in(cx).await.map_err(BracketInError::Join)
+}
+
 /// A simpler bracket that doesn't require Clone on the resource.
 ///
 /// The release function receives an `Option<Res>` which is `Some` if the
@@ -479,8 +620,9 @@ where
 ///
 /// Unlike [`Bracket`], this function is a plain `async fn` with no `Drop`
 /// handler. If the returned future is dropped during `release().await`,
-/// the release work is abandoned. Use [`bracket`] (which requires `Res: Clone`)
-/// for full cancel-safe resource cleanup.
+/// the release work is abandoned. `bracket_in` needs no `Clone` either and
+/// completes the release; use [`bracket`] (which requires `Res: Clone`) where the
+/// resource cannot be `Send + 'static`.
 pub async fn bracket_move<Res, T, E, A, U, R, RF>(acquire: A, use_fn: U, release: R) -> Result<T, E>
 where
     A: Future<Output = Result<Res, E>>,

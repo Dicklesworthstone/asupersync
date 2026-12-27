@@ -6,6 +6,27 @@ wait for external readiness: that legacy path polls release with a noop waker
 and a bounded spin loop. The legacy API is unchanged. This API admits a real
 controller task before acquisition and keeps cleanup on the runtime.
 
+## Which bracket to use
+
+| Situation | Choice |
+| --- | --- |
+| A `Cx` is at hand, and the closures, their futures and the resource are `Send + 'static` | `combinator::bracket_in`, the default choice |
+| The bracket runs beside the caller, or the caller needs its handle | `Cx::spawn_bracket` |
+| Several resources, or a setup in steps that can fail | `Cx::spawn_resource_scope` |
+| A resource that is not `Send`, that borrows, or that is used outside a runtime | `combinator::bracket`, if its release needs no timer, socket or other thread |
+
+`bracket_in(cx, config, acquire, use_resource, release)` takes the arguments of
+`Cx::spawn_bracket`, waits, and returns the same `BracketReport`. It differs from
+spawning and joining by hand in two ways:
+
+- A cancellation of the caller is passed on to the bracket, with its reason. The call
+  still returns only after the release. `handle.join()` alone does not pass it on.
+- Dropping the call requests that cancellation. Dropping `handle.join()` does not.
+
+The caller's region does not close before the release has ended, in both cases.
+`BracketInError::Spawn` says that the runtime accepted no task and that nothing was
+acquired. All other failures are in the report.
+
 ## Public use
 
 Types live in `asupersync::cx::resource_bracket`. Inside a registered task, use

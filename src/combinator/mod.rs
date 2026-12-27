@@ -160,6 +160,8 @@ pub mod timeout_metamorphic;
 
 pub use adaptive_hedge::PeakEwmaHedgeController;
 pub use bracket::{BracketError, bracket, bracket_move, commit_section, try_commit_section};
+#[cfg(feature = "full-runtime")]
+pub use bracket::{BracketInError, bracket_in};
 pub use bulkhead::{
     Bulkhead, BulkheadAcquireError, BulkheadError, BulkheadMetrics, BulkheadPermit, BulkheadPolicy,
     BulkheadPolicyBuilder, BulkheadRegistry, FullCallback,

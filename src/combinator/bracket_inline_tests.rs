@@ -417,6 +417,82 @@ mod resource_clone_cleanup {
     }
 }
 
+#[cfg(feature = "tracing-integration")]
+mod lost_release {
+    use super::*;
+    use std::fmt::Write as _;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use tracing_subscriber::layer::{Context as LayerContext, Layer, SubscriberExt as _};
+
+    /// Keeps the fields of an event and then panics.
+    struct HostileRecorder(Arc<Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> Layer<S> for HostileRecorder {
+        fn on_event(&self, event: &tracing::Event<'_>, _: LayerContext<'_, S>) {
+            let mut fields = String::new();
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    let _ = write!(fields, "{field}={value:?};");
+                },
+            );
+            self.0.lock().push(fields);
+            panic!("hostile subscriber");
+        }
+    }
+
+    /// A bracket that is in its use and whose release never ends.
+    #[track_caller]
+    fn parked() -> Pin<Box<impl Future<Output = Result<(), BracketError<()>>>>> {
+        let mut parked = Box::pin(bracket(
+            async { Ok::<(), ()>(()) },
+            |()| std::future::pending::<Result<(), ()>>(),
+            |()| std::future::pending::<()>(),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(parked.as_mut().poll(&mut cx).is_pending());
+        parked
+    }
+
+    /// Runs `work` to its panic and returns the panic's text and the events.
+    fn panic_and_events(work: impl FnOnce()) -> (&'static str, Vec<String>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorder = HostileRecorder(Arc::clone(&events));
+        let subscriber = tracing_subscriber::registry().with(recorder);
+        let payload = tracing::subscriber::with_default(subscriber, || {
+            catch_unwind(AssertUnwindSafe(work)).expect_err("each case panics")
+        });
+        let events = std::mem::take(&mut *events.lock());
+        let text = *payload.downcast_ref::<&str>().expect("a literal");
+        (text, events)
+    }
+
+    #[test]
+    fn a_release_that_drop_gave_up_is_reported_also_when_another_panic_hides_it() {
+        let expected = |line: u32, events: &[String]| {
+            assert_eq!(events.len(), 1, "{events:?}");
+            let place = format!("bracket={}:{line}:", file!());
+            assert!(events[0].contains(&place), "{place} is not in {events:?}");
+            assert!(events[0].contains("polls=10000;"), "{events:?}");
+        };
+
+        let line = line!() + 1;
+        let (text, events) = panic_and_events(|| drop(parked()));
+        assert_eq!(
+            text,
+            "bracket release future did not complete within drop-time cleanup poll budget"
+        );
+        expected(line, &events);
+
+        let line = line!() + 2;
+        let (text, events) = panic_and_events(|| {
+            let _lost = parked();
+            panic!("the first panic");
+        });
+        assert_eq!(text, "the first panic");
+        expected(line, &events);
+    }
+}
+
 // =========================================================================
 // bracket_move() Function Tests
 // =========================================================================

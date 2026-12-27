@@ -18,6 +18,14 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **`combinator::bracket_in` releases its resource on every path
+    (`asupersync-bi2462.250.3`)**: the release runs in a task of the caller's
+    region, so it can wait for timers, sockets and other threads, also after a
+    cancellation, a panic of the use, or a drop of the call. It takes a `Cx` and a
+    `BracketConfig` and returns the `BracketReport` of `Cx::spawn_bracket`. The
+    older `bracket` behaves as before: a cancellation can end its release early,
+    and a dropped one gives up a release that needs a wakeup from outside. It now
+    also logs an error with the place that created the bracket when that happens.
   - **The HTTP client's pool counts a new connection as in use
     (`asupersync-bi2462.316`)**: `PoolStats` listed a connection under
     `connecting` until its first response had been read, and the connection's
