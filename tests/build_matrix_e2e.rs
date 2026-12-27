@@ -33,6 +33,17 @@ const BUILD_06: Scenario = Scenario {
     bead: "asupersync-bi2462.170",
 };
 
+#[cfg(target_os = "linux")]
+const BUILD_07: Scenario = Scenario {
+    id: "E2E-BUILD-07",
+    bead: "asupersync-bi2462.295",
+};
+
+const BUILD_08: Scenario = Scenario {
+    id: "E2E-BUILD-08",
+    bead: "asupersync-bi2462.295",
+};
+
 struct Project {
     scenario: Scenario,
     consumer: &'static str,
@@ -135,6 +146,38 @@ impl Project {
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .output()
             .expect("cargo starts")
+    }
+
+    /// Whether this toolchain can compile for `system`. `E2E_ADD_TARGETS=1` lets
+    /// it add what is missing; nobody else wants a test to change a toolchain.
+    fn standard_library(&self, system: &str) -> Result<(), String> {
+        let rustc = Path::new(env!("CARGO")).with_file_name("rustc");
+        let installed = || -> Result<bool, String> {
+            let output = Command::new(&rustc)
+                .args(["--print", "target-libdir", "--target", system])
+                .current_dir(self.folder.path())
+                .output()
+                .map_err(|error| format!("{}: {error}", rustc.display()))?;
+            let folder = String::from_utf8_lossy(&output.stdout);
+            Ok(output.status.success() && Path::new(folder.trim()).is_dir())
+        };
+        let missing = "its standard library is not installed".to_owned();
+        if installed()? {
+            return Ok(());
+        }
+        if std::env::var_os("E2E_ADD_TARGETS").is_none_or(|value| value != "1") {
+            return Err(missing);
+        }
+        let added = Command::new("rustup")
+            .args(["target", "add", system])
+            .current_dir(self.folder.path())
+            .output()
+            .map_err(|error| format!("{missing}, and rustup does not start: {error}"))?;
+        if installed()? {
+            return Ok(());
+        }
+        let printed = String::from_utf8_lossy(&added.stderr);
+        Err(format!("{missing}, and rustup says: {}", printed.trim()))
     }
 
     /// Runs Cargo in the project, prints the row, and returns what it printed.
@@ -315,4 +358,103 @@ fn e2e_build_06_the_unpacked_packages_build_outside_the_checkout() {
     let builds = user.run(&["check"]).status.success();
     let fields = json!({ "logged_only": true, "builds": builds });
     user.row("check without the patch", started, true, fields);
+}
+
+/// The program of tests/fixtures/audit102-host-supplied-consumer: it takes
+/// asupersync without its default features and brings threads, clock and I/O.
+fn host_supplied_consumer(scenario: Scenario) -> Project {
+    let manifest = include_str!("fixtures/audit102-host-supplied-consumer/Cargo.toml");
+    let path = "path = \"../../..\"";
+    assert!(manifest.contains(path), "{manifest}");
+    let project = Project::empty(scenario, "audit102-host-supplied-consumer");
+    project.write(
+        "Cargo.toml",
+        &manifest.replace(path, &format!("path = '{}'", env!("CARGO_MANIFEST_DIR"))),
+    );
+    project.write(
+        "src/main.rs",
+        include_str!("fixtures/audit102-host-supplied-consumer/src/main.rs"),
+    );
+    project
+}
+
+/// Only Linux tells a program how many threads it has.
+#[cfg(target_os = "linux")]
+#[test]
+fn e2e_build_07_a_host_supplied_program_has_one_thread_and_no_platform_crates() {
+    let project = host_supplied_consumer(BUILD_07);
+    let found = |step: &str, system: &str, more: &[&str]| -> Vec<&'static str> {
+        let mut tree = vec!["tree", "--target", system];
+        tree.extend(["-e", "normal", "--prefix", "none", "--format", "{p}"]);
+        tree.extend(more);
+        let printed = project.cargo(step, &tree);
+        assert!(printed.contains("asupersync v"), "{system}: {printed}");
+        let names: Vec<_> = printed.lines().map(|line| line.split(' ').next()).collect();
+        ["libc", "polling", "socket2", "windows-sys"]
+            .into_iter()
+            .filter(|name| names.contains(&Some(name)))
+            .collect()
+    };
+    for system in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let none = found(&format!("dependencies, {system}"), system, &[]);
+        assert!(none.is_empty(), "{system}: {none:?}");
+        // The same question about a build that has to answer it with yes.
+        let native = ["--features", "asupersync/native-runtime"];
+        let some = found(&format!("control: native, {system}"), system, &native);
+        assert_eq!(some, ["libc", "polling", "socket2"], "{system}");
+    }
+
+    let printed = project.cargo("build and run", &["run", "--quiet"]);
+    assert!(
+        printed.starts_with("HOST_SUPPLIED_OK threads=1 "),
+        "{printed}"
+    );
+}
+
+/// `cargo check` needs no linker, so one machine can check for all of them. It
+/// shows that the crate compiles there, not that it runs. A system whose
+/// standard library is missing here was not checked, which is not a pass.
+#[test]
+fn e2e_build_08_a_build_without_default_features_checks_for_every_system() {
+    let project = host_supplied_consumer(BUILD_08);
+    let mut open = Vec::new();
+    for system in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-unknown-freebsd",
+        "x86_64-pc-windows-gnu",
+    ] {
+        let step = format!("check, {system}");
+        let started = Instant::now();
+        if let Err(reason) = project.standard_library(system) {
+            let fields = json!({
+                "target": system,
+                "observed_outcome": "not_run",
+                "reason": reason,
+                "waits_for": format!("rustup target add {system}"),
+            });
+            project.row(&step, started, false, fields);
+            open.push(format!("{system}: not run, {reason}"));
+            continue;
+        }
+        let output = project.run(&["check", "--color", "never", "--target", system]);
+        let printed = String::from_utf8_lossy(&output.stderr);
+        // Without the line that Cargo adds for the crate as a whole.
+        let errors: Vec<&str> = printed
+            .lines()
+            .filter(|line| line.starts_with("error") && !line.contains("could not compile"))
+            .collect();
+        let fields = json!({
+            "target": system,
+            "features": ["host-supplied-runtime"],
+            "exit_code": output.status.code(),
+            "errors": errors.len(),
+            "error": errors.first(),
+        });
+        project.row(&step, started, output.status.success(), fields);
+        if !output.status.success() {
+            open.push(format!("{system}: {}\n{printed}", output.status));
+        }
+    }
+    assert!(open.is_empty(), "{}", open.join("\n"));
 }

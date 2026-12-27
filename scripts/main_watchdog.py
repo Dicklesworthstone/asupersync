@@ -2775,16 +2775,19 @@ PERIODIC_LANES = (
     ),
     # What a project outside this checkout gets: it builds the unpacked packages with several feature sets.
     # Their size and their files are checked every day, in suite[gate-controls] (bi2462.170, b1dgjj).
+    # It also checks a program without default features for macOS, FreeBSD and Windows (bi2462.295). The worker
+    # adds the standard libraries that it lacks; without them the lane is red and not silently shorter.
     Periodic(
         "build-matrix",
         (
-            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "-p", "asupersync", "--test", "build_matrix_e2e",
+            *LEAN_TEST_ENV, "E2E_ADD_TARGETS=1",
+            "cargo", "test", "-j", "4", "-p", "asupersync", "--test", "build_matrix_e2e",
             "--", "--test-threads=1", "--nocapture",
         ),
         dt.timedelta(days=7),
         "test",
         expected_targets=("build_matrix_e2e",),
-        min_passed=2,
+        min_passed=4,
     ),
 )
 
