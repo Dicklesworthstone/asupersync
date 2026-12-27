@@ -932,6 +932,11 @@ artifacts.
   one from a combinator with a waker table of its own, the loop never ended and
   held its worker thread. Registration now clones the waker at most once per
   poll. Affects 0.7.0.
+- **A split WebSocket finishes the message it is sending when the peer closes.**
+  If the peer's Close arrived while a message waited for the transport to take
+  its first bytes, `send` failed with "connection is closing" and the message
+  was lost. The message now goes out before the answer to the Close, as in
+  0.4.3. A Close from this side still takes such a message back. Affects 0.7.0.
 - **A native QUIC server follows a client to a new address, and verifies it.**
   0.7.0 dropped every packet from another address, so a client whose NAT gave it
   a new port lost its connection at the idle timeout. `ManagedQuicEndpoint`,

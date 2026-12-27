@@ -137,11 +137,18 @@ impl<IO> WebSocketShared<IO> {
     }
 
     /// Whether a write may still reach the transport. Check it under the lock
-    /// that the transport poll runs under; a new frame also needs an open
-    /// handshake.
-    fn check_write_admission(&self, require_open: bool) -> io::Result<()> {
+    /// that the transport poll runs under.
+    fn check_write_admission(&self, admission: WriteAdmission) -> io::Result<()> {
         self.check_write_heartbeat()?;
-        if require_open && !self.close_handshake.is_open() {
+        let admitted = match admission {
+            WriteAdmission::Always => true,
+            WriteAdmission::NewFrame => self.close_handshake.is_open(),
+            WriteAdmission::OfferedFrame => matches!(
+                self.close_handshake.state(),
+                CloseState::Open | CloseState::CloseReceived
+            ),
+        };
+        if !admitted {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "connection is closing",
@@ -149,6 +156,19 @@ impl<IO> WebSocketShared<IO> {
         }
         Ok(())
     }
+}
+
+/// What a transport write needs from the close handshake.
+#[derive(Clone, Copy)]
+enum WriteAdmission {
+    /// Bytes that go out in every state, such as a queued Close.
+    Always,
+    /// A frame that the transport has not been offered yet.
+    NewFrame,
+    /// A frame that the transport was offered while the handshake was open.
+    /// Our answer to the peer's Close waits for it, as RFC 6455 section 5.5.1
+    /// allows. A local Close still takes it back.
+    OfferedFrame,
 }
 
 /// Finish stored-waker notifications and retirement even when one callback
@@ -203,14 +223,14 @@ fn poll_write_with_heartbeat<IO, T>(
     shared: &Arc<Mutex<WebSocketShared<IO>>>,
     task: &mut Context<'_>,
     op_cx: Option<&Cx>,
-    require_open: bool,
+    admission: WriteAdmission,
     operation: impl FnOnce(&mut WebSocketShared<IO>, &mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> Poll<io::Result<T>> {
     // Declared before the guard, so that an early return releases the mutex
     // before it drops a clone that was never stored.
     let mut incoming;
     let mut state = shared.lock();
-    state.check_write_admission(require_open)?;
+    state.check_write_admission(admission)?;
     let registered = state
         .heartbeat_writer
         .as_ref()
@@ -220,7 +240,7 @@ fn poll_write_with_heartbeat<IO, T>(
         incoming = Some(task.waker().clone());
         check_write_after_callback(shared, op_cx)?;
         state = shared.lock();
-        state.check_write_admission(require_open)?;
+        state.check_write_admission(admission)?;
         let retired = std::mem::replace(&mut state.heartbeat_writer, incoming.take());
         if retired.is_some() {
             drop(state);
@@ -230,7 +250,7 @@ fn poll_write_with_heartbeat<IO, T>(
             }
             check_write_after_callback(shared, op_cx)?;
             state = shared.lock();
-            state.check_write_admission(require_open)?;
+            state.check_write_admission(admission)?;
         }
     }
     operation(&mut state, task)
@@ -706,8 +726,9 @@ async fn flush_shared_write_buf_with_permit<IO: AsyncWrite + Unpin>(
             if write_path_cancelled(op_cx, is_open) {
                 return Poll::Ready(Err(write_wait_cancelled()));
             }
+            let always = WriteAdmission::Always;
             let written =
-                poll_write_with_heartbeat(shared, poll_cx, op_cx, false, |guard, poll_cx| {
+                poll_write_with_heartbeat(shared, poll_cx, op_cx, always, |guard, poll_cx| {
                     if guard.write_buf.is_empty() {
                         return Poll::Ready(Ok(0));
                     }
@@ -743,16 +764,18 @@ async fn flush_shared_write_buf_with_permit<IO: AsyncWrite + Unpin>(
         if write_path_cancelled(op_cx, is_open) {
             return Poll::Ready(Err(write_wait_cancelled()));
         }
-        let flushed = poll_write_with_heartbeat(shared, poll_cx, op_cx, false, |guard, poll_cx| {
-            let result = Pin::new(&mut guard.io).poll_flush(poll_cx);
-            // The reader can queue a Close without the permit. Clear only while
-            // holding this same lock, after the transport flush succeeds and no
-            // newly queued bytes remain; otherwise that Close still needs I/O.
-            if matches!(&result, Poll::Ready(Ok(()))) && guard.write_buf.is_empty() {
-                guard.close_flush_pending = false;
-            }
-            result
-        });
+        let always = WriteAdmission::Always;
+        let flushed =
+            poll_write_with_heartbeat(shared, poll_cx, op_cx, always, |guard, poll_cx| {
+                let result = Pin::new(&mut guard.io).poll_flush(poll_cx);
+                // The reader can queue a Close without the permit. Clear only while
+                // holding this same lock, after the transport flush succeeds and no
+                // newly queued bytes remain; otherwise that Close still needs I/O.
+                if matches!(&result, Poll::Ready(Ok(()))) && guard.write_buf.is_empty() {
+                    guard.close_flush_pending = false;
+                }
+                result
+            });
         if flushed.is_pending()
             && park_write_wait_for_cancel(cancel_wake.as_mut(), op_cx, is_open, poll_cx.waker())
         {
@@ -814,14 +837,24 @@ async fn write_owned_buf_with_permit_inner<IO: AsyncWrite + Unpin>(
     }
     let ambient = op_cx.is_none().then(Cx::current).flatten();
     let mut cancel_wake = op_cx.or(ambient.as_ref()).map(WsCancelWakerGuard::new);
+    let mut admission = if require_open {
+        WriteAdmission::NewFrame
+    } else {
+        WriteAdmission::Always
+    };
     let n = poll_fn(|poll_cx| {
         if write_path_cancelled(op_cx, is_open) {
             return Poll::Ready(Err(write_wait_cancelled()));
         }
+        let mut offered = false;
         let written =
-            poll_write_with_heartbeat(shared, poll_cx, op_cx, require_open, |guard, poll_cx| {
+            poll_write_with_heartbeat(shared, poll_cx, op_cx, admission, |guard, poll_cx| {
+                offered = true;
                 Pin::new(&mut guard.io).poll_write(poll_cx, &buf[..])
             });
+        if offered && require_open {
+            admission = WriteAdmission::OfferedFrame;
+        }
         if written.is_pending()
             && park_write_wait_for_cancel(cancel_wake.as_mut(), op_cx, is_open, poll_cx.waker())
         {
@@ -865,13 +898,15 @@ async fn write_owned_buf_with_permit_inner<IO: AsyncWrite + Unpin>(
         if write_path_cancelled(op_cx, is_open) {
             return Poll::Ready(Err(write_wait_cancelled()));
         }
-        let flushed = poll_write_with_heartbeat(shared, poll_cx, op_cx, false, |guard, poll_cx| {
-            let result = Pin::new(&mut guard.io).poll_flush(poll_cx);
-            if matches!(&result, Poll::Ready(Ok(()))) && guard.write_buf.is_empty() {
-                guard.close_flush_pending = false;
-            }
-            result
-        });
+        let always = WriteAdmission::Always;
+        let flushed =
+            poll_write_with_heartbeat(shared, poll_cx, op_cx, always, |guard, poll_cx| {
+                let result = Pin::new(&mut guard.io).poll_flush(poll_cx);
+                if matches!(&result, Poll::Ready(Ok(()))) && guard.write_buf.is_empty() {
+                    guard.close_flush_pending = false;
+                }
+                result
+            });
         if flushed.is_pending()
             && park_write_wait_for_cancel(cancel_wake.as_mut(), op_cx, is_open, poll_cx.waker())
         {
