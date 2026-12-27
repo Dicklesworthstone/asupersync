@@ -2782,6 +2782,9 @@ ATP_NETWORK_SUITES = ("atp_network_e2e", "audit107_atp_cli_durable_state", "audi
 
 PERIODIC_LANES = (
     Periodic("suite[gate-controls]", ("scripts/run_all_e2e.sh", "--suite", "gate-controls"), dt.timedelta(days=1)),
+    # Whether the benchmarks became slower than the recorded commit, on a host that recorded them (bi2462.243).
+    # Without such a host the lane is partial: it compared nothing.
+    Periodic("suite[sched-perf]", ("scripts/run_all_e2e.sh", "--suite", "sched-perf"), dt.timedelta(days=7)),
     # The suites of scripts/ci/lanes/run_lane.sh that test ATP itself: real processes with kills, resumes and
     # refused peers, and the frame decoder. Its other suites test models of their own (bi2462.234).
     Periodic(

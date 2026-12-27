@@ -70,7 +70,7 @@ RCH_BUILD_TIMEOUT_SEC=5400 RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_INCREMENTA
   --features test-internals,criterion-benches -- --noplot
 ```
 
-## Running one bench WITH the 5% p50 gate
+## Running one bench WITH the p50 gate
 
 ```bash
 RCH_BUILD_TIMEOUT_SEC=5400 RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_INCREMENTAL=0 \
@@ -82,9 +82,13 @@ RCH_BUILD_TIMEOUT_SEC=5400 RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_INCREMENTA
 ```
 
 The gate compares the run that just happened (same process, same worker)
-against the tracked rows under the binary's prefix and exits 2 on any p50 more
-than 5% slower. Untracked criterion rows and rows under other prefixes are
-outside the gate.
+against the tracked rows under the binary's prefix and exits 2 on any p50 above
+the limit of its row, `max(p50 * 1.05, ci95_upper * 1.02, p50 + 0.6 ns)`. So 5%
+is the smallest allowance, not the usual one: 59 of the 105 rows were recorded
+with an interval that allows more than 10%. The gate prints one line
+`[PHASE6] compared {...}` for each row, with the recorded and the measured
+numbers, `limit_ns` and `allowance_pct`. Untracked criterion rows and rows under
+other prefixes are outside the gate.
 
 Each gated invocation writes into a new, retained `phase6-run-*` directory
 under `CRITERION_HOME` (or the usual target Criterion directory). Its exact
@@ -98,21 +102,21 @@ and saved-baseline behavior. No previous result directories are removed.
 
 ## Environment tags (compare like-to-like ONLY — enforced by the gate)
 
-The RCH fleet is heterogeneous and `rch exec` cannot pin a worker; measured
-cross-class drift on single-thread micro-cycles is 30-70% (ovh-a vs a Contabo
-VPS on the channel cycles, 2026-07-27) — far beyond the 5% gate. The gate
-therefore enforces like-to-like itself:
+The RCH fleet is heterogeneous; measured cross-class drift on single-thread
+micro-cycles is 30-70% (ovh-a vs a Contabo VPS on the channel cycles,
+2026-07-27) — far beyond the 5% gate. Name the worker with
+`rch exec --worker NAME`. RCH asks for four slots by default and refuses a
+worker that has fewer, `hz2` with its two for example; set `RCH_BUILD_SLOTS=2`
+for that one. The gate enforces like-to-like itself:
 
-- Every `sched/` row carries `environment: "host:<hostname>"` from its
+- Every row carries `environment: "host:<hostname>"` from its
   recording run. The gate resolves the executing worker's hostname in-process
   and **compares a tagged row only on a hostname match**; mismatched rows are
   skipped with a loud `[PHASE6] row ... skipped` line.
 - A run where EVERY owned row skips **fails closed** ("environment
   mismatch") — a worker-lottery miss can never be cited as gate evidence.
-  Rerun until the dispatch lands on the recording host class (warm
-  `CARGO_TARGET_DIR` affinity helps), or re-record the rows for the new class.
-- Untagged rows (the legacy `methodology/` set) compare unconditionally —
-  original behavior — until br-asupersync-pjivey re-records them with tags.
+  Name the recording host, or re-record the rows for the new class.
+- An untagged row compares on every host. The registry has none any more.
 - **Multi-host row families** (br-asupersync-zqs4bo): one operation may carry
   several rows, one per recorded host class — row identity in the registry is
   `(operation, environment)`, enforced by the gate's duplicate check. Whichever
@@ -121,8 +125,7 @@ therefore enforces like-to-like itself:
   original recording box. Do not mix an untagged row into a tagged family for
   the same operation (the untagged row would compare everywhere and
   double-gate recorded hosts). Hosts without rows still all-skip and fail
-  closed — that pressure is deliberate: record the host or accept the rerun
-  lottery.
+  closed — that pressure is deliberate: name a recorded host or record this one.
 
 **Worker names are not hostnames.** `workers.toml` names (`ovh-a`, `hz1`,
 `vmi…`) and the OS `hostname` the gate matches against can differ — `ovh-a`'s
@@ -137,9 +140,32 @@ affected prefix in one commit and say so in the message. To ADD a family row
 for a new host, run the owning bench on a quiet fleet (gate env set — the run
 self-identifies its landing hostname in the skip lines and still emits full
 criterion medians), take at least 2 reps on that host, use the rep with the
-median point estimate (its own `[lo mid hi]` becomes
-`ci95_lower_ns`/`p50_ns`/`ci95_upper_ns`), and append the row without touching
-existing ones.
+median point estimate, and append the row without touching existing ones. The
+numbers of a row are those of `median` in `new/estimates.json`:
+`point_estimate` is `p50_ns`, and `confidence_interval` gives `ci95_lower_ns`
+and `ci95_upper_ns`. The `time: [lo mid hi]` that Criterion prints is the slope
+or the mean, and the gate compares neither.
+
+## The weekly comparison
+
+The watchdog lane `suite[sched-perf]` runs `scripts/run_sched_perf_e2e.sh` once
+a week (br-asupersync-bi2462.243). It needs `hz2` or `ovh-a`, the workers that
+recorded rows, and runs the gate of `methodology_baselines` there.
+
+A row above its limit is a suspicion, not yet a finding: the recorded numbers
+are months old, and since then the compiler and the machine have changed. The
+suite then runs the commit in the row's `git_sha` and the commit under test in
+turn, three times each, on that same worker and only for those rows. It is red
+when the median of the current runs exceeds the other by more than the row
+allows. Without one of the two workers it reports "not comparable" and ends
+with 3; no comparison at all, or a row without a measurement, is red. The
+summary lists every comparison and the rows that allow more than 10%.
+
+`scripts/run_sched_perf_e2e.sh --rehearse` proves that this can find something:
+the gate has to name a row whose recorded numbers were lowered by 10%
+(`ASUPERSYNC_PHASE6_PLANT_PCT`, in memory only), the comparison has to stay
+quiet with one commit on both sides, and it has to find a build with
+`opt-level = 1`.
 
 ## Lever procedure (before/after)
 

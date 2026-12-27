@@ -48,124 +48,38 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-methodology-bench-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Install jq
-        run: sudo apt-get install -y jq
-
-      - name: Run methodology baselines
-        run: |
-          set -euo pipefail
-          RCH_BIN="${RCH_BIN:-$HOME/.local/bin/rch}"
-          if [[ ! -x "$RCH_BIN" ]]; then
-            echo "rch is required for methodology baseline benchmarks" >&2
-            exit 1
-          fi
-          "$RCH_BIN" exec -- env CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_methodology_baselines" cargo bench -p asupersync --bench methodology_baselines --all-features -- --noplot
-
-      - name: Compare against baseline
+      # The benchmark compares its own rows with artifacts/baseline.json and fails when it
+      # compared none (benches/phase6_gate.rs). This step only passes on how it ended. The
+      # command is the one of artifacts/phase6_methodology_gate_enforcement_contract_v1.json.
+      - name: Run the baseline gate
         id: compare
         run: |
-          set +e
-
-          BASELINE_FILE="artifacts/baseline.json"
-          GATE_LOG='{"gate_name":"baseline","status":"unknown","duration_ms":0,"artifact_path":"","failure_reason":""}'
-          START_MS=$(date +%s%3N)
-
-          if [ ! -f "$BASELINE_FILE" ]; then
-            END_MS=$(date +%s%3N)
-            DURATION=$(( END_MS - START_MS ))
-            echo '{"gate_name":"baseline","status":"skip","duration_ms":'$DURATION',"artifact_path":"","failure_reason":"No baseline file found"}' >> "$GITHUB_STEP_SUMMARY"
-            echo "summary=No baseline file found — skipping comparison" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # Extract current benchmark results from criterion output
-          RESULTS=""
-          REGRESSIONS=""
-          TOTAL=0
-          REGRESSED=0
-          IMPROVED=0
-
-          for est_file in $(find target/criterion -path '*/new/estimates.json' -type f | sort); do
-            rel="${est_file#target/criterion/}"
-            bench_name="${rel%/new/estimates.json}"
-            current_p50=$(jq -r '.median.point_estimate' "$est_file")
-            ci_lower=$(jq -r '.median.confidence_interval.lower_bound' "$est_file" 2>/dev/null || echo "null")
-            ci_upper=$(jq -r '.median.confidence_interval.upper_bound' "$est_file" 2>/dev/null || echo "null")
-
-            # Find matching baseline entry (match by operation field suffix)
-            baseline_p50=$(jq -r --arg name "$bench_name" \
-              '.baselines[] | select(.operation | endswith($name)) | .p50_ns // empty' \
-              "$BASELINE_FILE" 2>/dev/null | head -1)
-            baseline_ci95_upper=$(jq -r --arg name "$bench_name" \
-              '.baselines[] | select(.operation | endswith($name)) | .ci95_upper_ns // empty' \
-              "$BASELINE_FILE" 2>/dev/null | head -1)
-
-            if [ -z "$baseline_p50" ] || [ "$baseline_p50" = "null" ]; then
-              continue
-            fi
-
-            TOTAL=$((TOTAL + 1))
-
-            # Calculate delta percentage
-            delta_pct=$(python3 -c "
-          base=$baseline_p50; cur=$current_p50
-          if base > 0:
-              print(f'{((cur/base)-1)*100:.2f}')
-          else:
-              print('0.00')
-          ")
-
-            # Regression check mirrors benches/phase6_gate.rs
-            # (br-asupersync-87h3es): fail only above
-            # max(p50 * 1.05, ci95_upper * 1.02, p50 + 0.6ns). Ambient
-            # same-host noise exceeds 5% on few-ns rows and quick-mode CIs
-            # can collapse to [p50, p50], so the recorded ci95 envelope plus
-            # an absolute sub-ns floor form the per-row noise allowance.
-            is_regression=$(python3 -c "
-          base=$baseline_p50; cur=$current_p50
-          ci_raw='${baseline_ci95_upper}'
-          ci=float(ci_raw) if ci_raw not in ('', 'null') else 0.0
-          limit=max(base*1.05, ci*1.02, base+0.6)
-          print('yes' if cur > limit else 'no')
-          ")
-
-            if [ "$is_regression" = "yes" ]; then
-              REGRESSED=$((REGRESSED + 1))
-              REGRESSIONS="${REGRESSIONS}  - ${bench_name}: ${baseline_p50} → ${current_p50} (+${delta_pct}%)\n"
-            fi
-
-            is_improved=$(python3 -c "print('yes' if float('$delta_pct') < -5.0 else 'no')")
-            if [ "$is_improved" = "yes" ]; then
-              IMPROVED=$((IMPROVED + 1))
-            fi
-
-            RESULTS="${RESULTS}| ${bench_name} | ${baseline_p50} | ${current_p50} | ${delta_pct}% |\n"
-          done
-
-          END_MS=$(date +%s%3N)
-          DURATION=$(( END_MS - START_MS ))
-
-          if [ "$REGRESSED" -gt 0 ]; then
-            echo '{"gate_name":"baseline","status":"fail","duration_ms":'$DURATION',"artifact_path":"artifacts/baseline.json","failure_reason":"'$REGRESSED' benchmarks regressed beyond max(5%, ci95 envelope)"}' >> "$GITHUB_STEP_SUMMARY"
-            {
-              echo "summary<<EOF"
-              echo "FAIL: $REGRESSED of $TOTAL benchmarks regressed beyond max(5%, ci95 envelope)"
-              echo -e "$REGRESSIONS"
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
-            echo "::error::Baseline gate FAILED: $REGRESSED benchmarks regressed beyond max(5%, ci95 envelope)"
-            exit 1
-          else
-            echo '{"gate_name":"baseline","status":"pass","duration_ms":'$DURATION',"artifact_path":"artifacts/baseline.json","failure_reason":""}' >> "$GITHUB_STEP_SUMMARY"
-            echo "summary=PASS: $TOTAL benchmarks checked, $IMPROVED improved, 0 regressions" >> "$GITHUB_OUTPUT"
-          fi
+          set -o pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          log="${TMPDIR:-/tmp}/methodology-baseline-gate.log"
+          status=0
+          RCH_BUILD_TIMEOUT_SEC=5400 RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_asupersync_phase6_baselines ASUPERSYNC_PHASE6_BASELINE=artifacts/baseline.json ASUPERSYNC_PHASE6_MAX_REGRESSION_PCT=5 cargo bench -p asupersync --bench methodology_baselines --features test-internals,criterion-benches -- --noplot 2>&1 | tee "$log" || status=$?
+          verdict="$(awk '
+            /^\[PHASE6\] (p50 gate passed|baseline gate failed)/ { on = 1; print; next }
+            on && /^  - / { print; next }
+            { on = 0 }
+          ' "$log")"
+          {
+            echo "summary<<EOF"
+            echo "${verdict:-no result: the gate did not run to its end (exit $status)}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "${verdict:-no result}" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
       - name: Upload benchmark results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: methodology-benchmark-results
-          path: target/criterion/
+          path: |
+            /tmp/methodology-baseline-gate.log
+            /tmp/rch_target_asupersync_phase6_baselines/criterion/
           retention-days: 14
 
   # ===========================================================================
@@ -501,7 +415,7 @@ jobs:
             <details>
             <summary>Gate documentation</summary>
 
-            - **Baseline Benchmarks**: Compares PR benchmarks against \`artifacts/baseline.json\`. Fails if any p50 regresses >5%.
+            - **Baseline Benchmarks**: Compares PR benchmarks against \`artifacts/baseline.json\`. Fails if a p50 is above the limit of its row, if a row was not measured, or if no row was recorded on this host.
             - **Flamegraph**: Required when hot-path files change (\`src/scheduler/\`, \`src/channel/\`, \`src/obligation/\`). Provide \`artifacts/flamegraphs/pr-<N>.svg\`.
             - **Golden Checksums**: Verifies behavioral equivalence via \`artifacts/golden_checksums.json\`. After committing an intentional behavior change, generate an exact-set reviewed candidate from the clean commit with \`RCH_BUILD_TIMEOUT_SEC=5400 RCH_REQUIRE_REMOTE=1 rch exec --base HEAD --clean-overlay --no-overlay -- env GOLDEN_UPDATE=1 GOLDEN_REVIEWED_GIT_SHA=\$(git rev-parse HEAD) CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=\${TMPDIR:-/tmp}/rch_target_methodology_golden_update cargo bench -p asupersync --bench golden_output --all-features -- --noplot\`, then review and promote the retrieved candidate separately.
             - **Proof Notes**: Required when safety-critical files change (\`src/obligation/\`, \`src/safety/\`, files with \`unsafe\`). Provide \`artifacts/proof_notes/pr-<N>.md\`.

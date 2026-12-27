@@ -196,8 +196,8 @@
     },
     {
       "path": ".github/workflows/methodology-gates.yml",
-      "sha256": "dd213ebc460456fb1b9ca67c03ade158df1fda51e199bf49578bfe6079694d70",
-      "line_count": 553
+      "sha256": "57e8cea408fe6cb3ef7d2908b4f458a113670c3ec14c7151f032c7d5baac1c73",
+      "line_count": 467
     },
     {
       "path": "tools/demos/time_travel.yaml",

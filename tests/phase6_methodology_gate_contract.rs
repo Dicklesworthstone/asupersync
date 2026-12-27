@@ -676,7 +676,14 @@ fn host_family_rows(current_p50_ns: f64, reverse: bool) -> Vec<JsonValue> {
 }
 
 fn run_host_family_fixture(rows: Vec<JsonValue>, omit_first_estimate: bool) -> (bool, String) {
-    run_host_family_fixture_with_stale(rows, omit_first_estimate, false)
+    run_host_family_fixture_with_stale(rows, omit_first_estimate, false, &[])
+}
+
+fn run_host_family_fixture_with(
+    rows: Vec<JsonValue>,
+    environment: &[(&str, &str)],
+) -> (bool, String) {
+    run_host_family_fixture_with_stale(rows, false, false, environment)
 }
 
 fn write_fixture_estimates(home: &Path, omit_first_estimate: bool, omit_control: bool) {
@@ -707,6 +714,7 @@ fn run_host_family_fixture_with_stale(
     rows: Vec<JsonValue>,
     omit_first_estimate: bool,
     stale_control: bool,
+    environment: &[(&str, &str)],
 ) -> (bool, String) {
     // Keep the synthetic input and subprocess receipts for inspection. This
     // exercises the real comparator, without timing a benchmark or changing
@@ -741,7 +749,8 @@ fn run_host_family_fixture_with_stale(
         .env("ASUPERSYNC_PHASE6_FIXTURE_OMIT_CONTROL", "false")
         .env("ASUPERSYNC_PHASE6_BASELINE", &baseline_path)
         .env("ASUPERSYNC_PHASE6_MAX_REGRESSION_PCT", "5")
-        .env("CRITERION_HOME", &criterion_home);
+        .env("CRITERION_HOME", &criterion_home)
+        .envs(environment.iter().copied());
     if stale_control {
         let priming = command
             .output()
@@ -786,7 +795,11 @@ fn phase6_gate_fixture_child() {
         std::env::var("ASUPERSYNC_PHASE6_FIXTURE_OMIT_FIRST").as_deref() == Ok("true"),
         std::env::var("ASUPERSYNC_PHASE6_FIXTURE_OMIT_CONTROL").as_deref() == Ok("true"),
     );
-    phase6_gate::run_phase6_p50_gate("methodology/").unwrap_or_else(|error| panic!("{error}"));
+    // Ends as the benchmark program does.
+    if let Err(error) = phase6_gate::run_phase6_p50_gate("methodology/") {
+        eprintln!("[PHASE6] baseline gate failed: {error}");
+        std::process::exit(2);
+    }
 }
 
 #[test]
@@ -851,7 +864,7 @@ fn phase6_host_family_requires_matching_estimates_and_unique_host_rows() {
 #[test]
 fn phase6_gate_rejects_stale_passing_estimates() {
     let (passed, output) =
-        run_host_family_fixture_with_stale(host_family_rows(1000.0, false), false, true);
+        run_host_family_fixture_with_stale(host_family_rows(1000.0, false), false, true, &[]);
     assert!(
         !passed,
         "a prior passing estimate must not substitute for this invocation: {output}"
@@ -865,4 +878,503 @@ fn phase6_gate_rejects_stale_passing_estimates() {
         output.contains("methodology_control/present/new/estimates.json"),
         "{output}"
     );
+}
+
+/// The commit that recorded the rows of the fixture, and the commit under test.
+#[cfg(unix)]
+const RECORDED: &str = "1111111111111111111111111111111111111111";
+#[cfg(unix)]
+const CURRENT: &str = "2222222222222222222222222222222222222222";
+
+/// Stands in for `rch` below the weekly suite and the workflow. The gate behind it is the real one:
+/// this test program starts itself as the benchmark binary. In the paired runs a commit has one
+/// speed for all rows, from the file `speeds`. The tests of the other stages are canned.
+#[cfg(unix)]
+const FAKE_RCH: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+worker=any base=none code=0
+while [ "$1" != -- ]; do
+  case "$1" in --worker) worker=$2 ;; --base) base=$2 ;; esac
+  shift
+done
+shift
+echo "$worker $base ${RCH_BUILD_SLOTS:--} $*" >> "$FIXTURE/calls"
+if [ "$worker" = "${FIXTURE_REFUSES:-}" ]; then
+  echo "[RCH] remote required; refusing local fallback (no admissible workers)"
+  exit 1
+fi
+case "$*" in
+  *ASUPERSYNC_PHASE6_BASELINE=*)
+    while [ "$1" != cargo ]; do [ "$1" = env ] || export "$1"; shift; done
+    export ASUPERSYNC_PHASE6_BASELINE="$FIXTURE/baseline.json" CRITERION_HOME="$FIXTURE/criterion"
+    ASUPERSYNC_PHASE6_FIXTURE_CHILD=1 "$FIXTURE_PROGRAM" --exact phase6_gate_fixture_child --nocapture || code=$?
+    ;;
+  *"cargo bench"*)
+    side=$base
+    while [ "$1" != cargo ]; do
+      case "$1" in
+        CARGO_TARGET_DIR=*) target=${1#*=} ;;
+        CARGO_PROFILE_BENCH_OPT_LEVEL=1) side=opt-level-1 ;;
+      esac
+      shift
+    done
+    ns=$(sed -n "s/^$side //p" "$FIXTURE/speeds")
+    ids=${!#}
+    for id in ${ids//[()^$|]/ }; do
+      new="$target/criterion/${id/\//_}/new"
+      mkdir -p "$new"
+      echo "{\"full_id\":\"$id\"}" > "$new/benchmark.json"
+      echo "{\"median\":{\"point_estimate\":$ns},\"mean\":{\"point_estimate\":$ns},\"slope\":null}" > "$new/estimates.json"
+      printf '%s\n                        time:   [%s ns %s ns %s ns]\n' "$id" "$ns" "${FIXTURE_PRINTS:-$ns}" "$ns"
+    done
+    ;;
+  *ASUPERSYNC_SCHED_E2E_SABOTAGE=*)
+    echo "SABOTAGE CONTROL: one task is still alive"
+    echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"
+    code=101
+    ;;
+  *) echo "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out" ;;
+esac
+if [ "$code" -eq 0 ]; then
+  echo "[RCH] clean-overlay receipt: base=$base overlay-fingerprint=none tree=none"
+  echo "[RCH] remote $worker (1.0s)"
+else
+  echo "[RCH] remote $worker failed (exit $code)"
+fi
+exit "$code"
+"#;
+
+#[cfg(unix)]
+struct SuiteRun {
+    exit: Option<i32>,
+    summary: JsonValue,
+    /// Step, outcome, and what the row says about it.
+    rows: Vec<[String; 3]>,
+    /// Worker, commit, slots and command of each call of `rch`.
+    calls: Vec<String>,
+}
+
+#[cfg(unix)]
+impl SuiteRun {
+    fn row(&self, step: &str) -> (&str, &str) {
+        self.rows
+            .iter()
+            .find(|row| row[0] == step)
+            .map(|row| (row[1].as_str(), row[2].as_str()))
+            .unwrap_or_else(|| panic!("no row {step:?} in {:?}", self.rows))
+    }
+
+    /// The benchmark runs that compare two commits.
+    fn paired(&self) -> Vec<&str> {
+        self.calls
+            .iter()
+            .map(String::as_str)
+            .filter(|call| {
+                call.contains("cargo bench") && !call.contains("ASUPERSYNC_PHASE6_BASELINE")
+            })
+            .collect()
+    }
+}
+
+/// A home directory with the stand-in for `rch`, a registry and the speeds of the paired runs:
+/// lines of `COMMIT NANOSECONDS`. Returns it with a `bash` that has it in its environment.
+#[cfg(unix)]
+fn fake_rch_home(
+    mut baseline: Vec<JsonValue>,
+    speeds: &str,
+) -> (tempfile::TempDir, std::process::Command) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir().expect("home directory");
+    for row in &mut baseline {
+        row["git_sha"] = RECORDED.into();
+    }
+    let registry = serde_json::json!({"schema_version": "1.0.0", "baselines": baseline});
+    let rch = home.path().join(".local/bin/rch");
+    std::fs::create_dir_all(home.path().join(".local/bin")).expect("create the program folder");
+    std::fs::write(home.path().join("baseline.json"), registry.to_string())
+        .expect("write the registry");
+    std::fs::write(home.path().join("speeds"), speeds).expect("write the speeds");
+    std::fs::write(&rch, FAKE_RCH).expect("write the stand-in for rch");
+    std::fs::set_permissions(&rch, std::fs::Permissions::from_mode(0o755))
+        .expect("make the stand-in executable");
+    let mut bash = std::process::Command::new("bash");
+    bash.env("HOME", home.path())
+        .env("FIXTURE", home.path())
+        .env(
+            "FIXTURE_PROGRAM",
+            std::env::current_exe().expect("test executable"),
+        );
+    (home, bash)
+}
+
+/// Runs the weekly suite itself.
+#[cfg(unix)]
+fn run_sched_perf_suite(
+    arguments: &[&str],
+    baseline: Vec<JsonValue>,
+    speeds: &str,
+    environment: &[(&str, &str)],
+) -> SuiteRun {
+    let (home, mut bash) = fake_rch_home(baseline, speeds);
+    let path = |name: &str| home.path().join(name);
+    let output = bash
+        .arg(repo_path("scripts/run_sched_perf_e2e.sh"))
+        .args(arguments)
+        .env_remove("E2E_OVERLAY_PATHS")
+        .env_remove("SCHED_PERF_SKIP_S1")
+        .env("E2E_BASE", CURRENT)
+        .env("SCHED_PERF_WORKERS", "alpha beta")
+        .env("SCHED_PERF_RETRY_PAUSE", "0")
+        .env("SUITE_TIMEOUT", "600")
+        .env("RCH_BIN", path(".local/bin/rch"))
+        .env("RCH_TARGET_BASE", path("targets"))
+        .env("OUT", path("out"))
+        .envs(environment.iter().copied())
+        .output()
+        .expect("run the weekly suite");
+    let read = |name: &str| std::fs::read_to_string(path(name)).unwrap_or_default();
+    let rows = read("out/rows.log")
+        .lines()
+        .map(|line| {
+            let row: JsonValue = serde_json::from_str(line.trim_start_matches("E2E_ROW "))
+                .unwrap_or_else(|error| panic!("{error}: {line}"));
+            let word = |key: &str| row[key].as_str().unwrap_or_default().to_owned();
+            let says = ["error", "reason", "detail"].map(word).concat();
+            [word("step"), word("observed_outcome"), says]
+        })
+        .collect();
+    eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+    SuiteRun {
+        exit: output.status.code(),
+        summary: serde_json::from_str(&read("out/summary.json")).unwrap_or_default(),
+        rows,
+        calls: read("calls")
+            .replace(&path("targets").display().to_string(), "TARGETS")
+            .lines()
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
+#[cfg(unix)]
+const GATE_STEP: &str = "no row is slower than it was";
+
+#[cfg(unix)]
+#[test]
+fn weekly_suite_is_green_only_after_comparisons() {
+    let green = run_sched_perf_suite(&[], host_family_rows(1000.0, false), "", &[]);
+    assert_eq!(green.exit, Some(0), "{:?}", green.rows);
+    assert_eq!(green.summary["commit"], CURRENT);
+    assert_eq!(green.summary["performance"]["comparisons"], 10);
+    assert_eq!(green.row(GATE_STEP).0, "passed");
+    // The command of the contract, on the first recording host, with slots that it has.
+    let contract = contract();
+    let command = nonempty_string(local_gate(&contract, "baseline-benchmarks"), "rch_command");
+    let (_, command) = command.split_once(" rch exec -- ").expect("rch command");
+    let command = command.replace("${TMPDIR:-/tmp}", "TARGETS");
+    assert_eq!(green.calls[0], format!("alpha {CURRENT} 2 {command}"));
+
+    // The first host takes no work, so the second one compares.
+    let second = run_sched_perf_suite(
+        &[],
+        host_family_rows(1000.0, false),
+        "",
+        &[("FIXTURE_REFUSES", "alpha")],
+    );
+    assert_eq!(second.exit, Some(0), "{:?}", second.rows);
+    assert_eq!(second.summary["performance"]["worker"], "beta");
+
+    // No host of the registry: this is no result, and never a pass.
+    let mut elsewhere = host_family_rows(1000.0, false);
+    elsewhere.retain(|row| nonempty_string(row, "environment").ends_with("-other-fixture-host"));
+    let other = run_sched_perf_suite(&[], elsewhere, "", &[]);
+    assert_eq!(other.exit, Some(3), "{:?}", other.rows);
+    assert_eq!(other.summary["status"], "failed");
+    assert_eq!(other.summary["failure_class"], "not_run");
+    let (outcome, reason) = other.row(GATE_STEP);
+    assert_eq!(outcome, "not_run");
+    assert!(reason.contains("alpha is not comparable"), "{reason}");
+    assert!(reason.contains("beta is not comparable"), "{reason}");
+
+    let skipped = run_sched_perf_suite(
+        &[],
+        host_family_rows(1000.0, false),
+        "",
+        &[("SCHED_PERF_SKIP_S1", "1")],
+    );
+    assert_eq!(skipped.exit, Some(3), "{:?}", skipped.rows);
+
+    // A renamed benchmark leaves a row without a measurement.
+    let renamed = run_sched_perf_suite(
+        &[],
+        host_family_rows(1000.0, false),
+        "",
+        &[("ASUPERSYNC_PHASE6_FIXTURE_OMIT_FIRST", "true")],
+    );
+    assert_eq!(renamed.exit, Some(1), "{:?}", renamed.rows);
+    let (outcome, error) = renamed.row(GATE_STEP);
+    assert_eq!(outcome, "failed");
+    assert!(
+        error.contains("cannot read Phase 6 Criterion estimates"),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn weekly_suite_blames_the_code_only_when_the_recorded_commit_is_faster() {
+    // Nine rows measure 110 against a recorded 100. The machine may have become slower.
+    let machine = run_sched_perf_suite(
+        &[],
+        host_family_rows(100.0, false),
+        &format!("{RECORDED} 110\n{CURRENT} 111\n"),
+        &[],
+    );
+    assert_eq!(machine.exit, Some(0), "{:?}", machine.rows);
+    let performance = &machine.summary["performance"];
+    assert_eq!(performance["suspicions"].as_array().map(Vec::len), Some(9));
+    assert_eq!(performance["paired"].as_array().map(Vec::len), Some(9));
+    let runs: Vec<_> = machine
+        .paired()
+        .iter()
+        .map(|call| call.split(' ').take(5).collect::<Vec<_>>().join(" "))
+        .collect();
+    let pair =
+        [RECORDED, CURRENT].map(|commit| format!("alpha {commit} 2 env CARGO_INCREMENTAL=0"));
+    let in_turn: Vec<_> = std::iter::repeat_n(pair, 3).flatten().collect();
+    assert_eq!(runs, in_turn, "the two commits run in turn, three times");
+    let folder = |call: &str| {
+        let (_, rest) = call
+            .split_once("CARGO_TARGET_DIR=")
+            .expect("target directory");
+        rest.split(' ').next().map(str::to_owned)
+    };
+    let calls = machine.paired();
+    assert_ne!(
+        folder(calls[0]),
+        folder(calls[1]),
+        "one build must not replace the other"
+    );
+
+    let code = run_sched_perf_suite(
+        &[],
+        host_family_rows(100.0, false),
+        &format!("{RECORDED} 100\n{CURRENT} 110\n"),
+        &[],
+    );
+    assert_eq!(code.exit, Some(1), "{:?}", code.rows);
+    let (outcome, error) = code.row(GATE_STEP);
+    assert_eq!(outcome, "failed");
+    for operation in HOST_FAMILY_MPSC_OPERATIONS {
+        assert!(
+            error.contains(&format!("{operation} 10 % (allowed 5 %)")),
+            "{error}"
+        );
+    }
+
+    // Files that do not belong to the run that printed its times decide nothing.
+    let stale = run_sched_perf_suite(
+        &[],
+        host_family_rows(100.0, false),
+        &format!("{RECORDED} 100\n{CURRENT} 110\n"),
+        &[("FIXTURE_PRINTS", "90")],
+    );
+    assert_eq!(stale.exit, Some(3), "{:?}", stale.rows);
+    let (_, reason) = stale.row(GATE_STEP);
+    assert!(reason.contains("are not those of this run"), "{reason}");
+}
+
+#[cfg(unix)]
+#[test]
+fn rehearsal_of_the_weekly_suite_finds_a_planted_row_and_a_slowed_build() {
+    let rows = || host_family_rows(1000.0, false);
+    let found = run_sched_perf_suite(
+        &["--rehearse"],
+        rows(),
+        &format!("{CURRENT} 100\nopt-level-1 140\n"),
+        &[],
+    );
+    assert_eq!(found.exit, Some(0), "{:?}", found.rows);
+    let planted = "methodology/control/present";
+    assert_eq!(found.row("a planted slowdown of 10 %"), ("passed", planted));
+    assert_eq!(found.row("the same commit on both sides").0, "passed");
+    assert_eq!(found.row("a build with opt-level 1").0, "passed");
+    assert_eq!(found.row("a leaked sleeper").0, "passed");
+
+    // A comparison that cannot see the slowed build is itself broken.
+    let blind = run_sched_perf_suite(
+        &["--rehearse"],
+        rows(),
+        &format!("{CURRENT} 100\nopt-level-1 101\n"),
+        &[],
+    );
+    assert_eq!(blind.exit, Some(1), "{:?}", blind.rows);
+    let (outcome, error) = blind.row("a build with opt-level 1");
+    assert_eq!(outcome, "failed");
+    assert!(error.starts_with("REHEARSAL BREACH"), "{error}");
+
+    let mistyped = run_sched_perf_suite(&["--rehearsal"], rows(), "", &[]);
+    assert_eq!(mistyped.exit, Some(2));
+    assert!(mistyped.calls.is_empty(), "{:?}", mistyped.calls);
+}
+
+/// The pull-request copy of the gate compared directory names with ids, found no pair and wrote
+/// "PASS: 0 benchmarks checked". Now its step runs the gate of the benchmark and ends as it ends.
+#[cfg(unix)]
+#[test]
+fn workflow_step_ends_as_the_gate_of_the_benchmark_does() {
+    let workflow: YamlValue =
+        serde_yaml::from_str(&read_repo_file(WORKFLOW_PATH)).expect("parse the workflow");
+    let job = &workflow["jobs"]["baseline-gate"];
+    let step = job["steps"]
+        .as_sequence()
+        .expect("steps")
+        .iter()
+        .find(|step| step["id"].as_str() == Some("compare"))
+        .expect("a step with the id that the job reports");
+    assert_eq!(
+        job["outputs"]["status"].as_str(),
+        Some("${{ steps.compare.outcome }}")
+    );
+    let run = |baseline: Vec<JsonValue>, environment: &[(&str, &str)]| {
+        let (home, mut bash) = fake_rch_home(baseline, "");
+        // As GitHub runs a step that names no shell.
+        let output = bash
+            .args(["-e", "-c", step["run"].as_str().expect("a script")])
+            .current_dir(home.path())
+            .env("TMPDIR", home.path())
+            .env("GITHUB_OUTPUT", home.path().join("output"))
+            .env("GITHUB_STEP_SUMMARY", home.path().join("step-summary"))
+            .envs(environment.iter().copied())
+            .output()
+            .expect("run the step");
+        let read = |name: &str| std::fs::read_to_string(home.path().join(name)).unwrap_or_default();
+        let calls = read("calls").replace(&home.path().display().to_string(), "${TMPDIR:-/tmp}");
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+        (output.status.success(), read("output"), calls)
+    };
+
+    let (passed, said, calls) = run(host_family_rows(1000.0, false), &[]);
+    assert!(passed, "{said}");
+    assert!(said.starts_with("summary<<"), "{said}");
+    assert!(said.contains("10 of 19 tracked rows compared"), "{said}");
+    let contract = contract();
+    let command = nonempty_string(local_gate(&contract, "baseline-benchmarks"), "rch_command");
+    let (_, command) = command.split_once(" rch exec -- ").expect("rch command");
+    assert_eq!(calls, format!("any none - {command}\n"));
+
+    let (passed, said, _) = run(host_family_rows(100.0, false), &[]);
+    assert!(!passed, "{said}");
+    for operation in HOST_FAMILY_MPSC_OPERATIONS {
+        assert!(
+            said.contains(&format!("{operation}: 100.00 -> 110.00")),
+            "{said}"
+        );
+    }
+
+    let mut elsewhere = host_family_rows(1000.0, false);
+    elsewhere.retain(|row| nonempty_string(row, "environment").ends_with("-other-fixture-host"));
+    let (passed, said, _) = run(elsewhere, &[]);
+    assert!(!passed, "{said}");
+    assert!(said.contains("environment mismatch"), "{said}");
+
+    let (passed, said, _) = run(
+        host_family_rows(1000.0, false),
+        &[("FIXTURE_REFUSES", "any")],
+    );
+    assert!(!passed, "{said}");
+    assert!(said.contains("no result"), "{said}");
+}
+
+#[test]
+fn a_planted_slowdown_is_found_or_refused() {
+    let gate = |plant: &str, p50_ns: f64| {
+        let mut rows = host_family_rows(1000.0, false);
+        rows.retain(|row| row["operation"] == "methodology/control/present");
+        rows[0]["p50_ns"] = p50_ns.into();
+        run_host_family_fixture_with(rows, &[("ASUPERSYNC_PHASE6_PLANT_PCT", plant)])
+    };
+    let (passed, output) = gate("10", 100.0);
+    assert!(!passed, "{output}");
+    assert!(
+        output.contains("methodology/control/present: 90.91 -> 100.00"),
+        "{output}"
+    );
+    assert!(output.contains("\"planted\":true"), "{output}");
+    // A row allows at least 5 %, so 4 % can be planted nowhere.
+    let (passed, output) = gate("4", 100.0);
+    assert!(!passed, "{output}");
+    assert!(output.contains("no slowdown planted"), "{output}");
+    for nonsense in ["0", "-10", "ten", "inf"] {
+        let (passed, output) = gate(nonsense, 100.0);
+        assert!(!passed, "{nonsense}: {output}");
+        assert!(
+            output.contains("must be a percentage above 0"),
+            "{nonsense}: {output}"
+        );
+    }
+}
+
+/// `criterion_directory` maps an id of the registry to a path. Criterion itself has to write
+/// there, and `scripts/capture_baseline.sh`, which finds the files, has to report the same id.
+#[test]
+fn criterion_and_the_capture_script_agree_with_the_registry_about_every_id() {
+    let registry: JsonValue =
+        serde_json::from_str(&read_repo_file("artifacts/baseline.json")).expect("parse registry");
+    let ids: std::collections::BTreeSet<String> = registry["baselines"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| nonempty_string(row, "operation").to_owned())
+        .collect();
+    assert!(ids.len() > 50, "{} ids", ids.len());
+    let home = tempfile::tempdir().expect("Criterion output");
+    let mut criterion = criterion::Criterion::default()
+        .without_plots()
+        .sample_size(10)
+        .nresamples(1_001)
+        .warm_up_time(std::time::Duration::from_micros(10))
+        .measurement_time(std::time::Duration::from_micros(100))
+        .output_directory(home.path());
+    for id in &ids {
+        let parts: Vec<&str> = id.splitn(4, '/').collect();
+        let mut group = criterion.benchmark_group(format!("{}/{}", parts[0], parts[1]));
+        match parts[2..] {
+            [function] => group.bench_function(function, |b| b.iter(|| std::hint::black_box(1))),
+            [function, value] => group
+                .bench_function(criterion::BenchmarkId::new(function, value), |b| {
+                    b.iter(|| std::hint::black_box(1))
+                }),
+            _ => panic!("{id} has no benchmark name"),
+        };
+        group.finish();
+        let estimates = home
+            .path()
+            .join(phase6_gate::criterion_directory(id).expect("directory"))
+            .join("new/estimates.json");
+        assert!(
+            estimates.is_file(),
+            "{id}: nothing in {}",
+            estimates.display()
+        );
+    }
+
+    let output = std::process::Command::new("bash")
+        .arg(repo_path("scripts/capture_baseline.sh"))
+        .env("CRITERION_DIR", home.path())
+        .env("BASELINE_TMP_PATH", home.path().join("captured.json"))
+        .current_dir(home.path())
+        .output()
+        .expect("run capture_baseline.sh");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    let captured: JsonValue = serde_json::from_slice(&output.stdout).expect("captured baseline");
+    let captured: std::collections::BTreeSet<String> = captured["benchmarks"]
+        .as_array()
+        .expect("benchmarks")
+        .iter()
+        .map(|row| nonempty_string(row, "operation").to_owned())
+        .collect();
+    assert_eq!(captured, ids);
 }

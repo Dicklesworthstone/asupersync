@@ -27,6 +27,13 @@
 //! terms; rows with a malformed one fail closed. A prefix that matches
 //! zero rows is an error, not a pass: a gated binary whose rows vanished
 //! from the registry must fail closed, never silently skip.
+//!
+//! Every compared row prints one line, `[PHASE6] compared {json}`, with both
+//! medians, their intervals and the limit that decided. A row above its limit
+//! is a suspicion: the recorded numbers are months old, and so are the machine
+//! and the compiler behind them. `scripts/run_sched_perf_e2e.sh` runs the
+//! recorded commit and the current one in turn on the same worker, and only
+//! that comparison makes the weekly lane red (br-asupersync-bi2462.243).
 
 use std::collections::BTreeSet;
 use std::env;
@@ -34,7 +41,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const PHASE6_BASELINE_ENV: &str = "ASUPERSYNC_PHASE6_BASELINE";
 const PHASE6_THRESHOLD_ENV: &str = "ASUPERSYNC_PHASE6_MAX_REGRESSION_PCT";
@@ -56,6 +63,11 @@ const PHASE6_CI95_HEADROOM: f64 = 1.02;
 /// never regressions. 0.6ns clears the observed ambient band while a
 /// genuine ~1ns+ slowdown still fails.
 const PHASE6_ABSOLUTE_NOISE_FLOOR_NS: f64 = 0.6;
+/// For the rehearsal: a slowdown in percent that the gate has to find
+/// (br-asupersync-bi2462.243). It lowers the recorded numbers of one row in
+/// memory until this run is slower than they say by that much. The row is then
+/// above its limit, or the gate refuses, so no run with it ends green.
+const PHASE6_PLANT_ENV: &str = "ASUPERSYNC_PHASE6_PLANT_PCT";
 
 #[derive(Deserialize)]
 struct TrackedBaseline {
@@ -67,6 +79,11 @@ struct TrackedBaseline {
 struct TrackedBaselineRow {
     operation: String,
     p50_ns: f64,
+    /// The commit that was measured for this row.
+    #[serde(default)]
+    git_sha: Option<String>,
+    #[serde(default)]
+    ci95_lower_ns: Option<f64>,
     /// Upper bound of the 95% confidence interval recorded with this row.
     /// When present, the gate fails only above
     /// `max(p50_ns * 1.05, ci95_upper_ns * PHASE6_CI95_HEADROOM)` — the
@@ -78,10 +95,10 @@ struct TrackedBaselineRow {
     ci95_upper_ns: Option<f64>,
     /// Host-class tag of the run that recorded this row (`host:<hostname>`).
     /// The RCH fleet is heterogeneous (OVH dedicated vs Contabo VPS classes
-    /// differ 30-70% on single-thread micro-cycles) and workers cannot be
-    /// pinned, so a 5% gate is only meaningful like-to-like: tagged rows are
-    /// compared ONLY when this process is executing on the same host class,
-    /// and are loudly skipped otherwise. Untagged rows (the legacy
+    /// differ 30-70% on single-thread micro-cycles), so a 5% gate is only
+    /// meaningful like-to-like: tagged rows are compared ONLY when this
+    /// process is executing on the same host class, and are loudly skipped
+    /// otherwise. Untagged rows (the legacy
     /// `methodology/` set) compare unconditionally, preserving the original
     /// gate behavior until they are re-recorded with tags
     /// (br-asupersync-pjivey).
@@ -104,6 +121,33 @@ struct CriterionEstimates {
 #[derive(Deserialize)]
 struct CriterionPointEstimate {
     point_estimate: f64,
+    #[serde(default)]
+    confidence_interval: Option<CriterionInterval>,
+}
+
+#[derive(Deserialize)]
+struct CriterionInterval {
+    lower_bound: f64,
+    upper_bound: f64,
+}
+
+/// What the gate prints about a row that it compared.
+#[derive(Serialize)]
+struct ComparedRow<'a> {
+    operation: &'a str,
+    environment: Option<&'a str>,
+    git_sha: Option<&'a str>,
+    recorded_p50_ns: f64,
+    recorded_ci95_ns: [Option<f64>; 2],
+    p50_ns: f64,
+    ci95_ns: Option<[f64; 2]>,
+    limit_ns: f64,
+    /// How far the limit lies above the recorded p50.
+    allowance_pct: f64,
+    delta_pct: f64,
+    above: bool,
+    /// The recorded numbers are lowered ones, see [`PHASE6_PLANT_ENV`].
+    planted: bool,
 }
 
 fn criterion_home() -> PathBuf {
@@ -156,7 +200,9 @@ pub fn current_measurement_directory() -> Result<&'static Path, String> {
     }
 }
 
-fn criterion_directory(operation: &str) -> Result<PathBuf, String> {
+/// Where Criterion puts the estimates of a registry id: the one mapping from an
+/// id to a path. The way back is `full_id` in the `benchmark.json` beside them.
+pub fn criterion_directory(operation: &str) -> Result<PathBuf, String> {
     if operation.matches('/').count() < 2 {
         return Err(format!(
             "tracked Phase 6 operation {operation:?} must contain a group and benchmark name"
@@ -228,6 +274,18 @@ fn row_limit_ns(operation: &str, p50_ns: f64, ci95_upper_ns: Option<f64>) -> Res
     }
 }
 
+fn planted_slowdown_pct() -> Result<Option<f64>, String> {
+    let Ok(text) = env::var(PHASE6_PLANT_ENV) else {
+        return Ok(None);
+    };
+    match text.parse::<f64>() {
+        Ok(pct) if pct.is_finite() && pct > 0.0 => Ok(Some(pct)),
+        _ => Err(format!(
+            "{PHASE6_PLANT_ENV} must be a percentage above 0, got {text:?}"
+        )),
+    }
+}
+
 /// Runs the Phase 6 p50 gate over the tracked rows owned by `prefix`.
 ///
 /// Criterion must be configured with [`phase6_criterion`]. Only estimates in
@@ -251,6 +309,7 @@ pub fn run_phase6_p50_gate(prefix: &str) -> Result<(), String> {
         ));
     }
 
+    let plant_pct = planted_slowdown_pct()?;
     let baseline_path = PathBuf::from(baseline_path);
     let baseline: TrackedBaseline = read_json(&baseline_path, "tracked Phase 6 baseline")?;
     if baseline.schema_version != "1.0.0" {
@@ -270,6 +329,7 @@ pub fn run_phase6_p50_gate(prefix: &str) -> Result<(), String> {
     let mut skipped_environments = BTreeSet::new();
     let mut current_env: Option<String> = None;
     let mut regressions = Vec::new();
+    let mut planted = false;
 
     for row in &baseline.baselines {
         if row.operation.is_empty() {
@@ -331,14 +391,56 @@ pub fn run_phase6_p50_gate(prefix: &str) -> Result<(), String> {
             ));
         }
 
-        let limit_ns = row_limit_ns(&row.operation, row.p50_ns, row.ci95_upper_ns)?;
-        let delta_pct = (candidate_p50_ns / row.p50_ns - 1.0) * 100.0;
-        if candidate_p50_ns > limit_ns {
+        let mut recorded_p50_ns = row.p50_ns;
+        let mut recorded_ci95_ns = [row.ci95_lower_ns, row.ci95_upper_ns];
+        let mut limit_ns = row_limit_ns(&row.operation, recorded_p50_ns, recorded_ci95_ns[1])?;
+        let mut planted_here = false;
+        if let Some(pct) = plant_pct
+            && !planted
+        {
+            // The first row whose own allowance is smaller than the slowdown.
+            let p50_ns = candidate_p50_ns / (1.0 + pct / 100.0);
+            let scale = p50_ns / row.p50_ns;
+            let lower = row.ci95_lower_ns.map(|bound| bound * scale);
+            let upper = row.ci95_upper_ns.map(|bound| (bound * scale).max(p50_ns));
+            let planted_limit_ns = row_limit_ns(&row.operation, p50_ns, upper)?;
+            if candidate_p50_ns > planted_limit_ns {
+                recorded_p50_ns = p50_ns;
+                recorded_ci95_ns = [lower, upper];
+                limit_ns = planted_limit_ns;
+                planted_here = true;
+                planted = true;
+            }
+        }
+        let delta_pct = (candidate_p50_ns / recorded_p50_ns - 1.0) * 100.0;
+        let compared = ComparedRow {
+            operation: &row.operation,
+            environment: row.environment.as_deref(),
+            git_sha: row.git_sha.as_deref(),
+            recorded_p50_ns,
+            recorded_ci95_ns,
+            p50_ns: candidate_p50_ns,
+            ci95_ns: estimates
+                .median
+                .confidence_interval
+                .map(|interval| [interval.lower_bound, interval.upper_bound]),
+            limit_ns,
+            allowance_pct: (limit_ns / recorded_p50_ns - 1.0) * 100.0,
+            delta_pct,
+            above: candidate_p50_ns > limit_ns,
+            planted: planted_here,
+        };
+        println!(
+            "[PHASE6] compared {}",
+            serde_json::to_string(&compared)
+                .map_err(|error| format!("cannot print the comparison: {error}"))?
+        );
+        if compared.above {
             regressions.push(format!(
                 "{}: {:.2} -> {:.2} (+{:.2}%, limit {:.2}ns = \
                  max(p50*1.05, ci95_upper*{PHASE6_CI95_HEADROOM}, \
                  p50+{PHASE6_ABSOLUTE_NOISE_FLOOR_NS}ns))",
-                row.operation, row.p50_ns, candidate_p50_ns, delta_pct, limit_ns
+                row.operation, recorded_p50_ns, candidate_p50_ns, delta_pct, limit_ns
             ));
         }
     }
@@ -355,11 +457,19 @@ pub fn run_phase6_p50_gate(prefix: &str) -> Result<(), String> {
         // cited as gate evidence.
         return Err(format!(
             "environment mismatch: all {owned_rows} rows under prefix {prefix:?} were recorded \
-             on {:?}, but this run executed on {:?}; rerun until the dispatch lands on the \
-             recording host class, or re-record the rows for this class \
+             on {:?}, but this run executed on {:?}; name the recording host with \
+             `rch exec --worker`, or re-record the rows for this class \
              (docs/perf_runbook.md)",
             skipped_environments.iter().cloned().collect::<Vec<_>>(),
             current_env.as_deref().unwrap_or("<unresolved>")
+        ));
+    }
+
+    if let Some(pct) = plant_pct
+        && !planted
+    {
+        return Err(format!(
+            "no slowdown planted: each of the {compared_rows} compared rows allows {pct}% or more"
         ));
     }
 

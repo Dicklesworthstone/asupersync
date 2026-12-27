@@ -202,8 +202,8 @@
     },
     {
       "path": "docs/perf_runbook.md",
-      "sha256": "c022b4cf19323cbc408e3300c112e4844ca2645c096ee554b62c6df911c45638",
-      "line_count": 183,
+      "sha256": "0645c585e28ae7fb0423423649035edfed3a8c1a052f730c044545b471b0ba3e",
+      "line_count": 209,
       "role": "baseline ownership, host-family identity, and historical-row migration policy"
     }
   ],

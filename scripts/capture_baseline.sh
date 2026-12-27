@@ -291,9 +291,16 @@ done
 
 find "$CRITERION_DIR" -path '*/new/estimates.json' -type f | sort | while read -r est_file; do
     # Extract benchmark name from path: criterion/<group>/<name>/new/estimates.json
+    # That is a directory, not the id: Criterion replaces the slash in a group such as
+    # methodology/channel. The id, which artifacts/baseline.json uses, is in benchmark.json.
     rel="${est_file#"$CRITERION_DIR"/}"
     bench_path="${rel%/new/estimates.json}"
     sample_file="${est_file%/estimates.json}/sample.json"
+    benchmark_file="${est_file%/estimates.json}/benchmark.json"
+    operation="null"
+    if [[ -f "$benchmark_file" ]]; then
+        operation="$(jq -c '.full_id' "$benchmark_file")"
+    fi
 
     mean_ns=$(jq -r '.mean.point_estimate' "$est_file")
     median_ns=$(jq -r '.median.point_estimate' "$est_file")
@@ -342,13 +349,14 @@ PY
 
     jq -n \
         --arg name "$bench_path" \
+        --argjson operation "$operation" \
         --argjson mean "$mean_ns" \
         --argjson median "$median_ns" \
         --argjson p95 "$p95_ns" \
         --argjson p99 "$p99_ns" \
         --argjson std_dev "$std_dev" \
         --argjson sample_count "$sample_count" \
-        '{name: $name, mean_ns: $mean, median_ns: $median, p95_ns: $p95, p99_ns: $p99, std_dev_ns: $std_dev,
+        '{name: $name, operation: $operation, mean_ns: $mean, median_ns: $median, p95_ns: $p95, p99_ns: $p99, std_dev_ns: $std_dev,
           cv_pct: (if (($mean // 0) > 0) then (($std_dev / $mean) * 100) else null end),
           sample_count: $sample_count}'
 done | jq -s --argjson flake_threshold "$CV_PCT_FLAKE_THRESHOLD" '{
@@ -411,6 +419,10 @@ if regressions:
     print(f"Regressions (>{max_regression_pct:.2f}% on {metric}):")
     for name, base_val, cur_val, delta_pct in sorted(regressions, key=lambda x: x[3], reverse=True):
         print(f"  - {name}: {base_val:.2f} -> {cur_val:.2f} (+{delta_pct:.2f}%)")
+    sys.exit(2)
+
+if not current_map.keys() & baseline_map.keys():
+    print("No benchmark is in both files: nothing was compared.")
     sys.exit(2)
 
 print("No regressions detected.")

@@ -393,11 +393,9 @@ declare -A SUITES=(
     [telemetry-compat]="run_telemetry_compat_e2e.sh"
     # sched-perf is registered but deliberately absent from SUITE_ORDER
     # (same posture as server-stack/agent-dx, br-asupersync-1do8g1): its
-    # S1 regression stage is the full Phase-6 methodology_baselines bench
-    # (~20 min via rch when unblocked, and currently blocked fleet-wide by
-    # br-asupersync-zqs4bo). Run standalone or with SCHED_PERF_SKIP_S1=1;
-    # wire into SUITE_ORDER only after S1 is measured inside the per-suite
-    # budget (br-asupersync-sched-hot-path-perf-bt4y5f.8).
+    # first stage is the full Phase-6 methodology_baselines bench on one of
+    # the two hosts that recorded rows, and up to six runs more for rows above
+    # their limit. The watchdog runs it weekly (br-asupersync-bi2462.243).
     [sched-perf]="run_sched_perf_e2e.sh"
 )
 
@@ -482,7 +480,7 @@ declare -A SUITE_TIMEOUTS=(
     [server-stack]=2400
     [agent-dx]=2400
     [api-v2-journey]=3660
-    [sched-perf]=3600
+    [sched-perf]=14460
     [gate-controls]=900
     [atp-network]=3600
     [telemetry-compat]=3600
@@ -639,7 +637,7 @@ declare -A SUITE_ON_DEMAND=(
     [telemetry-compat]="downloads the OpenTelemetry collector, and one scenario has no machine yet; the watchdog lane telemetry runs its tests weekly (br-asupersync-bi2462.294.8)"
     [server-stack]="its fixture limit is shorter than a cold remote build (br-asupersync-1do8g1)"
     [agent-dx]="builds the lib tests with the fuzz features, over 12 minutes and killed for memory (br-asupersync-1do8g1)"
-    [sched-perf]="its first stage is a benchmark of about 20 minutes (br-asupersync-sched-hot-path-perf-bt4y5f.8)"
+    [sched-perf]="its first stage is a benchmark of about 20 minutes that needs a host with recorded rows; the watchdog runs it weekly (br-asupersync-bi2462.243)"
 )
 
 verify_matrix_gate() {

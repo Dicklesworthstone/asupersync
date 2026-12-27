@@ -132,6 +132,17 @@ artifacts.
     `cargo check` for example, a timeout risk, and did not count the silence of a run that
     still goes on. The graph report names the first pick of `bv` for the claim, and no longer
     the first in the alphabet (`asupersync-bi2462.242`).
+  - **The performance gate runs weekly and can fail (`asupersync-bi2462.243`)**: the
+    scheduler suite counted only the skipped rows of the gate, so its first stage was red
+    after every run, a green one too, and its rehearsal was refused before anything was
+    compared. The copy of the gate in the pull-request workflow looked up directory names
+    where the registry has ids, and wrote "PASS: 0 benchmarks checked". The workflow now ends
+    as the gate of the benchmark ends, and the suite reads the line that this gate prints for
+    each row. A row above its limit counts as slower only when the recorded commit, run in
+    turn with the current one on the same worker, is faster by more than the row allows.
+  - `scripts/capture_baseline.sh` writes the id of a benchmark as `operation` beside its
+    path, and `--compare` fails when both files have no benchmark in common. It used to
+    report "No regressions detected." (`asupersync-bi2462.243`).
   - **Capability tokens can be revoked (`asupersync-bi2462.241`)**: the contract of
     the token model promised revocation that cascades to descendants, and there was
     no code for it. A leaked token was good until it expired, or for ever, and the
