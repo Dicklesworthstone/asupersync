@@ -361,7 +361,7 @@ fn pull_requires_client_certificates_and_never_falls_back_to_push_or_missing_alp
             let reads = Arc::new(AtomicUsize::new(0));
             let peer = async {
                 let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
+                    asupersync::tls::ring_crypto_provider(),
                 ))
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .unwrap()
@@ -756,7 +756,7 @@ impl RawWire {
     }
 }
 fn raw_server_config() -> rustls::ServerConfig {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(asupersync::tls::ring_crypto_provider());
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots()),
         Arc::clone(&provider),

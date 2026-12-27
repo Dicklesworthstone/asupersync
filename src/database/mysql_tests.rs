@@ -8120,9 +8120,13 @@ mod tests {
                 .add(CertificateDer::from_pem_slice(CERT).unwrap())
                 .unwrap();
             TlsConnector::new(
-                rustls::ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
+                rustls::ClientConfig::builder_with_provider(Arc::new(
+                    crate::tls::ring_crypto_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
             )
         }
 
@@ -8154,13 +8158,17 @@ mod tests {
                 flags & capability::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0,
                 lenenc
             );
-            let config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![CertificateDer::from_pem_slice(CERT).unwrap()],
-                    PrivateKeyDer::from_pem_slice(KEY).unwrap(),
-                )
-                .unwrap();
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+                crate::tls::ring_crypto_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_slice(CERT).unwrap()],
+                PrivateKeyDer::from_pem_slice(KEY).unwrap(),
+            )
+            .unwrap();
             rustls::StreamOwned::new(
                 rustls::ServerConnection::new(Arc::new(config)).unwrap(),
                 socket.try_clone().unwrap(),
@@ -15438,9 +15446,13 @@ mod tests {
                     .add(CertificateDer::from_pem_slice(CERT).unwrap())
                     .unwrap();
                 TlsConnector::new(
-                    rustls::ClientConfig::builder()
-                        .with_root_certificates(roots)
-                        .with_no_client_auth(),
+                    rustls::ClientConfig::builder_with_provider(Arc::new(
+                        crate::tls::ring_crypto_provider(),
+                    ))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
                 )
             }
 
@@ -15470,13 +15482,17 @@ mod tests {
                 assert_eq!(flags & MULTI, multi);
                 assert_eq!(flags & capability::CLIENT_MULTI_STATEMENTS, 0);
                 assert_eq!(flags & capability::CLIENT_LOCAL_FILES, 0);
-                let config = rustls::ServerConfig::builder()
-                    .with_no_client_auth()
-                    .with_single_cert(
-                        vec![CertificateDer::from_pem_slice(CERT).unwrap()],
-                        PrivateKeyDer::from_pem_slice(KEY).unwrap(),
-                    )
-                    .unwrap();
+                let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+                    crate::tls::ring_crypto_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from_pem_slice(CERT).unwrap()],
+                    PrivateKeyDer::from_pem_slice(KEY).unwrap(),
+                )
+                .unwrap();
                 let mut tls = rustls::StreamOwned::new(
                     rustls::ServerConnection::new(Arc::new(config)).unwrap(),
                     socket,
@@ -15857,9 +15873,13 @@ mod tests {
                     .add(CertificateDer::from_pem_slice(CERT).unwrap())
                     .unwrap();
                 TlsConnector::new(
-                    rustls::ClientConfig::builder()
-                        .with_root_certificates(roots)
-                        .with_no_client_auth(),
+                    rustls::ClientConfig::builder_with_provider(Arc::new(
+                        crate::tls::ring_crypto_provider(),
+                    ))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
                 )
             }
 
@@ -15887,13 +15907,17 @@ mod tests {
                     u32::from_le_bytes(request[..4].try_into().unwrap()) & capability::CLIENT_SSL,
                     0
                 );
-                let config = rustls::ServerConfig::builder()
-                    .with_no_client_auth()
-                    .with_single_cert(
-                        vec![CertificateDer::from_pem_slice(CERT).unwrap()],
-                        PrivateKeyDer::from_pem_slice(KEY).unwrap(),
-                    )
-                    .unwrap();
+                let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+                    crate::tls::ring_crypto_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from_pem_slice(CERT).unwrap()],
+                    PrivateKeyDer::from_pem_slice(KEY).unwrap(),
+                )
+                .unwrap();
                 let mut tls = rustls::StreamOwned::new(
                     rustls::ServerConnection::new(Arc::new(config)).unwrap(),
                     socket,

@@ -229,7 +229,7 @@ impl Wire {
         tcp.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
         tcp.set_write_timeout(Some(Duration::from_secs(8))).unwrap();
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            asupersync::tls::ring_crypto_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

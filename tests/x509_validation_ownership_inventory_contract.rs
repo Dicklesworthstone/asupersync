@@ -689,7 +689,7 @@ fn locked_versions_and_manifest_edges_match() {
         "tls-core = [\"full-runtime\", \"dep:rustls\", \"dep:rustls-pki-types\", \"dep:x509-parser\"]",
         "atp-cli = [\"atp-cli-core\", \"tls\"]",
         "atp-cli-core = [\"full-runtime\", \"dep:clap\", \"tls-core\", \"dep:rustls-native-certs\"]",
-        "rustls = { version = \"0.23.39\", default-features = false, features = [\"std\", \"tls12\"], optional = true }",
+        "rustls = { version = \"0.23.47\", default-features = false, features = [\"std\", \"tls12\"], optional = true }",
         "x509-parser = { version = \"0.18\", optional = true }",
         "required-features = [\"atp-cli\"]",
     ] {

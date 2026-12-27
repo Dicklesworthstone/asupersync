@@ -1632,7 +1632,7 @@ impl SqliteErrorDiagnostic {
         // unclassified, code-less input error.
         let (code, extended_code) = match error {
             rusqlite::Error::SqlInputError { error, .. } => {
-                (Some(error.code), Some(error.extended_code))
+                (Some(error.code), Some(error.extended_code.get()))
             }
             _ => (
                 error.sqlite_error_code(),
@@ -5652,14 +5652,14 @@ fn convert_value(
 
 // Implement ToSql for SqliteValue to use it as a parameter
 impl rusqlite::ToSql for SqliteValue {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        use rusqlite::types::ToSqlOutput;
+    fn to_sql(&self, target: rusqlite::types::Assign<'_>) -> rusqlite::Result<()> {
         match self {
-            Self::Null => Ok(ToSqlOutput::Owned(rusqlite::types::Value::Null)),
-            Self::Integer(v) => Ok(ToSqlOutput::Owned(rusqlite::types::Value::Integer(*v))),
-            Self::Real(v) => Ok(ToSqlOutput::Owned(rusqlite::types::Value::Real(*v))),
-            Self::Text(v) => Ok(ToSqlOutput::Owned(rusqlite::types::Value::Text(v.clone()))),
-            Self::Blob(v) => Ok(ToSqlOutput::Owned(rusqlite::types::Value::Blob(v.clone()))),
+            Self::Null => target.assign_null(),
+            Self::Integer(v) => target.assign_int(*v),
+            Self::Real(v) => target.assign_real(*v),
+            // SQLite makes its own copy of both.
+            Self::Text(v) => target.assign_transient_text(v),
+            Self::Blob(v) => target.assign_transient_blob(v),
         }
     }
 }

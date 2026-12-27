@@ -135,7 +135,7 @@ fn client_config_at_time(
         root_store.add(cert).expect("root certificate must parse");
     }
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(asupersync::tls::ring_crypto_provider());
     let fixed_time = UnixTime::since_unix_epoch(Duration::from_secs(unix_secs));
     let mut config = ClientConfig::builder_with_details(
         provider,

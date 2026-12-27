@@ -197,7 +197,7 @@ fn certificates_are_chosen_by_sni_name_and_wildcard() {
     let acceptor = TlsAcceptorBuilder::from_certificates(certificates.clone())
         .build()
         .expect("acceptor");
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(asupersync::tls::ring_crypto_provider());
     let client = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .expect("versions")
@@ -307,7 +307,7 @@ impl rustls::crypto::KeyProvider for CountingKeys {
         key_der: rustls::pki_types::PrivateKeyDer<'static>,
     ) -> Result<Arc<dyn rustls::sign::SigningKey>, rustls::Error> {
         KEY_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        rustls::crypto::ring::default_provider()
+        asupersync::tls::ring_crypto_provider()
             .key_provider
             .load_private_key(key_der)
     }
@@ -318,7 +318,7 @@ static COUNTING_KEYS: CountingKeys = CountingKeys;
 fn counting_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::CryptoProvider {
         key_provider: &COUNTING_KEYS,
-        ..rustls::crypto::ring::default_provider()
+        ..asupersync::tls::ring_crypto_provider()
     })
 }
 

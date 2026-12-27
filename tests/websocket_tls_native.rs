@@ -139,7 +139,7 @@ fn connector(trusted: bool, protocols: &[&[u8]]) -> TlsConnector {
             .unwrap();
     }
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        asupersync::tls::ring_crypto_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -151,7 +151,7 @@ fn connector(trusted: bool, protocols: &[&[u8]]) -> TlsConnector {
 
 fn server(socket: StdTcpStream, protocol: Option<&[u8]>) -> Peer {
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        asupersync::tls::ring_crypto_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

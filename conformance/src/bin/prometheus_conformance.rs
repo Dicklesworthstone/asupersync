@@ -169,17 +169,18 @@ fn run_counter_basic_test(verbose: bool) -> ConformanceTestResult {
     our_metrics.counter("errors_total").add(42);
     let our_output = our_metrics.export_prometheus();
 
-    // Reference implementation (prometheus_client)
+    // Reference implementation (prometheus_client). Its encoder adds `_total` to
+    // the name of a counter, and registering a name that ends in it panics.
     let mut registry = PrometheusRegistry::default();
     let requests_counter = PrometheusCounter::<u64, AtomicU64>::default();
     let errors_counter = PrometheusCounter::<u64, AtomicU64>::default();
 
     registry.register(
-        "http_requests_total",
+        "http_requests",
         "Counter for HTTP requests",
         requests_counter.clone(),
     );
-    registry.register("errors_total", "Counter for errors", errors_counter.clone());
+    registry.register("errors", "Counter for errors", errors_counter.clone());
 
     requests_counter.inc_by(1247);
     errors_counter.inc_by(42);
@@ -384,11 +385,11 @@ fn run_comprehensive_test(verbose: bool) -> ConformanceTestResult {
     let spawns_counter = PrometheusCounter::<u64, AtomicU64>::default();
     let closures_counter = PrometheusCounter::<u64, AtomicU64>::default();
 
-    registry.register("http_requests_total", "", http_counter.clone());
-    registry.register("tcp_connections_opened_total", "", tcp_counter.clone());
-    registry.register("bytes_transmitted_total", "", bytes_counter.clone());
-    registry.register("task_spawns_total", "", spawns_counter.clone());
-    registry.register("region_closures_total", "", closures_counter.clone());
+    registry.register("http_requests", "", http_counter.clone());
+    registry.register("tcp_connections_opened", "", tcp_counter.clone());
+    registry.register("bytes_transmitted", "", bytes_counter.clone());
+    registry.register("task_spawns", "", spawns_counter.clone());
+    registry.register("region_closures", "", closures_counter.clone());
 
     http_counter.inc_by(1247);
     tcp_counter.inc_by(89);

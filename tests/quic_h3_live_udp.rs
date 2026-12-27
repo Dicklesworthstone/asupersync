@@ -4795,7 +4795,7 @@ t1Xfx0NGxOzzDaZCSlrAJXuk+K+UxhmqfWmwVkzvjWfZzQEwi/qmDZFH
     }
 
     fn server_driver(signatures: &Arc<Mutex<Vec<String>>>) -> QuicHandshakeDriver {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(asupersync::tls::ring_crypto_provider());
         let mut roots = rustls::RootCertStore::empty();
         roots.add(parse_one_cert(CLIENT_CA)).unwrap();
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
@@ -4819,7 +4819,7 @@ t1Xfx0NGxOzzDaZCSlrAJXuk+K+UxhmqfWmwVkzvjWfZzQEwi/qmDZFH
     }
 
     fn client_driver(identity: Option<bool>) -> QuicHandshakeDriver {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(asupersync::tls::ring_crypto_provider());
         let mut roots = rustls::RootCertStore::empty();
         roots.add(parse_one_cert(CA_CERT_PEM)).unwrap();
         let builder = rustls::ClientConfig::builder_with_provider(provider)

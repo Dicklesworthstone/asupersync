@@ -130,7 +130,7 @@
     #[test]
     fn test_decompression_rejects_metadata_size_mismatch_before_decode() {
         let test_data = vec![b'a'; 2048];
-        let compressed_data = lz4_flex::compress_prepend_size(&test_data);
+        let compressed_data = lz4_flex::block::compress_prepend_size(&test_data);
         let metadata = CompressionMetadata {
             algorithm: CompressionAlgorithm::Lz4,
             level: 1,

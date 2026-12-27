@@ -772,7 +772,7 @@ fn test_server_verifier(
     for root in roots {
         root_store.add(root).expect("valid test root");
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::ring_crypto_provider());
     let webpki =
         rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(root_store), provider)
             .build()
@@ -829,6 +829,45 @@ fn drive_to_completion(client: &mut QuicHandshakeDriver, server: &mut QuicHandsh
         }
     }
     panic!("handshake did not converge within bound");
+}
+
+/// The server's Handshake flight ends in the middle of its certificate and goes
+/// on in the given space.
+fn read_a_flight_that_goes_on_in(space: rustls::quic::Space) -> Result<(), QuicTlsError> {
+    use rustls::quic::Space;
+
+    let (mut client, mut server) = protected_pair();
+    for segment in client.pump_outbound().expect("client pump") {
+        server
+            .read_handshake_in_space(&segment.data, Space::Initial)
+            .expect("the client hello");
+    }
+    let flight = server.pump_outbound().expect("server pump");
+    let of = |level| flight.iter().filter(move |segment| segment.level == level);
+    for segment in of(HandshakeLevel::Initial) {
+        client
+            .read_handshake_in_space(&segment.data, Space::Initial)
+            .expect("the server hello");
+    }
+    let handshake: Vec<u8> = of(HandshakeLevel::Handshake)
+        .flat_map(|segment| segment.data.iter().copied())
+        .collect();
+    let (first, rest) = handshake.split_at(handshake.len() / 2);
+    client
+        .read_handshake_in_space(first, Space::Handshake)
+        .expect("the first half of the flight");
+    client.read_handshake_in_space(rest, space)?;
+    assert!(client.is_complete(), "the client has the whole flight");
+    Ok(())
+}
+
+#[test]
+fn a_handshake_message_does_not_go_on_in_another_packet_number_space() {
+    use rustls::quic::Space;
+
+    read_a_flight_that_goes_on_in(Space::Handshake).expect("one flight in two pieces");
+    let refused = read_a_flight_that_goes_on_in(Space::Initial).expect_err("a split message");
+    assert_eq!(failure_code(&refused), "read_hs_fatal_alert");
 }
 
 fn client_rejects_server(

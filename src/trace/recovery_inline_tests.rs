@@ -265,7 +265,7 @@ fn compressed_crash_requires_the_compression_feature() {
 
 #[cfg(feature = "trace-compression")]
 fn chunk(frames: &[u8]) -> Vec<u8> {
-    let payload = lz4_flex::compress_prepend_size(frames);
+    let payload = lz4_flex::block::compress_prepend_size(frames);
     let mut bytes = (payload.len() as u32).to_le_bytes().to_vec();
     bytes.extend(payload);
     bytes

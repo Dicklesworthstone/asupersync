@@ -368,7 +368,7 @@ enum Lz4Codec {
 impl Lz4Codec {
     fn encode(self, input: &[u8]) -> TraceFileResult<Vec<u8>> {
         match self {
-            Self::Incumbent => Ok(lz4_flex::compress_prepend_size(input)),
+            Self::Incumbent => Ok(lz4_flex::block::compress_prepend_size(input)),
             #[cfg(feature = "test-internals")]
             Self::Owned => {
                 super::lz4_block::encode_size_prepended(input, super::lz4_block::Limits::TRACE)
@@ -379,7 +379,7 @@ impl Lz4Codec {
 
     fn decode(self, input: &[u8]) -> TraceFileResult<Vec<u8>> {
         match self {
-            Self::Incumbent => lz4_flex::decompress_size_prepended(input)
+            Self::Incumbent => lz4_flex::block::decompress_size_prepended(input)
                 .map_err(|error| TraceFileError::Decompression(error.to_string())),
             #[cfg(feature = "test-internals")]
             Self::Owned => {

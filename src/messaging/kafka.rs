@@ -24,7 +24,7 @@
 //!
 //! ```toml
 //! asupersync = { version = "0.7", features = ["kafka"] }
-//! rdkafka = { version = "0.39", default-features = false, features = ["ssl", "libz", "zstd"] }
+//! rdkafka = { version = "0.40", default-features = false, features = ["ssl", "libz", "zstd"] }
 //! ```
 //!
 //! - `ssl` gives TLS, with or without a client certificate, and SCRAM-SHA-256
@@ -673,7 +673,7 @@ fn missing_features_message(needed: &[&str], built_in: &str) -> Option<String> {
     let crate_features: Vec<_> = missing.iter().map(|(_, of)| format!("{of:?}")).collect();
     Some(format!(
         "librdkafka was built without {}; add to the dependencies of your application: \
-         rdkafka = {{ version = \"0.39\", default-features = false, features = [{}] }} \
+         rdkafka = {{ version = \"0.40\", default-features = false, features = [{}] }} \
          (built in: {built_in})",
         names.join(" and "),
         crate_features.join(", "),

@@ -1059,7 +1059,7 @@ The feature alone builds librdkafka without OpenSSL, zlib and zstd: it reaches o
 
 ```toml
 asupersync = { version = "0.7.0", features = ["kafka"] }
-rdkafka = { version = "0.39", default-features = false, features = ["ssl", "libz", "zstd"] }
+rdkafka = { version = "0.40", default-features = false, features = ["ssl", "libz", "zstd"] }
 ```
 
 `ssl` covers TLS, with or without a client certificate, and SCRAM-SHA-256 or -512 over TLS. SASL PLAIN, OAUTHBEARER and Kerberos are not supported. `ssl` needs OpenSSL with its headers on the build machine. `ssl-vendored` compiles OpenSSL instead; on Linux it then needs `KafkaTlsConfig::ca_location`, set to the CA bundle of the system or to `probe`.

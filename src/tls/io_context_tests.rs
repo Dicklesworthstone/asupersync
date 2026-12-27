@@ -155,7 +155,7 @@ async fn establish(version: &'static rustls::SupportedProtocolVersion) -> (Strea
     for cert in &chain {
         roots.add(cert.clone()).unwrap();
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::ring_crypto_provider());
     let client = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[version])
         .unwrap()

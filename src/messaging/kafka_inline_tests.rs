@@ -1740,7 +1740,7 @@ fn a_missing_library_is_named_with_the_line_that_adds_it() {
     let text = missing_features_message(&["ssl", "zstd"], plain).unwrap();
     assert!(text.starts_with("librdkafka was built without ssl and zstd; "));
     assert!(text.contains(
-        r#"rdkafka = { version = "0.39", default-features = false, features = ["ssl", "zstd"] }"#
+        r#"rdkafka = { version = "0.40", default-features = false, features = ["ssl", "zstd"] }"#
     ));
     assert!(text.ends_with(&format!("(built in: {plain})")));
     // The crate calls the library of the codec gzip by its own name.
@@ -4331,7 +4331,7 @@ fn audit_kafka_producer_batch_size_configuration_behavior() {
         // the `ProducerConfig` struct field round-trips and never touches
         // `build_client_config` at all. That claim is false for the pinned
         // dependency: `rdkafka::ClientConfig::get(&str) -> Option<&str>`
-        // (rdkafka-0.39.0/src/config.rs:265) reads back exactly what `set`
+        // (rdkafka-0.40.0/src/config.rs:265) reads back exactly what `set`
         // stored, so the binding is now used for the thing it was created
         // for. Without this, a typo in any key string ("batch_size" for
         // "batch.size") would ship silently, because librdkafka ignores

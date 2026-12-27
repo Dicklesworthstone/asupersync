@@ -36,7 +36,7 @@ fn pss_configs(
     for certificate in CertificateChain::from_pem(CA).unwrap().into_inner() {
         roots.add(certificate).unwrap();
     }
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = crate::tls::ring_crypto_provider();
     if version.version == ProtocolVersion::TLSv1_3 {
         // Deliberately force a SHA-256 cipher-suite hash even when the CA's
         // certificate signature hash is SHA-384 or SHA-512.

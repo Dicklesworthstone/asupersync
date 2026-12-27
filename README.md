@@ -3123,7 +3123,7 @@ error that names what is missing. Add it with a second line in your manifest:
 
 ```toml
 asupersync = { version = "0.7.0", features = ["kafka"] }
-rdkafka = { version = "0.39", default-features = false, features = ["ssl", "libz", "zstd"] }
+rdkafka = { version = "0.40", default-features = false, features = ["ssl", "libz", "zstd"] }
 ```
 
 - `ssl` gives TLS, with or without a client certificate, and SCRAM-SHA-256 or

@@ -28,7 +28,7 @@ fuzz_target!(|data: &[u8]| {
     );
     if let Ok(decoded) = &owned {
         assert!(decoded.len() <= MAX_FUZZ_DECOMPRESSED_BYTES);
-        let incumbent = lz4_flex::decompress_size_prepended(data)
+        let incumbent = lz4_flex::block::decompress_size_prepended(data)
             .expect("every block accepted by the owned decoder must decode with the incumbent");
         assert_eq!(
             incumbent, *decoded,
@@ -54,12 +54,12 @@ fuzz_target!(|data: &[u8]| {
         .expect("owned encoder output must decode under the same bounded contract");
         assert_eq!(owned_roundtrip, data);
         assert_eq!(
-            lz4_flex::decompress_size_prepended(&owned_encoded)
+            lz4_flex::block::decompress_size_prepended(&owned_encoded)
                 .expect("incumbent must decode owned output"),
             data
         );
 
-        let incumbent_encoded = lz4_flex::compress_prepend_size(data);
+        let incumbent_encoded = lz4_flex::block::compress_prepend_size(data);
         assert_eq!(
             lz4_harness::decode(
                 &incumbent_encoded,

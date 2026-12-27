@@ -122,7 +122,7 @@ fn receiver() -> LiveStreamReceiver {
 }
 fn raw_client() -> TlsConnector {
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        asupersync::tls::ring_crypto_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .unwrap()
@@ -134,7 +134,7 @@ fn raw_client() -> TlsConnector {
     TlsConnector::new(config)
 }
 fn raw_server() -> TlsAcceptor {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(asupersync::tls::ring_crypto_provider());
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots()),
         Arc::clone(&provider),

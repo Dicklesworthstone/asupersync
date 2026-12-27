@@ -1857,7 +1857,7 @@ mod compression_tests {
             .expect("write event count");
 
         let oversized_len = u32::try_from(MAX_EVENT_LEN + 1).expect("event limit fits in u32");
-        let compressed = lz4_flex::compress_prepend_size(&oversized_len.to_le_bytes());
+        let compressed = lz4_flex::block::compress_prepend_size(&oversized_len.to_le_bytes());
         let chunk_len = u32::try_from(compressed.len()).expect("compressed chunk fits in u32");
         file.write_all(&chunk_len.to_le_bytes())
             .expect("write chunk len");
@@ -1892,7 +1892,7 @@ mod compression_tests {
             .expect("write event count");
 
         let oversized_len = u32::try_from(MAX_EVENT_LEN + 1).expect("event limit fits in u32");
-        let compressed = lz4_flex::compress_prepend_size(&oversized_len.to_le_bytes());
+        let compressed = lz4_flex::block::compress_prepend_size(&oversized_len.to_le_bytes());
         let chunk_len = u32::try_from(compressed.len()).expect("compressed chunk fits in u32");
         file.write_all(&chunk_len.to_le_bytes())
             .expect("write chunk len");

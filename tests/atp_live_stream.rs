@@ -679,7 +679,7 @@ mod live_writer {
     }
 
     fn raw_server_config() -> rustls::ServerConfig {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(asupersync::tls::ring_crypto_provider());
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots()),
             Arc::clone(&provider),
@@ -1410,7 +1410,7 @@ fn raw_client_config() -> rustls::ClientConfig {
         .unwrap()
         .unwrap();
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        asupersync::tls::ring_crypto_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .unwrap()
@@ -1540,7 +1540,7 @@ fn live_sender_requires_the_exact_final_proof_even_for_an_empty_source() {
             .unwrap();
         let address = listener.local_addr().unwrap();
         let peer = async {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(asupersync::tls::ring_crypto_provider());
             let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
                 Arc::new(roots()),
                 Arc::clone(&provider),

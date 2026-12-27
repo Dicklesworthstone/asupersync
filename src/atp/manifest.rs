@@ -15,9 +15,6 @@ use crate::atp::object::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-
-#[cfg(feature = "trace-compression")]
-use lz4_flex;
 use std::fmt;
 
 /// Manifest format version for backward compatibility.
@@ -3035,7 +3032,7 @@ impl Manifest {
 
     #[cfg(feature = "trace-compression")]
     fn lz4_compressed_len(content: &[u8]) -> Option<usize> {
-        Some(lz4_flex::compress_prepend_size(content).len())
+        Some(lz4_flex::block::compress_prepend_size(content).len())
     }
 
     #[cfg(not(feature = "trace-compression"))]

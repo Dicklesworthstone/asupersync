@@ -100,7 +100,7 @@ fn canonical_event_frames(events: &[ReplayEvent]) -> Vec<u8> {
 fn manual_v2_incumbent_trace(metadata: &TraceMetadata, events: &[ReplayEvent]) -> Vec<u8> {
     let metadata_bytes = rmp_serde::to_vec(metadata).expect("serialize metadata");
     let frames = canonical_event_frames(events);
-    let compressed = lz4_flex::compress_prepend_size(&frames);
+    let compressed = lz4_flex::block::compress_prepend_size(&frames);
     let mut trace = Vec::new();
     trace.extend_from_slice(TRACE_MAGIC);
     trace.extend_from_slice(&2u16.to_le_bytes());
@@ -396,14 +396,21 @@ fn lz4_cross_version_artifact() {
         }
     }
 
-    assert_eq!(
+    // lz4_flex 0.14 wrote the retained blocks, and another version may choose other matches for the
+    // same events. Everything before the first block stays the same, the digest of the events too.
+    let written = [
         manual_v2_incumbent_trace(&expected_metadata, &expected_events),
-        artifact_bytes(&corpus["artifacts"][0])
-    );
-    assert_eq!(
         current_trace_bytes(false),
-        artifact_bytes(&corpus["artifacts"][1])
-    );
+    ];
+    for (index, written) in written.iter().enumerate() {
+        let retained = artifact_bytes(&corpus["artifacts"][index]);
+        let chunk = current_chunk_offset(&retained);
+        assert_eq!(written[..chunk], retained[..chunk]);
+        let path = workspace.path().join(format!("written-{index}.trace"));
+        write_bytes(&path, written);
+        assert_eq!(decode_with_incumbent(&path).unwrap(), expected_events);
+        assert_eq!(decode_with_owned(&path).unwrap(), expected_events);
+    }
 }
 
 #[test]
@@ -629,7 +636,7 @@ fn measured_go_no_go_probe() {
     let incumbent_start = Instant::now();
     let mut incumbent = Vec::new();
     for _ in 0..iterations {
-        incumbent = lz4_flex::compress_prepend_size(black_box(&payload));
+        incumbent = lz4_flex::block::compress_prepend_size(black_box(&payload));
     }
     let incumbent_encode_nanos = incumbent_start.elapsed().as_nanos();
 
@@ -643,7 +650,7 @@ fn measured_go_no_go_probe() {
     let incumbent_decode_start = Instant::now();
     for _ in 0..iterations {
         assert_eq!(
-            lz4_flex::decompress_size_prepended(black_box(&candidate))
+            lz4_flex::block::decompress_size_prepended(black_box(&candidate))
                 .expect("incumbent decodes owned"),
             payload
         );

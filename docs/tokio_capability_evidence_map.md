@@ -138,7 +138,7 @@ Counts are approximate (±10%) from automated `#[test]`/`#[cfg(test)]` scanning.
 | Tests (inline) | All net source files |
 | Tests (integration) | `tests/net_tcp.rs`, `tests/net_udp.rs`, `tests/net_unix.rs`, `tests/net_quic.rs`, `tests/net_verification.rs`, `tests/network_fault_simulation.rs`, `tests/lab_network.rs` |
 | Test count | ~677 |
-| Deps | `socket2 0.6`, `libc 0.2`, `nix 0.31` |
+| Deps | `socket2 0.6`, `libc 0.2`, `nix 0.32` |
 
 ### F11 — DNS Resolution
 
@@ -232,7 +232,7 @@ Counts are approximate (±10%) from automated `#[test]`/`#[cfg(test)]` scanning.
 | Tests (inline) | All messaging source files |
 | Tests (integration) | `tests/e2e_messaging.rs` |
 | Test count | ~185 |
-| Deps | `rdkafka 0.39` (optional) |
+| Deps | `rdkafka 0.40` (optional) |
 
 ### F20 — Service / Middleware Stack
 

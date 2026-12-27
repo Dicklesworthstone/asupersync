@@ -601,7 +601,7 @@ fn authenticated_tls_upgrade_preserves_explicit_trust_identity_and_first_frame()
         let address = listener.local_addr().unwrap();
         let peer = std::thread::spawn(move || {
             let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                crate::tls::ring_crypto_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -630,7 +630,7 @@ fn authenticated_tls_upgrade_preserves_explicit_trust_identity_and_first_frame()
             let cx = Cx::current().unwrap();
             let mut roots = rustls::RootCertStore::empty();
             roots.add(CertificateDer::from_pem_slice(CERT).unwrap()).unwrap();
-            let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::ring_crypto_provider()))
                 .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
             config.alpn_protocols = vec![b"http/1.1".to_vec()];
             let connector = TlsConnector::new(config);

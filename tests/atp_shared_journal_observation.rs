@@ -181,7 +181,7 @@ struct Peer {
 impl Peer {
     fn connect(address: SocketAddr, name: &str) -> Self {
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            asupersync::tls::ring_crypto_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

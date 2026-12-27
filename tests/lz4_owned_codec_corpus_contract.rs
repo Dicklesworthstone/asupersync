@@ -180,7 +180,7 @@ fn independent_valid_vectors_decode_with_owned_and_incumbent_codecs() {
         });
         assert_eq!(decoded, expected, "{} owned decode", text(row, "vector_id"));
         assert_eq!(
-            lz4_flex::decompress_size_prepended(&encoded).unwrap_or_else(|error| panic!(
+            lz4_flex::block::decompress_size_prepended(&encoded).unwrap_or_else(|error| panic!(
                 "{} incumbent decode failed: {error}",
                 text(row, "vector_id")
             )),
@@ -202,7 +202,7 @@ fn independent_valid_vectors_decode_with_owned_and_incumbent_codecs() {
             text(row, "vector_id")
         );
         assert_eq!(
-            lz4_flex::decompress_size_prepended(&first)
+            lz4_flex::block::decompress_size_prepended(&first)
                 .expect("incumbent must decode owned output"),
             expected
         );
@@ -281,7 +281,7 @@ fn every_truncation_and_single_bit_mutation_stays_bounded() {
                 ) {
                     assert!(decoded.len() <= TEST_LIMIT_BYTES);
                     assert_eq!(
-                        lz4_flex::decompress_size_prepended(&mutated)
+                        lz4_flex::block::decompress_size_prepended(&mutated)
                             .expect("incumbent must decode every owned-accepted mutation"),
                         decoded
                     );
@@ -313,12 +313,12 @@ proptest! {
             payload.clone()
         );
         prop_assert_eq!(
-            lz4_flex::decompress_size_prepended(&first)
+            lz4_flex::block::decompress_size_prepended(&first)
                 .expect("incumbent must decode owned output"),
             payload.clone()
         );
 
-        let incumbent = lz4_flex::compress_prepend_size(&payload);
+        let incumbent = lz4_flex::block::compress_prepend_size(&payload);
         prop_assert_eq!(
             lz4_harness::decode(
                 &incumbent,
@@ -338,7 +338,7 @@ fn fuzz_target_is_current_version_bounded_and_campaign_scoped() {
     let manifest = read_repo_file(FUZZ_MANIFEST_PATH);
     let target = read_repo_file(FUZZ_TARGET_PATH);
 
-    assert!(manifest.contains("lz4_flex = \"=0.14.0\""));
+    assert!(manifest.contains("lz4_flex = \"=1.0.0\""));
     assert!(!manifest.contains("lz4_flex = \"0.13\""));
     assert_eq!(
         sha256_hex(manifest.as_bytes()),

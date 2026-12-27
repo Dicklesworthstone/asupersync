@@ -630,7 +630,7 @@ franken-kernel = { version = "0.7.0", path = "franken_kernel", optional = true }
 # Optional conformance tooling (CLI + reports) - removed to break cyclic dependency
 # conformance = { package = "asupersync-conformance", version = "0.6.0", path = "conformance", optional = true }
 # Optional LZ4 compression for trace files
-lz4_flex = { version = "0.14", optional = true }
+lz4_flex = { version = "1.0", optional = true }
 # Optional visibility macro for test-internals feature
 visibility = { version = "0.1", optional = true }
 # Optional arbitrary derive support for fuzzing
@@ -645,7 +645,7 @@ tokio = { version = "1.0", features = ["rt", "fs", "process"], optional = true }
 num_cpus = { version = "1.0", optional = true }
 whoami = { version = "2", optional = true }
 # TLS support via rustls
-rustls = { version = "0.23.39", default-features = false, features = ["std", "tls12"], optional = true }
+rustls = { version = "0.23.47", default-features = false, features = ["std", "tls12"], optional = true }
 rustls-pki-types = { version = "1.14.1", optional = true }
 # Optional native root certificates
 rustls-native-certs = { version = "0.8", optional = true }
@@ -672,7 +672,7 @@ serde_yaml = { version = "0.9", optional = true }
 # SQLite async wrapper - bundled by default for portability; "hooks" enables
 # progress_handler for budget-derived statement timeouts
 # (br-asupersync-server-stack-hardening-eeexl1.1.2)
-rusqlite = { version = "0.43", features = ["bundled", "hooks"], optional = true }
+rusqlite = { version = "0.44", features = ["bundled", "hooks"], optional = true }
 # SQL parser for secure SQL surface validation (asupersync-dn5hn8)
 sqlparser = { version = "0.64", optional = true }
 # SHA-256 for HMAC-SHA256 (Macaroon caveat chains) and PostgreSQL SCRAM. Wipe
@@ -691,7 +691,7 @@ crc32fast = { version = "1.4", optional = true }
 # QUIC/HTTP3 is intentionally native-only for ATP and the runtime core.
 # Do not add an external QUIC/H3 stack dependency here.
 # Kafka client integration via rdkafka (optional, requires librdkafka on the system).
-rdkafka = { version = "0.39", default-features = false, optional = true }
+rdkafka = { version = "0.40", default-features = false, optional = true }
 # Systematic concurrency testing for scheduler (loom-tests feature)
 loom = { version = "0.7", optional = true }
 # Stack trace capture for lab oracle violations
@@ -719,7 +719,7 @@ io-uring = { version = "0.7", optional = true }
 # `asupersync-signal-poll-win` with sub-ms latency on signal delivery
 # and proper kernel-event-driven wakeup on runtime drop.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", optional = true, features = [
+windows-sys = { version = "0.101.0", optional = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
@@ -767,7 +767,7 @@ web-sys = { version = "0.3", features = [
 polling = { version = "3.11", optional = true }
 socket2 = { version = "0.6", features = ["all"], optional = true }
 libc = { version = "0.2", optional = true }
-nix = { version = "0.31", features = ["dir", "fs", "net", "poll", "process", "signal", "socket", "time", "uio", "user"], optional = true }
+nix = { version = "0.32", features = ["dir", "fs", "net", "poll", "process", "signal", "socket", "time", "uio", "user"], optional = true }
 signal-hook = { version = "0.4", optional = true }
 aes-gcm = { version = "0.11", optional = true }
 chacha20poly1305 = { version = "0.11", optional = true }
@@ -802,7 +802,7 @@ opentelemetry_sdk = { version = "0.32", default-features = false, features = ["m
 # Dev-only OTLP wire fixtures use tonic-generated protobuf messages; this edge
 # is scoped to tests/fuzzing and not to the default or metrics production graph.
 opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "logs"] }
-lz4_flex = "0.14"
+lz4_flex = "1.0"
 toml = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 rayon = "1.12"

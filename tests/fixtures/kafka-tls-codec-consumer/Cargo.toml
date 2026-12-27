@@ -14,7 +14,7 @@ vendored-openssl = ["rdkafka/ssl-vendored"]
 
 [dependencies]
 asupersync = { path = "../../.." }
-rdkafka = { version = "0.39", default-features = false, features = ["ssl", "libz", "zstd"] }
+rdkafka = { version = "0.40", default-features = false, features = ["ssl", "libz", "zstd"] }
 
 [dev-dependencies]
 flate2 = "1.1"

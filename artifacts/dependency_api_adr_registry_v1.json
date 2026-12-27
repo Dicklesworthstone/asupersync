@@ -4809,7 +4809,7 @@
         },
         {
           "name": "rdkafka",
-          "cargo_definition": "rdkafka = { version = \"0.39\", default-features = false, optional = true }",
+          "cargo_definition": "rdkafka = { version = \"0.40\", default-features = false, optional = true }",
           "effect": "The client backend. Default features are off and none are added back, which is what keeps tokio and the compression shim crates out of the graph.",
           "must_remain": true,
           "no_tokio_guarantee": "Turning any default feature back on risks reintroducing a tokio edge and must be re-verified against the production graph lane."

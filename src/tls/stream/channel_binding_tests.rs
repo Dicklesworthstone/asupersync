@@ -129,7 +129,7 @@ fn configs(
         }
     }
     // Explicit providers avoid process-global installation and test races.
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = crate::tls::ring_crypto_provider();
     if let Some(suite) = suite {
         provider.cipher_suites.retain(|s| s.suite() == suite);
         assert!(!provider.cipher_suites.is_empty());

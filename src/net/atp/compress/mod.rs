@@ -352,7 +352,7 @@ impl CompressionEngine {
 
     /// Compress using LZ4.
     fn compress_lz4(data: &[u8], _level: u8) -> Result<Vec<u8>, CompressionError> {
-        Ok(lz4_flex::compress_prepend_size(data))
+        Ok(lz4_flex::block::compress_prepend_size(data))
     }
 
     /// Decompress LZ4.
@@ -366,7 +366,7 @@ impl CompressionEngine {
             ));
         }
 
-        let decompressed = lz4_flex::decompress_size_prepended(compressed)
+        let decompressed = lz4_flex::block::decompress_size_prepended(compressed)
             .map_err(|e| CompressionError::DecompressionFailed(e.to_string()))?;
 
         if decompressed.len() != expected_size {

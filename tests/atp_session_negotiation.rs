@@ -1606,7 +1606,7 @@ mod extension_wire {
     }
 
     fn tls_configs() -> (TlsConnector, TlsAcceptor) {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(asupersync::tls::ring_crypto_provider());
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate()).unwrap();
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(

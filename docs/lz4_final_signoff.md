@@ -22,6 +22,9 @@ cutover.
 | Owned block codec | `KEEP_SHADOW_ONLY` | It remains private and selectable only through the `test-internals` integration harness. |
 | ATP LZ4 consumers | `OUT_OF_SCOPE_KEEP` | Five production call sites belong to the ATP/HTTP compression campaign and independently prevent dependency exit. |
 
+Since December 2026 the workspace depends on `lz4_flex` 1.0. The verdict and every
+measurement here were recorded with 0.14.0 and have not been repeated.
+
 Every production `TraceWriter`, `TraceReader`, iterator, migration, and CLI
 journey continues through `Lz4Codec::Incumbent`. The owned enum branch and
 integration harness exist only when both `trace-compression` and

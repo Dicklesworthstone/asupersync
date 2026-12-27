@@ -131,7 +131,7 @@ fn endpoints(
     version: &'static SupportedProtocolVersion,
     suite: CipherSuite,
 ) -> (TlsConnector, TlsAcceptor) {
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = crate::tls::ring_crypto_provider();
     provider
         .cipher_suites
         .retain(|candidate| candidate.suite() == suite);

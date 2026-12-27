@@ -52,7 +52,7 @@ and excludes the native I/O / socket / signal / native-crypto crates from
 polling = "3.11"
 socket2 = "0.6"
 libc = "0.2"
-nix = "0.31"
+nix = "0.32"
 signal-hook = "0.4"
 aes-gcm = "0.10.3"
 chacha20poly1305 = "0.10.1"

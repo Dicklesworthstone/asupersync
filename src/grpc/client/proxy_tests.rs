@@ -794,17 +794,16 @@ fn tls_server<T: Read + Write>(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/tls/server.key"
     ));
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![CertificateDer::from_pem_slice(CERT).unwrap()],
-        PrivateKeyDer::from_pem_slice(key).unwrap(),
-    )
-    .unwrap();
+    let mut config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls::ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_slice(CERT).unwrap()],
+                PrivateKeyDer::from_pem_slice(key).unwrap(),
+            )
+            .unwrap();
     if !protocol.is_empty() {
         config.alpn_protocols = vec![protocol.to_vec()];
     }
@@ -820,13 +819,12 @@ fn origin_connector(trust: bool) -> crate::tls::TlsConnector {
             .add(CertificateDer::from_pem_slice(CERT).unwrap())
             .unwrap();
     }
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec()];
     crate::tls::TlsConnector::new(config)
 }

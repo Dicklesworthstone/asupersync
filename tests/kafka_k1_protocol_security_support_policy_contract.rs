@@ -1363,7 +1363,7 @@ fn check_source_and_document(root: &Path) -> Result<(), String> {
 
     let manifest = read_text(root, MANIFEST_PATH)?;
     if !manifest
-        .contains("rdkafka = { version = \"0.39\", default-features = false, optional = true }")
+        .contains("rdkafka = { version = \"0.40\", default-features = false, optional = true }")
     {
         return Err("root rdkafka declaration drifted".to_owned());
     }

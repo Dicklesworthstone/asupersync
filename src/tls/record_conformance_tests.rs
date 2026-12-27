@@ -14,7 +14,7 @@
 #[cfg(all(test, feature = "tls"))]
 mod tests {
     use crate::test_utils::{init_test_logging, run_test_with_cx};
-    use rustls::crypto::ring::default_provider;
+    use crate::tls::ring_crypto_provider as default_provider;
     use rustls::pki_types::{
         CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, ServerName,
         pem::PemObject,

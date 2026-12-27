@@ -258,20 +258,32 @@ fn production_lz4_api_census_matches_source() {
     );
 
     let trace = read_repo_file_with_inline_tests("src/trace/file.rs");
-    assert_eq!(count(&trace, "lz4_flex::compress_prepend_size"), 3);
-    assert_eq!(count(&trace, "lz4_flex::decompress_size_prepended"), 1);
+    assert_eq!(count(&trace, "lz4_flex::block::compress_prepend_size"), 3);
+    assert_eq!(
+        count(&trace, "lz4_flex::block::decompress_size_prepended"),
+        1
+    );
     assert_eq!(count(&trace, "lz4_flex::block::DecompressError"), 0);
 
     let manifest = read_repo_file_with_inline_tests("src/atp/manifest.rs");
-    assert_eq!(count(&manifest, "lz4_flex::compress_prepend_size"), 1);
+    assert_eq!(
+        count(&manifest, "lz4_flex::block::compress_prepend_size"),
+        1
+    );
 
     let service = read_repo_file_with_inline_tests("src/net/atp/compress/mod.rs");
-    assert_eq!(count(&service, "lz4_flex::compress_prepend_size"), 2);
-    assert_eq!(count(&service, "lz4_flex::decompress_size_prepended"), 1);
+    assert_eq!(count(&service, "lz4_flex::block::compress_prepend_size"), 2);
+    assert_eq!(
+        count(&service, "lz4_flex::block::decompress_size_prepended"),
+        1
+    );
 
     let adapter = read_repo_file_with_inline_tests("src/net/atp/compress/algorithms.rs");
-    assert_eq!(count(&adapter, "lz4_flex::compress_prepend_size"), 1);
-    assert_eq!(count(&adapter, "lz4_flex::decompress_size_prepended"), 1);
+    assert_eq!(count(&adapter, "lz4_flex::block::compress_prepend_size"), 1);
+    assert_eq!(
+        count(&adapter, "lz4_flex::block::decompress_size_prepended"),
+        1
+    );
 }
 
 #[test]
@@ -292,13 +304,15 @@ fn manifest_lock_and_a3_fuzz_version_transition_are_frozen() {
     );
     assert_eq!(graph["fuzz_edge"]["parity_state"], "VERSION_DRIFT_RISK");
 
+    // The packet keeps 0.14.0: its receipts were measured with that version. The
+    // dependency follows the current release, so ask the manifest and the lock.
     let manifest = read_repo_file("Cargo.toml");
-    assert!(manifest.contains("trace-compression = [\"dep:lz4_flex\"]"));
-    assert!(manifest.contains("lz4_flex = { version = \"0.14\", optional = true }"));
-    assert!(manifest.contains("lz4_flex = \"0.14\""));
+    assert!(manifest.contains("trace-compression = [\"full-runtime\", \"dep:lz4_flex\"]"));
+    assert!(manifest.contains("lz4_flex = { version = \"1.0\", optional = true }"));
+    assert!(manifest.contains("lz4_flex = \"1.0\""));
 
     let fuzz_manifest = read_repo_file("fuzz/Cargo.toml");
-    assert!(fuzz_manifest.contains("lz4_flex = \"=0.14.0\""));
+    assert!(fuzz_manifest.contains("lz4_flex = \"=1.0.0\""));
     assert!(!fuzz_manifest.contains("lz4_flex = \"0.13\""));
     let a3 = parse_repo_json(A3_CORPUS_PATH);
     let transition = object(&a3, "fuzz_contract");
@@ -309,7 +323,7 @@ fn manifest_lock_and_a3_fuzz_version_transition_are_frozen() {
         transition["a3_manifest_sha256"]
     );
     let root_lock = read_repo_file("Cargo.lock");
-    assert!(root_lock.contains("name = \"lz4_flex\"\nversion = \"0.14.0\""));
+    assert!(root_lock.contains("name = \"lz4_flex\"\nversion = \"1.0.0\""));
 }
 
 #[test]
@@ -623,11 +637,11 @@ fn representative_payload_ratios_are_reproducible() {
         let started = Instant::now();
         let mut compressed = Vec::new();
         for _ in 0..iterations {
-            compressed = lz4_flex::compress_prepend_size(std::hint::black_box(&payload));
+            compressed = lz4_flex::block::compress_prepend_size(std::hint::black_box(&payload));
             std::hint::black_box(&compressed);
         }
         let elapsed = started.elapsed();
-        let decoded = lz4_flex::decompress_size_prepended(&compressed)
+        let decoded = lz4_flex::block::decompress_size_prepended(&compressed)
             .unwrap_or_else(|error| panic!("{name} must decode: {error}"));
         assert_eq!(decoded, payload, "{name} roundtrip");
 

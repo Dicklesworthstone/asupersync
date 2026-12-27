@@ -410,19 +410,21 @@ fn live_registry_policy_manifest_lock_and_defaults_remain_keep() {
     assert_eq!(binding["dependency_exit_allowed"], false);
     assert_eq!(binding["migration_class"], "VERSIONED_DATA");
 
+    // The packet keeps 0.14.0: its receipts were measured with that version. The
+    // dependency follows the current release, so ask the manifest and the lock.
     let manifest = read_repo_file(MANIFEST_PATH);
     for marker in [
-        "trace-compression = [\"dep:lz4_flex\"]",
-        "lz4_flex = { version = \"0.14\", optional = true }",
-        "lz4_flex = \"0.14\"",
+        "trace-compression = [\"full-runtime\", \"dep:lz4_flex\"]",
+        "lz4_flex = { version = \"1.0\", optional = true }",
+        "lz4_flex = \"1.0\"",
     ] {
         assert!(manifest.contains(marker), "manifest lost {marker}");
     }
     let lock = package(&read_repo_file(LOCK_PATH), "lz4_flex");
-    assert_eq!(lock.get("version").map(String::as_str), Some("0.14.0"));
+    assert_eq!(lock.get("version").map(String::as_str), Some("1.0.0"));
     assert_eq!(
         lock.get("checksum").map(String::as_str),
-        Some("ecbdfe44b1bd960b68170b417450a628c43f7cf56bb3c5317e61cb230ee7f226")
+        Some("fd299669dda1653203f6964918007a601ac97198f71d3db01c6037f32f0c15db")
     );
 
     let source = read_repo_file(TRACE_SOURCE_PATH);
@@ -460,40 +462,43 @@ fn graph_oracle_format_gap_and_rollback_boundaries_are_explicit() {
     assert_eq!(graph["atp_production_call_sites"], 5);
 
     let trace = read_repo_file_with_inline_tests(TRACE_SOURCE_PATH);
-    assert_eq!(count(&trace, "lz4_flex::compress_prepend_size"), 3);
-    assert_eq!(count(&trace, "lz4_flex::decompress_size_prepended"), 1);
+    assert_eq!(count(&trace, "lz4_flex::block::compress_prepend_size"), 3);
+    assert_eq!(
+        count(&trace, "lz4_flex::block::decompress_size_prepended"),
+        1
+    );
     assert_eq!(
         count(
             &read_repo_file_with_inline_tests("src/net/atp/compress/mod.rs"),
-            "lz4_flex::compress_prepend_size"
+            "lz4_flex::block::compress_prepend_size"
         ),
         2
     );
     assert_eq!(
         count(
             &read_repo_file_with_inline_tests("src/net/atp/compress/mod.rs"),
-            "lz4_flex::decompress_size_prepended"
+            "lz4_flex::block::decompress_size_prepended"
         ),
         1
     );
     assert_eq!(
         count(
             &read_repo_file_with_inline_tests("src/net/atp/compress/algorithms.rs"),
-            "lz4_flex::compress_prepend_size"
+            "lz4_flex::block::compress_prepend_size"
         ),
         1
     );
     assert_eq!(
         count(
             &read_repo_file_with_inline_tests("src/net/atp/compress/algorithms.rs"),
-            "lz4_flex::decompress_size_prepended"
+            "lz4_flex::block::decompress_size_prepended"
         ),
         1
     );
     assert_eq!(
         count(
             &read_repo_file_with_inline_tests("src/atp/manifest.rs"),
-            "lz4_flex::compress_prepend_size"
+            "lz4_flex::block::compress_prepend_size"
         ),
         1
     );

@@ -261,8 +261,8 @@ fn parse_client_hello_layout(bytes: &[u8]) -> ClientHelloLayout {
 
 #[cfg(feature = "tls")]
 fn make_client_hello(alpn_protocols: &[&[u8]]) -> Vec<u8> {
+    use crate::tls::ring_crypto_provider as default_provider;
     use rustls::ClientConfig;
-    use rustls::crypto::ring::default_provider;
     use rustls::pki_types::ServerName;
 
     let mut config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
@@ -1074,8 +1074,8 @@ fn require_sni_propagates_to_acceptor() {
 #[cfg(feature = "tls")]
 #[test]
 fn require_sni_refuses_a_hello_without_sni_before_sending_the_certificate() {
+    use crate::tls::ring_crypto_provider as default_provider;
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use rustls::crypto::ring::default_provider;
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1722,7 +1722,7 @@ fn test_early_data_refuses_tls12_only_and_non_tls13_providers() {
     // Custom crypto provider stripped of all TLS 1.3 cipher suites must refuse 0-RTT.
     #[cfg(feature = "tls-ring")]
     {
-        let mut tls12_provider = rustls::crypto::ring::default_provider();
+        let mut tls12_provider = crate::tls::ring_crypto_provider();
         tls12_provider
             .cipher_suites
             .retain(|suite| !matches!(suite, rustls::SupportedCipherSuite::Tls13(_)));

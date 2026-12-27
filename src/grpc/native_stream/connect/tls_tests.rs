@@ -84,7 +84,7 @@ fn connector(trust_fixture: bool) -> TlsConnector {
             .add(CertificateDer::from_pem_slice(CERT).unwrap())
             .unwrap();
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::ring_crypto_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -98,7 +98,7 @@ fn server(
     socket: StdTcpStream,
     h2: bool,
 ) -> rustls::StreamOwned<rustls::ServerConnection, StdTcpStream> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::ring_crypto_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()

@@ -258,7 +258,7 @@ fn authenticated_symbol_frames_work_over_verified_tls_and_owned_stream_halves() 
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/tls/server.key"
     ));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::ring_crypto_provider());
     let server = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .unwrap()

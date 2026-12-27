@@ -164,7 +164,7 @@ fn zero_rtt_refuses_unsupported_protocol_ceiling_and_provider() {
 
     #[cfg(feature = "tls-ring")]
     {
-        let mut provider = rustls::crypto::ring::default_provider();
+        let mut provider = asupersync::tls::ring_crypto_provider();
         provider
             .cipher_suites
             .retain(|suite| !matches!(suite, rustls::SupportedCipherSuite::Tls13(_)));

@@ -188,7 +188,7 @@ impl CompressionAdapter for Lz4Adapter {
     ) -> Result<Vec<u8>, CompressionError> {
         self.validate_params(params)?;
 
-        Ok(lz4_flex::compress_prepend_size(data))
+        Ok(lz4_flex::block::compress_prepend_size(data))
     }
 
     fn decompress(
@@ -206,7 +206,7 @@ impl CompressionAdapter for Lz4Adapter {
             ));
         }
 
-        let decompressed = lz4_flex::decompress_size_prepended(data)
+        let decompressed = lz4_flex::block::decompress_size_prepended(data)
             .map_err(|e| CompressionError::DecompressionFailed(e.to_string()))?;
 
         if decompressed.len() != expected_size {

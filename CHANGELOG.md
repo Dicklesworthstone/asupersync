@@ -18,6 +18,24 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **The crates below this one are at their current releases (`asupersync-bi2462.321`)**:
+    both lock files are refreshed, and seven crates move to a new line: `rusqlite` 0.44 (with
+    SQLite 3.55.0), `rdkafka` 0.40 (with librdkafka 2.16.0), `lz4_flex` 1.0, `nix` 0.32,
+    `windows-sys` 0.101, and for tests and tools `prometheus-client` 0.26 and `walkdir` 3.1.
+    An application that names `rusqlite` or `rdkafka` in its own manifest has to raise that
+    line to `0.44` or `0.40`: Cargo refuses two versions that link the same C library.
+    `SqliteValue` now implements `ToSql` of `rusqlite` 0.44. LZ4 blocks whose size header is
+    impossible for their length are refused before anything is decoded. The same events can give a
+    compressed trace file of other bytes than before; older files are read as they were. `rustls`
+    is needed from 0.23.47 on: the native QUIC handshake now refuses a TLS message that goes on in
+    another packet number space. `asupersync::tls::ring_crypto_provider()` returns the ring provider
+    of the `tls` feature, whose own function `rustls` deprecates since 0.23.48. `smallvec` 2,
+    `parking_lot` 0.13, `opentelemetry` 0.33 and `nkeys` 0.6 are not taken, because their
+    types are part of this crate's public signatures.
+    `nkeys` 0.5 came in earlier in this cycle and brings `curve25519-dalek` 5.1.0. Every release up
+    to 0.7.0 resolves to 4.1.3, whose AVX-512 code can compute a wrong product when it was built with
+    nightly (`RUSTSEC-2026-0620`). `KeyStore::active_key_pair()` therefore returns the `KeyPair` of
+    `nkeys` 0.5.
   - **`atp send --mirror` lists what only the destination has, and `--delete` removes it
     (`asupersync-bi2462.284`)**: the library could mirror over TCP, but no program offered
     it, and the RQ and QUIC receivers never did it. All three transports now do, also over

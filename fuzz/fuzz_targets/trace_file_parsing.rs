@@ -101,7 +101,7 @@ fn observe_direct_lz4(data: &[u8]) {
     if decompressed_len <= MAX_DIRECT_DECOMPRESSED_LEN {
         observe_result(
             "LZ4 size-prepended decompression",
-            lz4_flex::decompress_size_prepended(data),
+            lz4_flex::block::decompress_size_prepended(data),
         );
     }
 }
@@ -180,7 +180,7 @@ fuzz_target!(|data: &[u8]| {
 
     // Test LZ4 decompression directly to catch decompression bombs and invalid streams
     if data.len() >= 8 {
-        // lz4_flex::decompress_size_prepended expects first 4 bytes to be decompressed size
+        // lz4_flex::block::decompress_size_prepended expects first 4 bytes to be decompressed size
         observe_direct_lz4(data);
     }
 

@@ -185,7 +185,7 @@ bytes = "1.11"
 uuid = { version = "1.0", features = ["v4"] }
 hyper = { version = "1", features = ["client", "http1"] }
 urlencoding = "2.1"
-prometheus-client = "0.25"
+prometheus-client = "0.26"
 opentelemetry = { version = "0.32", features = ["trace"] }
 opentelemetry_sdk = { version = "0.32", features = ["rt-tokio", "trace", "metrics", "testing"] }
 opentelemetry-proto = "0.32"

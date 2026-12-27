@@ -101,7 +101,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        asupersync::tls::ring_crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -123,7 +123,7 @@ fn make_acceptor() -> TlsAcceptor {
 }
 
 fn make_client_config_accepting_any() -> rustls::ClientConfig {
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    rustls::ClientConfig::builder_with_provider(Arc::new(asupersync::tls::ring_crypto_provider()))
         .with_safe_default_protocol_versions()
         .expect("default protocol versions")
         .dangerous()

@@ -189,7 +189,7 @@ fn server_config(leaf: &[u8]) -> Arc<rustls::ServerConfig> {
     let key = PrivateKeyDer::from_pem_slice(KEY).unwrap();
     Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            asupersync::tls::ring_crypto_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

@@ -87,7 +87,7 @@ fn a_missing_crypto_provider_is_a_configuration_error_naming_the_fixes() {
 #[test]
 fn the_ring_build_links_the_ring_provider() {
     let linked = super::linked_crypto_provider().expect("tls-ring links ring");
-    let ring = rustls::crypto::ring::default_provider();
+    let ring = crate::tls::ring_crypto_provider();
     let suites = |provider: &rustls::crypto::CryptoProvider| {
         provider
             .cipher_suites
@@ -106,7 +106,7 @@ fn the_core_build_links_no_provider() {
 
 #[cfg(feature = "tls-ring")]
 fn ring_provider(suites: &[rustls::CipherSuite]) -> Provider {
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = crate::tls::ring_crypto_provider();
     if !suites.is_empty() {
         provider
             .cipher_suites
@@ -299,7 +299,7 @@ fn the_stream_reports_the_key_exchange_and_the_peer_chain() {
     // An explicit provider limited to one group decides the key exchange,
     // and two different limits give two different groups.
     for group in [rustls::NamedGroup::secp256r1, rustls::NamedGroup::X25519] {
-        let mut provider = rustls::crypto::ring::default_provider();
+        let mut provider = crate::tls::ring_crypto_provider();
         provider.kx_groups.retain(|kx| kx.name() == group);
         assert_eq!(provider.kx_groups.len(), 1, "ring has {group:?}");
         let connector = test_connector()
@@ -344,7 +344,7 @@ fn providers_without_a_common_suite_fail_the_handshake() {
 fn ring_provider_without_rsa_signatures() -> Provider {
     use rustls::SignatureScheme;
 
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = crate::tls::ring_crypto_provider();
     let mapping: Vec<_> = provider
         .signature_verification_algorithms
         .mapping

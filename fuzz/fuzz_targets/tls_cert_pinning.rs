@@ -11,9 +11,9 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
+use asupersync::tls::ring_crypto_provider as default_provider;
 use libfuzzer_sys::fuzz_target;
 use rustls::ClientConfig;
-use rustls::crypto::ring::default_provider;
 use std::sync::Arc;
 use std::time::Duration;
 

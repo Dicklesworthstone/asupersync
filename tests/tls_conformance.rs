@@ -129,7 +129,7 @@ It6qWiG3ZDpTxF0+VzavjqDm
         }
 
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            rustls::crypto::ring::default_provider()
+            asupersync::tls::ring_crypto_provider()
                 .signature_verification_algorithms
                 .supported_schemes()
         }
@@ -139,7 +139,7 @@ It6qWiG3ZDpTxF0+VzavjqDm
     fn make_client_config() -> rustls::ClientConfig {
         use std::sync::Arc;
         rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            asupersync::tls::ring_crypto_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -154,7 +154,7 @@ It6qWiG3ZDpTxF0+VzavjqDm
     ) -> rustls::ClientConfig {
         use std::sync::Arc;
         rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            asupersync::tls::ring_crypto_provider(),
         ))
         .with_protocol_versions(versions)
         .unwrap()

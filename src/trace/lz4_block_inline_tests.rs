@@ -108,11 +108,11 @@ fn incumbent_and_owned_codec_accept_each_others_basic_blocks() {
     for payload in payloads {
         let owned = encode_size_prepended(&payload, Limits::TRACE).unwrap();
         assert_eq!(
-            lz4_flex::decompress_size_prepended(&owned).unwrap(),
+            lz4_flex::block::decompress_size_prepended(&owned).unwrap(),
             payload
         );
 
-        let incumbent = lz4_flex::compress_prepend_size(&payload);
+        let incumbent = lz4_flex::block::compress_prepend_size(&payload);
         assert_eq!(
             decode_size_prepended(&incumbent, Limits::TRACE).unwrap(),
             payload
@@ -136,7 +136,7 @@ fn deterministic_roundtrip_sweep_covers_empty_and_mixed_inputs() {
             "length {len}"
         );
         assert_eq!(
-            lz4_flex::decompress_size_prepended(&encoded).unwrap(),
+            lz4_flex::block::decompress_size_prepended(&encoded).unwrap(),
             payload,
             "incumbent decode at length {len}"
         );

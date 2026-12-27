@@ -951,17 +951,16 @@ fn proxy_tls_server(socket: TcpStream) -> rustls::StreamOwned<rustls::ServerConn
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/tls/server.key"
     ));
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![CertificateDer::from_pem_slice(PROXY_TLS_CERT).unwrap()],
-        PrivateKeyDer::from_pem_slice(key).unwrap(),
-    )
-    .unwrap();
+    let mut config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls::ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_slice(PROXY_TLS_CERT).unwrap()],
+                PrivateKeyDer::from_pem_slice(key).unwrap(),
+            )
+            .unwrap();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let connection = rustls::ServerConnection::new(Arc::new(config)).unwrap();
     rustls::StreamOwned::new(connection, socket)

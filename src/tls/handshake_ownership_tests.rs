@@ -19,7 +19,7 @@ const CERT: &[u8] = include_bytes!("../../tests/fixtures/tls/server.crt");
 const KEY: &[u8] = include_bytes!("../../tests/fixtures/tls/server.key");
 
 fn endpoints(version: &'static rustls::SupportedProtocolVersion) -> (TlsConnector, TlsAcceptor) {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::ring_crypto_provider());
     let client = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[version])
         .unwrap()

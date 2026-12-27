@@ -1283,6 +1283,11 @@ impl QuicHandshakeDriver {
                 PEER_CLOSE_CODE
             }));
         }
+        let tls_space = if initial {
+            rustls::quic::Space::Initial
+        } else {
+            rustls::quic::Space::Handshake
+        };
         for (offset, data) in crypto {
             let ready = match self.handshake_crypto_reassembly[space_index]
                 .push(offset.value(), data.as_ref())
@@ -1300,7 +1305,7 @@ impl QuicHandshakeDriver {
                 Err(err) => return Err(err),
             };
             for contiguous in ready {
-                if let Err(err) = self.read_handshake(&contiguous) {
+                if let Err(err) = self.read_handshake_in_space(&contiguous, tls_space) {
                     // The CONNECTION_CLOSE reporting a TLS alert goes to the
                     // packet that drew it, and the handshake ends here.
                     self.peer_connection_id.get_or_insert(peer_src_cid);
@@ -1546,7 +1551,25 @@ impl QuicHandshakeDriver {
     /// supplied in separate calls (rustls requirement); the packet layer already
     /// delivers them per-space, so callers pass one space's CRYPTO data per call.
     pub fn read_handshake(&mut self, data: &[u8]) -> Result<(), QuicTlsError> {
-        self.tls.read_hs(data).map_err(|error| {
+        #[allow(deprecated)] // its successor asks for the space, which this signature has not
+        let read = self.tls.read_hs(data);
+        self.classify_handshake_read(read)
+    }
+
+    /// [`Self::read_handshake`] for CRYPTO data whose packet number space is
+    /// known. A handshake message that goes on in another space is refused
+    /// (RFC 8446 section 5.1: messages do not span key changes).
+    fn read_handshake_in_space(
+        &mut self,
+        data: &[u8],
+        space: rustls::quic::Space,
+    ) -> Result<(), QuicTlsError> {
+        let read = self.tls.read_hs_in_space(data, space);
+        self.classify_handshake_read(read)
+    }
+
+    fn classify_handshake_read(&self, read: Result<(), RustlsError>) -> Result<(), QuicTlsError> {
+        read.map_err(|error| {
             let client = matches!(self.tls, Connection::Client(_));
             if client && matches!(error, RustlsError::InvalidCertificate(_)) {
                 // The client's verifier refused the server's certificate. Report

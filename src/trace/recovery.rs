@@ -260,7 +260,7 @@ impl CrashFrames {
             }
             // Release the old chunk before allocating its replacement.
             self.chunk = Vec::new();
-            self.chunk = lz4_flex::decompress_size_prepended(&compressed).map_err(|_| {
+            self.chunk = lz4_flex::block::decompress_size_prepended(&compressed).map_err(|_| {
                 Self::corrupt(
                     next_event,
                     TraceFileError::Decompression("invalid crash-trace chunk".to_owned()),

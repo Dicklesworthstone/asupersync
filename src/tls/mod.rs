@@ -147,13 +147,26 @@ fn select_crypto_provider(
     })
 }
 
+/// The ring provider that `tls` / `tls-ring` links, by value, so that a caller
+/// can change its lists before passing it on.
+///
+/// rustls 0.23.48 deprecates its own function for this, because ring has no
+/// post-quantum key exchange. The provider works as before. An application that
+/// needs such a key exchange passes another one, see [`resolve_crypto_provider`].
+#[cfg(feature = "tls-ring")]
+#[allow(deprecated)] // the only place that calls it
+#[must_use]
+pub fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// The provider this build links: ring under `tls` / `tls-ring`, none under
 /// `tls-core` alone.
 #[cfg(feature = "tls")]
 fn linked_crypto_provider() -> Option<std::sync::Arc<rustls::crypto::CryptoProvider>> {
     #[cfg(feature = "tls-ring")]
     {
-        Some(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        Some(std::sync::Arc::new(ring_crypto_provider()))
     }
     #[cfg(not(feature = "tls-ring"))]
     {

@@ -158,7 +158,7 @@ fn pair(version: &'static rustls::SupportedProtocolVersion) -> (Stream, Stream) 
     for cert in &chain {
         roots.add(cert.clone()).unwrap();
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::ring_crypto_provider());
     let client = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[version])
         .unwrap()
@@ -941,7 +941,7 @@ fn buffered_certificate_failure_delivers_its_alert_and_remains_a_read_error() {
                 // Keep certificate verification enabled, but intentionally
                 // trust no issuer. Replace only the not-yet-polled client.
                 let config = ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
+                    crate::tls::ring_crypto_provider(),
                 ))
                 .with_protocol_versions(&[version])
                 .unwrap()
