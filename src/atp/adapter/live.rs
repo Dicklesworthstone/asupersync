@@ -40,23 +40,26 @@ use crate::net::atp::embedded::CallerTransferBudget;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "tls")]
 use sha2::{Digest, Sha256};
-#[cfg(feature = "tls")]
-use std::collections::VecDeque;
 use std::fmt;
-#[cfg(feature = "tls")]
-use std::io::{self, Read, Write};
-#[cfg(feature = "tls")]
-use std::net::{SocketAddr, TcpStream};
-#[cfg(feature = "tls")]
-use std::sync::Arc;
-#[cfg(feature = "tls")]
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
-#[cfg(feature = "tls")]
-use std::time::Instant;
 
-#[cfg(all(feature = "http3", feature = "tls"))]
-use crate::cx::Cx;
+#[cfg(feature = "tls")]
+use {
+    crate::cx::Cx,
+    crate::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    crate::net::TcpStream,
+    crate::tls::{TlsConnector, TlsStream},
+    std::collections::VecDeque,
+    std::future::{Future, poll_fn},
+    std::io,
+    std::net::SocketAddr,
+    std::pin::{Pin, pin},
+    std::sync::Arc,
+    std::sync::atomic::{AtomicU64, Ordering},
+    std::task::{Context, Poll},
+    std::time::Instant,
+};
+
 #[cfg(all(feature = "http3", feature = "tls"))]
 use crate::http::h3::{
     NativeH3Client, NativeH3ClientConfig, NativeH3Tunnel, NativeH3TunnelError, NativeH3TunnelEvent,
@@ -72,8 +75,12 @@ use crate::net::quic_native::{
     NativeQuicConnectionConfig, NativeQuicUdpConnection, QuicUdpEndpoint, QuicUdpEndpointConfig,
 };
 
+#[cfg(all(feature = "http3", feature = "tls"))]
+use rustls::pki_types::ServerName;
 #[cfg(feature = "tls")]
-use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
+#[cfg(all(feature = "http3", feature = "tls"))]
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 // What only the test peers use.
 #[cfg(all(feature = "http3", feature = "tls", feature = "test-internals"))]
@@ -84,13 +91,15 @@ use {
     crate::net::quic_native::handshake_driver::server_config,
     crate::net::quic_native::{ManagedEndpointConfig, ManagedEndpointError},
     std::net::UdpSocket,
-    std::task::{Poll, Waker},
+    std::task::Waker,
 };
 #[cfg(all(feature = "tls", feature = "test-internals"))]
 use {
     crate::net::atp::crypto::ProtectedDualTransportReceiver,
     rustls::pki_types::PrivateKeyDer,
+    std::io::{Read, Write},
     std::net::TcpListener,
+    std::sync::atomic::{AtomicBool, AtomicU32},
     std::sync::{Condvar, Mutex},
     std::thread::{self, JoinHandle},
 };
@@ -176,6 +185,32 @@ impl LiveAdapterBudget {
         }
         Ok(())
     }
+
+    /// Refuse a payload that the keys of one session cannot carry, before anything is connected.
+    ///
+    /// The peer seals the most records: one answer to each chunk, one to the manifest, and the
+    /// receipt.
+    #[cfg(feature = "tls")]
+    fn admit(&self, payload_len: usize) -> Result<(), LiveAdapterError> {
+        self.validate()?;
+        let chunks = payload_len.div_ceil(self.max_chunk_bytes).max(1) as u64;
+        let allowed = self.records_per_epoch();
+        if chunks.saturating_add(2) > allowed {
+            return Err(LiveAdapterError::BudgetExceeded {
+                reason: format!(
+                    "{payload_len} bytes make {chunks} chunks, and a session of {allowed} records \
+                     carries {} at most",
+                    allowed.saturating_sub(2)
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Records that one key epoch of a session with this budget may seal in each direction.
+    fn records_per_epoch(&self) -> u64 {
+        self.max_records_per_epoch.max(64)
+    }
 }
 
 /// Authenticated session parameters applying #100 joint control+data AEAD.
@@ -232,7 +267,7 @@ impl LiveSessionSecurity {
             required_suite: self.cipher_suite,
             min_version: ATP_JOINT_CRYPTO_VERSION_V1,
             max_version: ATP_JOINT_CRYPTO_VERSION_V1,
-            max_records_per_epoch: budget.max_records_per_epoch.max(64),
+            max_records_per_epoch: budget.records_per_epoch(),
             max_packet_payload_bytes: budget.max_chunk_bytes.saturating_add(512).max(4096),
         };
         JointTransportSession::establish(
@@ -641,6 +676,9 @@ pub struct PeerObservationSnapshot {
     pub negotiated_protocol: Option<String>,
     /// Negotiated ALPN observed on the server/proxy side.
     pub negotiated_alpn: Option<String>,
+    /// Whether the client ended the session in order after its receipt: with TLS `close_notify`,
+    /// or with the FIN of its HTTP/3 stream.
+    pub orderly_end: bool,
     /// Number of currently active handler workers (must be `0` after drain).
     pub active_workers: u32,
 }
@@ -864,44 +902,47 @@ pub fn encode_connect_udp_capsule(udp_payload: &[u8]) -> Vec<u8> {
 }
 
 /// Attempt to pop one RFC 9298 CONNECT-UDP HTTP `DATAGRAM` capsule from `buf`.
+///
+/// `None` means that `buf` holds no complete UDP payload yet. Complete capsules of another type
+/// (RFC 9297 section 3.2) or with a context ID that nobody registered (RFC 9298 section 5) are
+/// dropped on the way to it.
 pub fn try_pop_connect_udp_capsule(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, LiveAdapterError> {
-    let mut cursor = 0usize;
-    let Some(capsule_type) = decode_quic_varint(buf, &mut cursor) else {
-        return Ok(None);
-    };
-    let Some(capsule_len) = decode_quic_varint(buf, &mut cursor) else {
-        return Ok(None);
-    };
-    let capsule_len_usize =
-        usize::try_from(capsule_len).map_err(|_| LiveAdapterError::Io("capsule length overflow".to_string()))?;
-    if capsule_len_usize > MAX_CONTROL_WIRE_FRAME_BYTES {
-        return Err(LiveAdapterError::Io(format!(
-            "CONNECT-UDP capsule exceeds limit: {capsule_len_usize}"
-        )));
+    loop {
+        let mut cursor = 0usize;
+        let Some(capsule_type) = decode_quic_varint(buf, &mut cursor) else {
+            return Ok(None);
+        };
+        let Some(capsule_len) = decode_quic_varint(buf, &mut cursor) else {
+            return Ok(None);
+        };
+        let capsule_len_usize = usize::try_from(capsule_len)
+            .map_err(|_| LiveAdapterError::Io("capsule length overflow".to_string()))?;
+        if capsule_len_usize > MAX_CONTROL_WIRE_FRAME_BYTES {
+            return Err(LiveAdapterError::Io(format!(
+                "CONNECT-UDP capsule exceeds limit: {capsule_len_usize}"
+            )));
+        }
+        let end = cursor + capsule_len_usize;
+        if buf.len() < end {
+            return Ok(None);
+        }
+        let udp_payload = if capsule_type == 0x00 {
+            let body = &buf[cursor..end];
+            let mut body_cursor = 0usize;
+            let Some(context_id) = decode_quic_varint(body, &mut body_cursor) else {
+                return Err(LiveAdapterError::Io(
+                    "CONNECT-UDP DATAGRAM capsule missing context_id".to_string(),
+                ));
+            };
+            (context_id == 0).then(|| body[body_cursor..].to_vec())
+        } else {
+            None
+        };
+        buf.drain(..end);
+        if udp_payload.is_some() {
+            return Ok(udp_payload);
+        }
     }
-    if buf.len() < cursor + capsule_len_usize {
-        return Ok(None);
-    }
-    if capsule_type != 0x00 {
-        // RFC 9297: ignore unknown capsule types cleanly.
-        buf.drain(0..cursor + capsule_len_usize);
-        return Ok(None);
-    }
-    let body = &buf[cursor..cursor + capsule_len_usize];
-    let mut body_cursor = 0usize;
-    let Some(context_id) = decode_quic_varint(body, &mut body_cursor) else {
-        return Err(LiveAdapterError::Io(
-            "CONNECT-UDP DATAGRAM capsule missing context_id".to_string(),
-        ));
-    };
-    if context_id != 0 {
-        return Err(LiveAdapterError::Io(format!(
-            "unsupported CONNECT-UDP context_id {context_id}"
-        )));
-    }
-    let udp_payload = body[body_cursor..].to_vec();
-    buf.drain(0..cursor + capsule_len_usize);
-    Ok(Some(udp_payload))
 }
 
 fn encode_quic_varint(value: u64, out: &mut Vec<u8>) {
@@ -958,34 +999,67 @@ fn compute_throughput_bps(verified_bytes: u64, elapsed: Duration) -> u64 {
     u64::try_from(scaled).unwrap_or(u64::MAX).max(1)
 }
 
-/// Counting I/O wrapper around a live `TcpStream` so actual ciphertext wire
-/// bytes (including TLS record headers and AEAD tags) are measured directly.
+/// Counting wrapper around a live socket, so that actual ciphertext wire bytes
+/// (including TLS record headers and AEAD tags) are measured directly.
 #[cfg(feature = "tls")]
-struct CountingTcpStream {
-    inner: TcpStream,
+struct CountingStream<S> {
+    inner: S,
     bytes_read: Arc<AtomicU64>,
     bytes_written: Arc<AtomicU64>,
 }
 
 #[cfg(feature = "tls")]
-impl CountingTcpStream {
-    fn new(inner: TcpStream) -> (Self, Arc<AtomicU64>, Arc<AtomicU64>) {
-        let bytes_read = Arc::new(AtomicU64::new(0));
-        let bytes_written = Arc::new(AtomicU64::new(0));
-        (
-            Self {
-                inner,
-                bytes_read: Arc::clone(&bytes_read),
-                bytes_written: Arc::clone(&bytes_written),
-            },
-            bytes_read,
-            bytes_written,
-        )
+impl<S> CountingStream<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            bytes_read: Arc::new(AtomicU64::new(0)),
+            bytes_written: Arc::new(AtomicU64::new(0)),
+        }
     }
 }
 
 #[cfg(feature = "tls")]
-impl Read for CountingTcpStream {
+impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        task: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.inner).poll_read(task, buf);
+        let read = buf.filled().len().saturating_sub(before);
+        self.bytes_read.fetch_add(read as u64, Ordering::Relaxed);
+        polled
+    }
+}
+
+#[cfg(feature = "tls")]
+impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        task: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let polled = Pin::new(&mut self.inner).poll_write(task, buf);
+        if let Poll::Ready(Ok(written)) = &polled {
+            self.bytes_written
+                .fetch_add(*written as u64, Ordering::Relaxed);
+        }
+        polled
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(task)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(task)
+    }
+}
+
+#[cfg(all(feature = "tls", feature = "test-internals"))]
+impl<S: Read> Read for CountingStream<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
@@ -993,8 +1067,8 @@ impl Read for CountingTcpStream {
     }
 }
 
-#[cfg(feature = "tls")]
-impl Write for CountingTcpStream {
+#[cfg(all(feature = "tls", feature = "test-internals"))]
+impl<S: Write> Write for CountingStream<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(buf)?;
         self.bytes_written.fetch_add(n as u64, Ordering::Relaxed);
@@ -1004,6 +1078,601 @@ impl Write for CountingTcpStream {
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
+}
+
+// ============================================================================
+// One transfer over one live wire, the same for every route (`#[cfg(feature = "tls")]`)
+// ============================================================================
+
+/// Why a step on a live wire gave no result.
+#[cfg(feature = "tls")]
+enum WireError {
+    /// The caller's context was cancelled.
+    Cancelled,
+    /// The step did not end within the I/O timeout of the budget.
+    TimedOut,
+    /// The path is gone, or the peer sent something that is no ATP packet.
+    Failed(String),
+}
+
+#[cfg(feature = "tls")]
+impl fmt::Display for WireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("cancelled"),
+            Self::TimedOut => f.write_str("timed out"),
+            Self::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// Drive one step until it ends, until `limit` has passed, or until `cx` is cancelled.
+///
+/// The cancellation has a registration of its own, so it also wakes a step that waits for a
+/// silent peer. A step that has succeeded counts, even if the cancellation arrives with it.
+#[cfg(feature = "tls")]
+async fn wire_step<T, E: fmt::Display>(
+    cx: &Cx,
+    limit: Duration,
+    step: impl Future<Output = Result<T, E>>,
+) -> Result<T, WireError> {
+    let mut step = pin!(crate::time::timeout(cx.now(), limit, step));
+    let mut cancelled = pin!(cx.cancelled());
+    let ended = poll_fn(|task| {
+        if let Poll::Ready(ended) = step.as_mut().poll(task) {
+            return Poll::Ready(Some(ended));
+        }
+        // The first poll registers; the checkpoint keeps the caller's masks in force.
+        if cancelled.as_mut().poll(task).is_ready() && cx.checkpoint().is_err() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await;
+    match ended {
+        Some(Ok(Ok(value))) => Ok(value),
+        // A socket refuses its work under a cancelled context: that is no lost path.
+        _ if cx.checkpoint().is_err() => Err(WireError::Cancelled),
+        Some(Ok(Err(error))) => Err(WireError::Failed(error.to_string())),
+        Some(Err(_)) | None => Err(WireError::TimedOut),
+    }
+}
+
+/// How long the orderly end of a session may take after its receipt is verified.
+#[cfg(feature = "tls")]
+const FINISH_GRACE: Duration = Duration::from_millis(250);
+
+/// The wire of one negotiated session: whole sealed packets go out and come in.
+///
+/// Dropping it closes the socket at once.
+#[cfg(feature = "tls")]
+enum LiveWire {
+    /// Length-prefixed packets over TLS.
+    Tls(Box<TlsStream<CountingStream<TcpStream>>>),
+    /// An HTTP/3 CONNECT stream. With `capsules` every packet travels in a `DATAGRAM` capsule
+    /// (RFC 9298, CONNECT-UDP), otherwise with a length prefix (WebTransport).
+    #[cfg(feature = "http3")]
+    Tunnel {
+        tunnel: Box<NativeH3Tunnel>,
+        inbound: Vec<u8>,
+        capsules: bool,
+    },
+}
+
+#[cfg(feature = "tls")]
+impl LiveWire {
+    /// Send `packet` whole. `limit` holds for each part that the wire accepts.
+    async fn send(
+        &mut self,
+        cx: &Cx,
+        limit: Duration,
+        packet: &ProtectedWirePacket,
+    ) -> Result<(), WireError> {
+        match self {
+            Self::Tls(stream) => {
+                let encoded = encode_len_prefixed_packet(packet);
+                let mut left = encoded.as_slice();
+                while !left.is_empty() {
+                    let sent = wire_step(cx, limit, stream.write(left)).await?;
+                    if sent == 0 {
+                        return Err(WireError::Failed("the connection is closed".to_string()));
+                    }
+                    left = &left[sent..];
+                }
+                wire_step(cx, limit, stream.flush()).await
+            }
+            #[cfg(feature = "http3")]
+            Self::Tunnel {
+                tunnel,
+                inbound,
+                capsules,
+            } => {
+                let encoded = if *capsules {
+                    encode_connect_udp_capsule(&packet.to_bytes())
+                } else {
+                    encode_len_prefixed_packet(packet)
+                };
+                let mut left = encoded.as_slice();
+                loop {
+                    // Ready means that everything queued before has left the local queues.
+                    if tunnel.send_ready() {
+                        if left.is_empty() {
+                            return Ok(());
+                        }
+                        let queued = tunnel
+                            .queue_data(left)
+                            .map_err(|e| WireError::Failed(e.to_string()))?;
+                        left = &left[queued..];
+                    }
+                    match wire_step(cx, limit, tunnel.next_event()).await? {
+                        Some(NativeH3TunnelEvent::SendReady) => {}
+                        Some(NativeH3TunnelEvent::Data(bytes)) => inbound.extend_from_slice(&bytes),
+                        _ => {
+                            return Err(WireError::Failed(
+                                "the peer closed the HTTP/3 stream".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wait at most `limit` for the next whole packet.
+    async fn receive(
+        &mut self,
+        cx: &Cx,
+        limit: Duration,
+    ) -> Result<ProtectedWirePacket, WireError> {
+        match self {
+            Self::Tls(stream) => {
+                let body = wire_step(cx, limit, async {
+                    let mut prefix = [0u8; 4];
+                    stream.read_exact(&mut prefix).await?;
+                    let len = u32::from_be_bytes(prefix) as usize;
+                    if len == 0 || len > MAX_CONTROL_WIRE_FRAME_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid packet length {len}"),
+                        ));
+                    }
+                    let mut body = vec![0u8; len];
+                    stream.read_exact(&mut body).await?;
+                    Ok(body)
+                })
+                .await?;
+                ProtectedWirePacket::from_bytes(&body)
+                    .map_err(|e| WireError::Failed(format!("malformed packet: {e}")))
+            }
+            #[cfg(feature = "http3")]
+            Self::Tunnel {
+                tunnel,
+                inbound,
+                capsules,
+            } => {
+                wire_step(cx, limit, async {
+                    loop {
+                        let packet = if *capsules {
+                            match try_pop_connect_udp_capsule(inbound)? {
+                                Some(raw) => Some(
+                                    ProtectedWirePacket::from_bytes(&raw)
+                                        .map_err(LiveAdapterError::from)?,
+                                ),
+                                None => None,
+                            }
+                        } else {
+                            try_pop_len_prefixed_packet(inbound)?
+                        };
+                        if let Some(packet) = packet {
+                            return Ok(packet);
+                        }
+                        match tunnel.next_event().await {
+                            Ok(Some(NativeH3TunnelEvent::Data(bytes))) => {
+                                inbound.extend_from_slice(&bytes);
+                            }
+                            Ok(Some(
+                                NativeH3TunnelEvent::SendReady | NativeH3TunnelEvent::WriteClosed,
+                            )) => {}
+                            Ok(Some(NativeH3TunnelEvent::ReadClosed) | None) => {
+                                return Err(LiveAdapterError::Io(
+                                    "the peer closed the HTTP/3 stream".to_string(),
+                                ));
+                            }
+                            Err(error) => return Err(LiveAdapterError::Io(error.to_string())),
+                        }
+                    }
+                })
+                .await
+            }
+        }
+    }
+
+    /// Bytes this side has put on the wire, overhead included.
+    fn sent_bytes(&self) -> u64 {
+        match self {
+            Self::Tls(stream) => stream.get_ref().bytes_written.load(Ordering::Relaxed),
+            #[cfg(feature = "http3")]
+            Self::Tunnel { tunnel, .. } => tunnel.sent_bytes() as u64,
+        }
+    }
+
+    /// Bytes that have arrived from the wire, overhead included.
+    fn received_bytes(&self) -> u64 {
+        match self {
+            Self::Tls(stream) => stream.get_ref().bytes_read.load(Ordering::Relaxed),
+            #[cfg(feature = "http3")]
+            Self::Tunnel { tunnel, .. } => tunnel.received_bytes() as u64,
+        }
+    }
+
+    /// End a session whose receipt is verified, so that the peer sees TLS `close_notify` or the
+    /// FIN of the stream and need not wait for its idle timeout.
+    ///
+    /// This takes at most [`FINISH_GRACE`], and no outcome here changes the receipt.
+    async fn finish(mut self, cx: &Cx, limit: Duration) {
+        let limit = limit.min(FINISH_GRACE);
+        match &mut self {
+            Self::Tls(stream) => {
+                let _ = wire_step(cx, limit, stream.shutdown()).await;
+            }
+            #[cfg(feature = "http3")]
+            Self::Tunnel { tunnel, .. } => {
+                if tunnel.finish_send().is_ok() {
+                    // Polling on lets QUIC repeat a lost FIN until the peer has closed its side.
+                    let _ = wire_step(cx, limit, async {
+                        while tunnel.next_event().await?.is_some() {}
+                        Ok::<(), NativeH3TunnelError>(())
+                    })
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+impl LiveClientLedger {
+    /// Pass on the outcome of a connection attempt and count it when it gave no session.
+    fn count_failed<T>(
+        &mut self,
+        attempt: Result<T, LiveAdapterError>,
+    ) -> Result<T, LiveAdapterError> {
+        if attempt.is_err() {
+            self.failed_connections = self.failed_connections.saturating_add(1);
+        }
+        attempt
+    }
+}
+
+/// An open session in the ledger of its client. Dropping it closes the entry, however the
+/// transfer ends: with a receipt, with an error, or because its future is dropped.
+#[cfg(feature = "tls")]
+struct OpenSession<'a>(&'a mut LiveClientLedger);
+
+#[cfg(feature = "tls")]
+impl<'a> OpenSession<'a> {
+    fn new(ledger: &'a mut LiveClientLedger) -> Self {
+        ledger.negotiated_connections = ledger.negotiated_connections.saturating_add(1);
+        ledger.active_live_sessions = ledger.active_live_sessions.saturating_add(1);
+        Self(ledger)
+    }
+
+    fn commit(self, receipt: &LiveTransferReceipt) {
+        self.0.receipts_issued = self.0.receipts_issued.saturating_add(1);
+        self.0.throughput_samples_bps.push(receipt.throughput_bps);
+    }
+}
+
+#[cfg(feature = "tls")]
+impl Drop for OpenSession<'_> {
+    fn drop(&mut self) {
+        self.0.active_live_sessions = self.0.active_live_sessions.saturating_sub(1);
+    }
+}
+
+/// How far a transfer has come, and the chunks that wait in its bounded queue.
+#[cfg(feature = "tls")]
+struct TransferProgress<'a> {
+    adapter_type: AdapterType,
+    accounting: AdapterByteAccounting,
+    peak_queued_bytes: u64,
+    acknowledged_chunks: u32,
+    chunks: Vec<&'a [u8]>,
+    next_chunk: usize,
+    queue: VecDeque<(u32, &'a [u8])>,
+}
+
+#[cfg(feature = "tls")]
+impl<'a> TransferProgress<'a> {
+    fn new(adapter_type: AdapterType, chunks: Vec<&'a [u8]>) -> Self {
+        Self {
+            adapter_type,
+            accounting: AdapterByteAccounting::default(),
+            peak_queued_bytes: 0,
+            acknowledged_chunks: 0,
+            chunks,
+            next_chunk: 0,
+            queue: VecDeque::new(),
+        }
+    }
+
+    /// Move chunks into the queue until the budget allows no more, by number or by bytes.
+    fn fill_queue(&mut self, budget: &LiveAdapterBudget) {
+        while self.queue.len() < budget.max_inflight_frames {
+            let Some(chunk) = self.chunks.get(self.next_chunk).copied() else {
+                break;
+            };
+            let queued = self
+                .accounting
+                .queued_bytes
+                .saturating_add(chunk.len() as u64);
+            if queued > budget.max_queued_bytes as u64 {
+                break;
+            }
+            self.queue.push_back((self.next_chunk as u32, chunk));
+            self.accounting.queued_bytes = queued;
+            self.peak_queued_bytes = self.peak_queued_bytes.max(queued);
+            self.next_chunk += 1;
+        }
+    }
+
+    /// The error of a transfer that ends here. Its queue is empty afterwards.
+    fn stopped(&mut self, sent_bytes: u64, during: &str, cause: &WireError) -> LiveAdapterError {
+        self.queue.clear();
+        self.accounting.queued_bytes = 0;
+        self.accounting.wire_overhead_bytes =
+            sent_bytes.saturating_sub(self.accounting.written_bytes);
+        let partial = Box::new(LivePartialProgress {
+            provenance: ExecutionProvenance::LiveProvider,
+            adapter_type: self.adapter_type,
+            accounting: self.accounting.clone(),
+            peak_queued_bytes: self.peak_queued_bytes,
+            queued_bytes_after_drain: 0,
+            provider_drained: true,
+            committed: false,
+            peer_observed_chunks: self.acknowledged_chunks,
+            peer_observed_wire_bytes: sent_bytes,
+            termination_reason: format!("{cause} while {during}"),
+        });
+        if matches!(cause, WireError::Cancelled) {
+            LiveAdapterError::Cancelled { partial }
+        } else {
+            LiveAdapterError::PathDropped { partial }
+        }
+    }
+}
+
+/// The error of a transfer that was cancelled before its session was negotiated.
+#[cfg(feature = "tls")]
+fn cancelled_while_connecting(adapter_type: AdapterType) -> LiveAdapterError {
+    TransferProgress::new(adapter_type, Vec::new()).stopped(0, "connecting", &WireError::Cancelled)
+}
+
+/// Why an exchange ended without a verified receipt.
+#[cfg(feature = "tls")]
+enum ExchangeError {
+    /// The wire gave out or the caller cancelled: the bytes so far are reported.
+    Stopped { during: String, cause: WireError },
+    /// The peer answered, but its answer cannot be accepted.
+    Refused(LiveAdapterError),
+}
+
+#[cfg(feature = "tls")]
+impl From<TransportCryptoError> for ExchangeError {
+    fn from(error: TransportCryptoError) -> Self {
+        Self::Refused(error.into())
+    }
+}
+
+#[cfg(feature = "tls")]
+impl ExchangeError {
+    fn stopped(during: impl Into<String>, cause: WireError) -> Self {
+        Self::Stopped {
+            during: during.into(),
+            cause,
+        }
+    }
+}
+
+/// Send `payload` over `wire` within `budget` and return the peer's verified receipt.
+#[cfg(feature = "tls")]
+#[allow(clippy::too_many_arguments)]
+async fn transfer_over(
+    cx: &Cx,
+    mut wire: LiveWire,
+    capabilities: ObservedProviderCapabilities,
+    model_estimated_overhead_ratio: f64,
+    budget: &LiveAdapterBudget,
+    security: &LiveSessionSecurity,
+    mut sender: JointTransportSession,
+    payload: &[u8],
+) -> Result<LiveTransferReceipt, LiveAdapterError> {
+    let started = Instant::now();
+    let adapter_type = capabilities.adapter_type;
+    let chunks: Vec<&[u8]> = if payload.is_empty() {
+        vec![&[]]
+    } else {
+        payload.chunks(budget.max_chunk_bytes).collect()
+    };
+    let mut progress = TransferProgress::new(adapter_type, chunks);
+    progress.accounting.model_estimated_overhead_ratio = Some(model_estimated_overhead_ratio);
+
+    let receipt = match exchange(cx, &mut wire, &mut sender, &mut progress, budget, payload).await {
+        Ok(receipt) => receipt,
+        Err(ExchangeError::Refused(error)) => return Err(error),
+        Err(ExchangeError::Stopped { during, cause }) => {
+            return Err(progress.stopped(wire.sent_bytes(), &during, &cause));
+        }
+    };
+
+    let elapsed = started.elapsed();
+    let sent_bytes = wire.sent_bytes();
+    let received_bytes = wire.received_bytes();
+    wire.finish(cx, budget.io_timeout).await;
+
+    let mut accounting = progress.accounting;
+    accounting.queued_bytes = 0;
+    accounting.verified_bytes = receipt.verified_bytes;
+    accounting.wire_overhead_bytes = sent_bytes.saturating_sub(receipt.verified_bytes);
+    Ok(LiveTransferReceipt {
+        provenance: ExecutionProvenance::LiveProvider,
+        adapter_type,
+        session_id_hex: hex_bytes(&security.session_id),
+        transfer_id: security.transfer_id.clone(),
+        capabilities,
+        accounting,
+        payload_sha256: receipt.payload_sha256,
+        peer_observed_wire_bytes: sent_bytes.saturating_add(received_bytes),
+        peer_verified_chunks: receipt.verified_chunks,
+        committed: true,
+        peak_queued_bytes: progress.peak_queued_bytes,
+        elapsed,
+        throughput_bps: compute_throughput_bps(receipt.verified_bytes, elapsed),
+        overhead_comparison: OverheadComparison::from_measured(
+            adapter_type,
+            receipt.verified_bytes,
+            sent_bytes,
+            model_estimated_overhead_ratio,
+        ),
+    })
+}
+
+/// The authenticated exchange: manifest, chunks one by one with their acknowledgements, receipt.
+#[cfg(feature = "tls")]
+async fn exchange(
+    cx: &Cx,
+    wire: &mut LiveWire,
+    sender: &mut JointTransportSession,
+    progress: &mut TransferProgress<'_>,
+    budget: &LiveAdapterBudget,
+    payload: &[u8],
+) -> Result<ProtectedTransferReceipt, ExchangeError> {
+    let limit = budget.io_timeout;
+    let chunk_count = u32::try_from(progress.chunks.len()).map_err(|_| {
+        ExchangeError::Refused(LiveAdapterError::BudgetExceeded {
+            reason: "chunk count exceeds u32".to_string(),
+        })
+    })?;
+    let payload_sha256: [u8; 32] = Sha256::digest(payload).into();
+
+    // 1. The manifest, and the peer's authenticated answer to it.
+    let manifest = ProtectedTransferManifest {
+        chunk_count,
+        total_bytes: payload.len() as u64,
+        payload_sha256,
+    };
+    let packet = sender.seal(
+        TransportChannel::TcpControl,
+        ProtectedPayloadKind::ControlManifest,
+        &manifest.to_bytes(),
+    )?;
+    wire.send(cx, limit, &packet)
+        .await
+        .map_err(|cause| ExchangeError::stopped("sending the manifest", cause))?;
+    let answer = wire
+        .receive(cx, limit)
+        .await
+        .map_err(|cause| ExchangeError::stopped("waiting for the answer to the manifest", cause))?;
+    let answer = sender.open(TransportChannel::TcpControl, &answer)?;
+    if answer.as_slice() != MANIFEST_ACK_MAGIC {
+        return Err(ExchangeError::Refused(
+            LiveAdapterError::ProtocolNegotiationRejected {
+                status: None,
+                reason: "invalid authenticated manifest ack".to_string(),
+            },
+        ));
+    }
+
+    // 2. The chunks. The queue is filled again before each wait for an acknowledgement, so it
+    //    reaches its bound while the peer holds the acknowledgement back.
+    loop {
+        progress.fill_queue(budget);
+        if cx.checkpoint().is_err() {
+            return Err(ExchangeError::stopped(
+                "chunks were queued",
+                WireError::Cancelled,
+            ));
+        }
+        let Some((index, chunk)) = progress.queue.pop_front() else {
+            break;
+        };
+        let chunk_len = chunk.len() as u64;
+        let accounting = &mut progress.accounting;
+        accounting.queued_bytes = accounting.queued_bytes.saturating_sub(chunk_len);
+        accounting.accepted_bytes = accounting.accepted_bytes.saturating_add(chunk_len);
+
+        let failed = |during: &str, reason: String| {
+            ExchangeError::stopped(format!("{during} chunk {index}"), WireError::Failed(reason))
+        };
+        let packet = sender
+            .seal(
+                TransportChannel::UdpSymbols,
+                ProtectedPayloadKind::DataSymbol,
+                &encode_symbol_chunk(index, chunk),
+            )
+            .map_err(|e| failed("sealing", e.to_string()))?;
+        wire.send(cx, limit, &packet)
+            .await
+            .map_err(|cause| ExchangeError::stopped(format!("sending chunk {index}"), cause))?;
+        let accounting = &mut progress.accounting;
+        accounting.written_bytes = accounting.written_bytes.saturating_add(chunk_len);
+
+        progress.fill_queue(budget);
+        let ack = wire.receive(cx, limit).await.map_err(|cause| {
+            ExchangeError::stopped(
+                format!("waiting for the acknowledgement of chunk {index}"),
+                cause,
+            )
+        })?;
+        let ack = sender
+            .open(TransportChannel::TcpControl, &ack)
+            .map_err(|e| failed("opening the acknowledgement of", e.to_string()))?;
+        match decode_chunk_ack(&ack) {
+            Some((acknowledged, _)) if acknowledged == index => {}
+            Some((acknowledged, _)) => {
+                return Err(failed(
+                    "expecting the acknowledgement of",
+                    format!("got that of chunk {acknowledged}"),
+                ));
+            }
+            None => {
+                return Err(failed(
+                    "reading the acknowledgement of",
+                    "malformed payload".to_string(),
+                ));
+            }
+        }
+        let accounting = &mut progress.accounting;
+        accounting.acknowledged_bytes = accounting.acknowledged_bytes.saturating_add(chunk_len);
+        progress.acknowledged_chunks = progress.acknowledged_chunks.saturating_add(1);
+    }
+
+    // 3. The end of the transfer, and the peer's sealed receipt.
+    let packet = sender.seal(
+        TransportChannel::TcpControl,
+        ProtectedPayloadKind::ControlComplete,
+        b"done",
+    )?;
+    wire.send(cx, limit, &packet)
+        .await
+        .map_err(|cause| ExchangeError::stopped("sending the end of the transfer", cause))?;
+    let packet = wire
+        .receive(cx, limit)
+        .await
+        .map_err(|cause| ExchangeError::stopped("waiting for the receipt", cause))?;
+    let packet = sender.open(TransportChannel::TcpControl, &packet)?;
+    let receipt = ProtectedTransferReceipt::from_bytes(&packet)?;
+    if receipt.payload_sha256 != payload_sha256
+        || receipt.verified_bytes != payload.len() as u64
+        || receipt.verified_chunks != chunk_count
+    {
+        return Err(ExchangeError::Refused(
+            LiveAdapterError::IntegrityMismatch {
+                reason: "peer commit receipt did not match local object digest/size".to_string(),
+            },
+        ));
+    }
+    Ok(receipt)
 }
 
 // ============================================================================
@@ -1042,21 +1711,29 @@ fn parse_private_key_pem(pem: &[u8]) -> Result<PrivateKeyDer<'static>, LiveAdapt
         })
 }
 
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "tls", feature = "test-internals"))]
 fn write_framed_packet_io<W: Write>(
     writer: &mut W,
     packet: &ProtectedWirePacket,
+    split: Option<Duration>,
 ) -> Result<(), LiveAdapterError> {
     let encoded = encode_len_prefixed_packet(packet);
-    writer
-        .write_all(&encoded)
-        .map_err(|e| LiveAdapterError::Io(e.to_string()))?;
-    writer
-        .flush()
-        .map_err(|e| LiveAdapterError::Io(e.to_string()))
+    let mut write = |part: &[u8]| {
+        writer
+            .write_all(part)
+            .and_then(|()| writer.flush())
+            .map_err(|e| LiveAdapterError::Io(e.to_string()))
+    };
+    let Some(pause) = split else {
+        return write(&encoded);
+    };
+    let (first, second) = encoded.split_at(encoded.len() / 2);
+    write(first)?;
+    thread::sleep(pause);
+    write(second)
 }
 
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "tls", feature = "test-internals"))]
 fn read_framed_packet_io<R: Read>(reader: &mut R) -> Result<ProtectedWirePacket, LiveAdapterError> {
     let mut len_buf = [0u8; 4];
     reader
@@ -1096,6 +1773,8 @@ pub struct ControlledTlsServerConfig {
     pub backpressure_gate: Option<Arc<BackpressureGate>>,
     /// Optional fault injection: hard-drop the TCP/TLS connection after `N` chunks.
     pub drop_after_chunks: Option<u32>,
+    /// Optional fault injection: send each reply as two TLS records with this pause between them.
+    pub split_replies: Option<Duration>,
 }
 
 /// Live loopback TCP/TLS server executing real `rustls` handshakes and #100
@@ -1233,7 +1912,7 @@ impl Drop for ControlledTlsServer {
 
 #[cfg(all(feature = "tls", feature = "test-internals"))]
 fn handle_tls_server_connection(
-    stream: TcpStream,
+    stream: std::net::TcpStream,
     tls_cfg: Arc<rustls::ServerConfig>,
     config: ControlledTlsServerConfig,
     stop: &AtomicBool,
@@ -1250,7 +1929,9 @@ fn handle_tls_server_connection(
         .map_err(|e| LiveAdapterError::Io(e.to_string()))?;
     let _ = stream.set_nodelay(true);
 
-    let (mut counting, wire_in, wire_out) = CountingTcpStream::new(stream);
+    let mut counting = CountingStream::new(stream);
+    let wire_in = Arc::clone(&counting.bytes_read);
+    let wire_out = Arc::clone(&counting.bytes_written);
     let mut conn = rustls::ServerConnection::new(tls_cfg)
         .map_err(|e| LiveAdapterError::TlsHandshakeRejected {
             reason: e.to_string(),
@@ -1302,7 +1983,7 @@ fn handle_tls_server_connection(
                         MANIFEST_ACK_MAGIC,
                     )
                     .map_err(|e| LiveAdapterError::CryptoError(e.to_string()))?;
-                write_framed_packet_io(&mut tls_stream, &ack_pkt)?;
+                write_framed_packet_io(&mut tls_stream, &ack_pkt, config.split_replies)?;
             }
             ProtectedPayloadKind::DataSymbol => {
                 let chunk_idx = receiver
@@ -1340,7 +2021,7 @@ fn handle_tls_server_connection(
                         &ack_payload,
                     )
                     .map_err(|e| LiveAdapterError::CryptoError(e.to_string()))?;
-                write_framed_packet_io(&mut tls_stream, &ack_pkt)?;
+                write_framed_packet_io(&mut tls_stream, &ack_pkt, config.split_replies)?;
             }
             ProtectedPayloadKind::ControlComplete => {
                 receiver
@@ -1349,8 +2030,11 @@ fn handle_tls_server_connection(
                 let (receipt, receipt_pkt) = receiver
                     .finalize_and_seal_receipt()
                     .map_err(|e| LiveAdapterError::CryptoError(e.to_string()))?;
-                write_framed_packet_io(&mut tls_stream, &receipt_pkt)?;
+                write_framed_packet_io(&mut tls_stream, &receipt_pkt, config.split_replies)?;
+                // `Ok(0)` is the peer's close_notify; a bare end of the connection is an error.
+                let orderly_end = matches!(tls_stream.read(&mut [0u8; 1]), Ok(0));
                 if let Ok(mut guard) = observation.lock() {
+                    guard.orderly_end = orderly_end;
                     guard.committed_sha256 = Some(receipt.payload_sha256);
                     guard.committed_bytes = receipt.verified_bytes;
                     guard.verified_chunks = receipt.verified_chunks;
@@ -1418,600 +2102,134 @@ impl LiveTcpTlsClient {
 
     /// Transfer `payload` to a live TCP/TLS endpoint under #99 memory bounds and
     /// #100 joint AEAD + commit receipt verification.
-    pub fn transfer(
+    ///
+    /// The transfer waits on the runtime's sockets and leaves the worker to other tasks. When
+    /// `cx` is cancelled, it closes the connection and returns [`LiveAdapterError::Cancelled`];
+    /// dropping the future closes the connection too. A cancellation that arrives after the
+    /// receipt is verified does not take the receipt back.
+    pub async fn transfer(
         &mut self,
+        cx: &Cx,
         endpoint: SocketAddr,
         config: &LiveTcpTlsConfig,
         security: &LiveSessionSecurity,
         payload: &[u8],
-        cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<LiveTransferReceipt, LiveAdapterError> {
-        config.budget.validate()?;
+        config.budget.admit(payload.len())?;
+        let sender = security.build_session(SessionRole::Initiator, &config.budget)?;
         self.ledger.attempted_connections = self.ledger.attempted_connections.saturating_add(1);
+        let connected = connect_tls(cx, endpoint, config).await;
+        let (stream, capabilities) = self.ledger.count_failed(connected)?;
 
-        let roots_der = parse_cert_chain_pem(&config.root_ca_pem)?;
-        let mut root_store = rustls::RootCertStore::empty();
-        for cert in roots_der {
-            root_store
-                .add(cert)
-                .map_err(|e| LiveAdapterError::TlsHandshakeRejected {
-                    reason: format!("invalid trust root: {e}"),
-                })?;
-        }
-        let provider = crate::tls::resolve_crypto_provider(None)
-            .map_err(|e| LiveAdapterError::TlsHandshakeRejected {
-                reason: e.to_string(),
-            })?;
-        let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| LiveAdapterError::TlsHandshakeRejected {
-                reason: e.to_string(),
-            })?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        client_cfg.alpn_protocols = config.alpn_protocols.clone();
-        let client_cfg = Arc::new(client_cfg);
-
-        let server_name = ServerName::try_from(config.server_name.clone()).map_err(|e| {
-            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-            LiveAdapterError::TlsHandshakeRejected {
-                reason: format!("invalid SNI server name: {e}"),
-            }
-        })?;
-
-        let stream = match TcpStream::connect_timeout(&endpoint, config.budget.io_timeout) {
-            Ok(s) => s,
-            Err(err) => {
-                self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-                return Err(LiveAdapterError::ConnectionRefused {
-                    endpoint: endpoint.to_string(),
-                    reason: err.to_string(),
-                });
-            }
-        };
-        let local_addr = stream
-            .local_addr()
-            .map_err(|e| LiveAdapterError::Io(e.to_string()))?;
-        let _ = stream.set_nodelay(true);
-        stream
-            .set_read_timeout(Some(config.budget.io_timeout))
-            .map_err(|e| LiveAdapterError::Io(e.to_string()))?;
-        stream
-            .set_write_timeout(Some(config.budget.io_timeout))
-            .map_err(|e| LiveAdapterError::Io(e.to_string()))?;
-
-        let (mut counting, wire_in, wire_out) = CountingTcpStream::new(stream);
-        let mut tls_conn = rustls::ClientConnection::new(client_cfg, server_name).map_err(|e| {
-            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-            LiveAdapterError::TlsHandshakeRejected {
-                reason: e.to_string(),
-            }
-        })?;
-        if let Err(err) = tls_conn.complete_io(&mut counting) {
-            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-            return Err(LiveAdapterError::TlsHandshakeRejected {
-                reason: err.to_string(),
-            });
-        }
-
-        let negotiated_alpn_bytes = tls_conn.alpn_protocol().map(<[u8]>::to_vec);
-        if let Some(required) = &config.required_alpn {
-            if negotiated_alpn_bytes.as_deref() != Some(required.as_slice()) {
-                self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-                return Err(LiveAdapterError::TlsHandshakeRejected {
-                    reason: format!(
-                        "ALPN mismatch: expected {:?}, negotiated {:?}",
-                        String::from_utf8_lossy(required),
-                        negotiated_alpn_bytes
-                            .as_deref()
-                            .map(String::from_utf8_lossy)
-                    ),
-                });
-            }
-        }
-
-        let negotiated_protocol = tls_conn.protocol_version().map(|v| format!("{v:?}"));
-        let negotiated_cipher = tls_conn
-            .negotiated_cipher_suite()
-            .map(|cs| format!("{:?}", cs.suite()));
-        let peer_cert_sha256 = tls_conn
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .map(|leaf| hex_bytes(&Sha256::digest(leaf.as_ref())));
-
-        let capabilities = ObservedProviderCapabilities {
-            adapter_type: AdapterType::TcpTlsFallback,
-            provenance: ExecutionProvenance::LiveProvider,
-            availability: RouteAvailability::Available,
-            provider_name: "rustls-tcp".to_string(),
-            local_endpoint: Some(local_addr.to_string()),
-            remote_endpoint: Some(endpoint.to_string()),
-            negotiated_protocol,
-            negotiated_cipher_suite: negotiated_cipher,
-            negotiated_alpn: negotiated_alpn_bytes
-                .as_deref()
-                .map(|a| String::from_utf8_lossy(a).into_owned()),
-            peer_cert_sha256,
-            supports_streams: true,
-            supports_datagrams: false,
-            observed_max_frame_bytes: Some(config.budget.max_chunk_bytes),
-            diagnostics: vec![
-                "route=live-tcp-tls".to_string(),
-                format!("peer={endpoint}"),
-            ],
-        };
-
-        self.ledger.negotiated_connections = self.ledger.negotiated_connections.saturating_add(1);
-        self.ledger.active_live_sessions = self.ledger.active_live_sessions.saturating_add(1);
-
-        let started = Instant::now();
-        let mut tls_stream = rustls::StreamOwned::new(tls_conn, counting);
-        let mut sender = security.build_session(SessionRole::Initiator, &config.budget)?;
-        let expected_sha256: [u8; 32] = Sha256::digest(payload).into();
-        let chunks: Vec<&[u8]> = if payload.is_empty() {
-            vec![&[]]
-        } else {
-            payload.chunks(config.budget.max_chunk_bytes).collect()
-        };
-        let chunk_count = u32::try_from(chunks.len()).map_err(|_| LiveAdapterError::BudgetExceeded {
-            reason: "chunk count exceeds u32".to_string(),
-        })?;
-
-        let mut accounting = AdapterByteAccounting {
-            queued_bytes: 0,
-            accepted_bytes: 0,
-            written_bytes: 0,
-            acknowledged_bytes: 0,
-            verified_bytes: 0,
-            wire_overhead_bytes: 0,
-            model_estimated_overhead_ratio: Some(super::tcptls::TcpTlsAdapter::MODEL_ESTIMATED_OVERHEAD_RATIO),
-        };
-        let peak_queued_bytes = AtomicU64::new(0);
-        let acked_chunks = AtomicU32::new(0);
-
-        // 1. Send authenticated manifest and wait for peer manifest ACK.
-        let manifest = ProtectedTransferManifest {
-            chunk_count,
-            total_bytes: payload.len() as u64,
-            payload_sha256: expected_sha256,
-        };
-        let manifest_pkt = sender
-            .seal(
-                TransportChannel::TcpControl,
-                ProtectedPayloadKind::ControlManifest,
-                &manifest.to_bytes(),
-            )
-            .map_err(|e| {
-                self.ledger.active_live_sessions = self.ledger.active_live_sessions.saturating_sub(1);
-                LiveAdapterError::CryptoError(e.to_string())
-            })?;
-        if let Err(err) = write_framed_packet_io(&mut tls_stream, &manifest_pkt) {
-            self.ledger.active_live_sessions = self.ledger.active_live_sessions.saturating_sub(1);
-            let _ = tls_stream.sock.inner.shutdown(std::net::Shutdown::Both);
-            return Err(LiveAdapterError::PathDropped {
-                partial: Box::new(LivePartialProgress {
-                    provenance: ExecutionProvenance::LiveProvider,
-                    adapter_type: AdapterType::TcpTlsFallback,
-                    accounting,
-                    peak_queued_bytes: peak_queued_bytes.load(Ordering::Relaxed),
-                    queued_bytes_after_drain: 0,
-                    provider_drained: true,
-                    committed: false,
-                    peer_observed_chunks: 0,
-                    peer_observed_wire_bytes: wire_out.load(Ordering::Relaxed),
-                    termination_reason: format!("manifest write failed: {err}"),
-                }),
-            });
-        }
-        let manifest_ack = match read_framed_packet_io(&mut tls_stream) {
-            Ok(pkt) => pkt,
-            Err(err) => {
-                self.ledger.active_live_sessions = self.ledger.active_live_sessions.saturating_sub(1);
-                let _ = tls_stream.sock.inner.shutdown(std::net::Shutdown::Both);
-                return Err(LiveAdapterError::PathDropped {
-                    partial: Box::new(LivePartialProgress {
-                        provenance: ExecutionProvenance::LiveProvider,
-                        adapter_type: AdapterType::TcpTlsFallback,
-                        accounting,
-                        peak_queued_bytes: peak_queued_bytes.load(Ordering::Relaxed),
-                        queued_bytes_after_drain: 0,
-                        provider_drained: true,
-                        committed: false,
-                        peer_observed_chunks: 0,
-                        peer_observed_wire_bytes: wire_out.load(Ordering::Relaxed),
-                        termination_reason: format!("manifest ack failed: {err}"),
-                    }),
-                });
-            }
-        };
-        let manifest_ack_pt = sender
-            .open(TransportChannel::TcpControl, &manifest_ack)
-            .map_err(|e| {
-                self.ledger.active_live_sessions = self.ledger.active_live_sessions.saturating_sub(1);
-                LiveAdapterError::CryptoError(e.to_string())
-            })?;
-        if manifest_ack_pt.as_slice() != MANIFEST_ACK_MAGIC {
-            self.ledger.active_live_sessions = self.ledger.active_live_sessions.saturating_sub(1);
-            return Err(LiveAdapterError::ProtocolNegotiationRejected {
-                status: None,
-                reason: "invalid authenticated manifest ack".to_string(),
-            });
-        }
-
-        // 2. Bounded queued chunk pipeline with real wire writes, peer ACKs,
-        //    backpressure enforcement, path-drop reconciliation, and cancellation.
-        let mut pending_queue: VecDeque<(u32, Vec<u8>)> = VecDeque::new();
-        let mut next_to_queue: usize = 0;
-
-        // Use short read polling slices while waiting for ACKs so cancellation
-        // interrupts promptly even under peer backpressure.
-        let _ = tls_stream
-            .sock
-            .inner
-            .set_read_timeout(Some(Duration::from_millis(30)));
-
-        let mut finish_partial = |accounting: &mut AdapterByteAccounting,
-                                  pending_queue: &mut VecDeque<(u32, Vec<u8>)>,
-                                  tls_stream: &mut rustls::StreamOwned<
-                                      rustls::ClientConnection,
-                                      CountingTcpStream,
-                                  >,
-                                  sender: &mut JointTransportSession,
-                                  cancelled: bool,
-                                  reason: String|
-         -> LiveAdapterError {
-            // Drain local queue immediately so memory returns to 0.
-            pending_queue.clear();
-            accounting.queued_bytes = 0;
-            accounting.wire_overhead_bytes = wire_out
-                .load(Ordering::Relaxed)
-                .saturating_sub(accounting.written_bytes);
-            sender.shutdown();
-            let _ = tls_stream.sock.inner.shutdown(std::net::Shutdown::Both);
-            self.ledger.active_live_sessions = self.ledger.active_live_sessions.saturating_sub(1);
-            let partial = Box::new(LivePartialProgress {
-                provenance: ExecutionProvenance::LiveProvider,
-                adapter_type: AdapterType::TcpTlsFallback,
-                accounting: accounting.clone(),
-                peak_queued_bytes: peak_queued_bytes.load(Ordering::Relaxed),
-                queued_bytes_after_drain: 0,
-                provider_drained: true,
-                committed: false,
-                peer_observed_chunks: acked_chunks.load(Ordering::Relaxed),
-                peer_observed_wire_bytes: wire_out.load(Ordering::Relaxed),
-                termination_reason: reason,
-            });
-            if cancelled {
-                LiveAdapterError::Cancelled { partial }
-            } else {
-                LiveAdapterError::PathDropped { partial }
-            }
-        };
-
-        while next_to_queue < chunks.len() || !pending_queue.is_empty() {
-            // Fill bounded local queue up to max_queued_bytes & max_inflight_frames.
-            while next_to_queue < chunks.len()
-                && pending_queue.len() < config.budget.max_inflight_frames
-            {
-                let chunk = chunks[next_to_queue];
-                let chunk_len = chunk.len() as u64;
-                if accounting.queued_bytes.saturating_add(chunk_len)
-                    > config.budget.max_queued_bytes as u64
-                {
-                    break;
-                }
-                pending_queue.push_back((next_to_queue as u32, chunk.to_vec()));
-                accounting.queued_bytes = accounting.queued_bytes.saturating_add(chunk_len);
-                if accounting.queued_bytes > peak_queued_bytes.load(Ordering::Relaxed) {
-                    peak_queued_bytes.store(accounting.queued_bytes, Ordering::Relaxed);
-                }
-                next_to_queue += 1;
-            }
-
-            if cancel_flag
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::SeqCst))
-            {
-                return Err(finish_partial(
-                    &mut accounting,
-                    &mut pending_queue,
-                    &mut tls_stream,
-                    &mut sender,
-                    true,
-                    "cancelled while chunks were queued".to_string(),
-                ));
-            }
-
-            let Some((chunk_idx, chunk_data)) = pending_queue.pop_front() else {
-                break;
-            };
-            let chunk_len = chunk_data.len() as u64;
-            accounting.queued_bytes = accounting.queued_bytes.saturating_sub(chunk_len);
-            accounting.accepted_bytes = accounting.accepted_bytes.saturating_add(chunk_len);
-
-            let sym_plain = encode_symbol_chunk(chunk_idx, &chunk_data);
-            let sym_pkt = sender
-                .seal(
-                    TransportChannel::UdpSymbols,
-                    ProtectedPayloadKind::DataSymbol,
-                    &sym_plain,
-                )
-                .map_err(|e| {
-                    finish_partial(
-                        &mut accounting,
-                        &mut pending_queue,
-                        &mut tls_stream,
-                        &mut sender,
-                        false,
-                        format!("seal chunk {chunk_idx} failed: {e}"),
-                    )
-                })?;
-
-            if let Err(err) = write_framed_packet_io(&mut tls_stream, &sym_pkt) {
-                return Err(finish_partial(
-                    &mut accounting,
-                    &mut pending_queue,
-                    &mut tls_stream,
-                    &mut sender,
-                    false,
-                    format!("write chunk {chunk_idx} failed: {err}"),
-                ));
-            }
-            accounting.written_bytes = accounting.written_bytes.saturating_add(chunk_len);
-
-            // Top up the bounded queue while waiting for peer ACK so real
-            // backpressure exercises the queue cap while data is queued.
-            while next_to_queue < chunks.len()
-                && pending_queue.len() < config.budget.max_inflight_frames
-            {
-                let chunk = chunks[next_to_queue];
-                let next_len = chunk.len() as u64;
-                if accounting.queued_bytes.saturating_add(next_len)
-                    > config.budget.max_queued_bytes as u64
-                {
-                    break;
-                }
-                pending_queue.push_back((next_to_queue as u32, chunk.to_vec()));
-                accounting.queued_bytes = accounting.queued_bytes.saturating_add(next_len);
-                if accounting.queued_bytes > peak_queued_bytes.load(Ordering::Relaxed) {
-                    peak_queued_bytes.store(accounting.queued_bytes, Ordering::Relaxed);
-                }
-                next_to_queue += 1;
-            }
-
-            // Wait for peer authenticated chunk ACK with prompt cancellation polling.
-            let ack_deadline = Instant::now() + config.budget.io_timeout;
-            let ack_pkt = loop {
-                if cancel_flag
-                    .as_ref()
-                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
-                {
-                    return Err(finish_partial(
-                        &mut accounting,
-                        &mut pending_queue,
-                        &mut tls_stream,
-                        &mut sender,
-                        true,
-                        format!(
-                            "cancelled under backpressure awaiting ack for chunk {chunk_idx}"
-                        ),
-                    ));
-                }
-                let mut len_buf = [0u8; 4];
-                match tls_stream.read_exact(&mut len_buf) {
-                    Ok(()) => {
-                        let len = u32::from_be_bytes(len_buf) as usize;
-                        if len == 0 || len > MAX_CONTROL_WIRE_FRAME_BYTES {
-                            return Err(finish_partial(
-                                &mut accounting,
-                                &mut pending_queue,
-                                &mut tls_stream,
-                                &mut sender,
-                                false,
-                                format!("invalid ack frame length {len}"),
-                            ));
-                        }
-                        let mut body = vec![0u8; len];
-                        let _ = tls_stream
-                            .sock
-                            .inner
-                            .set_read_timeout(Some(config.budget.io_timeout));
-                        let read_res = tls_stream.read_exact(&mut body);
-                        let _ = tls_stream
-                            .sock
-                            .inner
-                            .set_read_timeout(Some(Duration::from_millis(30)));
-                        if let Err(err) = read_res {
-                            return Err(finish_partial(
-                                &mut accounting,
-                                &mut pending_queue,
-                                &mut tls_stream,
-                                &mut sender,
-                                false,
-                                format!("path dropped reading ack body for chunk {chunk_idx}: {err}"),
-                            ));
-                        }
-                        break ProtectedWirePacket::from_bytes(&body).map_err(|e| {
-                            finish_partial(
-                                &mut accounting,
-                                &mut pending_queue,
-                                &mut tls_stream,
-                                &mut sender,
-                                false,
-                                format!("malformed ack packet: {e}"),
-                            )
-                        })?;
-                    }
-                    Err(err)
-                        if err.kind() == io::ErrorKind::WouldBlock
-                            || err.kind() == io::ErrorKind::TimedOut =>
-                    {
-                        if Instant::now() >= ack_deadline {
-                            return Err(finish_partial(
-                                &mut accounting,
-                                &mut pending_queue,
-                                &mut tls_stream,
-                                &mut sender,
-                                false,
-                                format!("timeout awaiting ack for chunk {chunk_idx}"),
-                            ));
-                        }
-                    }
-                    Err(err) => {
-                        return Err(finish_partial(
-                            &mut accounting,
-                            &mut pending_queue,
-                            &mut tls_stream,
-                            &mut sender,
-                            false,
-                            format!("path dropped awaiting ack for chunk {chunk_idx}: {err}"),
-                        ));
-                    }
-                }
-            };
-
-            let ack_pt = sender
-                .open(TransportChannel::TcpControl, &ack_pkt)
-                .map_err(|e| {
-                    finish_partial(
-                        &mut accounting,
-                        &mut pending_queue,
-                        &mut tls_stream,
-                        &mut sender,
-                        false,
-                        format!("invalid ack auth: {e}"),
-                    )
-                })?;
-            let Some((acked_idx, _)) = decode_chunk_ack(&ack_pt) else {
-                return Err(finish_partial(
-                    &mut accounting,
-                    &mut pending_queue,
-                    &mut tls_stream,
-                    &mut sender,
-                    false,
-                    "malformed chunk ack payload".to_string(),
-                ));
-            };
-            if acked_idx != chunk_idx {
-                return Err(finish_partial(
-                    &mut accounting,
-                    &mut pending_queue,
-                    &mut tls_stream,
-                    &mut sender,
-                    false,
-                    format!("out-of-order chunk ack: expected {chunk_idx}, got {acked_idx}"),
-                ));
-            }
-            accounting.acknowledged_bytes = accounting.acknowledged_bytes.saturating_add(chunk_len);
-            acked_chunks.fetch_add(1, Ordering::Relaxed);
-        }
-
-        // 3. Send ControlComplete and verify peer's sealed ProtectedTransferReceipt.
-        let _ = tls_stream
-            .sock
-            .inner
-            .set_read_timeout(Some(config.budget.io_timeout));
-        let complete_pkt = match sender.seal(
-            TransportChannel::TcpControl,
-            ProtectedPayloadKind::ControlComplete,
-            b"done",
-        ) {
-            Ok(pkt) => pkt,
-            Err(err) => {
-                return Err(finish_partial(
-                    &mut accounting,
-                    &mut pending_queue,
-                    &mut tls_stream,
-                    &mut sender,
-                    false,
-                    format!("seal completion failed: {err}"),
-                ));
-            }
-        };
-        if let Err(err) = write_framed_packet_io(&mut tls_stream, &complete_pkt) {
-            return Err(finish_partial(
-                &mut accounting,
-                &mut pending_queue,
-                &mut tls_stream,
-                &mut sender,
-                false,
-                format!("path dropped sending completion: {err}"),
-            ));
-        }
-
-        let receipt_pkt = match read_framed_packet_io(&mut tls_stream) {
-            Ok(pkt) => pkt,
-            Err(err) => {
-                return Err(finish_partial(
-                    &mut accounting,
-                    &mut pending_queue,
-                    &mut tls_stream,
-                    &mut sender,
-                    false,
-                    format!("path dropped reading commit receipt: {err}"),
-                ));
-            }
-        };
-        let receipt_pt = sender
-            .open(TransportChannel::TcpControl, &receipt_pkt)
-            .map_err(|e| {
-                self.ledger.active_live_sessions = self.ledger.active_live_sessions.saturating_sub(1);
-                LiveAdapterError::CryptoError(e.to_string())
-            })?;
-        let receipt = ProtectedTransferReceipt::from_bytes(&receipt_pt).map_err(|e| {
-            self.ledger.active_live_sessions = self.ledger.active_live_sessions.saturating_sub(1);
-            LiveAdapterError::CryptoError(e.to_string())
-        })?;
-        if receipt.payload_sha256 != expected_sha256
-            || receipt.verified_bytes != payload.len() as u64
-            || receipt.verified_chunks != chunk_count
-        {
-            self.ledger.active_live_sessions = self.ledger.active_live_sessions.saturating_sub(1);
-            return Err(LiveAdapterError::IntegrityMismatch {
-                reason: "peer commit receipt did not match local object digest/size".to_string(),
-            });
-        }
-
-        let elapsed = started.elapsed();
-        let measured_wire_bytes = wire_out.load(Ordering::Relaxed);
-        let peer_wire_total = wire_out
-            .load(Ordering::Relaxed)
-            .saturating_add(wire_in.load(Ordering::Relaxed));
-        accounting.queued_bytes = 0;
-        accounting.verified_bytes = receipt.verified_bytes;
-        accounting.wire_overhead_bytes = measured_wire_bytes.saturating_sub(receipt.verified_bytes);
-
-        let throughput_bps = compute_throughput_bps(receipt.verified_bytes, elapsed);
-        let overhead_comparison = OverheadComparison::from_measured(
-            AdapterType::TcpTlsFallback,
-            receipt.verified_bytes,
-            measured_wire_bytes,
-            super::tcptls::TcpTlsAdapter::MODEL_ESTIMATED_OVERHEAD_RATIO,
-        );
-
-        sender.shutdown();
-        let _ = tls_stream.sock.inner.shutdown(std::net::Shutdown::Both);
-        self.ledger.active_live_sessions = self.ledger.active_live_sessions.saturating_sub(1);
-        self.ledger.receipts_issued = self.ledger.receipts_issued.saturating_add(1);
-        self.ledger.throughput_samples_bps.push(throughput_bps);
-
-        Ok(LiveTransferReceipt {
-            provenance: ExecutionProvenance::LiveProvider,
-            adapter_type: AdapterType::TcpTlsFallback,
-            session_id_hex: hex_bytes(&security.session_id),
-            transfer_id: security.transfer_id.clone(),
+        let session = OpenSession::new(&mut self.ledger);
+        let receipt = transfer_over(
+            cx,
+            LiveWire::Tls(Box::new(stream)),
             capabilities,
-            accounting,
-            payload_sha256: receipt.payload_sha256,
-            peer_observed_wire_bytes: peer_wire_total,
-            peer_verified_chunks: receipt.verified_chunks,
-            committed: true,
-            peak_queued_bytes: peak_queued_bytes.load(Ordering::Relaxed),
-            elapsed,
-            throughput_bps,
-            overhead_comparison,
-        })
+            super::tcptls::TcpTlsAdapter::MODEL_ESTIMATED_OVERHEAD_RATIO,
+            &config.budget,
+            security,
+            sender,
+            payload,
+        )
+        .await?;
+        session.commit(&receipt);
+        Ok(receipt)
     }
+}
+
+/// Open a verified TLS session to `endpoint` and record what was negotiated.
+#[cfg(feature = "tls")]
+async fn connect_tls(
+    cx: &Cx,
+    endpoint: SocketAddr,
+    config: &LiveTcpTlsConfig,
+) -> Result<
+    (
+        TlsStream<CountingStream<TcpStream>>,
+        ObservedProviderCapabilities,
+    ),
+    LiveAdapterError,
+> {
+    let rejected = |reason: String| LiveAdapterError::TlsHandshakeRejected { reason };
+    let limit = config.budget.io_timeout;
+
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in parse_cert_chain_pem(&config.root_ca_pem)? {
+        roots
+            .add(cert)
+            .map_err(|e| rejected(format!("invalid trust root: {e}")))?;
+    }
+    let provider =
+        crate::tls::resolve_crypto_provider(None).map_err(|e| rejected(e.to_string()))?;
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| rejected(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = config.alpn_protocols.clone();
+    TlsConnector::validate_domain(&config.server_name)
+        .map_err(|e| rejected(format!("invalid SNI server name: {e}")))?;
+    let connector = TlsConnector::new(tls);
+
+    let tcp = match wire_step(cx, limit, TcpStream::connect_timeout(endpoint, limit)).await {
+        Ok(tcp) => tcp,
+        Err(WireError::Cancelled) => {
+            return Err(cancelled_while_connecting(AdapterType::TcpTlsFallback));
+        }
+        Err(error) => {
+            return Err(LiveAdapterError::ConnectionRefused {
+                endpoint: endpoint.to_string(),
+                reason: error.to_string(),
+            });
+        }
+    };
+    let local_addr = tcp
+        .local_addr()
+        .map_err(|e| LiveAdapterError::Io(e.to_string()))?;
+    let _ = tcp.set_nodelay(true);
+
+    let handshake = connector.connect(&config.server_name, CountingStream::new(tcp));
+    let stream = match wire_step(cx, limit, handshake).await {
+        Ok(stream) => stream,
+        Err(WireError::Cancelled) => {
+            return Err(cancelled_while_connecting(AdapterType::TcpTlsFallback));
+        }
+        Err(error) => return Err(rejected(error.to_string())),
+    };
+
+    let negotiated_alpn = stream.alpn_protocol().map(<[u8]>::to_vec);
+    if let Some(required) = &config.required_alpn {
+        if negotiated_alpn.as_ref() != Some(required) {
+            return Err(rejected(format!(
+                "ALPN mismatch: expected {:?}, negotiated {:?}",
+                String::from_utf8_lossy(required),
+                negotiated_alpn.as_deref().map(String::from_utf8_lossy)
+            )));
+        }
+    }
+
+    let capabilities = ObservedProviderCapabilities {
+        adapter_type: AdapterType::TcpTlsFallback,
+        provenance: ExecutionProvenance::LiveProvider,
+        availability: RouteAvailability::Available,
+        provider_name: "rustls-tcp".to_string(),
+        local_endpoint: Some(local_addr.to_string()),
+        remote_endpoint: Some(endpoint.to_string()),
+        negotiated_protocol: stream.protocol_version().map(|v| format!("{v:?}")),
+        negotiated_cipher_suite: stream.negotiated_cipher_suite().map(|cs| format!("{cs:?}")),
+        negotiated_alpn: negotiated_alpn
+            .as_deref()
+            .map(|a| String::from_utf8_lossy(a).into_owned()),
+        peer_cert_sha256: stream
+            .peer_leaf_certificate_der()
+            .map(|leaf| hex_bytes(&Sha256::digest(&leaf))),
+        supports_streams: true,
+        supports_datagrams: false,
+        observed_max_frame_bytes: Some(config.budget.max_chunk_bytes),
+        diagnostics: vec!["route=live-tcp-tls".to_string(), format!("peer={endpoint}")],
+    };
+    Ok((stream, capabilities))
 }
 
 // ============================================================================
@@ -2064,6 +2282,113 @@ fn h3_default_udp_config() -> QuicUdpEndpointConfig {
     QuicUdpEndpointConfig {
         max_packet_size: 16_384,
         ..QuicUdpEndpointConfig::default()
+    }
+}
+
+/// Open a verified HTTP/3 session to `peer` and an Extended CONNECT tunnel in it. Returns the
+/// tunnel with the local address and the negotiated ALPN.
+#[cfg(all(feature = "http3", feature = "tls"))]
+#[allow(clippy::too_many_arguments)]
+async fn connect_h3_tunnel(
+    cx: &Cx,
+    adapter_type: AdapterType,
+    peer: SocketAddr,
+    initial_dcid: ConnectionId,
+    client_cid: &[u8],
+    server_name: &str,
+    root_ca_pem: &[u8],
+    budget: &LiveAdapterBudget,
+    connect: H3PseudoHeaders,
+    headers: Vec<(String, String)>,
+) -> Result<(NativeH3Tunnel, SocketAddr, String), LiveAdapterError> {
+    let tls_rejected = |reason: String| LiveAdapterError::TlsHandshakeRejected { reason };
+    let connect_rejected = |status: Option<u16>, reason: String| {
+        if adapter_type == AdapterType::MasqueConnectUdp {
+            LiveAdapterError::ProxyRejected { status, reason }
+        } else {
+            LiveAdapterError::ProtocolNegotiationRejected { status, reason }
+        }
+    };
+    let limit = budget.io_timeout;
+
+    let roots = parse_cert_chain_pem(root_ca_pem)?;
+    let tls = client_config(roots, vec![QUIC_H3_ALPN.to_vec()])
+        .map_err(|e| tls_rejected(e.to_string()))?;
+    let server_name = ServerName::try_from(server_name.to_string())
+        .map_err(|e| tls_rejected(format!("invalid SNI server name: {e}")))?;
+    let client_cid =
+        ConnectionId::new(client_cid).map_err(|e| LiveAdapterError::Io(e.to_string()))?;
+    let quic = h3_quic_connection_config();
+    let driver = QuicHandshakeDriver::client_for_connection_id(
+        tls,
+        server_name,
+        h3_transport_parameters(quic),
+        client_cid,
+    )
+    .map_err(|e| tls_rejected(e.to_string()))?;
+
+    // The wildcard address of the peer's family: a socket on loopback reaches no other host.
+    let wildcard = match peer {
+        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    };
+    let bind = QuicUdpEndpoint::bind(cx, wildcard, h3_default_udp_config());
+    let endpoint = match wire_step(cx, limit, bind).await {
+        Ok(endpoint) => endpoint,
+        Err(WireError::Cancelled) => return Err(cancelled_while_connecting(adapter_type)),
+        Err(error) => return Err(LiveAdapterError::Io(error.to_string())),
+    };
+    let local_addr = endpoint.local_addr();
+
+    let handshake = NativeQuicUdpConnection::connect(
+        cx,
+        endpoint,
+        peer,
+        driver,
+        initial_dcid,
+        client_cid,
+        quic,
+        QUIC_H3_ALPN,
+    );
+    let connection = match wire_step(cx, limit, handshake).await {
+        Ok(connection) => connection,
+        Err(WireError::Cancelled) => return Err(cancelled_while_connecting(adapter_type)),
+        Err(WireError::TimedOut) => {
+            return Err(LiveAdapterError::ConnectionRefused {
+                endpoint: peer.to_string(),
+                reason: "QUIC handshake timed out (no listener or unreachable)".to_string(),
+            });
+        }
+        Err(WireError::Failed(reason)) => return Err(tls_rejected(reason)),
+    };
+    let negotiated_alpn = String::from_utf8_lossy(connection.negotiated_alpn()).into_owned();
+
+    let client = NativeH3Client::new(
+        connection,
+        NativeH3ClientConfig {
+            timeout: limit,
+            // The payload is the caller's own slice, and the peer answers each chunk with one
+            // small packet: neither direction needs a second size limit.
+            max_request_body_bytes: isize::MAX as usize,
+            max_response_body_bytes: isize::MAX as usize,
+            ..NativeH3ClientConfig::default()
+        },
+    )
+    .map_err(|e| connect_rejected(None, e.to_string()))?;
+    let request = H3RequestHead::new_with_settings(connect, headers, true)
+        .map_err(|e| connect_rejected(None, e.to_string()))?;
+    match client.connect_tunnel(cx, request).await {
+        Ok(tunnel) => Ok((tunnel, local_addr, negotiated_alpn)),
+        Err(_) if cx.checkpoint().is_err() => Err(cancelled_while_connecting(adapter_type)),
+        Err(NativeH3TunnelError::Rejected(status)) => Err(connect_rejected(
+            Some(status),
+            format!("Extended CONNECT was rejected with HTTP {status}"),
+        )),
+        Err(NativeH3TunnelError::NotNegotiated) => Err(connect_rejected(
+            None,
+            "the peer did not enable HTTP/3 Extended CONNECT".to_string(),
+        )),
+        Err(error) => Err(connect_rejected(None, error.to_string())),
     }
 }
 
@@ -2281,11 +2606,12 @@ impl ControlledWebTransportServer {
             cfg.budget.io_timeout.saturating_mul(2),
             endpoint.run_event_loop_with_application(cx, |cx, endpoint, task| {
                 stop.register_waker(task.waker());
-                if stop.is_stopped() || dropped_path {
+                if dropped_path {
                     return Poll::Ready(Ok(()));
                 }
                 match endpoint.with_connection_mut(cx, server_id, |connection| {
-                    let paused = cfg.pause_after_chunks == Some(chunks_seen)
+                    let paused = !stop.is_stopped()
+                        && cfg.pause_after_chunks == Some(chunks_seen)
                         && cfg
                             .backpressure_gate
                             .as_ref()
@@ -2470,9 +2796,12 @@ impl ControlledWebTransportServer {
                                     }
                                 }
                             }
-                            NativeH3Event::Finished { .. }
-                            | NativeH3Event::Settings(_)
-                            | NativeH3Event::StreamReset { .. } => {}
+                            NativeH3Event::Finished { .. } => {
+                                if let Ok(mut guard) = obs.lock() {
+                                    guard.orderly_end = true;
+                                }
+                            }
+                            NativeH3Event::Settings(_) | NativeH3Event::StreamReset { .. } => {}
                             _ => {}
                         }
                         if step == 31 {
@@ -2570,6 +2899,9 @@ impl LiveWebTransportClient {
 
     /// Transfer `payload` over a live WebTransport-over-HTTP/3 Extended CONNECT
     /// session (`:protocol = "webtransport"`).
+    ///
+    /// Cancelling `cx` or dropping the future ends the session, as described at
+    /// [`LiveTcpTlsClient::transfer`].
     pub async fn transfer(
         &mut self,
         cx: &Cx,
@@ -2578,99 +2910,20 @@ impl LiveWebTransportClient {
         config: &LiveWebTransportConfig,
         security: &LiveSessionSecurity,
         payload: &[u8],
-        cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<LiveTransferReceipt, LiveAdapterError> {
-        config.budget.validate()?;
+        config.budget.admit(payload.len())?;
+        let sender = security.build_session(SessionRole::Initiator, &config.budget)?;
         self.ledger.attempted_connections = self.ledger.attempted_connections.saturating_add(1);
 
-        let roots = parse_cert_chain_pem(&config.root_ca_pem)?;
-        let client_tls = client_config(roots, vec![QUIC_H3_ALPN.to_vec()]).map_err(|e| {
-            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-            LiveAdapterError::TlsHandshakeRejected {
-                reason: e.to_string(),
-            }
-        })?;
-        let conn_cfg = h3_quic_connection_config();
-        let sni = ServerName::try_from(config.server_name.clone()).map_err(|e| {
-            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-            LiveAdapterError::TlsHandshakeRejected {
-                reason: format!("invalid WebTransport SNI: {e}"),
-            }
-        })?;
-        let client_cid =
-            ConnectionId::new(b"atpwtc01").map_err(|e| LiveAdapterError::Io(e.to_string()))?;
-        let driver = QuicHandshakeDriver::client_for_connection_id(
-            client_tls,
-            sni,
-            h3_transport_parameters(conn_cfg),
-            client_cid,
-        )
-        .map_err(|e| {
-            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-            LiveAdapterError::TlsHandshakeRejected {
-                reason: e.to_string(),
-            }
-        })?;
-
-        let client_endpoint = QuicUdpEndpoint::bind(
+        let connected = connect_h3_tunnel(
             cx,
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-            h3_default_udp_config(),
-        )
-        .await
-        .map_err(|e| {
-            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-            LiveAdapterError::Io(e.to_string())
-        })?;
-        let local_addr = client_endpoint.local_addr();
-
-        let quic_conn = match crate::time::timeout(
-            cx.now(),
-            config.budget.io_timeout,
-            NativeQuicUdpConnection::connect(
-                cx,
-                client_endpoint,
-                server_addr,
-                driver,
-                initial_dcid,
-                client_cid,
-                conn_cfg,
-                QUIC_H3_ALPN,
-            ),
-        )
-        .await
-        {
-            Ok(Ok(conn)) => conn,
-            Ok(Err(err)) => {
-                self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-                return Err(LiveAdapterError::TlsHandshakeRejected {
-                    reason: err.to_string(),
-                });
-            }
-            Err(_) => {
-                self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-                return Err(LiveAdapterError::ConnectionRefused {
-                    endpoint: server_addr.to_string(),
-                    reason: "QUIC/WebTransport handshake timed out (no listener or unreachable)"
-                        .to_string(),
-                });
-            }
-        };
-
-        let negotiated_alpn = String::from_utf8_lossy(quic_conn.negotiated_alpn()).into_owned();
-        let h3_cfg = NativeH3ClientConfig {
-            timeout: config.budget.io_timeout,
-            ..NativeH3ClientConfig::default()
-        };
-        let h3_client = NativeH3Client::new(quic_conn, h3_cfg).map_err(|e| {
-            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-            LiveAdapterError::ProtocolNegotiationRejected {
-                status: None,
-                reason: e.to_string(),
-            }
-        })?;
-
-        let request = H3RequestHead::new_with_settings(
+            AdapterType::WebTransport,
+            server_addr,
+            initial_dcid,
+            b"atpwtc01",
+            &config.server_name,
+            &config.root_ca_pem,
+            &config.budget,
             H3PseudoHeaders {
                 method: Some("CONNECT".to_string()),
                 protocol: Some("webtransport".to_string()),
@@ -2683,40 +2936,9 @@ impl LiveWebTransportClient {
                 ("origin".to_string(), config.origin.clone()),
                 ("sec-webtransport-http3-draft02".to_string(), "1".to_string()),
             ],
-            true,
         )
-        .map_err(|e| {
-            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-            LiveAdapterError::ProtocolNegotiationRejected {
-                status: None,
-                reason: e.to_string(),
-            }
-        })?;
-
-        let tunnel = match h3_client.connect_tunnel(cx, request).await {
-            Ok(t) => t,
-            Err(NativeH3TunnelError::Rejected(status)) => {
-                self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-                return Err(LiveAdapterError::ProtocolNegotiationRejected {
-                    status: Some(status),
-                    reason: format!("WebTransport Extended CONNECT rejected with HTTP {status}"),
-                });
-            }
-            Err(NativeH3TunnelError::NotNegotiated) => {
-                self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-                return Err(LiveAdapterError::ProtocolNegotiationRejected {
-                    status: None,
-                    reason: "peer did not advertise SETTINGS_ENABLE_CONNECT_PROTOCOL=1".to_string(),
-                });
-            }
-            Err(err) => {
-                self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-                return Err(LiveAdapterError::ProtocolNegotiationRejected {
-                    status: None,
-                    reason: err.to_string(),
-                });
-            }
-        };
+        .await;
+        let (tunnel, local_addr, negotiated_alpn) = self.ledger.count_failed(connected)?;
 
         let capabilities = ObservedProviderCapabilities {
             adapter_type: AdapterType::WebTransport,
@@ -2742,34 +2964,24 @@ impl LiveWebTransportClient {
             ],
         };
 
-        self.ledger.negotiated_connections = self.ledger.negotiated_connections.saturating_add(1);
-        self.ledger.active_live_sessions = self.ledger.active_live_sessions.saturating_add(1);
-
-        let result = run_h3_tunnel_transfer(
+        let session = OpenSession::new(&mut self.ledger);
+        let receipt = transfer_over(
             cx,
-            tunnel,
-            AdapterType::WebTransport,
+            LiveWire::Tunnel {
+                tunnel: Box::new(tunnel),
+                inbound: Vec::new(),
+                capsules: false,
+            },
             capabilities,
+            super::webtransport::WebTransportAdapter::MODEL_ESTIMATED_OVERHEAD_RATIO,
             &config.budget,
             security,
+            sender,
             payload,
-            cancel_flag,
-            false,
-            super::webtransport::WebTransportAdapter::MODEL_ESTIMATED_OVERHEAD_RATIO,
         )
-        .await;
-
-        self.ledger.active_live_sessions = self.ledger.active_live_sessions.saturating_sub(1);
-        match result {
-            Ok(receipt) => {
-                self.ledger.receipts_issued = self.ledger.receipts_issued.saturating_add(1);
-                self.ledger
-                    .throughput_samples_bps
-                    .push(receipt.throughput_bps);
-                Ok(receipt)
-            }
-            Err(err) => Err(err),
-        }
+        .await?;
+        session.commit(&receipt);
+        Ok(receipt)
     }
 }
 
@@ -2818,7 +3030,7 @@ impl ControlledMasqueTarget {
                 return;
             };
             let mut receiver = ProtectedDualTransportReceiver::new(responder);
-            let mut buf = [0u8; 65_535];
+            let mut buf = vec![0u8; 65_535];
             let mut chunks_seen = 0u32;
 
             while !stop_bg.load(Ordering::SeqCst) {
@@ -2873,22 +3085,21 @@ impl ControlledMasqueTarget {
                                     }
                                 }
                             }
-                            ProtectedPayloadKind::ControlComplete => {
-                                if receiver.ingest_control_packet(&pkt).is_ok() {
-                                    if let Ok((receipt, receipt_pkt)) =
-                                        receiver.finalize_and_seal_receipt()
-                                    {
-                                        let raw = receipt_pkt.to_bytes();
-                                        if let Ok(sent) = socket.send_to(&raw, src) {
-                                            if let Ok(mut guard) = obs_bg.lock() {
-                                                guard.observed_wire_bytes_out = guard
-                                                    .observed_wire_bytes_out
-                                                    .saturating_add(sent as u64);
-                                                guard.committed_sha256 =
-                                                    Some(receipt.payload_sha256);
-                                                guard.committed_bytes = receipt.verified_bytes;
-                                                guard.verified_chunks = receipt.verified_chunks;
-                                            }
+                            ProtectedPayloadKind::ControlComplete
+                                if receiver.ingest_control_packet(&pkt).is_ok() =>
+                            {
+                                if let Ok((receipt, receipt_pkt)) =
+                                    receiver.finalize_and_seal_receipt()
+                                {
+                                    let raw = receipt_pkt.to_bytes();
+                                    if let Ok(sent) = socket.send_to(&raw, src) {
+                                        if let Ok(mut guard) = obs_bg.lock() {
+                                            guard.observed_wire_bytes_out = guard
+                                                .observed_wire_bytes_out
+                                                .saturating_add(sent as u64);
+                                            guard.committed_sha256 = Some(receipt.payload_sha256);
+                                            guard.committed_bytes = receipt.verified_bytes;
+                                            guard.verified_chunks = receipt.verified_chunks;
                                         }
                                     }
                                 }
@@ -3151,6 +3362,7 @@ impl ControlledConnectUdpProxy {
         let mut writer: Option<NativeH3ResponseBodyWriter> = None;
         let mut inbound_buf: Vec<u8> = Vec::new();
         let mut rejected_response = false;
+        let mut finish_response = false;
         let mut capsules_forwarded: u32 = 0;
         let mut paused_notified = false;
         let mut dropped_path = false;
@@ -3165,11 +3377,12 @@ impl ControlledConnectUdpProxy {
                 if let Ok(mut w) = server_waker.lock() {
                     *w = Some(task.waker().clone());
                 }
-                if stop.is_stopped() || dropped_path {
+                if dropped_path {
                     return Poll::Ready(Ok(()));
                 }
                 match endpoint.with_connection_mut(cx, server_id, |connection| {
-                    let paused = cfg.pause_after_capsules == Some(capsules_forwarded)
+                    let paused = !stop.is_stopped()
+                        && cfg.pause_after_capsules == Some(capsules_forwarded)
                         && cfg
                             .backpressure_gate
                             .as_ref()
@@ -3245,7 +3458,7 @@ impl ControlledConnectUdpProxy {
                                                 let ps = Arc::clone(&proxy_stop);
                                                 let obs_r = Arc::clone(&obs);
                                                 relay_thread = Some(thread::spawn(move || {
-                                                    let mut buf = [0u8; 65_535];
+                                                    let mut buf = vec![0u8; 65_535];
                                                     while !ps.load(Ordering::SeqCst) {
                                                         match recv_sock.recv_from(&mut buf) {
                                                             Ok((n, _)) => {
@@ -3356,9 +3569,13 @@ impl ControlledConnectUdpProxy {
                                     }
                                 }
                             }
-                            NativeH3Event::Finished { .. }
-                            | NativeH3Event::Settings(_)
-                            | NativeH3Event::StreamReset { .. } => {}
+                            NativeH3Event::Finished { .. } => {
+                                finish_response = true;
+                                if let Ok(mut guard) = obs.lock() {
+                                    guard.orderly_end = true;
+                                }
+                            }
+                            NativeH3Event::Settings(_) | NativeH3Event::StreamReset { .. } => {}
                             _ => {}
                         }
                         if step == 31 {
@@ -3390,6 +3607,8 @@ impl ControlledConnectUdpProxy {
                                     .and_then(|mut q| q.pop_front());
                                 if let Some(frame) = next_reply {
                                     let _ = w.queue_data(crate::bytes::Bytes::from(frame));
+                                } else if finish_response {
+                                    let _ = w.finish();
                                 } else {
                                     break;
                                 }
@@ -3472,6 +3691,9 @@ impl LiveMasqueConnectUdpClient {
     /// Transfer `payload` through a live HTTP/3 CONNECT-UDP proxy to
     /// `config.target_addr`, verifying the target peer's authenticated #100
     /// commit receipt end-to-end.
+    ///
+    /// Cancelling `cx` or dropping the future ends the session, as described at
+    /// [`LiveTcpTlsClient::transfer`].
     pub async fn transfer(
         &mut self,
         cx: &Cx,
@@ -3480,152 +3702,40 @@ impl LiveMasqueConnectUdpClient {
         config: &LiveMasqueConnectUdpConfig,
         security: &LiveSessionSecurity,
         payload: &[u8],
-        cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<LiveTransferReceipt, LiveAdapterError> {
-        config.budget.validate()?;
+        config.budget.admit(payload.len())?;
+        let sender = security.build_session(SessionRole::Initiator, &config.budget)?;
         self.ledger.attempted_connections = self.ledger.attempted_connections.saturating_add(1);
 
-        let roots = parse_cert_chain_pem(&config.root_ca_pem)?;
-        let client_tls = client_config(roots, vec![QUIC_H3_ALPN.to_vec()]).map_err(|e| {
-            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-            LiveAdapterError::TlsHandshakeRejected {
-                reason: e.to_string(),
-            }
-        })?;
-        let conn_cfg = h3_quic_connection_config();
-        let sni = ServerName::try_from(config.proxy_server_name.clone()).map_err(|e| {
-            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-            LiveAdapterError::TlsHandshakeRejected {
-                reason: format!("invalid proxy SNI: {e}"),
-            }
-        })?;
-        let client_cid =
-            ConnectionId::new(b"atpmqc01").map_err(|e| LiveAdapterError::Io(e.to_string()))?;
-        let driver = QuicHandshakeDriver::client_for_connection_id(
-            client_tls,
-            sni,
-            h3_transport_parameters(conn_cfg),
-            client_cid,
-        )
-        .map_err(|e| {
-            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-            LiveAdapterError::TlsHandshakeRejected {
-                reason: e.to_string(),
-            }
-        })?;
-
-        let client_endpoint = QuicUdpEndpoint::bind(
-            cx,
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-            h3_default_udp_config(),
-        )
-        .await
-        .map_err(|e| {
-            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-            LiveAdapterError::Io(e.to_string())
-        })?;
-        let local_addr = client_endpoint.local_addr();
-
-        let quic_conn = match crate::time::timeout(
-            cx.now(),
-            config.budget.io_timeout,
-            NativeQuicUdpConnection::connect(
-                cx,
-                client_endpoint,
-                proxy_addr,
-                driver,
-                initial_dcid,
-                client_cid,
-                conn_cfg,
-                QUIC_H3_ALPN,
-            ),
-        )
-        .await
-        {
-            Ok(Ok(conn)) => conn,
-            Ok(Err(err)) => {
-                self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-                return Err(LiveAdapterError::TlsHandshakeRejected {
-                    reason: err.to_string(),
-                });
-            }
-            Err(_) => {
-                self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-                return Err(LiveAdapterError::ConnectionRefused {
-                    endpoint: proxy_addr.to_string(),
-                    reason: "CONNECT-UDP proxy handshake timed out (no listener or unreachable)"
-                        .to_string(),
-                });
-            }
-        };
-
-        let negotiated_alpn = String::from_utf8_lossy(quic_conn.negotiated_alpn()).into_owned();
-        let h3_cfg = NativeH3ClientConfig {
-            timeout: config.budget.io_timeout,
-            ..NativeH3ClientConfig::default()
-        };
-        let h3_client = NativeH3Client::new(quic_conn, h3_cfg).map_err(|e| {
-            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-            LiveAdapterError::ProxyRejected {
-                status: None,
-                reason: e.to_string(),
-            }
-        })?;
-
-        let path = format!(
-            "/.well-known/masque/udp/{}/{}/",
-            config.target_addr.ip(),
-            config.target_addr.port()
-        );
         let mut headers = vec![("capsule-protocol".to_string(), "?1".to_string())];
         if let Some(auth) = &config.authorization {
             headers.push(("authorization".to_string(), auth.clone()));
         }
-
-        let request = H3RequestHead::new_with_settings(
+        let connected = connect_h3_tunnel(
+            cx,
+            AdapterType::MasqueConnectUdp,
+            proxy_addr,
+            initial_dcid,
+            b"atpmqc01",
+            &config.proxy_server_name,
+            &config.root_ca_pem,
+            &config.budget,
             H3PseudoHeaders {
                 method: Some("CONNECT".to_string()),
                 protocol: Some("connect-udp".to_string()),
                 scheme: Some("https".to_string()),
                 authority: Some(config.proxy_authority.clone()),
-                path: Some(path.clone()),
+                path: Some(format!(
+                    "/.well-known/masque/udp/{}/{}/",
+                    config.target_addr.ip(),
+                    config.target_addr.port()
+                )),
                 ..Default::default()
             },
             headers,
-            true,
         )
-        .map_err(|e| {
-            self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-            LiveAdapterError::ProxyRejected {
-                status: None,
-                reason: e.to_string(),
-            }
-        })?;
-
-        let tunnel = match h3_client.connect_tunnel(cx, request).await {
-            Ok(t) => t,
-            Err(NativeH3TunnelError::Rejected(status)) => {
-                self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-                return Err(LiveAdapterError::ProxyRejected {
-                    status: Some(status),
-                    reason: format!("CONNECT-UDP proxy rejected tunnel with HTTP {status}"),
-                });
-            }
-            Err(NativeH3TunnelError::NotNegotiated) => {
-                self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-                return Err(LiveAdapterError::ProxyRejected {
-                    status: None,
-                    reason: "proxy did not enable HTTP/3 Extended CONNECT".to_string(),
-                });
-            }
-            Err(err) => {
-                self.ledger.failed_connections = self.ledger.failed_connections.saturating_add(1);
-                return Err(LiveAdapterError::ProxyRejected {
-                    status: None,
-                    reason: err.to_string(),
-                });
-            }
-        };
+        .await;
+        let (tunnel, local_addr, negotiated_alpn) = self.ledger.count_failed(connected)?;
 
         let capabilities = ObservedProviderCapabilities {
             adapter_type: AdapterType::MasqueConnectUdp,
@@ -3652,569 +3762,25 @@ impl LiveMasqueConnectUdpClient {
             ],
         };
 
-        self.ledger.negotiated_connections = self.ledger.negotiated_connections.saturating_add(1);
-        self.ledger.active_live_sessions = self.ledger.active_live_sessions.saturating_add(1);
-
-        let result = run_h3_tunnel_transfer(
+        let session = OpenSession::new(&mut self.ledger);
+        let receipt = transfer_over(
             cx,
-            tunnel,
-            AdapterType::MasqueConnectUdp,
+            LiveWire::Tunnel {
+                tunnel: Box::new(tunnel),
+                inbound: Vec::new(),
+                capsules: true,
+            },
             capabilities,
+            super::masque::MasqueAdapter::MODEL_ESTIMATED_OVERHEAD_RATIO,
             &config.budget,
             security,
+            sender,
             payload,
-            cancel_flag,
-            true,
-            super::masque::MasqueAdapter::MODEL_ESTIMATED_OVERHEAD_RATIO,
         )
-        .await;
-
-        self.ledger.active_live_sessions = self.ledger.active_live_sessions.saturating_sub(1);
-        match result {
-            Ok(receipt) => {
-                self.ledger.receipts_issued = self.ledger.receipts_issued.saturating_add(1);
-                self.ledger
-                    .throughput_samples_bps
-                    .push(receipt.throughput_bps);
-                Ok(receipt)
-            }
-            Err(err) => Err(err),
-        }
+        .await?;
+        session.commit(&receipt);
+        Ok(receipt)
     }
-}
-
-/// Shared #99/#100 bounded transfer driver over a live `NativeH3Tunnel`.
-///
-/// Supports both length-prefixed WebTransport frames (`use_connect_udp_capsules = false`)
-/// and RFC 9298 `DATAGRAM` capsules (`use_connect_udp_capsules = true`).
-#[cfg(all(feature = "http3", feature = "tls"))]
-#[allow(clippy::too_many_arguments)]
-async fn run_h3_tunnel_transfer(
-    cx: &Cx,
-    mut tunnel: NativeH3Tunnel,
-    adapter_type: AdapterType,
-    capabilities: ObservedProviderCapabilities,
-    budget: &LiveAdapterBudget,
-    security: &LiveSessionSecurity,
-    payload: &[u8],
-    cancel_flag: Option<Arc<AtomicBool>>,
-    use_connect_udp_capsules: bool,
-    model_estimated_overhead_ratio: f64,
-) -> Result<LiveTransferReceipt, LiveAdapterError> {
-    let started = Instant::now();
-    let mut sender = security.build_session(SessionRole::Initiator, budget)?;
-    let expected_sha256: [u8; 32] = Sha256::digest(payload).into();
-    let chunks: Vec<&[u8]> = if payload.is_empty() {
-        vec![&[]]
-    } else {
-        payload.chunks(budget.max_chunk_bytes).collect()
-    };
-    let chunk_count = u32::try_from(chunks.len()).map_err(|_| LiveAdapterError::BudgetExceeded {
-        reason: "chunk count exceeds u32".to_string(),
-    })?;
-
-    let mut accounting = AdapterByteAccounting {
-        queued_bytes: 0,
-        accepted_bytes: 0,
-        written_bytes: 0,
-        acknowledged_bytes: 0,
-        verified_bytes: 0,
-        wire_overhead_bytes: 0,
-        model_estimated_overhead_ratio: Some(model_estimated_overhead_ratio),
-    };
-    let peak_queued_bytes = AtomicU64::new(0);
-    let acked_chunks = AtomicU32::new(0);
-    let mut inbound_buf: Vec<u8> = Vec::new();
-    let mut pending_queue: VecDeque<(u32, Vec<u8>)> = VecDeque::new();
-    let mut next_to_queue: usize = 0;
-
-    let encode_wire = |pkt: &ProtectedWirePacket| -> Vec<u8> {
-        if use_connect_udp_capsules {
-            encode_connect_udp_capsule(&pkt.to_bytes())
-        } else {
-            encode_len_prefixed_packet(pkt)
-        }
-    };
-    let pop_wire = |buf: &mut Vec<u8>| -> Result<Option<ProtectedWirePacket>, LiveAdapterError> {
-        if use_connect_udp_capsules {
-            match try_pop_connect_udp_capsule(buf)? {
-                Some(raw) => ProtectedWirePacket::from_bytes(&raw)
-                    .map(Some)
-                    .map_err(|e| LiveAdapterError::CryptoError(e.to_string())),
-                None => Ok(None),
-            }
-        } else {
-            try_pop_len_prefixed_packet(buf)
-        }
-    };
-
-    let abort_partial = |tunnel: &mut NativeH3Tunnel,
-                         sender: &mut JointTransportSession,
-                         accounting: &mut AdapterByteAccounting,
-                         pending_queue: &mut VecDeque<(u32, Vec<u8>)>,
-                         cancelled: bool,
-                         reason: String|
-     -> LiveAdapterError {
-        let sent_wire = tunnel.sent_bytes() as u64;
-        pending_queue.clear();
-        accounting.queued_bytes = 0;
-        accounting.wire_overhead_bytes = sent_wire.saturating_sub(accounting.written_bytes);
-        sender.shutdown();
-        tunnel.abort();
-        let partial = Box::new(LivePartialProgress {
-            provenance: ExecutionProvenance::LiveProvider,
-            adapter_type,
-            accounting: accounting.clone(),
-            peak_queued_bytes: peak_queued_bytes.load(Ordering::Relaxed),
-            queued_bytes_after_drain: 0,
-            provider_drained: true,
-            committed: false,
-            peer_observed_chunks: acked_chunks.load(Ordering::Relaxed),
-            peer_observed_wire_bytes: sent_wire,
-            termination_reason: reason,
-        });
-        if cancelled {
-            LiveAdapterError::Cancelled { partial }
-        } else {
-            LiveAdapterError::PathDropped { partial }
-        }
-    };
-
-    // Helper: send wire bytes over NativeH3Tunnel until flushed out of the local slot.
-    async fn send_bytes_on_tunnel(
-        cx: &Cx,
-        tunnel: &mut NativeH3Tunnel,
-        inbound_buf: &mut Vec<u8>,
-        wire: &[u8],
-        io_timeout: Duration,
-    ) -> Result<(), String> {
-        let mut offset = 0usize;
-        while offset < wire.len() {
-            if tunnel.send_ready() {
-                let admitted = tunnel
-                    .queue_data(&wire[offset..])
-                    .map_err(|e| e.to_string())?;
-                offset += admitted;
-                if offset == wire.len() {
-                    break;
-                }
-            }
-            match crate::time::timeout(cx.now(), io_timeout, tunnel.next_event()).await {
-                Ok(Ok(Some(NativeH3TunnelEvent::SendReady))) => {}
-                Ok(Ok(Some(NativeH3TunnelEvent::Data(bytes)))) => {
-                    inbound_buf.extend_from_slice(&bytes);
-                }
-                Ok(Ok(Some(NativeH3TunnelEvent::ReadClosed))) => {
-                    return Err("peer closed H3 response stream early".to_string());
-                }
-                Ok(Ok(Some(NativeH3TunnelEvent::WriteClosed))) | Ok(Ok(None)) => {
-                    return Err("H3 tunnel closed during send".to_string());
-                }
-                Ok(Err(err)) => return Err(err.to_string()),
-                Err(_) => return Err("H3 tunnel send timed out".to_string()),
-            }
-        }
-        while !tunnel.send_ready() {
-            match crate::time::timeout(cx.now(), io_timeout, tunnel.next_event()).await {
-                Ok(Ok(Some(NativeH3TunnelEvent::SendReady))) => break,
-                Ok(Ok(Some(NativeH3TunnelEvent::Data(bytes)))) => {
-                    inbound_buf.extend_from_slice(&bytes);
-                }
-                Ok(Ok(Some(NativeH3TunnelEvent::ReadClosed))) | Ok(Ok(None)) => {
-                    return Err("H3 tunnel closed while flushing write".to_string());
-                }
-                Ok(Ok(Some(NativeH3TunnelEvent::WriteClosed))) => break,
-                Ok(Err(err)) => return Err(err.to_string()),
-                Err(_) => return Err("H3 tunnel flush timed out".to_string()),
-            }
-        }
-        Ok(())
-    }
-
-    // 1. Send authenticated manifest and wait for peer manifest ACK.
-    let manifest = ProtectedTransferManifest {
-        chunk_count,
-        total_bytes: payload.len() as u64,
-        payload_sha256: expected_sha256,
-    };
-    let manifest_pkt = sender
-        .seal(
-            TransportChannel::TcpControl,
-            ProtectedPayloadKind::ControlManifest,
-            &manifest.to_bytes(),
-        )
-        .map_err(|e| LiveAdapterError::CryptoError(e.to_string()))?;
-    let manifest_wire = encode_wire(&manifest_pkt);
-    if let Err(reason) =
-        send_bytes_on_tunnel(cx, &mut tunnel, &mut inbound_buf, &manifest_wire, budget.io_timeout)
-            .await
-    {
-        return Err(abort_partial(
-            &mut tunnel,
-            &mut sender,
-            &mut accounting,
-            &mut pending_queue,
-            false,
-            format!("manifest write failed: {reason}"),
-        ));
-    }
-
-    let manifest_ack_pkt = loop {
-        if let Some(pkt) = pop_wire(&mut inbound_buf)? {
-            break pkt;
-        }
-        match crate::time::timeout(cx.now(), budget.io_timeout, tunnel.next_event()).await {
-            Ok(Ok(Some(NativeH3TunnelEvent::Data(bytes)))) => {
-                inbound_buf.extend_from_slice(&bytes);
-            }
-            Ok(Ok(Some(NativeH3TunnelEvent::SendReady))) => {}
-            Ok(Ok(Some(NativeH3TunnelEvent::ReadClosed))) | Ok(Ok(None)) => {
-                return Err(abort_partial(
-                    &mut tunnel,
-                    &mut sender,
-                    &mut accounting,
-                    &mut pending_queue,
-                    false,
-                    "path dropped awaiting manifest ack".to_string(),
-                ));
-            }
-            Ok(Ok(Some(NativeH3TunnelEvent::WriteClosed))) => {}
-            Ok(Err(err)) => {
-                return Err(abort_partial(
-                    &mut tunnel,
-                    &mut sender,
-                    &mut accounting,
-                    &mut pending_queue,
-                    false,
-                    format!("H3 error awaiting manifest ack: {err}"),
-                ));
-            }
-            Err(_) => {
-                return Err(abort_partial(
-                    &mut tunnel,
-                    &mut sender,
-                    &mut accounting,
-                    &mut pending_queue,
-                    false,
-                    "timeout awaiting manifest ack".to_string(),
-                ));
-            }
-        }
-    };
-    let manifest_ack_pt = sender
-        .open(TransportChannel::TcpControl, &manifest_ack_pkt)
-        .map_err(|e| LiveAdapterError::CryptoError(e.to_string()))?;
-    if manifest_ack_pt.as_slice() != MANIFEST_ACK_MAGIC {
-        tunnel.abort();
-        return Err(LiveAdapterError::ProtocolNegotiationRejected {
-            status: None,
-            reason: "invalid authenticated manifest ack".to_string(),
-        });
-    }
-
-    // 2. Bounded queued chunk pipeline with backpressure, path-drop & cancel support.
-    while next_to_queue < chunks.len() || !pending_queue.is_empty() {
-        while next_to_queue < chunks.len() && pending_queue.len() < budget.max_inflight_frames {
-            let chunk = chunks[next_to_queue];
-            let chunk_len = chunk.len() as u64;
-            if accounting.queued_bytes.saturating_add(chunk_len) > budget.max_queued_bytes as u64 {
-                break;
-            }
-            pending_queue.push_back((next_to_queue as u32, chunk.to_vec()));
-            accounting.queued_bytes = accounting.queued_bytes.saturating_add(chunk_len);
-            if accounting.queued_bytes > peak_queued_bytes.load(Ordering::Relaxed) {
-                peak_queued_bytes.store(accounting.queued_bytes, Ordering::Relaxed);
-            }
-            next_to_queue += 1;
-        }
-
-        if cancel_flag
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::SeqCst))
-        {
-            return Err(abort_partial(
-                &mut tunnel,
-                &mut sender,
-                &mut accounting,
-                &mut pending_queue,
-                true,
-                "cancelled while H3 adapter chunks were queued".to_string(),
-            ));
-        }
-
-        let Some((chunk_idx, chunk_data)) = pending_queue.pop_front() else {
-            break;
-        };
-        let chunk_len = chunk_data.len() as u64;
-        accounting.queued_bytes = accounting.queued_bytes.saturating_sub(chunk_len);
-        accounting.accepted_bytes = accounting.accepted_bytes.saturating_add(chunk_len);
-
-        let sym_plain = encode_symbol_chunk(chunk_idx, &chunk_data);
-        let sym_pkt = sender
-            .seal(
-                TransportChannel::UdpSymbols,
-                ProtectedPayloadKind::DataSymbol,
-                &sym_plain,
-            )
-            .map_err(|e| {
-                abort_partial(
-                    &mut tunnel,
-                    &mut sender,
-                    &mut accounting,
-                    &mut pending_queue,
-                    false,
-                    format!("seal chunk {chunk_idx}: {e}"),
-                )
-            })?;
-        let sym_wire = encode_wire(&sym_pkt);
-        if let Err(reason) =
-            send_bytes_on_tunnel(cx, &mut tunnel, &mut inbound_buf, &sym_wire, budget.io_timeout)
-                .await
-        {
-            return Err(abort_partial(
-                &mut tunnel,
-                &mut sender,
-                &mut accounting,
-                &mut pending_queue,
-                false,
-                format!("H3 path dropped writing chunk {chunk_idx}: {reason}"),
-            ));
-        }
-        accounting.written_bytes = accounting.written_bytes.saturating_add(chunk_len);
-
-        // Top up bounded queue while awaiting peer ACK.
-        while next_to_queue < chunks.len() && pending_queue.len() < budget.max_inflight_frames {
-            let chunk = chunks[next_to_queue];
-            let next_len = chunk.len() as u64;
-            if accounting.queued_bytes.saturating_add(next_len) > budget.max_queued_bytes as u64 {
-                break;
-            }
-            pending_queue.push_back((next_to_queue as u32, chunk.to_vec()));
-            accounting.queued_bytes = accounting.queued_bytes.saturating_add(next_len);
-            if accounting.queued_bytes > peak_queued_bytes.load(Ordering::Relaxed) {
-                peak_queued_bytes.store(accounting.queued_bytes, Ordering::Relaxed);
-            }
-            next_to_queue += 1;
-        }
-
-        let ack_deadline = Instant::now() + budget.io_timeout;
-        let ack_pkt = loop {
-            if let Some(pkt) = pop_wire(&mut inbound_buf)? {
-                break pkt;
-            }
-            if cancel_flag
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::SeqCst))
-            {
-                return Err(abort_partial(
-                    &mut tunnel,
-                    &mut sender,
-                    &mut accounting,
-                    &mut pending_queue,
-                    true,
-                    format!("cancelled under H3 backpressure awaiting chunk {chunk_idx} ack"),
-                ));
-            }
-            if Instant::now() >= ack_deadline {
-                return Err(abort_partial(
-                    &mut tunnel,
-                    &mut sender,
-                    &mut accounting,
-                    &mut pending_queue,
-                    false,
-                    format!("timeout awaiting chunk {chunk_idx} ack"),
-                ));
-            }
-            let slice = Duration::from_millis(30);
-            match crate::time::timeout(cx.now(), slice, tunnel.next_event()).await {
-                Ok(Ok(Some(NativeH3TunnelEvent::Data(bytes)))) => {
-                    inbound_buf.extend_from_slice(&bytes);
-                }
-                Ok(Ok(Some(NativeH3TunnelEvent::SendReady)))
-                | Ok(Ok(Some(NativeH3TunnelEvent::WriteClosed))) => {}
-                Ok(Ok(Some(NativeH3TunnelEvent::ReadClosed))) | Ok(Ok(None)) => {
-                    return Err(abort_partial(
-                        &mut tunnel,
-                        &mut sender,
-                        &mut accounting,
-                        &mut pending_queue,
-                        false,
-                        format!("H3 path dropped awaiting chunk {chunk_idx} ack"),
-                    ));
-                }
-                Ok(Err(err)) => {
-                    return Err(abort_partial(
-                        &mut tunnel,
-                        &mut sender,
-                        &mut accounting,
-                        &mut pending_queue,
-                        false,
-                        format!("H3 transport error awaiting chunk {chunk_idx} ack: {err}"),
-                    ));
-                }
-                Err(_) => {
-                    // Poll slice elapsed; loop checks cancel_flag and ack_deadline.
-                }
-            }
-        };
-
-        let ack_pt = sender
-            .open(TransportChannel::TcpControl, &ack_pkt)
-            .map_err(|e| {
-                abort_partial(
-                    &mut tunnel,
-                    &mut sender,
-                    &mut accounting,
-                    &mut pending_queue,
-                    false,
-                    format!("chunk ack auth failed: {e}"),
-                )
-            })?;
-        let Some((acked_idx, _)) = decode_chunk_ack(&ack_pt) else {
-            return Err(abort_partial(
-                &mut tunnel,
-                &mut sender,
-                &mut accounting,
-                &mut pending_queue,
-                false,
-                "malformed chunk ack payload".to_string(),
-            ));
-        };
-        if acked_idx != chunk_idx {
-            return Err(abort_partial(
-                &mut tunnel,
-                &mut sender,
-                &mut accounting,
-                &mut pending_queue,
-                false,
-                format!("unexpected chunk ack index {acked_idx} != {chunk_idx}"),
-            ));
-        }
-        accounting.acknowledged_bytes = accounting.acknowledged_bytes.saturating_add(chunk_len);
-        acked_chunks.fetch_add(1, Ordering::Relaxed);
-    }
-
-    // 3. Send ControlComplete and verify peer's sealed ProtectedTransferReceipt.
-    let complete_pkt = sender
-        .seal(
-            TransportChannel::TcpControl,
-            ProtectedPayloadKind::ControlComplete,
-            b"done",
-        )
-        .map_err(|e| LiveAdapterError::CryptoError(e.to_string()))?;
-    let complete_wire = encode_wire(&complete_pkt);
-    if let Err(reason) = send_bytes_on_tunnel(
-        cx,
-        &mut tunnel,
-        &mut inbound_buf,
-        &complete_wire,
-        budget.io_timeout,
-    )
-    .await
-    {
-        return Err(abort_partial(
-            &mut tunnel,
-            &mut sender,
-            &mut accounting,
-            &mut pending_queue,
-            false,
-            format!("path dropped sending completion: {reason}"),
-        ));
-    }
-
-    let receipt_pkt = loop {
-        if let Some(pkt) = pop_wire(&mut inbound_buf)? {
-            break pkt;
-        }
-        match crate::time::timeout(cx.now(), budget.io_timeout, tunnel.next_event()).await {
-            Ok(Ok(Some(NativeH3TunnelEvent::Data(bytes)))) => {
-                inbound_buf.extend_from_slice(&bytes);
-            }
-            Ok(Ok(Some(NativeH3TunnelEvent::SendReady)))
-            | Ok(Ok(Some(NativeH3TunnelEvent::WriteClosed))) => {}
-            Ok(Ok(Some(NativeH3TunnelEvent::ReadClosed))) | Ok(Ok(None)) => {
-                return Err(abort_partial(
-                    &mut tunnel,
-                    &mut sender,
-                    &mut accounting,
-                    &mut pending_queue,
-                    false,
-                    "path dropped awaiting commit receipt".to_string(),
-                ));
-            }
-            Ok(Err(err)) => {
-                return Err(abort_partial(
-                    &mut tunnel,
-                    &mut sender,
-                    &mut accounting,
-                    &mut pending_queue,
-                    false,
-                    format!("H3 error awaiting commit receipt: {err}"),
-                ));
-            }
-            Err(_) => {
-                return Err(abort_partial(
-                    &mut tunnel,
-                    &mut sender,
-                    &mut accounting,
-                    &mut pending_queue,
-                    false,
-                    "timeout awaiting commit receipt".to_string(),
-                ));
-            }
-        }
-    };
-
-    let receipt_pt = sender
-        .open(TransportChannel::TcpControl, &receipt_pkt)
-        .map_err(|e| LiveAdapterError::CryptoError(e.to_string()))?;
-    let receipt = ProtectedTransferReceipt::from_bytes(&receipt_pt)
-        .map_err(|e| LiveAdapterError::CryptoError(e.to_string()))?;
-    if receipt.payload_sha256 != expected_sha256
-        || receipt.verified_bytes != payload.len() as u64
-        || receipt.verified_chunks != chunk_count
-    {
-        tunnel.abort();
-        return Err(LiveAdapterError::IntegrityMismatch {
-            reason: "peer commit receipt did not match local object digest/size".to_string(),
-        });
-    }
-
-    let elapsed = started.elapsed();
-    let measured_wire_bytes = tunnel.sent_bytes() as u64;
-    let peer_wire_total = (tunnel.sent_bytes() as u64).saturating_add(tunnel.received_bytes() as u64);
-    accounting.queued_bytes = 0;
-    accounting.verified_bytes = receipt.verified_bytes;
-    accounting.wire_overhead_bytes = measured_wire_bytes.saturating_sub(receipt.verified_bytes);
-
-    let throughput_bps = compute_throughput_bps(receipt.verified_bytes, elapsed);
-    let overhead_comparison = OverheadComparison::from_measured(
-        adapter_type,
-        receipt.verified_bytes,
-        measured_wire_bytes,
-        model_estimated_overhead_ratio,
-    );
-
-    sender.shutdown();
-    let _ = tunnel.finish_send();
-    tunnel.abort();
-
-    Ok(LiveTransferReceipt {
-        provenance: ExecutionProvenance::LiveProvider,
-        adapter_type,
-        session_id_hex: hex_bytes(&security.session_id),
-        transfer_id: security.transfer_id.clone(),
-        capabilities,
-        accounting,
-        payload_sha256: receipt.payload_sha256,
-        peer_observed_wire_bytes: peer_wire_total,
-        peer_verified_chunks: receipt.verified_chunks,
-        committed: true,
-        peak_queued_bytes: peak_queued_bytes.load(Ordering::Relaxed),
-        elapsed,
-        throughput_bps,
-        overhead_comparison,
-    })
 }
 
 impl From<TransportCryptoError> for LiveAdapterError {

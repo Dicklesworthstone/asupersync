@@ -7,7 +7,8 @@
 //!
 //! Each scenario prints rows behind `E2E_ROW `, one JSON object per step.
 //! Suite: asupersync-bi2462.294.9. Its other scenarios join this file together
-//! with the repairs that they prove.
+//! with the repairs that they prove. E2E-ATPFILE-13 is in
+//! `tests/audit116_atp_live_adapters.rs`, next to the peers that it needs.
 
 #![cfg(all(unix, not(target_arch = "wasm32")))]
 #![allow(missing_docs)]

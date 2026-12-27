@@ -11,8 +11,9 @@ use asupersync::atp::adapter::live::{
     ControlledConnectUdpProxyConfig, ControlledMasqueTarget, ControlledTlsServer,
     ControlledTlsServerConfig, ControlledWebTransportConfig, ControlledWebTransportServer,
     LiveAdapterBudget, LiveAdapterError, LiveMasqueConnectUdpClient, LiveMasqueConnectUdpConfig,
-    LiveServerStop, LiveSessionSecurity, LiveTcpTlsClient, LiveTcpTlsConfig,
-    LiveWebTransportClient, LiveWebTransportConfig,
+    LiveServerStop, LiveSessionSecurity, LiveTcpTlsClient, LiveTcpTlsConfig, LiveTransferReceipt,
+    LiveWebTransportClient, LiveWebTransportConfig, PeerObservationSnapshot,
+    encode_connect_udp_capsule, try_pop_connect_udp_capsule,
 };
 use asupersync::atp::adapter::masque::{MasqueAdapter, MasqueConfig};
 use asupersync::atp::adapter::tcptls::{TcpTlsAdapter, TcpTlsConfig};
@@ -22,20 +23,23 @@ use asupersync::atp::{
     AdapterConfig, AdapterManager, AdapterType, ExecutionProvenance, ObservedProviderCapabilities,
     RequiredFeature, RouteAvailability,
 };
-use asupersync::cx::Cx;
+use asupersync::cx::{ChildRegionSpec, Cx};
 use asupersync::net::atp::crypto::TransportCipherSuite;
 use asupersync::net::atp::embedded::CallerTransferBudget;
 use asupersync::net::quic_core::{ConnectionId, TransportParameters};
 use asupersync::net::quic_native::handshake_driver::{QuicHandshakeDriver, server_config};
-use asupersync::types::TraceId;
+use asupersync::time::sleep;
+use asupersync::types::{CancelReason, TraceId};
 use futures_lite::future::{block_on, zip};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Canonical test CA + leaf certificate chain (leaf has SAN DNS:localhost + IP:127.0.0.1
 // and serverAuth EKU; clients verify against CA_CERT_PEM via real WebPKI).
@@ -123,6 +127,75 @@ where
     runtime.block_on(handle)
 }
 
+fn tls_config(budget: LiveAdapterBudget) -> LiveTcpTlsConfig {
+    LiveTcpTlsConfig {
+        root_ca_pem: CA_CERT_PEM.as_bytes().to_vec(),
+        server_name: "localhost".to_string(),
+        alpn_protocols: vec![b"atp/1".to_vec()],
+        required_alpn: Some(b"atp/1".to_vec()),
+        budget,
+    }
+}
+
+/// One transfer of the TCP/TLS client as a task of a native runtime. Gives the client back, for
+/// its ledger.
+fn transfer_tls(
+    mut client: LiveTcpTlsClient,
+    endpoint: SocketAddr,
+    config: &LiveTcpTlsConfig,
+    security: &LiveSessionSecurity,
+    payload: &[u8],
+) -> (
+    LiveTcpTlsClient,
+    Result<LiveTransferReceipt, LiveAdapterError>,
+) {
+    let (config, security, payload) = (config.clone(), security.clone(), payload.to_vec());
+    run_live_h3(move |cx| async move {
+        let result = client
+            .transfer(&cx, endpoint, &config, &security, &payload)
+            .await;
+        (client, result)
+    })
+}
+
+/// Run `transfer` as a task in a region of its own and cancel that region once the peer behind
+/// `gate` holds its answers back. Returns what the task returned, and how long after the
+/// cancellation it did.
+async fn cancel_once_paused<T, F, Fut>(
+    cx: &Cx,
+    gate: &BackpressureGate,
+    transfer: F,
+) -> (T, Duration)
+where
+    T: Send + 'static,
+    F: FnOnce(Cx) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+{
+    let region = cx
+        .open_child_region(ChildRegionSpec::inherit())
+        .await
+        .expect("open a region for the transfer");
+    let mut task = region.cx().spawn(transfer).expect("spawn the transfer");
+    let give_up = Instant::now() + Duration::from_secs(20);
+    while !gate.wait_until_paused(Duration::ZERO) {
+        assert!(
+            Instant::now() < give_up,
+            "the peer did not reach its pause point"
+        );
+        sleep(cx.now(), Duration::from_millis(5)).await;
+    }
+    // The chunk that gets no answer is on the wire. Give the client time to fill its queue.
+    sleep(cx.now(), Duration::from_millis(50)).await;
+    let cancelled = Instant::now();
+    region
+        .cancel(CancelReason::user("the caller gives up"))
+        .expect("cancel the region of the transfer");
+    let returned = task.join(cx).await.expect("the transfer returns by itself");
+    let took = cancelled.elapsed();
+    region.close().await.expect("the region closes");
+    (returned, took)
+}
+
 fn unused_tcp_addr() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral tcp bind");
     let addr = listener.local_addr().expect("local addr");
@@ -158,26 +231,19 @@ fn acceptance_1_live_tcptls_webtransport_and_connect_udp_negotiation_peer_bytes_
         pause_after_chunks: None,
         backpressure_gate: None,
         drop_after_chunks: None,
+        split_replies: None,
     })
     .expect("start controlled TLS server");
 
-    let mut tls_client = LiveTcpTlsClient::new();
-    let tls_cfg = LiveTcpTlsConfig {
-        root_ca_pem: CA_CERT_PEM.as_bytes().to_vec(),
-        server_name: "localhost".to_string(),
-        alpn_protocols: vec![b"atp/1".to_vec()],
-        required_alpn: Some(b"atp/1".to_vec()),
-        budget: budget.clone(),
-    };
-    let tls_receipt = tls_client
-        .transfer(
-            tls_server.local_addr(),
-            &tls_cfg,
-            &tls_security,
-            &payload,
-            None,
-        )
-        .expect("live TCP/TLS transfer must succeed with verified commit receipt");
+    let (tls_client, tls_result) = transfer_tls(
+        LiveTcpTlsClient::new(),
+        tls_server.local_addr(),
+        &tls_config(budget.clone()),
+        &tls_security,
+        &payload,
+    );
+    let tls_receipt =
+        tls_result.expect("live TCP/TLS transfer must succeed with verified commit receipt");
     let tls_peer_snap = tls_server.shutdown();
 
     assert_eq!(tls_receipt.provenance, ExecutionProvenance::LiveProvider);
@@ -203,6 +269,10 @@ fn acceptance_1_live_tcptls_webtransport_and_connect_udp_negotiation_peer_bytes_
     assert_eq!(tls_peer_snap.committed_sha256, Some(expected_sha));
     assert_eq!(tls_peer_snap.committed_bytes, payload.len() as u64);
     assert_eq!(tls_peer_snap.active_workers, 0);
+    assert!(
+        tls_peer_snap.orderly_end,
+        "the TLS client sends close_notify"
+    );
     assert_eq!(tls_client.ledger().active_live_sessions, 0);
     assert_eq!(tls_client.ledger().receipts_issued, 1);
     assert_eq!(tls_client.ledger().throughput_samples_bps.len(), 1);
@@ -248,7 +318,7 @@ fn acceptance_1_live_tcptls_webtransport_and_connect_udp_negotiation_peer_bytes_
 
         let client_fut = async {
             let res = wt_client
-                .transfer(&cx, wt_addr, wt_dcid, &wt_cfg, &wt_security, &wt_payload, None)
+                .transfer(&cx, wt_addr, wt_dcid, &wt_cfg, &wt_security, &wt_payload)
                 .await;
             stop_client.stop();
             res
@@ -285,6 +355,10 @@ fn acceptance_1_live_tcptls_webtransport_and_connect_udp_negotiation_peer_bytes_
     assert_eq!(wt_peer_snap.committed_sha256, Some(expected_sha));
     assert_eq!(wt_peer_snap.committed_bytes, payload.len() as u64);
     assert_eq!(wt_peer_snap.active_workers, 0);
+    assert!(
+        wt_peer_snap.orderly_end,
+        "the WebTransport client sends FIN"
+    );
     assert_eq!(wt_ledger.active_live_sessions, 0);
     assert_eq!(wt_ledger.receipts_issued, 1);
     assert_eq!(wt_ledger.throughput_samples_bps.len(), 1);
@@ -339,7 +413,6 @@ fn acceptance_1_live_tcptls_webtransport_and_connect_udp_negotiation_peer_bytes_
                     &mq_cfg,
                     &masque_security,
                     &mq_payload,
-                    None,
                 )
                 .await;
             stop_client.stop();
@@ -377,6 +450,7 @@ fn acceptance_1_live_tcptls_webtransport_and_connect_udp_negotiation_peer_bytes_
     // Both proxy AND independent UDP target observed real wire bytes and exact commit!
     assert!(proxy_snap.observed_wire_bytes_in > payload.len() as u64);
     assert_eq!(proxy_snap.active_workers, 0);
+    assert!(proxy_snap.orderly_end, "the CONNECT-UDP client sends FIN");
     assert!(target_snap.observed_wire_bytes_in > payload.len() as u64);
     assert_eq!(target_snap.committed_sha256, Some(expected_sha));
     assert_eq!(target_snap.committed_bytes, payload.len() as u64);
@@ -442,23 +516,14 @@ fn acceptance_2_no_listener_rejected_handshake_rejected_proxy_and_explicit_simul
     };
 
     // 1. No listener across all three live routes
-    let mut tls_client = LiveTcpTlsClient::new();
-    let tls_cfg = LiveTcpTlsConfig {
-        root_ca_pem: CA_CERT_PEM.as_bytes().to_vec(),
-        server_name: "localhost".to_string(),
-        alpn_protocols: vec![b"atp/1".to_vec()],
-        required_alpn: Some(b"atp/1".to_vec()),
-        budget: short_budget.clone(),
-    };
-    let err = tls_client
-        .transfer(
-            unused_tcp_addr(),
-            &tls_cfg,
-            &make_security(10, "no-listener-tls"),
-            &payload,
-            None,
-        )
-        .expect_err("TCP/TLS without listener must fail closed");
+    let (tls_client, result) = transfer_tls(
+        LiveTcpTlsClient::new(),
+        unused_tcp_addr(),
+        &tls_config(short_budget.clone()),
+        &make_security(10, "no-listener-tls"),
+        &payload,
+    );
+    let err = result.expect_err("TCP/TLS without listener must fail closed");
     assert!(matches!(err, LiveAdapterError::ConnectionRefused { .. }), "got {err:?}");
     assert_eq!(tls_client.ledger().active_live_sessions, 0);
     assert_eq!(tls_client.ledger().negotiated_connections, 0);
@@ -486,7 +551,6 @@ fn acceptance_2_no_listener_rejected_handshake_rejected_proxy_and_explicit_simul
                 &wt_cfg,
                 &make_security(11, "no-listener-wt"),
                 &no_listener_payload,
-                None,
             )
             .await
             .expect_err("WebTransport without listener must fail closed");
@@ -516,7 +580,6 @@ fn acceptance_2_no_listener_rejected_handshake_rejected_proxy_and_explicit_simul
                 &mq_cfg,
                 &make_security(12, "no-listener-mq"),
                 &no_listener_payload,
-                None,
             )
             .await
             .expect_err("MASQUE proxy without listener must fail closed");
@@ -541,6 +604,7 @@ fn acceptance_2_no_listener_rejected_handshake_rejected_proxy_and_explicit_simul
         pause_after_chunks: None,
         backpressure_gate: None,
         drop_after_chunks: None,
+        split_replies: None,
     })
     .expect("start TLS server for rejection checks");
     let untrusted_cfg = LiveTcpTlsConfig {
@@ -550,9 +614,14 @@ fn acceptance_2_no_listener_rejected_handshake_rejected_proxy_and_explicit_simul
         required_alpn: Some(b"atp/1".to_vec()),
         budget: default_budget(),
     };
-    let untrusted_err = tls_client
-        .transfer(tls_server.local_addr(), &untrusted_cfg, &tls_sec, &payload, None)
-        .expect_err("untrusted server cert must fail TLS handshake");
+    let (tls_client, result) = transfer_tls(
+        tls_client,
+        tls_server.local_addr(),
+        &untrusted_cfg,
+        &tls_sec,
+        &payload,
+    );
+    let untrusted_err = result.expect_err("untrusted server cert must fail TLS handshake");
     assert!(
         matches!(untrusted_err, LiveAdapterError::TlsHandshakeRejected { .. }),
         "got {untrusted_err:?}"
@@ -565,9 +634,14 @@ fn acceptance_2_no_listener_rejected_handshake_rejected_proxy_and_explicit_simul
         required_alpn: Some(b"atp/99".to_vec()),
         budget: default_budget(),
     };
-    let alpn_err = tls_client
-        .transfer(tls_server.local_addr(), &bad_alpn_cfg, &tls_sec, &payload, None)
-        .expect_err("ALPN mismatch must fail closed");
+    let (tls_client, result) = transfer_tls(
+        tls_client,
+        tls_server.local_addr(),
+        &bad_alpn_cfg,
+        &tls_sec,
+        &payload,
+    );
+    let alpn_err = result.expect_err("ALPN mismatch must fail closed");
     assert!(
         matches!(alpn_err, LiveAdapterError::TlsHandshakeRejected { .. }),
         "got {alpn_err:?}"
@@ -624,7 +698,6 @@ fn acceptance_2_no_listener_rejected_handshake_rejected_proxy_and_explicit_simul
                         &bad_origin_cfg,
                         &wt_sec,
                         &wt_reject_payload,
-                        None,
                     )
                     .await;
                 stop_c.stop();
@@ -697,7 +770,6 @@ fn acceptance_2_no_listener_rejected_handshake_rejected_proxy_and_explicit_simul
                         &wrong_auth_cfg,
                         &make_security(15, "rejected-mq"),
                         &mq_reject_payload,
-                        None,
                     )
                     .await;
                 stop_c.stop();
@@ -894,42 +966,26 @@ fn acceptance_3_backpressure_path_drop_cancel_bounded_memory_drain_and_overhead_
         pause_after_chunks: Some(2),
         backpressure_gate: Some(Arc::clone(&bp_gate)),
         drop_after_chunks: None,
+        split_replies: None,
     })
     .expect("start backpressure TLS server");
     let bp_addr = bp_server.local_addr();
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let cancel_trigger = Arc::clone(&cancel_flag);
-    let gate_watch = Arc::clone(&bp_gate);
-
-    let trigger_thread = thread::spawn(move || {
-        assert!(
-            gate_watch.wait_until_paused(Duration::from_secs(3)),
-            "server must reach backpressure pause point"
-        );
-        // Keep the server paused under active backpressure while cancelling the sender
-        // so cancellation happens with an unacknowledged chunk and full bounded queue.
-        thread::sleep(Duration::from_millis(40));
-        cancel_trigger.store(true, Ordering::SeqCst);
+    let gate = Arc::clone(&bp_gate);
+    let bp_cfg = tls_config(tight_budget.clone());
+    let bp_payload = payload.clone();
+    // The server stays paused, so the cancellation meets an unacknowledged chunk and a full
+    // bounded queue.
+    let (bp_client, bp_result) = run_live_h3(move |cx| async move {
+        let transfer = move |cx: Cx| async move {
+            let mut client = LiveTcpTlsClient::new();
+            let result = client
+                .transfer(&cx, bp_addr, &bp_cfg, &bp_sec, &bp_payload)
+                .await;
+            (client, result)
+        };
+        cancel_once_paused(&cx, &gate, transfer).await.0
     });
-
-    let mut bp_client = LiveTcpTlsClient::new();
-    let bp_cfg = LiveTcpTlsConfig {
-        root_ca_pem: CA_CERT_PEM.as_bytes().to_vec(),
-        server_name: "localhost".to_string(),
-        alpn_protocols: vec![b"atp/1".to_vec()],
-        required_alpn: Some(b"atp/1".to_vec()),
-        budget: tight_budget.clone(),
-    };
-    let bp_err = bp_client
-        .transfer(
-            bp_addr,
-            &bp_cfg,
-            &bp_sec,
-            &payload,
-            Some(Arc::clone(&cancel_flag)),
-        )
-        .expect_err("cancelled transfer under backpressure must fail closed");
-    trigger_thread.join().expect("trigger thread");
+    let bp_err = bp_result.expect_err("cancelled transfer under backpressure must fail closed");
     bp_gate.release();
     let bp_snap = bp_server.shutdown();
 
@@ -970,12 +1026,17 @@ fn acceptance_3_backpressure_path_drop_cancel_bounded_memory_drain_and_overhead_
         pause_after_chunks: None,
         backpressure_gate: None,
         drop_after_chunks: Some(4),
+        split_replies: None,
     })
     .expect("start drop TLS server");
-    let mut drop_client = LiveTcpTlsClient::new();
-    let drop_err = drop_client
-        .transfer(drop_server.local_addr(), &bp_cfg, &drop_sec, &payload, None)
-        .expect_err("mid-transfer TLS path drop must fail closed");
+    let (drop_client, result) = transfer_tls(
+        LiveTcpTlsClient::new(),
+        drop_server.local_addr(),
+        &tls_config(tight_budget.clone()),
+        &drop_sec,
+        &payload,
+    );
+    let drop_err = result.expect_err("mid-transfer TLS path drop must fail closed");
     let drop_snap = drop_server.shutdown();
 
     let LiveAdapterError::PathDropped { partial: drop_p } = drop_err else {
@@ -1048,7 +1109,6 @@ fn acceptance_3_backpressure_path_drop_cancel_bounded_memory_drain_and_overhead_
                         &mq_cfg,
                         &drop_mq_sec_h3,
                         &drop_mq_payload,
-                        None,
                     )
                     .await;
                 stop_c.stop();
@@ -1092,24 +1152,17 @@ fn acceptance_3_backpressure_path_drop_cancel_bounded_memory_drain_and_overhead_
         pause_after_chunks: None,
         backpressure_gate: None,
         drop_after_chunks: None,
+        split_replies: None,
     })
     .expect("start tls overhead server");
-    let mut cli_tls = LiveTcpTlsClient::new();
-    let rec_tls = cli_tls
-        .transfer(
-            srv_tls.local_addr(),
-            &LiveTcpTlsConfig {
-                root_ca_pem: CA_CERT_PEM.as_bytes().to_vec(),
-                server_name: "localhost".to_string(),
-                alpn_protocols: vec![b"atp/1".to_vec()],
-                required_alpn: Some(b"atp/1".to_vec()),
-                budget: compare_budget.clone(),
-            },
-            &sec_tls,
-            &compare_payload,
-            None,
-        )
-        .expect("tls overhead run");
+    let (_, rec_tls) = transfer_tls(
+        LiveTcpTlsClient::new(),
+        srv_tls.local_addr(),
+        &tls_config(compare_budget.clone()),
+        &sec_tls,
+        &compare_payload,
+    );
+    let rec_tls = rec_tls.expect("tls overhead run");
     let _ = srv_tls.shutdown();
 
     // WebTransport measured overhead
@@ -1156,7 +1209,6 @@ fn acceptance_3_backpressure_path_drop_cancel_bounded_memory_drain_and_overhead_
                         },
                         &sec_wt,
                         &wt_cmp_payload,
-                        None,
                     )
                     .await;
                 stop_c.stop();
@@ -1213,7 +1265,6 @@ fn acceptance_3_backpressure_path_drop_cancel_bounded_memory_drain_and_overhead_
                         },
                         &sec_mq,
                         &mq_cmp_payload,
-                        None,
                     )
                     .await;
                 stop_c.stop();
@@ -1338,7 +1389,6 @@ fn both_http3_clients_offer_their_source_connection_id() {
                 &wt_config,
                 &make_security(61, "offer-wt"),
                 b"payload",
-                None,
             )
             .await
             .expect_err("the peer never answers");
@@ -1364,11 +1414,394 @@ fn both_http3_clients_offer_their_source_connection_id() {
                 &masque_config,
                 &make_security(62, "offer-mq"),
                 b"payload",
-                None,
             )
             .await
             .expect_err("the proxy never answers");
     });
     let (offer, source_cid) = first_offer(&peer, b"atpmq001");
     assert_eq!(offer.initial_source_connection_id(), Some(source_cid));
+}
+
+fn tls_peer(
+    security: &LiveSessionSecurity,
+    budget: &LiveAdapterBudget,
+    gate: Option<Arc<BackpressureGate>>,
+    split_replies: Option<Duration>,
+) -> ControlledTlsServer {
+    ControlledTlsServer::start(ControlledTlsServerConfig {
+        cert_chain_pem: LEAF_CERT_PEM.as_bytes().to_vec(),
+        private_key_pem: LEAF_KEY_PEM.as_bytes().to_vec(),
+        alpn_protocols: vec![b"atp/1".to_vec()],
+        security: security.clone(),
+        budget: budget.clone(),
+        pause_after_chunks: gate.is_some().then_some(2),
+        backpressure_gate: gate,
+        drop_after_chunks: None,
+        split_replies,
+    })
+    .expect("start the TLS peer")
+}
+
+/// Threads and open descriptors of this process, where the system lists them.
+fn own_threads_and_descriptors() -> Option<(usize, usize)> {
+    let threads = std::fs::read_dir("/proc/self/task").ok()?.count();
+    let descriptors = std::fs::read_dir("/proc/self/fd").ok()?.count();
+    Some((threads, descriptors))
+}
+
+/// One row of the suite `atp-files` (asupersync-bi2462.294.9) for a step that has passed.
+fn suite_row(step: &str, observed: &Value, started: Instant) {
+    let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
+    let row = json!({
+        "schema_version": 1, "bead_id": "asupersync-bi2462.189",
+        "scenario_id": "E2E-ATPFILE-13", "step": step, "commit": commit,
+        "transport": "tcp-tls", "peer": "ControlledTlsServer (rustls)",
+        "observed": observed, "duration_ms": started.elapsed().as_secs_f64() * 1000.0,
+    });
+    println!("E2E_ROW {row}");
+}
+
+/// asupersync-bi2462.189: the TCP/TLS client waited on std sockets. That stopped every other task
+/// of its worker, and cancelling the region did not reach it.
+///
+/// This is E2E-ATPFILE-13 without its step "same parameters twice" (asupersync-bi2462.193). The
+/// test repeats itself in a process of its own, because the threads and sockets of the tests
+/// beside it would count here.
+#[test]
+fn a_waiting_tls_transfer_leaves_the_worker_free_and_ends_with_its_region() {
+    const NAME: &str = "a_waiting_tls_transfer_leaves_the_worker_free_and_ends_with_its_region";
+    const ALONE: &str = "AUDIT116_ALONE";
+    if std::env::var_os(ALONE).is_none() {
+        let run = Command::new(std::env::current_exe().expect("the path of this test"))
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(ALONE, "1")
+            .output()
+            .expect("start this test on its own");
+        let report = [run.stdout, run.stderr].concat();
+        let report = String::from_utf8_lossy(&report);
+        for line in report.lines() {
+            if line.starts_with("E2E_ROW ") {
+                println!("{line}");
+            } else {
+                eprintln!("  alone | {line}");
+            }
+        }
+        assert!(
+            run.status.success() && report.contains("1 passed"),
+            "the run on its own failed: {}",
+            run.status
+        );
+        return;
+    }
+
+    let payload = synthetic_payload(0x28, 16 * 1024);
+    let security = make_security(40, "one-worker");
+    // Far longer than every bound below, so that no timeout can pass for the cancellation.
+    let budget = LiveAdapterBudget {
+        io_timeout: Duration::from_secs(10),
+        ..default_budget()
+    };
+    let peer_budget = LiveAdapterBudget {
+        io_timeout: Duration::from_secs(60),
+        ..budget.clone()
+    };
+
+    // One whole transfer first: what the process keeps for good exists afterwards.
+    let started = Instant::now();
+    let peer = tls_peer(&security, &peer_budget, None, None);
+    let config = tls_config(budget);
+    let (_, sent) = transfer_tls(
+        LiveTcpTlsClient::new(),
+        peer.local_addr(),
+        &config,
+        &security,
+        &payload,
+    );
+    let sent = sent.expect("a transfer to a peer that reads");
+    let seen = peer.shutdown();
+    assert_eq!(seen.committed_sha256, Some(sha256_bytes(&payload)));
+    suite_row(
+        "a reading peer gets the file",
+        &json!({
+            "provenance": format!("{:?}", sent.provenance), "bytes_file": payload.len(),
+            "bytes_wire": sent.peer_observed_wire_bytes, "outcome": "receipt verified",
+        }),
+        started,
+    );
+    let before = own_threads_and_descriptors();
+
+    let started = Instant::now();
+    let gate = BackpressureGate::new();
+    let peer = tls_peer(&security, &peer_budget, Some(Arc::clone(&gate)), None);
+    let address = peer.local_addr();
+    let paused = Arc::clone(&gate);
+    let (result, took, longest_gap) = run_live_h3(move |cx| async move {
+        let done = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&done);
+        let mut other = cx
+            .spawn(move |cx| async move {
+                let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
+                while !ended.load(Ordering::SeqCst) {
+                    sleep(cx.now(), Duration::from_millis(5)).await;
+                    longest = longest.max(last.elapsed());
+                    last = Instant::now();
+                }
+                longest
+            })
+            .expect("spawn the other task");
+        let transfer = move |cx: Cx| async move {
+            LiveTcpTlsClient::new()
+                .transfer(&cx, address, &config, &security, &payload)
+                .await
+        };
+        let (result, took) = cancel_once_paused(&cx, &paused, transfer).await;
+        done.store(true, Ordering::SeqCst);
+        let longest = other.join(&cx).await.expect("the other task ends");
+        (result, took, longest)
+    });
+
+    // The peer still holds its answer back. When it goes on, it must find the connection closed.
+    let still_served = peer.snapshot().active_workers;
+    gate.release();
+    let settle = Instant::now();
+    while peer.snapshot().active_workers > 0 && settle.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let served_after_release = peer.snapshot().active_workers;
+    let seen = peer.shutdown();
+    let fits = |after: Option<(usize, usize)>| match (before, after) {
+        (Some(before), Some(after)) => after.0 <= before.0 && after.1 <= before.1,
+        _ => true,
+    };
+    let settle = Instant::now();
+    let mut after = own_threads_and_descriptors();
+    while !fits(after) && settle.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(20));
+        after = own_threads_and_descriptors();
+    }
+    eprintln!(
+        "audit116 one worker: route=tcp-tls peer=ControlledTlsServer/rustls peer_saw={}B \
+         longest_gap_of_the_other_task={longest_gap:?} ended={took:?} after the cancellation, \
+         threads and descriptors {before:?} -> {after:?}, outcome={result:?}",
+        seen.observed_wire_bytes_in
+    );
+
+    assert!(
+        longest_gap < Duration::from_secs(3),
+        "the other task stood still for {longest_gap:?} while the transfer waited"
+    );
+    let Err(LiveAdapterError::Cancelled { partial }) = result else {
+        panic!("expected LiveAdapterError::Cancelled, got {result:?}");
+    };
+    assert_eq!(partial.provenance, ExecutionProvenance::LiveProvider);
+    assert!(partial.accounting.written_bytes > partial.accounting.acknowledged_bytes);
+    assert!(
+        took < Duration::from_secs(1),
+        "the transfer ended {took:?} after the cancellation"
+    );
+    assert_eq!(still_served, 1, "the peer waits at its gate");
+    assert_eq!(
+        served_after_release, 0,
+        "the client's connection is still open"
+    );
+    assert!(seen.committed_sha256.is_none());
+    assert!(
+        !seen.orderly_end,
+        "a cancelled transfer is no finished session"
+    );
+    assert!(
+        fits(after),
+        "threads and descriptors grew from {before:?} to {after:?}"
+    );
+    suite_row(
+        "the peer stops reading, then the region is cancelled",
+        &json!({
+            "provenance": format!("{:?}", partial.provenance),
+            "bytes_acknowledged": partial.accounting.acknowledged_bytes,
+            "bytes_wire": seen.observed_wire_bytes_in, "outcome": "Cancelled",
+            "longest_gap_of_the_other_task_ms": longest_gap.as_secs_f64() * 1000.0,
+            "ended_after_ms": took.as_secs_f64() * 1000.0,
+            "threads_and_descriptors_before": before, "threads_and_descriptors_after": after,
+        }),
+        started,
+    );
+}
+
+/// asupersync-bi2462.189: the client read in slices of 30 ms and forgot what a slice had read when
+/// the rest of the answer came later.
+#[test]
+fn an_answer_in_two_tls_records_is_read_whole() {
+    let payload = synthetic_payload(0x29, 3 * 1024);
+    let security = make_security(41, "split-answers");
+    let budget = default_budget();
+    let pause = Some(Duration::from_millis(100));
+    let peer = tls_peer(&security, &budget, None, pause);
+    let (_, result) = transfer_tls(
+        LiveTcpTlsClient::new(),
+        peer.local_addr(),
+        &tls_config(budget),
+        &security,
+        &payload,
+    );
+    let seen = peer.shutdown();
+    let receipt = result.expect("a slow answer is still an answer");
+    assert_eq!(receipt.accounting.verified_bytes, payload.len() as u64);
+    assert_eq!(seen.committed_sha256, Some(sha256_bytes(&payload)));
+}
+
+/// One WebTransport transfer between a client and a peer on the same worker. With a gate the
+/// region of the client is cancelled while the peer holds its third answer back.
+fn transfer_webtransport(
+    security: LiveSessionSecurity,
+    budget: LiveAdapterBudget,
+    payload: Vec<u8>,
+    gate: Option<Arc<BackpressureGate>>,
+) -> (
+    LiveWebTransportClient,
+    Result<LiveTransferReceipt, LiveAdapterError>,
+    Duration,
+    PeerObservationSnapshot,
+) {
+    run_live_h3(move |cx| async move {
+        let server = ControlledWebTransportServer::bind(
+            &cx,
+            ControlledWebTransportConfig {
+                cert_chain_pem: LEAF_CERT_PEM.as_bytes().to_vec(),
+                private_key_pem: LEAF_KEY_PEM.as_bytes().to_vec(),
+                allowed_origins: vec!["https://browser.example.test".to_string()],
+                allowed_path: "/atp/wt".to_string(),
+                enable_connect_protocol: true,
+                security: security.clone(),
+                budget: budget.clone(),
+                pause_after_chunks: gate.is_some().then_some(2),
+                backpressure_gate: gate.clone(),
+                drop_after_chunks: None,
+            },
+        )
+        .await
+        .expect("bind the WebTransport peer");
+        let config = LiveWebTransportConfig {
+            root_ca_pem: CA_CERT_PEM.as_bytes().to_vec(),
+            server_name: "localhost".to_string(),
+            authority: "localhost:443".to_string(),
+            path: "/atp/wt".to_string(),
+            origin: "https://browser.example.test".to_string(),
+            budget,
+        };
+        let (address, dcid) = (server.local_addr(), server.initial_dcid());
+        let transfer = move |cx: Cx| async move {
+            let mut client = LiveWebTransportClient::new();
+            let result = client
+                .transfer(&cx, address, dcid, &config, &security, &payload)
+                .await;
+            (client, result)
+        };
+        let stop = LiveServerStop::new();
+        let client_side = async {
+            let ended = match &gate {
+                Some(gate) => cancel_once_paused(&cx, gate, transfer).await,
+                None => (transfer(cx.clone()).await, Duration::ZERO),
+            };
+            stop.stop();
+            ended
+        };
+        let (((client, result), took), seen) =
+            zip(client_side, server.serve_one(&cx, Arc::clone(&stop))).await;
+        (client, result, took, seen.expect("the peer ends"))
+    })
+}
+
+/// asupersync-bi2462.189: a cancelled region used to look like a lost path here.
+#[test]
+fn a_cancelled_region_ends_a_waiting_webtransport_transfer() {
+    let budget = LiveAdapterBudget {
+        io_timeout: Duration::from_secs(10),
+        ..default_budget()
+    };
+    let (client, result, took, seen) = transfer_webtransport(
+        make_security(42, "cancelled-webtransport"),
+        budget,
+        synthetic_payload(0x2A, 16 * 1024),
+        Some(BackpressureGate::new()),
+    );
+    let Err(LiveAdapterError::Cancelled { partial }) = result else {
+        panic!("expected LiveAdapterError::Cancelled, got {result:?}");
+    };
+    assert!(partial.accounting.written_bytes > partial.accounting.acknowledged_bytes);
+    assert!(
+        took < Duration::from_secs(1),
+        "the transfer ended {took:?} after the cancellation"
+    );
+    assert_eq!(client.ledger().negotiated_connections, 1);
+    assert_eq!(client.ledger().active_live_sessions, 0);
+    assert_eq!(client.ledger().receipts_issued, 0);
+    assert!(seen.committed_sha256.is_none());
+}
+
+/// asupersync-bi2462.189: the size limit of an ordinary HTTP/3 request body, 16 MiB, also ended
+/// every longer transfer.
+#[test]
+fn a_webtransport_transfer_may_exceed_the_limit_of_a_request_body() {
+    let payload = synthetic_payload(0x2B, 16 * 1024 * 1024 + 1);
+    let expected = sha256_bytes(&payload);
+    let budget = LiveAdapterBudget {
+        max_queued_bytes: 256 * 1024,
+        max_chunk_bytes: 128 * 1024,
+        max_inflight_frames: 2,
+        // The peer serves for two such spans.
+        io_timeout: Duration::from_secs(120),
+        max_records_per_epoch: 4096,
+    };
+    let security = make_security(43, "large-webtransport");
+    let (_, result, _, seen) = transfer_webtransport(security, budget, payload, None);
+    let receipt = result.expect("a payload above 16 MiB arrives");
+    assert_eq!(receipt.payload_sha256, expected);
+    assert_eq!(seen.committed_sha256, Some(expected));
+}
+
+/// RFC 9297 section 3.2: a receiver drops capsules of a type that it does not know. A packet
+/// behind such a capsule used to stay in the buffer until more bytes came. RFC 9298 section 5: it
+/// also drops datagrams with an unknown context ID, which used to end the session.
+#[test]
+fn an_unknown_capsule_does_not_hide_the_packet_behind_it() {
+    let mut buffer = vec![0x17, 0x03, 1, 2, 3];
+    buffer.extend(encode_connect_udp_capsule(b"first"));
+    buffer.extend([0x17, 0x00]);
+    buffer.extend([0x00, 0x03, 0x05, 8, 9]);
+    buffer.extend(encode_connect_udp_capsule(b"second"));
+    buffer.extend([0x17, 0x05, 1, 2]);
+    let mut next = || try_pop_connect_udp_capsule(&mut buffer).expect("well-formed capsules");
+    assert_eq!(next().as_deref(), Some(&b"first"[..]));
+    assert_eq!(next().as_deref(), Some(&b"second"[..]));
+    assert_eq!(next(), None);
+    assert_eq!(buffer, [0x17, 0x05, 1, 2], "an incomplete capsule stays");
+}
+
+/// asupersync-bi2462.189: a payload with more chunks than one key epoch may seal ran almost to its
+/// end and then looked like a lost path.
+#[test]
+fn a_payload_beyond_the_records_of_one_session_is_refused_before_connecting() {
+    let budget = LiveAdapterBudget {
+        max_chunk_bytes: 64,
+        max_records_per_epoch: 64,
+        ..default_budget()
+    };
+    let security = make_security(44, "too-many-records");
+    let peer = tls_peer(&security, &budget, None, None);
+    let config = tls_config(budget);
+    let transfer = |payload: Vec<u8>| {
+        let client = LiveTcpTlsClient::new();
+        transfer_tls(client, peer.local_addr(), &config, &security, &payload)
+    };
+    let (client, refused) = transfer(vec![7; 62 * 64 + 1]);
+    let attempts = client.ledger().attempted_connections;
+    let (_, largest) = transfer(vec![7; 62 * 64]);
+    drop(peer);
+    assert!(
+        matches!(refused, Err(LiveAdapterError::BudgetExceeded { .. })),
+        "got {refused:?}"
+    );
+    assert_eq!(attempts, 0);
+    let receipt = largest.expect("62 chunks and two more answers fit into 64 records");
+    assert_eq!(receipt.peer_verified_chunks, 62);
 }

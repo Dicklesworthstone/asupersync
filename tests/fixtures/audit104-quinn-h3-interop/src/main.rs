@@ -2556,15 +2556,7 @@ async fn case_h3_live_webtransport_client_to_quinn_h3() -> Result<String, String
             let mut client = LiveWebTransportClient::new();
             let dcid = ConnectionId::new(b"a104init").unwrap();
             let outcome = client
-                .transfer(
-                    &cx,
-                    server,
-                    dcid,
-                    &config,
-                    &live_security(),
-                    b"payload",
-                    None,
-                )
+                .transfer(&cx, server, dcid, &config, &live_security(), b"payload")
                 .await;
             (
                 client.ledger().negotiated_connections,
@@ -2589,15 +2581,7 @@ async fn case_h3_live_masque_client_to_quinn_h3() -> Result<String, String> {
             let mut client = LiveMasqueConnectUdpClient::new();
             let dcid = ConnectionId::new(b"a104init").unwrap();
             let outcome = client
-                .transfer(
-                    &cx,
-                    proxy,
-                    dcid,
-                    &config,
-                    &live_security(),
-                    b"payload",
-                    None,
-                )
+                .transfer(&cx, proxy, dcid, &config, &live_security(), b"payload")
                 .await;
             (
                 client.ledger().negotiated_connections,
