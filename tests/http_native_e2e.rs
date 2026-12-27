@@ -2483,19 +2483,21 @@ mod bi2462_204_2_cancelled_upload_e2e {
             line.split_whitespace()
                 .find_map(|word| word.strip_prefix(key)?.parse::<usize>().ok())
         };
-        let (waited, read, drained) = if case.protocol == Protocol::Http2 {
+        let (waited, read, after) = if case.protocol == Protocol::Http2 {
             (seen.waited, seen.sent, seen.sent_after)
         } else {
             wait_for(&lines, |line| {
                 let read = number(line, "read=")?;
                 let after = number(line, "read_after=")?;
-                let drained = if case.end == End::Dropped {
-                    read
-                } else {
-                    after
-                };
-                Some((line.contains("paused=true"), read, drained))
+                Some((line.contains("paused=true"), read, after))
             })
+        };
+        // A handler that takes nothing leaves the whole of what came to the drain, also the part
+        // that was on its way before the answer.
+        let drained = if case.end == End::Dropped {
+            read
+        } else {
+            after
         };
 
         let answer = |texts: &[&str]| texts.iter().any(|text| seen.answer.contains(text));

@@ -159,6 +159,17 @@ fn parse_forwarded(msg: &str) -> (Option<u128>, u128) {
     )
 }
 
+/// Asserts that `total` is what is left of `bound` when the request goes out. The
+/// time runs from the start of the call, so it is a little less than the bound.
+fn assert_what_is_left_of(bound: Duration, total: u128, msg: &str) {
+    let bound = bound.as_nanos();
+    let second = Duration::from_secs(1).as_nanos();
+    assert!(
+        total <= bound && total > bound - second,
+        "the bound of {bound} ns must win the meet: `{msg}`"
+    );
+}
+
 /// HEADLINE (AC2): an ambient 10s budget meet-composed with a longer per-call
 /// `.timeout(30s)` yields an effective deadline of the *ambient* 10s — the
 /// tighter bound wins, and the per-call override cannot extend it.
@@ -215,7 +226,7 @@ fn ambient_budget_meet_caps_longer_per_call_timeout() {
 }
 
 /// When the ambient budget is unbounded, the per-call `.timeout()` is the only
-/// bound, so it becomes the effective deadline verbatim (`remaining_ns=none`).
+/// bound, so it becomes the effective deadline (`remaining_ns=none`).
 #[test]
 fn per_call_timeout_wins_when_ambient_unbounded() {
     let (addr, server) = spawn_ok_server();
@@ -246,11 +257,8 @@ fn per_call_timeout_wins_when_ambient_unbounded() {
         remaining.is_none(),
         "an unbounded ambient budget must print remaining_ns=none: `{msg}`"
     );
-    assert_eq!(
-        total,
-        Duration::from_secs(2).as_nanos(),
-        "with no ambient/config bound, the 2s per-call timeout is the effective deadline: `{msg}`"
-    );
+    // With no ambient or configured bound, the per-call timeout is the deadline.
+    assert_what_is_left_of(Duration::from_secs(2), total, &msg);
 }
 
 /// The three-way meet includes the client-configured `request_timeout`: with
@@ -287,11 +295,7 @@ fn configured_request_timeout_meets_in_as_tightest() {
     let (remaining, total) = parse_forwarded(&msg);
     let remaining = remaining.expect("a 10s ambient budget must print remaining_ns, not `none`");
 
-    assert_eq!(
-        total,
-        Duration::from_secs(5).as_nanos(),
-        "the configured 5s request_timeout must win the three-way meet: `{msg}`"
-    );
+    assert_what_is_left_of(Duration::from_secs(5), total, &msg);
     assert!(
         total < remaining,
         "configured 5s must be tighter than the ~10s ambient remaining: `{msg}`"

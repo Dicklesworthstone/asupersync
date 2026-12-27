@@ -1757,11 +1757,20 @@ fn e2e_router_http1_produced_listener_streams_and_preserves_web_semantics() {
         );
 
         let empty_status = bounded_http1_request(addr, "/empty-status").await;
+        // A status that allows no body ends with its head, and announces none.
         assert!(
-            empty_status.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
+            empty_status.starts_with("HTTP/1.1 204 No Content\r\n"),
             "{empty_status:?}"
         );
-        assert!(empty_status.contains("requires a body-allowed status"));
+        assert_eq!(
+            empty_status.find("\r\n\r\n"),
+            Some(empty_status.len() - 4),
+            "{empty_status:?}"
+        );
+        let empty_status = empty_status.to_ascii_lowercase();
+        assert!(empty_status.contains("x-middleware: present\r\n"));
+        assert!(!empty_status.contains("transfer-encoding"));
+        assert!(!empty_status.contains("content-length"));
 
         let explicit_length = bounded_http1_request(addr, "/explicit-length").await;
         assert!(
