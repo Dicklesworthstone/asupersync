@@ -2,38 +2,37 @@
 
 ## Symptom
 
-`[ASUP-E701]` appears when an ATP CLI command or SDK operation whose real
-implementation is not yet wired is invoked. Examples include `atp sync`,
-`atp mirror`, `atp watch`, `atp seed`, `atp resume`, `atp cancel`,
-`atp transfer-status`, `atp bench`, and daemon-delegated SDK transfer/session
-APIs that can reach an `atpd` socket but do not yet have a real daemon RPC
-backing. The operation fails closed instead of simulating success or reporting
-a retryable service outage.
+`[ASUP-E701]` appears when a program calls an operation of the ATP SDK that has
+no implementation. The operation fails closed instead of simulating success or
+reporting a retryable service outage.
+
+No command of `asupersync atp` reports it any more. Up to 0.7.0 these did:
+`sync`, `mirror`, `watch`, `get`, `share`, `pair`, `seed`, `inbox`, `resume`,
+`cancel`, `transfer-status`, `bench` and `send --explain`.
 
 ## Probable Causes
 
-- The invoked ATP subcommand or SDK call has no real transport or daemon backing
-  yet.
-- The operation needs durable transfer state from a running `atpd`, which the
-  CLI or SDK cannot query yet.
+- The program sends, receives, resumes or cancels an object through `AtpSdk`, or
+  asks a session for an `AtpWriter` or `AtpReader`. These operations have no
+  implementation, neither in-process nor through a daemon.
+- The program opens or closes a session, or verifies an object, through a
+  daemon. In-process, opening and verifying work.
+- The command comes from version 0.7.0 or older.
 
 ## Fix
 
-- Use `atp send <src> <host:port>` and `atp serve --listen <addr>` (or the
-  standalone `atp` binary's `send`/`recv`/`serve`) for real, verified
-  transfers today.
-- Use `--dry-run` where supported to preview plans without claiming execution.
-- For SDK callers, treat `[ASUP-E701]` as a wiring gap, not a transient daemon
-  outage. Retrying the same daemon-delegated call will not make progress until
-  the corresponding daemon RPC is implemented.
-- Track `br-asupersync-qk02uw` follow-ups for wiring the remaining commands to
-  the ATP-over-TCP transport and daemon state.
+- In a program, use the native transfers of the SDK, which need the feature
+  `tls`: `AtpSdk::native_transfers` for files and directories,
+  `AtpSdk::live_stream_sender` and `AtpSdk::live_stream_receiver` for streams.
+- On the command line, use a version after 0.7.0, or the `send`, `recv` and
+  `serve` commands of the standalone `atp` binary.
+- Do not retry. The same call gives the same answer until the operation is
+  implemented.
 
 ## Example
 
-`asupersync atp sync ./dir peer:8472` exits non-zero with `[ASUP-E701]`
-because directory diff/reconcile is not implemented; previously it printed a
-fabricated success report while transferring nothing.
+`AtpSession::create_writer` returns `ProtocolError::NotImplemented`. Its text
+starts with `[ASUP-E701] ATP command is not yet implemented`.
 
 ## Related
 

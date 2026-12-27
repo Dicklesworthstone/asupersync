@@ -817,18 +817,18 @@
       "name": "atp-not-implemented",
       "area": "distributed-remote",
       "status": "live",
-      "summary": "An ATP CLI command without a real wired implementation was invoked and failed closed.",
+      "summary": "An ATP SDK operation without a real implementation was called and failed closed. No atp command reports it any more.",
       "probable_causes": [
-        "The invoked ATP subcommand has no transport or daemon backing yet.",
-        "The operation needs durable transfer state from a running atpd that the CLI cannot query yet."
+        "The program calls a session, stream or object operation of AtpSdk that has no implementation, in-process or through a daemon.",
+        "Up to 0.7.0 only: the invoked atp subcommand had no implementation yet."
       ],
       "remediation": [
-        "Use atp send / atp serve (or the standalone atp binary) for real verified transfers.",
-        "Use --dry-run where supported to preview plans without claiming execution."
+        "In a program, use the native transfers of the SDK (AtpSdk::native_transfers, live_stream_sender, live_stream_receiver).",
+        "On the command line, use a version after 0.7.0, or the standalone atp binary."
       ],
       "doc_path": "docs/error_codes/ASUP-E701.md",
       "since": "0.3.4",
-      "source_refs": ["src/bin/asupersync.rs"]
+      "source_refs": ["src/net/atp/protocol/outcome.rs"]
     },
     {
       "code": "ASUP-E702",

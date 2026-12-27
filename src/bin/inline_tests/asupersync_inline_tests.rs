@@ -4467,16 +4467,6 @@ fn atp_send_explain_fails_closed_before_touching_the_network() {
     assert_eq!(err.error_type, "atp_target_unresolved");
 }
 
-#[allow(dead_code)]
-fn assert_atp_not_implemented(result: Result<(), CliError>, context: &str) {
-    let err = result.expect_err(context);
-    assert_eq!(err.error_type, "atp_not_implemented");
-    assert!(
-        err.title.contains("[ASUP-E701]"),
-        "{context} should carry the operator-facing ASUP-E701 token"
-    );
-}
-
 #[test]
 fn atp_sync_mirror_watch_fail_closed_instead_of_fake_success() {
     let mut output = Output::new(OutputFormat::JsonPretty);

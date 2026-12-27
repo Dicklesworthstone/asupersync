@@ -1105,6 +1105,10 @@ artifacts.
   means "no more frames", when only the beginning of a multi-byte frame type was
   left. The connection then ignored these bytes. The decoder now returns
   `UnexpectedEof`, as for every other frame that is cut short. Affects 0.7.0.
+- **An ATP send that is cancelled during its QUIC handshake says so
+  (`asupersync-bi2462.306`).** It ended with
+  `QuicTransportError::Quic("quic handshake: ...")`, like a handshake that
+  failed. It now returns `QuicTransportError::Cancelled`.
 
 ## [v0.7.0] - 2026-11-21
 

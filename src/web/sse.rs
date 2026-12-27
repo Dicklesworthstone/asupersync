@@ -141,10 +141,13 @@ impl SseBodySender for Http3BodySender {
 ///
 /// # Wire Format
 ///
+/// There is no space after the colon, unless the value itself starts with one:
+/// a client removes exactly one.
+///
 /// ```text
-/// event: message
-/// id: 42
-/// data: Hello, world!
+/// event:message
+/// data:Hello, world!
+/// id:42
 ///
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

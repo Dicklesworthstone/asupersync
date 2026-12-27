@@ -18,7 +18,7 @@
 //! +-------------------+
 //! | Version (2 bytes) |  u16 little-endian
 //! +-------------------+
-//! | Flags (2 bytes)   |  u16 little-endian (bit 0 = compressed)
+//! | Flags (2 bytes)   |  u16 little-endian (bit 0 = compressed, bit 1 = digests, v3)
 //! +-------------------+
 //! | Compression (1 b) |  u8 (0=none, 1=lz4)
 //! +-------------------+

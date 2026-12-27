@@ -977,7 +977,7 @@ def classify_node_suites(clean: str, result: dict[str, Any]) -> dict[str, Any]:
             continue  # not at this commit (a bisect probe before the suite existed)
         seen.append(suite)
         if code == "no-node":
-            unproven.append(f"{suite} (no node binary: set WATCHDOG_NODE to Node 24 or later)")
+            unproven.append(f"{suite} (no node binary: set WATCHDOG_NODE to Node 24)")
             continue
         if NODE_REFERENCE_MISSING in section:
             unproven.append(f"{suite} (fake-indexeddb reference missing: set WATCHDOG_FAKE_INDEXEDDB_SOURCE)")
@@ -3151,8 +3151,9 @@ def node_suites_run(lane: dict[str, Any], sha: str) -> tuple[str, int]:
     """Run a node lane's suites on an exported snapshot of `sha` (Node, not Cargo: no RCH).
 
     Each suite's output is followed by `=== node-suite <path> exit=<code|absent|timeout>`;
-    a suite that does not exist at `sha` is `absent`. The suites need Node 24 or later
-    (WATCHDOG_NODE, default `node` on PATH). The artifact-transaction suite needs its
+    a suite that does not exist at `sha` is `absent`. The suites need Node 24
+    (WATCHDOG_NODE, default `node` on PATH); Node 26 has no longer the type transform that
+    they load the TypeScript sources with. The artifact-transaction suite needs its
     pinned fake-indexeddb reference: WATCHDOG_FAKE_INDEXEDDB_SOURCE names its src/index.ts.
     """
     node = os.environ.get("WATCHDOG_NODE", "node")

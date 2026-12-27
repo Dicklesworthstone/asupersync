@@ -7793,24 +7793,6 @@ impl Drop for AtpServeSignalThread {
     }
 }
 
-/// Honest fail-closed handler for ATP CLI commands whose real implementation is
-/// not yet wired in v1. Replaces the prior behavior of printing fabricated
-/// success. Points operators at the working `atp send` / `atp serve` /
-/// standalone `atp` surfaces.
-fn atp_not_implemented(command: &str) -> Result<(), CliError> {
-    Err(CliError::new(
-        "atp_not_implemented",
-        "[ASUP-E701] This ATP command is not yet implemented",
-    )
-    .detail(format!(
-        "`atp {command}` is not wired to a real implementation in v1 and will not be faked. \
-         Use `atp send <src> <host:port>` and `atp serve --listen <addr>` (or the standalone \
-         `atp` binary) for real transfers; daemon-backed inbox/resume/status need a running atpd. \
-         See docs/error_codes/ASUP-E701.md."
-    ))
-    .exit_code(ExitCode::USER_ERROR))
-}
-
 fn build_atp_transfer_client(
     control: &AtpControlClientArgs,
     operation: &str,
