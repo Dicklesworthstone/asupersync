@@ -1683,10 +1683,17 @@ mod io_uring_completion {
                     eventfds.watcher_active.store(false, Ordering::Release);
                     signal_eventfd(eventfds.wake_fd.as_raw_fd());
                 });
-            match spawned {
-                Ok(handle) => *watcher = Some(handle),
-                Err(_) => self.eventfds.watcher_active.store(false, Ordering::Release),
-            }
+            let ended = match spawned {
+                Ok(handle) => watcher.replace(handle),
+                Err(_) => {
+                    self.eventfds.watcher_active.store(false, Ordering::Release);
+                    None
+                }
+            };
+            drop(watcher);
+            // The watcher before this one may still be exiting, so it is joined
+            // and its handle not just dropped (GitHub #80).
+            crate::runtime::spawn_blocking::reap_threads(ended);
         }
 
         /// Test-only hook: inject an OS error on the next `ring.submit()` call
@@ -2175,6 +2182,52 @@ mod io_uring_completion {
                 CompletionSubmitErrorKind::QueueFull { .. }
             ));
             assert_eq!(calls.load(Ordering::Acquire), 1);
+        }
+
+        /// Keeps its thread in its exit for a while and then says so.
+        struct SlowExit(Arc<AtomicBool>);
+
+        impl Drop for SlowExit {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(500));
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        thread_local! {
+            static SLOW_EXIT: std::cell::RefCell<Option<SlowExit>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        /// Detaching a thread that is exiting can crash in glibc (GitHub #80).
+        #[test]
+        fn a_watcher_that_has_ended_is_joined_by_the_next_one() {
+            let reactor = IoUringCompletionReactor::new(1).unwrap();
+            let exited = Arc::new(AtomicBool::new(false));
+            let marker = Arc::clone(&exited);
+            let (watching, watched) = std::sync::mpsc::channel();
+            reactor.attach_pump_waker(Arc::new(move || {
+                // `submit` may announce as well, on the thread of this test.
+                if std::thread::current().name() == Some("asupersync-uring-cqe-wake") {
+                    SLOW_EXIT.with_borrow_mut(|slot| {
+                        slot.get_or_insert_with(|| SlowExit(Arc::clone(&marker)));
+                    });
+                    let _ = watching.send(());
+                }
+            }));
+            reactor.submit(CompletionOp::Nop).unwrap();
+            watched.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            // Otherwise only a failed poll ends a watcher before the reactor does.
+            signal_eventfd(reactor.eventfds.stop_fd.as_raw_fd());
+            let patience = Instant::now() + Duration::from_secs(10);
+            while !reactor.watcher.lock().as_ref().unwrap().is_finished() {
+                assert!(Instant::now() < patience, "the watcher does not end");
+                std::thread::yield_now();
+            }
+            // Its closure has returned; the destructor above is still running.
+            reactor.attach_pump_waker(Arc::new(|| {}));
+            assert!(exited.load(Ordering::Acquire), "its handle was dropped");
         }
 
         #[test]

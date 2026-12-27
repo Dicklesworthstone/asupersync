@@ -1721,9 +1721,20 @@ fn severity_debug_clone_copy() {
 /// a file changes its count and fails the census until it is classified.
 const THREAD_SPAWN_CENSUS: &[(&str, usize, &str)] = &[
     (
+        "atp/adapter/live.rs",
+        4,
+        "test servers: held and joined by shutdown/Drop, connections by their server; \
+             the UDP relay runs until its server ends, which joins it",
+    ),
+    (
         "bin/asupersync.rs",
-        2,
-        "signal threads held, closed and joined",
+        3,
+        "signal threads held, closed and joined; bench workers joined",
+    ),
+    (
+        "bin/asupersync/atp_local_watch.rs",
+        1,
+        "signal thread held, closed and joined",
     ),
     (
         "bin/atp.rs",
@@ -1731,6 +1742,7 @@ const THREAD_SPAWN_CENSUS: &[(&str, usize, &str)] = &[
         "pipe readers, bond-pull receiver, delta-state sidecar, atp-serve signals joined; \
              the ssh stderr reader runs until EOF",
     ),
+    ("bin/atp/pull.rs", 1, "receiver held, stopped and joined"),
     (
         "bin/atpd.rs",
         3,
@@ -1763,9 +1775,21 @@ const THREAD_SPAWN_CENSUS: &[(&str, usize, &str)] = &[
     ),
     (
         "runtime/builder.rs",
-        4,
-        "workers and deadline monitor joined; shutdown reaper reaped; worker teardown \
-             detached while it must still join the worker that spawned it",
+        5,
+        "workers, background I/O driver and deadline monitor joined; shutdown reaper \
+             reaped; worker teardown detached while it must still join the worker that \
+             spawned it",
+    ),
+    (
+        "runtime/per_core.rs",
+        1,
+        "workers joined; one that misses the shutdown bound reaped",
+    ),
+    (
+        "runtime/reactor/completion.rs",
+        1,
+        "watcher joined by Drop or by the watcher after it; when it drops the reactor \
+             itself, it detaches itself",
     ),
     (
         "runtime/resource_monitor.rs",

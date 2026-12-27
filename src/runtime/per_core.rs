@@ -1892,8 +1892,8 @@ impl Drop for StopGuard {
 }
 
 /// Asks the workers to stop and waits for them until `timeout` has passed.
-/// Returns for each worker whether it missed that bound. Its thread is then
-/// detached and joins on its unfinished tasks end.
+/// Returns for each worker whether it missed that bound. Its thread then runs
+/// on by itself and joins on its unfinished tasks end.
 fn stop_workers(
     directory: &ExecutorDirectory,
     threads: &mut [Option<JoinHandle<()>>],
@@ -1924,9 +1924,10 @@ fn stop_workers(
         let late = !thread.is_finished();
         if late {
             worker.give_up_joins();
-        } else {
-            let _ = thread.join();
         }
+        // Joins a finished thread. A late one may be exiting by now, so its
+        // handle is kept for a later join instead of dropped (GitHub #80).
+        crate::runtime::spawn_blocking::reap_spawned_thread(thread);
         missed.push(late);
     }
     missed
@@ -2300,6 +2301,36 @@ mod tests {
             }
         }
         assert_eq!(ids.len(), 24);
+    }
+
+    /// Detaching a thread that is exiting can crash in glibc (GitHub #80).
+    #[test]
+    fn a_worker_that_misses_its_bound_is_kept_and_joined_later() {
+        use crate::runtime::spawn_blocking::{parked_thread, reap_threads};
+
+        let executor = PerCoreBuilder::workers(1).build().unwrap();
+        let worker = executor.placement_reports()[0].thread_id;
+        let (running, runs) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let _task = executor
+            .spawn_on(0, move |_| async move {
+                running.send(()).unwrap();
+                let _ = released.recv();
+            })
+            .unwrap();
+        runs.recv().unwrap();
+        let report = executor.shutdown(Duration::from_millis(10));
+        assert_eq!(report.outcome, PerCoreShutdownOutcome::TimedOut);
+        assert_eq!(parked_thread(worker), Some(false), "its handle is gone");
+
+        drop(release);
+        let patience = Instant::now() + Duration::from_secs(10);
+        while parked_thread(worker) == Some(false) {
+            assert!(Instant::now() < patience, "the worker does not end");
+            thread::sleep(Duration::from_millis(1));
+        }
+        reap_threads([]);
+        assert_eq!(parked_thread(worker), None);
     }
 
     #[test]
