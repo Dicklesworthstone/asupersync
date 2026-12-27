@@ -338,8 +338,9 @@ fn cx_cancel_reason_exposes_kind_for_caller_dispatch() {
 fn region_with_budget_uses_budget_meet_semantics() {
     // Pin: region_with_budget forwards the explicit child budget through the
     // current generalized child-admission path, whose RegionTable constructor
-    // applies the parent.meet(child) clamp. The operator's "limit a future's
-    // CPU budget" semantic is enforced at region creation.
+    // applies the parent.meet(child) clamp. The scope's own budget, which may be
+    // narrower than its region's, is met before that. The operator's "limit a
+    // future's CPU budget" semantic is enforced at region creation.
     let scope_source = read("src/cx/scope.rs");
 
     let fn_marker = "pub async fn region_with_budget<P2, F, Fut, T, Caps>(";
@@ -363,9 +364,9 @@ fn region_with_budget_uses_budget_meet_semantics() {
 
     assert!(
         admission_window.contains("state.create_child_region_with_capability_budget_and_priority(")
-            && admission_window.contains("admission.budget,"),
+            && admission_window.contains("self.budget.meet(admission.budget),"),
         "REGRESSION: child-region admission no longer passes \
-         the explicit scheduler budget into RuntimeState.",
+         scope.meet(explicit scheduler budget) into RuntimeState.",
     );
 
     let table_source = read("src/runtime/region_table.rs");

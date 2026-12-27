@@ -2827,7 +2827,7 @@ mod rt13_callbacks_e2e {
             let peer = std::net::UdpSocket::bind(LOCAL).unwrap();
             peer.send_to(b"x", address).unwrap();
         });
-        drop(readable.await.unwrap());
+        let _ = readable.await.unwrap();
         None
     }
 
@@ -3701,7 +3701,7 @@ mod rt13_callbacks_e2e {
             let file = file.replace(std::path::MAIN_SEPARATOR, "/");
             let mut parts = file.split(['/', '_', '.']);
             let only_tests = parts.any(|part| words(ONLY_TESTS).any(|word| word == part));
-            if file.ends_with(".rs") && !only_tests {
+            if path.extension().is_some_and(|it| it == "rs") && !only_tests {
                 let source = std::fs::read_to_string(&path).unwrap();
                 stores.extend(waker_stores(&file, &source));
             }
