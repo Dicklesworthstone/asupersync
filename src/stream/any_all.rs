@@ -25,6 +25,9 @@ pub struct Any<S, P> {
     result: Option<bool>,
 }
 
+// Only the pinned `stream` counts: no other field is ever pinned.
+impl<S: Unpin, P> Unpin for Any<S, P> {}
+
 struct AnyProj<'a, S, P> {
     stream: Pin<&'a mut S>,
     predicate: &'a mut P,
@@ -100,6 +103,9 @@ pub struct All<S, P> {
     predicate: P,
     result: Option<bool>,
 }
+
+// Only the pinned `stream` counts: no other field is ever pinned.
+impl<S: Unpin, P> Unpin for All<S, P> {}
 
 struct AllProj<'a, S, P> {
     stream: Pin<&'a mut S>,

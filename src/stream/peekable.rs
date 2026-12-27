@@ -17,6 +17,9 @@ pub struct Peekable<S: Stream> {
     peeked: PeekSlot<S::Item>,
 }
 
+// Only the pinned `stream` counts: no other field is ever pinned.
+impl<S: Stream + Unpin> Unpin for Peekable<S> {}
+
 struct PeekableProj<'a, S: Stream> {
     stream: Pin<&'a mut S>,
     peeked: &'a mut PeekSlot<S::Item>,

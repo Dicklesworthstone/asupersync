@@ -23,6 +23,9 @@ pub struct Filter<S, P> {
     exhausted: bool,
 }
 
+// Only the pinned `stream` counts: no other field is ever pinned.
+impl<S: Unpin, P> Unpin for Filter<S, P> {}
+
 struct FilterProj<'a, S, P> {
     stream: Pin<&'a mut S>,
     predicate: &'a mut P,
@@ -126,6 +129,9 @@ pub struct FilterMap<S, F> {
     f: F,
     exhausted: bool,
 }
+
+// Only the pinned `stream` counts: no other field is ever pinned.
+impl<S: Unpin, F> Unpin for FilterMap<S, F> {}
 
 struct FilterMapProj<'a, S, F> {
     stream: Pin<&'a mut S>,

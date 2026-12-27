@@ -56,6 +56,9 @@ pub struct Debounce<S: Stream> {
     time_getter: fn() -> Time,
 }
 
+// Only the pinned `stream` counts: no other field is ever pinned.
+impl<S: Stream + Unpin> Unpin for Debounce<S> {}
+
 struct DebounceProj<'a, S: Stream> {
     stream: Pin<&'a mut S>,
     period: &'a mut Duration,

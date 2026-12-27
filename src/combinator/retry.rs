@@ -926,6 +926,9 @@ pub struct Retry<F, Fut, P, Pred> {
     inner: RetryInner<Fut>,
 }
 
+// Only the pinned `inner` counts: no other field is ever pinned.
+impl<F, Fut: Unpin, P, Pred> Unpin for Retry<F, Fut, P, Pred> {}
+
 struct RetryProj<'a, F, Fut, P, Pred> {
     factory: &'a mut F,
     #[allow(dead_code)]
@@ -940,7 +943,7 @@ struct RetryProj<'a, F, Fut, P, Pred> {
 impl<F, Fut, P, Pred> Retry<F, Fut, P, Pred> {
     #[allow(unsafe_code)]
     fn project(self: Pin<&mut Self>) -> RetryProj<'_, F, Fut, P, Pred> {
-        // SAFETY: `inner` is structurally pinned; all remaining fields are `Unpin`.
+        // SAFETY: `inner` is structurally pinned; the remaining fields are not pinned.
         let this = unsafe { self.get_unchecked_mut() };
         RetryProj {
             factory: &mut this.factory,

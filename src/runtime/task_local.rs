@@ -279,6 +279,9 @@ pub struct TaskLocalFuture<T: 'static, F> {
     future: Option<F>,
 }
 
+// Only the pinned `future` counts: no other field is ever pinned.
+impl<T: 'static, F: Unpin> Unpin for TaskLocalFuture<T, F> {}
+
 struct TaskLocalFutureProj<'a, T: 'static, F> {
     local: &'a &'static LocalKey<T>,
     slot: &'a mut Option<T>,
@@ -288,7 +291,7 @@ struct TaskLocalFutureProj<'a, T: 'static, F> {
 impl<T: 'static, F> TaskLocalFuture<T, F> {
     #[allow(unsafe_code)]
     fn project(self: Pin<&mut Self>) -> TaskLocalFutureProj<'_, T, F> {
-        // SAFETY: `future` is structurally pinned; `local` and `slot` are `Unpin`.
+        // SAFETY: `future` is structurally pinned; `local` and `slot` are not pinned.
         let this = unsafe { self.get_unchecked_mut() };
         TaskLocalFutureProj {
             local: &this.local,

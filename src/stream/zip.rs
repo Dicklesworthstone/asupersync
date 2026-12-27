@@ -19,6 +19,9 @@ pub struct Zip<S1: Stream, S2: Stream> {
     exhausted: bool,
 }
 
+// Only the pinned `stream1` and `stream2` count: no other field is ever pinned.
+impl<S1: Stream + Unpin, S2: Stream + Unpin> Unpin for Zip<S1, S2> {}
+
 struct ZipProj<'a, S1: Stream, S2: Stream> {
     stream1: Pin<&'a mut S1>,
     stream2: Pin<&'a mut S2>,

@@ -35,6 +35,9 @@ pub struct Chunks<S: Stream> {
     done: bool,
 }
 
+// Only the pinned `stream` counts: no other field is ever pinned.
+impl<S: Stream + Unpin> Unpin for Chunks<S> {}
+
 struct ChunksProj<'a, S: Stream> {
     stream: Pin<&'a mut S>,
     items: &'a mut Vec<S::Item>,
@@ -151,6 +154,9 @@ pub struct ReadyChunks<S: Stream> {
     items: Vec<S::Item>,
     done: bool,
 }
+
+// Only the pinned `stream` counts: no other field is ever pinned.
+impl<S: Stream + Unpin> Unpin for ReadyChunks<S> {}
 
 struct ReadyChunksProj<'a, S: Stream> {
     stream: Pin<&'a mut S>,

@@ -23,6 +23,9 @@ pub struct ForEach<S, F> {
     completed: bool,
 }
 
+// Only the pinned `stream` counts: no other field is ever pinned.
+impl<S: Unpin, F> Unpin for ForEach<S, F> {}
+
 struct ForEachProj<'a, S, F> {
     stream: Pin<&'a mut S>,
     f: &'a mut F,
@@ -97,6 +100,9 @@ pub struct ForEachAsync<S, F, Fut> {
     pending: Option<Fut>,
     completed: bool,
 }
+
+// Only the pinned `stream` and `pending` count: no other field is ever pinned.
+impl<S: Unpin, F, Fut: Unpin> Unpin for ForEachAsync<S, F, Fut> {}
 
 struct ForEachAsyncProj<'a, S, F, Fut> {
     stream: Pin<&'a mut S>,

@@ -111,6 +111,9 @@ pub struct TakeWhile<S, F> {
     done: bool,
 }
 
+// Only the pinned `stream` counts: no other field is ever pinned.
+impl<S: Unpin, F> Unpin for TakeWhile<S, F> {}
+
 struct TakeWhileProj<'a, S, F> {
     stream: Pin<&'a mut S>,
     predicate: &'a mut F,

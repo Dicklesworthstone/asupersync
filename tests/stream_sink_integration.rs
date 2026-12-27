@@ -817,3 +817,136 @@ fn forward_disconnected_receiver_returns_error() {
     assert_with_log!(ok, "forward to dropped rx errors", true, ok);
     test_complete!("forward_disconnected_receiver_returns_error");
 }
+
+// ============================================================================
+// 8. Only the pinned parts of an adapter decide whether it is `Unpin`
+// ============================================================================
+
+fn unpin<T: Unpin>() {}
+
+/// `<T as NotUnpin<_>>::OK` has two candidates, and does not compile, when `T: Unpin`.
+trait NotUnpin<Candidate> {
+    const OK: () = ();
+}
+impl<T> NotUnpin<()> for T {}
+impl<T: Unpin> NotUnpin<u8> for T {}
+
+/// A stream, and a future, that must not be moved once it is pinned.
+struct Held(std::marker::PhantomPinned);
+
+impl Stream for Held {
+    type Item = u8;
+
+    fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<u8>> {
+        Poll::Ready(None)
+    }
+}
+
+#[test]
+fn an_adapter_is_unpin_exactly_when_its_pinned_parts_are() {
+    use asupersync::combinator::Retry;
+    use asupersync::cx::WithAmbient;
+    use asupersync::runtime::task_local::TaskLocalFuture;
+    use asupersync::stream::{
+        All, Any, Chunks, Debounce, Filter, FilterMap, Fold, ForEach, ForEachAsync, Iter, Map,
+        Peekable, ReadyChunks, Scan, SkipWhile, TakeWhile, Then, Timeout, Zip,
+    };
+    init_test("an_adapter_is_unpin_exactly_when_its_pinned_parts_are");
+
+    // Closures, items and state (`A`, `B`, `C`) may be anything. `next()` needs this.
+    fn whatever_else_it_holds<'a, S, Fut, A: 'a, B, C: 'static>()
+    where
+        S: Stream + Unpin + 'a,
+        Fut: Unpin,
+    {
+        unpin::<Any<S, A>>();
+        unpin::<All<S, A>>();
+        unpin::<Chunks<S>>();
+        unpin::<ReadyChunks<S>>();
+        unpin::<Debounce<S>>();
+        unpin::<Filter<S, A>>();
+        unpin::<FilterMap<S, A>>();
+        unpin::<Fold<S, A, B>>();
+        unpin::<ForEach<S, A>>();
+        unpin::<ForEachAsync<S, A, Fut>>();
+        unpin::<Map<S, A>>();
+        unpin::<Peekable<S>>();
+        unpin::<Scan<S, A, B>>();
+        unpin::<SkipWhile<S, A>>();
+        unpin::<TakeWhile<S, A>>();
+        unpin::<Then<S, Fut, A>>();
+        unpin::<Timeout<'a, S, A>>();
+        unpin::<Zip<S, S>>();
+        unpin::<Retry<A, Fut, B, C>>();
+        unpin::<WithAmbient<A, Fut>>();
+        unpin::<TaskLocalFuture<C, Fut>>();
+    }
+    type Bytes = Iter<std::vec::IntoIter<u8>>;
+    whatever_else_it_holds::<Bytes, u8, Held, Held, Held>();
+
+    // The other half: safe code must not get to move what is pinned inside.
+    let () = <Any<Held, u8> as NotUnpin<_>>::OK;
+    let () = <All<Held, u8> as NotUnpin<_>>::OK;
+    let () = <Chunks<Held> as NotUnpin<_>>::OK;
+    let () = <ReadyChunks<Held> as NotUnpin<_>>::OK;
+    let () = <Debounce<Held> as NotUnpin<_>>::OK;
+    let () = <Filter<Held, u8> as NotUnpin<_>>::OK;
+    let () = <FilterMap<Held, u8> as NotUnpin<_>>::OK;
+    let () = <Fold<Held, u8, u8> as NotUnpin<_>>::OK;
+    let () = <ForEach<Held, u8> as NotUnpin<_>>::OK;
+    let () = <ForEachAsync<Held, u8, u8> as NotUnpin<_>>::OK;
+    let () = <ForEachAsync<Bytes, u8, Held> as NotUnpin<_>>::OK;
+    let () = <Map<Held, u8> as NotUnpin<_>>::OK;
+    let () = <Peekable<Held> as NotUnpin<_>>::OK;
+    let () = <Scan<Held, u8, u8> as NotUnpin<_>>::OK;
+    let () = <SkipWhile<Held, u8> as NotUnpin<_>>::OK;
+    let () = <TakeWhile<Held, u8> as NotUnpin<_>>::OK;
+    let () = <Then<Held, u8, u8> as NotUnpin<_>>::OK;
+    let () = <Then<Bytes, Held, u8> as NotUnpin<_>>::OK;
+    let () = <Timeout<'static, Held> as NotUnpin<_>>::OK;
+    let () = <Zip<Held, Bytes> as NotUnpin<_>>::OK;
+    let () = <Zip<Bytes, Held> as NotUnpin<_>>::OK;
+    let () = <Retry<u8, Held, u8, u8> as NotUnpin<_>>::OK;
+    let () = <WithAmbient<u8, Held> as NotUnpin<_>>::OK;
+    let () = <TaskLocalFuture<u8, Held> as NotUnpin<_>>::OK;
+    test_complete!("an_adapter_is_unpin_exactly_when_its_pinned_parts_are");
+}
+
+#[test]
+fn adapters_over_a_stream_of_futures_need_no_pinning() {
+    init_test("adapters_over_a_stream_of_futures_need_no_pinning");
+    async fn double(n: u32) -> u32 {
+        n * 2
+    }
+    let run = |futures: Vec<_>| -> Vec<u32> {
+        futures
+            .into_iter()
+            .map(futures_lite::future::block_on)
+            .collect()
+    };
+    let futures = || iter(vec![double(1), double(2), double(3)]);
+
+    let peeked = run(collect_sync(futures().peekable()));
+    assert_with_log!(peeked == [2, 4, 6], "peekable", [2, 4, 6], peeked);
+
+    let chunks: Vec<_> = collect_sync(futures().chunks(2))
+        .into_iter()
+        .map(run)
+        .collect();
+    let ok = chunks == [vec![2, 4], vec![6]];
+    assert_with_log!(ok, "chunks", "[[2, 4], [6]]", chunks);
+
+    let (zipped, letters): (Vec<_>, Vec<_>) = collect_sync(futures().zip(iter(vec!['a', 'b'])))
+        .into_iter()
+        .unzip();
+    let ok = (run(zipped), letters) == (vec![2, 4], vec!['a', 'b']);
+    assert_with_log!(ok, "zip", true, ok);
+
+    let held = Held(std::marker::PhantomPinned);
+    let mapped = collect_sync(iter(vec![1, 2]).map(move |n| {
+        let _held = &held;
+        n + 1
+    }));
+    assert_with_log!(mapped == [2, 3], "map", [2, 3], mapped);
+    test_complete!("adapters_over_a_stream_of_futures_need_no_pinning");
+}

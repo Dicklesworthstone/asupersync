@@ -17,6 +17,9 @@ pub struct Map<S, F> {
     exhausted: bool,
 }
 
+// Only the pinned `stream` counts: no other field is ever pinned.
+impl<S: Unpin, F> Unpin for Map<S, F> {}
+
 struct MapProj<'a, S, F> {
     stream: Pin<&'a mut S>,
     f: &'a mut F,

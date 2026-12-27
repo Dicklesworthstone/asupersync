@@ -22,6 +22,9 @@ pub struct Scan<S, St, F> {
     f: F,
 }
 
+// Only the pinned `stream` counts: no other field is ever pinned.
+impl<S: Unpin, St, F> Unpin for Scan<S, St, F> {}
+
 struct ScanProj<'a, S, St, F> {
     stream: Pin<&'a mut S>,
     state: &'a mut Option<St>,

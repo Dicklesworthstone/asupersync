@@ -159,6 +159,9 @@ pub struct WithAmbient<Caps, F> {
     future: Option<F>,
 }
 
+// Only the pinned `future` counts: no other field is ever pinned.
+impl<Caps, F: Unpin> Unpin for WithAmbient<Caps, F> {}
+
 struct WithAmbientProj<'a, Caps, F> {
     cx: &'a mut Cx<Caps>,
     future: Pin<&'a mut Option<F>>,

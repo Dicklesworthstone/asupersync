@@ -110,6 +110,9 @@ pub struct SkipWhile<S, F> {
     exhausted: bool,
 }
 
+// Only the pinned `stream` counts: no other field is ever pinned.
+impl<S: Unpin, F> Unpin for SkipWhile<S, F> {}
+
 struct SkipWhileProj<'a, S, F> {
     stream: Pin<&'a mut S>,
     predicate: &'a mut F,

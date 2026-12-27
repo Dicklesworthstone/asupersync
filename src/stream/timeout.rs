@@ -95,6 +95,9 @@ pub struct Timeout<'cx, S, Caps = cap::All> {
     done: bool,
 }
 
+// Only the pinned `stream` counts: no other field is ever pinned.
+impl<S: Unpin, Caps> Unpin for Timeout<'_, S, Caps> {}
+
 struct TimeoutProj<'a, 'cx, S, Caps> {
     stream: Pin<&'a mut S>,
     cx: &'a mut &'cx Cx<Caps>,

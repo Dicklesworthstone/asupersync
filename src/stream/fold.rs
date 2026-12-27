@@ -25,6 +25,9 @@ pub struct Fold<S, F, Acc> {
     completed: bool,
 }
 
+// Only the pinned `stream` counts: no other field is ever pinned.
+impl<S: Unpin, F, Acc> Unpin for Fold<S, F, Acc> {}
+
 struct FoldProj<'a, S, F, Acc> {
     stream: Pin<&'a mut S>,
     f: &'a mut F,

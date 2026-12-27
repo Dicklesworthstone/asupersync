@@ -15,6 +15,9 @@ pub struct Then<S, Fut, F> {
     done: bool,
 }
 
+// Only the pinned `stream` and `pending` count: no other field is ever pinned.
+impl<S: Unpin, Fut: Unpin, F> Unpin for Then<S, Fut, F> {}
+
 struct ThenProj<'a, S, Fut, F> {
     stream: Pin<&'a mut S>,
     f: &'a mut F,
