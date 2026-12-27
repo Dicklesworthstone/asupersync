@@ -573,12 +573,13 @@ fn batch_of_children_starts_while_the_first_holds_its_worker() {
 mod rt17_io_uring_completion_e2e {
     use super::{CHILD_RUN, Owned, RT_17};
     use asupersync::runtime::reactor::{
-        CompletionBuffer, CompletionCancelOutcome, CompletionOp, CompletionReactor,
-        IoUringCompletionReactor, leaked_completion_buffers,
+        CompletionBuffer, CompletionCancelOutcome, CompletionOp, CompletionOutcome,
+        CompletionReactor, IoUringCompletionReactor, leaked_completion_buffers,
     };
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -972,5 +973,383 @@ mod rt17_io_uring_completion_e2e {
             ),
             started,
         );
+    }
+
+    /// Runs `test` again in a child with a time limit. True in the parent, which
+    /// has nothing left to do then. A child that finds no such test would end
+    /// with 0, so its name comes from the function itself.
+    fn ran_in_child<T: Fn()>(_test: T, shell: &str) -> bool {
+        if std::env::var_os(CHILD_RUN).is_some() {
+            return false;
+        }
+        let started = Instant::now();
+        let (_, name) = std::any::type_name::<T>().split_once("::").unwrap();
+        let mut child = Owned(
+            Command::new("sh")
+                .args(["-c", &format!("{shell} exec \"$@\""), "sh"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(CHILD_RUN, "1")
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        wait_child_bounded(&mut child, started);
+        true
+    }
+
+    fn reactor(capacity: usize) -> Arc<IoUringCompletionReactor> {
+        Arc::new(IoUringCompletionReactor::new(capacity).expect("io_uring is not available"))
+    }
+
+    fn within(limit: Duration, done: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + limit;
+        while !done() {
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
+
+    fn read_from(file: &impl AsRawFd, len: usize) -> CompletionOp {
+        CompletionOp::FileReadAt {
+            fd: i64::from(file.as_raw_fd()),
+            offset: 0,
+            buffer: CompletionBuffer::new(len),
+        }
+    }
+
+    /// E2E-RT-17 (wait 1): the kernel refuses a submission that the reactor has
+    /// accepted. `reap(None)` tries again until the kernel takes it, and returns
+    /// a refusal that stays, instead of waiting for a completion that nobody
+    /// will ever send.
+    #[test]
+    fn e2e_rt17_io_uring_waiting_reap_hands_over_what_was_refused() {
+        if ran_in_child(
+            e2e_rt17_io_uring_waiting_reap_hands_over_what_was_refused,
+            "",
+        ) {
+            return;
+        }
+        let started = Instant::now();
+        let reactor = reactor(4);
+        let mut events = Vec::new();
+
+        reactor.set_inject_next_submit_error_for_test(Some(libc::EAGAIN));
+        let passing = reactor.submit(CompletionOp::Nop).expect("accepted");
+        for _ in 0..3 {
+            reactor.set_inject_next_submit_error_for_test(Some(libc::EAGAIN));
+        }
+        assert_eq!(reactor.reap(&mut events, 4, None).unwrap(), 1);
+        assert_eq!(events[0].id, passing);
+
+        reactor.set_inject_next_submit_error_for_test(Some(libc::ENXIO));
+        let staying = reactor.submit(CompletionOp::Nop).expect("accepted");
+        reactor.set_inject_next_submit_error_for_test(Some(libc::ENXIO));
+        let refusal = reactor.reap(&mut events, 4, None).unwrap_err();
+        assert_eq!(refusal.raw_os_error(), Some(libc::ENXIO));
+        // The operation is still there. No instant lies `Duration::MAX` ahead.
+        let reaped = reactor.reap(&mut events, 4, Some(Duration::MAX));
+        assert_eq!(reaped.unwrap(), 1);
+        assert_eq!(events[1].id, staying);
+        assert!(events.iter().all(|event| event.is_completed()));
+        RT_17.row(
+            "refused_submission_while_reap_waits",
+            1,
+            "both operations completed, the staying refusal returned once",
+            "both operations completed, the staying refusal returned once",
+            started,
+        );
+    }
+
+    /// E2E-RT-17 (wait 2): the kernel refuses a submission, and no thread is
+    /// inside the reactor afterwards. The pump waker still announces the
+    /// completion, or that the refusal stays.
+    #[test]
+    fn e2e_rt17_io_uring_refused_submission_is_announced() {
+        if ran_in_child(e2e_rt17_io_uring_refused_submission_is_announced, "") {
+            return;
+        }
+        let started = Instant::now();
+        let mut answered = Vec::new();
+        for (errno, refusals) in [(libc::EAGAIN, 4), (libc::ENXIO, 2)] {
+            let reactor = reactor(4);
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&wakes);
+            reactor.attach_pump_waker(Arc::new(move || {
+                seen.fetch_add(1, Ordering::AcqRel);
+            }));
+            for _ in 0..refusals {
+                reactor.set_inject_next_submit_error_for_test(Some(errno));
+            }
+            let id = reactor.submit(CompletionOp::Nop).expect("accepted");
+            let announced = within(Duration::from_secs(2), || wakes.load(Ordering::Acquire) > 0);
+            answered.push(announced);
+            if announced {
+                let mut events = Vec::new();
+                let reaped = reactor.reap(&mut events, 4, Some(Duration::ZERO));
+                assert_eq!(reaped.unwrap(), 1, "errno {errno}");
+                assert_eq!(events[0].id, id);
+            }
+        }
+        RT_17.row(
+            "refused_submission_is_announced",
+            1,
+            "[true, true]",
+            &format!("{answered:?}"),
+            started,
+        );
+        assert_eq!(answered, [true, true], "passing and staying refusal");
+    }
+
+    /// Threads of this process with the name `name` that are asleep.
+    fn asleep(name: &str) -> usize {
+        let state = format!("({name}) S ");
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .flatten()
+            .filter_map(|task| std::fs::read_to_string(task.path().join("stat")).ok())
+            .filter(|stat| stat.contains(&state))
+            .count()
+    }
+
+    /// E2E-RT-17 (wait 3): several callers wait in `reap(None)` when the last
+    /// operation ends. One of them gets it and all of them return.
+    #[test]
+    fn e2e_rt17_io_uring_every_waiting_caller_returns() {
+        const CALLERS: usize = 8;
+        if ran_in_child(e2e_rt17_io_uring_every_waiting_caller_returns, "") {
+            return;
+        }
+        let started = Instant::now();
+        for round in 0..20 {
+            let reactor = reactor(4);
+            let (reader, mut writer) = UnixStream::pair().expect("pair");
+            reactor.submit(read_from(&reader, 8)).expect("submit");
+            // Every caller has to wait before the first one is joined.
+            #[allow(clippy::needless_collect)]
+            let callers: Vec<_> = (0..CALLERS)
+                .map(|_| {
+                    let reactor = Arc::clone(&reactor);
+                    std::thread::Builder::new()
+                        .name("rt17-reap".to_owned())
+                        .spawn(move || reactor.reap(&mut Vec::new(), 1, None).unwrap())
+                        .unwrap()
+                })
+                .collect();
+            for _ in 0..2 {
+                let all = || asleep("rt17-reap") == CALLERS;
+                assert!(within(Duration::from_secs(2), all), "round {round}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let by_completion = round % 2 == 0;
+            if by_completion {
+                writer.write_all(b"last").expect("write");
+            } else {
+                let report = reactor.shutdown().expect("shutdown");
+                assert_eq!(report.drained_events.len(), 1);
+            }
+            let reaped: usize = callers.into_iter().map(|call| call.join().unwrap()).sum();
+            assert_eq!(reaped, usize::from(by_completion), "round {round}");
+        }
+        RT_17.row(
+            "every_waiting_caller_returns",
+            CALLERS,
+            "20 rounds",
+            "20 rounds",
+            started,
+        );
+    }
+
+    /// E2E-RT-17 (wait 4): a panic in the pump waker does not end the
+    /// announcements, and `reap(None)` still sees later completions.
+    #[test]
+    fn e2e_rt17_io_uring_announcements_outlive_a_panicking_pump_waker() {
+        if ran_in_child(
+            e2e_rt17_io_uring_announcements_outlive_a_panicking_pump_waker,
+            "",
+        ) {
+            return;
+        }
+        let started = Instant::now();
+        let reactor = reactor(4);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        reactor.attach_pump_waker(Arc::new(move || {
+            let earlier = counted.fetch_add(1, Ordering::AcqRel);
+            assert!(earlier > 0, "the first call panics on purpose");
+        }));
+        reactor.submit(CompletionOp::Nop).expect("submit");
+        let count = || calls.load(Ordering::Acquire);
+        assert!(within(Duration::from_secs(2), || count() > 0));
+        let mut events = Vec::new();
+        let reaped = reactor.reap(&mut events, 4, Some(Duration::ZERO));
+        assert_eq!(reaped.unwrap(), 1);
+
+        let (reader, mut writer) = UnixStream::pair().expect("pair");
+        reactor.submit(read_from(&reader, 8)).expect("submit");
+        let before = count();
+        writer.write_all(b"later").expect("write");
+        let announced = within(Duration::from_secs(2), || count() > before);
+        RT_17.row(
+            "announcements_after_a_panic",
+            1,
+            "announced: true",
+            &format!("announced: {announced}"),
+            started,
+        );
+        assert!(announced, "the watcher ended with the panic");
+        assert_eq!(reactor.reap(&mut events, 4, None).unwrap(), 1);
+    }
+
+    /// E2E-RT-17 (wait 5): the pump waker holds the last reference to the
+    /// reactor and drops it on the watcher's own thread, which must not wait for
+    /// itself. Ring, descriptors and thread are gone afterwards.
+    #[test]
+    fn e2e_rt17_io_uring_pump_waker_drops_the_last_reference() {
+        if ran_in_child(e2e_rt17_io_uring_pump_waker_drops_the_last_reference, "") {
+            return;
+        }
+        let started = Instant::now();
+        let before = super::own_threads_and_descriptors().expect("procfs");
+        let (holding, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (dropped, gone) = std::sync::mpsc::channel();
+        {
+            let reactor = reactor(4);
+            let weak = Arc::downgrade(&reactor);
+            let released = std::sync::Mutex::new(released);
+            reactor.attach_pump_waker(Arc::new(move || {
+                let Some(reactor) = weak.upgrade() else {
+                    return;
+                };
+                holding.send(()).unwrap();
+                released.lock().unwrap().recv().unwrap();
+                assert_eq!(Arc::strong_count(&reactor), 1, "the last reference");
+                drop(reactor);
+                dropped.send(()).unwrap();
+            }));
+            reactor.submit(CompletionOp::Nop).expect("submit");
+            held.recv_timeout(Duration::from_secs(2)).expect("callback");
+        }
+        release.send(()).unwrap();
+        let returned = gone.recv_timeout(Duration::from_secs(4)).is_ok();
+        let clean = within(Duration::from_secs(2), || {
+            super::own_threads_and_descriptors() == Some(before)
+        });
+        RT_17.row(
+            "last_reference_dropped_by_the_pump_waker",
+            1,
+            "returned: true, nothing left: true",
+            &format!("returned: {returned}, nothing left: {clean}"),
+            started,
+        );
+        assert!(returned, "the drop did not come back");
+        assert!(clean, "a thread or a descriptor is left");
+    }
+
+    /// E2E-RT-17 (descriptors 1): a drop that gives up on an operation leaks its
+    /// buffer, which the kernel may still write to, but no descriptor.
+    #[test]
+    fn e2e_rt17_io_uring_given_up_operation_leaves_no_descriptor() {
+        if ran_in_child(
+            e2e_rt17_io_uring_given_up_operation_leaves_no_descriptor,
+            "",
+        ) {
+            return;
+        }
+        let started = Instant::now();
+        let (reader, _writer) = UnixStream::pair().expect("pair");
+        let before = super::own_threads_and_descriptors().expect("procfs");
+        let reactor = reactor(4);
+        reactor.set_withhold_teardown_cancel_for_test(true);
+        reactor.submit(read_from(&reader, 8)).expect("submit");
+        drop(reactor);
+        let after = super::own_threads_and_descriptors().expect("procfs");
+        let leaked = leaked_completion_buffers();
+        RT_17.row(
+            "given_up_operation",
+            1,
+            "leaked buffers: 1, descriptors left: 0",
+            &format!(
+                "leaked buffers: {leaked}, descriptors left: {}",
+                after.1 - before.1
+            ),
+            started,
+        );
+        assert_eq!((leaked, after), (1, before));
+    }
+
+    /// E2E-RT-17 (descriptors 2): without a free descriptor the reactor cannot
+    /// keep the file of an operation open. It then refuses the operation: the
+    /// kernel would otherwise read from the file that gets the number next.
+    #[test]
+    fn e2e_rt17_io_uring_operation_never_reaches_another_file() {
+        if ran_in_child(
+            e2e_rt17_io_uring_operation_never_reaches_another_file,
+            "ulimit -n 64 &&",
+        ) {
+            return;
+        }
+        let started = Instant::now();
+        let reactor = reactor(4);
+        let mut own = tempfile::NamedTempFile::new().expect("own file");
+        own.write_all(b"own").expect("write");
+        let mut other = tempfile::NamedTempFile::new().expect("other file");
+        other.write_all(b"other").expect("write");
+        let opened = std::fs::File::open(own.path()).expect("open");
+        let mut filler = Vec::new();
+        while let Ok(file) = std::fs::File::open("/dev/null") {
+            filler.push(file);
+        }
+
+        reactor.set_inject_next_submit_error_for_test(Some(libc::EAGAIN));
+        let number = opened.as_raw_fd();
+        let answer = reactor.submit(read_from(&opened, 5));
+        drop(opened);
+        let next = std::fs::File::open(other.path()).expect("the number that is free now");
+        assert_eq!(next.as_raw_fd(), number);
+        let observed = match answer {
+            Err(refused) => {
+                let back = refused.buffer.expect("the buffer comes back");
+                let untouched = back.as_slice() == [0; 5];
+                format!("{:?}, buffer untouched: {untouched}", refused.kind)
+            }
+            Ok(_) => {
+                let mut events = Vec::new();
+                let limit = Some(Duration::from_secs(2));
+                reactor.reap(&mut events, 1, limit).expect("reap");
+                let read = events.pop().and_then(|event| event.buffer);
+                let read = read.expect("the buffer comes back").into_vec();
+                format!("read '{}'", String::from_utf8_lossy(&read))
+            }
+        };
+        RT_17.row(
+            "operation_without_a_free_descriptor",
+            1,
+            "refused, buffer untouched: true",
+            &observed,
+            started,
+        );
+        assert!(observed.starts_with("Backend("), "{observed}");
+        assert!(observed.ends_with("buffer untouched: true"), "{observed}");
+
+        // Its slot is free again, and a number that nobody has open is reported.
+        reactor.set_inject_next_submit_error_for_test(None);
+        drop(filler);
+        reactor
+            .submit(CompletionOp::FileSync {
+                fd: 1_000,
+                datasync: false,
+            })
+            .expect("submit");
+        let mut events = Vec::new();
+        assert_eq!(reactor.reap(&mut events, 1, None).unwrap(), 1);
+        let CompletionOutcome::Failed { raw_os_error, .. } = events[0].outcome else {
+            panic!("{events:?}");
+        };
+        assert_eq!(raw_os_error, Some(libc::EBADF));
     }
 }

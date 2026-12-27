@@ -212,11 +212,18 @@ Linux/Android `io-uring` completion-reactor backend. Every pushed SQE retains
 ownership of its `Box<[u8]>` buffer and `F_DUPFD_CLOEXEC` duplicate descriptor
 in `Queued`/`InFlight` slot state across `ring.submit()` errors until a terminal
 CQE is reaped or a bounded `Drop` (2s deadline via `submit_with_args(1, 50ms)`)
-intentionally leaks still-active resources via `std::mem::forget` while
-incrementing `leaked_completion_buffers()`. Blocking `reap` waits and the lazy
-autonomous CQE pump watcher poll owned `EFD_NONBLOCK | EFD_CLOEXEC` eventfds
-strictly outside the reactor mutex, and `Drop` stops and joins the watcher
-before closing those eventfds. Live Linux regressions in `E2E-RT-17`
+intentionally leaks the buffers of still-active operations via
+`std::mem::forget` while incrementing `leaked_completion_buffers()`. Their
+duplicated descriptors are closed, because the kernel holds a file reference of
+its own for every entry that it has taken. The caller's descriptor number never
+enters an SQE: a number that is not open becomes -1, and an operation whose
+descriptor cannot be duplicated is refused with its buffer. Blocking `reap`
+waits and the lazy autonomous CQE pump watcher poll owned
+`EFD_NONBLOCK | EFD_CLOEXEC` eventfds strictly outside the reactor mutex, and
+`Drop` stops and joins the watcher. When the pump waker itself drops the last
+reference, the watcher ends after the callback and takes the ring down on its
+own thread; it holds the ring and the eventfds through `Arc`s until then. Live
+Linux regressions in `E2E-RT-17`
 (`tests/native_runtime_e2e.rs`) and the exhaustive 3-slot state-machine model
 (`tests/ucr02_completion_reactor.rs`) validate these invariants on kernels with
 `IORING_FEAT_EXT_ARG`; kernels without `IORING_FEAT_EXT_ARG` return

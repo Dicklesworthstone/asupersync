@@ -119,7 +119,7 @@ artifacts.
     `net::atp::crypto::transport_session` is used only by `asupersync atp relay`,
     `mailbox` and `swarm`, which must not be exposed to a network. The
     documentation of each module says so and names the bead with its open
-    defects.
+    defects or its contract.
   - **Per-core executor (`asupersync-bi2462.178`)**: a cancelled task that
     waits during its cleanup no longer keeps its core busy, and cancelled tasks
     run at most 16 times in a row before a ready one. A task factory may spawn.

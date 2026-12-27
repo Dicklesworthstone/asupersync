@@ -1,4 +1,4 @@
-//! Experimental: not used by the runtime. Open defects: `asupersync-bi2462.177`.
+//! Experimental: not used by the runtime. Its contract with FrankenOS is `asupersync-fos-ucr-02-jhq`.
 //!
 //! Completion-driven I/O reactor contract and backends (UCR-02).
 //!
@@ -430,6 +430,18 @@ pub trait CompletionReactor: Send + Sync {
     fn cancel(&self, id: CompletionOpId) -> CompletionCancelOutcome;
 
     /// Reap up to `max_events` terminal completions into `out`, returning the count appended.
+    ///
+    /// Without a ready completion a backend that drives the kernel waits for one:
+    /// up to `timeout`, or without an end for `None`. It returns `Ok(0)` at once
+    /// when no operation is in flight, also to callers that already wait when the
+    /// last one ends. [`HostCompletionReactor`] never waits, because its host
+    /// delivers the completions.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error with which the kernel refuses submitted operations, if
+    /// it is not one that passes. The operations and their buffers stay with the
+    /// reactor.
     fn reap(
         &self,
         out: &mut Vec<CompletionEvent>,
@@ -943,6 +955,7 @@ mod io_uring_completion {
     use std::fmt;
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -989,26 +1002,104 @@ mod io_uring_completion {
         };
     }
 
-    fn dup_fd_cloexec(raw_fd: RawFd) -> Option<OwnedFd> {
+    /// Waits until one of `fds` is readable or `timeout` has passed. `None` waits
+    /// without an end, a negative descriptor is never readable, and a signal
+    /// ends the wait early.
+    fn wait_readable(fds: [RawFd; 2], timeout: Option<Duration>) -> io::Result<[bool; 2]> {
+        let mut pfds = fds.map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let timeout_ms = timeout.map_or(-1, |left| {
+            libc::c_int::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(libc::c_int::MAX)
+        });
+        // SAFETY: `pfds` is a valid array of two `pollfd` for the duration of the
+        // call. Its descriptors are negative or owned by an `Arc<UringEventFds>`
+        // of the caller.
+        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        Ok(pfds.map(|pfd| pfd.revents != 0))
+    }
+
+    /// The descriptor that `op` works on.
+    fn target_fd(op: &CompletionOp) -> Option<i64> {
+        match op {
+            CompletionOp::FileReadAt { fd, .. }
+            | CompletionOp::FileWriteAt { fd, .. }
+            | CompletionOp::FileSync { fd, .. }
+            | CompletionOp::EventWait { fd, .. } => Some(*fd),
+            CompletionOp::Nop => None,
+        }
+    }
+
+    /// Duplicates the descriptor of an operation, so that its number cannot be
+    /// closed and given to another file before the kernel takes the entry.
+    ///
+    /// `Ok(None)` stands for a descriptor that is not open. Its entry carries -1,
+    /// and the kernel reports `EBADF` as the completion.
+    fn dup_fd_cloexec(fd: i64) -> Result<Option<OwnedFd>, CompletionSubmitErrorKind> {
+        let Ok(raw_fd) = RawFd::try_from(fd) else {
+            return Err(CompletionSubmitErrorKind::InvalidOperation {
+                reason: "file descriptor out of i32 range",
+            });
+        };
         if raw_fd < 0 {
-            return None;
+            return Ok(None);
         }
         // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` inspects only the integer descriptor
-        // number and either returns a fresh unique fd (`>= 0`) or `-1` (e.g.
-        // `EBADF`, in which case we fall back to passing `raw_fd` to the SQE so
-        // the kernel reports `EBADF` via CQE).
+        // number and either returns a fresh unique fd (`>= 0`) or `-1`.
         let dup = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
-            return None;
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EBADF) {
+                return Ok(None);
+            }
+            return Err(CompletionSubmitErrorKind::Backend(err.kind()));
         }
         // SAFETY: `dup >= 0` is a freshly duplicated, uniquely owned descriptor.
-        Some(unsafe { OwnedFd::from_raw_fd(dup) })
+        Ok(Some(unsafe { OwnedFd::from_raw_fd(dup) }))
+    }
+
+    /// Time between two attempts to hand over what the kernel has refused.
+    const HAND_OVER_RETRY: Duration = Duration::from_millis(10);
+
+    /// The kernel refuses for now: it lacks memory, or completions have to be
+    /// collected first.
+    fn is_transient(err: &io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::EAGAIN | libc::EBUSY | libc::EINTR | libc::ENOMEM)
+        )
+    }
+
+    /// Calls the pump waker when it goes out of scope. It is declared before the
+    /// lock guard, so on every way out the lock is free when the callback runs.
+    #[derive(Default)]
+    struct Announce(Option<CompletionPumpWaker>);
+
+    impl Drop for Announce {
+        fn drop(&mut self) {
+            if let Some(wake) = self.0.take() {
+                wake();
+            }
+        }
     }
 
     struct UringEventFds {
+        /// Signalled by the kernel for each completion, and by the reactor when
+        /// the kernel refuses a submission.
         cqe_fd: OwnedFd,
+        /// Wakes callers that wait in `reap`.
         wake_fd: OwnedFd,
         stop_fd: OwnedFd,
+        /// The watcher reads `cqe_fd` and passes its signals on to `wake_fd`.
+        watcher_active: AtomicBool,
     }
 
     enum UringSlotState {
@@ -1056,8 +1147,13 @@ mod io_uring_completion {
         wake_notifications: u64,
         cq_overflow_observations: u64,
         pump_waker: Option<CompletionPumpWaker>,
+        eventfds: Arc<UringEventFds>,
+        /// Entries are in the submission ring that the kernel has not taken.
+        hand_over_pending: bool,
+        /// Callers that wait in `reap`.
+        parked_reapers: usize,
         #[cfg(any(test, feature = "test-internals"))]
-        inject_next_submit_errno: Option<i32>,
+        inject_submit_errnos: VecDeque<i32>,
         #[cfg(any(test, feature = "test-internals"))]
         withhold_teardown_cancel: bool,
     }
@@ -1183,59 +1279,70 @@ mod io_uring_completion {
 
         fn call_ring_submit(&mut self) -> io::Result<usize> {
             #[cfg(any(test, feature = "test-internals"))]
-            if let Some(errno) = self.inject_next_submit_errno.take() {
+            if let Some(errno) = self.inject_submit_errnos.pop_front() {
                 return Err(io::Error::from_raw_os_error(errno));
             }
             self.ring.submit()
         }
 
-        /// Push any pending cancel SQEs and submit queued SQEs to the kernel.
+        /// Push any pending cancel SQEs and hand all queued SQEs to the kernel.
         ///
-        /// If `ring.submit()` fails, all `Queued` slots remain `Queued` (their
-        /// buffers and duplicated descriptors stay owned by the reactor) and a
-        /// subsequent submit/cancel/reap/shutdown flushes them safely.
+        /// What the kernel refuses stays in the ring, and its slots keep their
+        /// buffers and duplicated descriptors. `hand_over_pending` then makes
+        /// `reap` and the watcher try again, so nobody waits for the completion
+        /// of an operation that the kernel has never seen.
         fn flush_submissions(&mut self) -> io::Result<()> {
-            let _ = self.push_pending_cancel_sqes();
-            let has_sqes = !self.ring.submission().is_empty();
-            let has_queued = self
-                .slots
-                .iter()
-                .any(|s| matches!(s.state, UringSlotState::Queued { .. }));
-            if !has_sqes && !has_queued {
-                return Ok(());
-            }
-            match self.call_ring_submit() {
-                Ok(_) => {
-                    self.promote_queued_to_in_flight();
-                    // If the SQ was previously full and deferred some AsyncCancel
-                    // SQEs, push and submit them now that SQ space freed up.
-                    if self.push_pending_cancel_sqes() > 0 {
-                        let _ = self.ring.submit();
-                    }
-                    Ok(())
+            let mut result = Ok(());
+            loop {
+                let _ = self.push_pending_cancel_sqes();
+                if self.ring.submission().is_empty() {
+                    break;
                 }
-                Err(err) => Err(err),
+                match self.call_ring_submit() {
+                    Ok(0) => break,
+                    // A batch can end early, and a ring that was full now has
+                    // room for the cancel SQEs that did not fit.
+                    Ok(_) => {}
+                    Err(err) => {
+                        result = Err(err);
+                        break;
+                    }
+                }
             }
+            let refused = !self.ring.submission().is_empty();
+            if !refused {
+                self.promote_queued_to_in_flight();
+            } else if !self.hand_over_pending {
+                signal_eventfd(self.eventfds.cqe_fd.as_raw_fd());
+            }
+            self.hand_over_pending = refused;
+            result
         }
 
         fn drain_cqes(&mut self) -> Option<CompletionPumpWaker> {
-            let overflow = u64::from(self.ring.completion().overflow());
-            if overflow > 0 {
-                self.cq_overflow_observations =
-                    self.cq_overflow_observations.saturating_add(overflow);
-                // Flush overflowed kernel CQEs via zero-wait `submit_with_args`
-                // so the kernel drains its overflow list into the CQ ring.
-                let ts = types::Timespec::new().sec(0).nsec(0);
-                let args = types::SubmitArgs::new().timespec(&ts);
-                let _ = self.ring.submitter().submit_with_args(0, &args);
-            }
-
             let mut newly_ready = 0usize;
-            let cqes: Vec<(u64, i32)> = self
+            let mut cqes: Vec<(u64, i32)> = self
                 .ring
                 .completion()
                 .map(|cqe| (cqe.user_data(), cqe.result()))
                 .collect();
+            // Completions that do not fit into the ring wait on a list in the
+            // kernel. It moves them when it is entered and the ring has room.
+            while self.ring.submission().cq_overflow() {
+                self.cq_overflow_observations = self.cq_overflow_observations.saturating_add(1);
+                let ts = types::Timespec::new().sec(0).nsec(0);
+                let args = types::SubmitArgs::new().timespec(&ts);
+                let _ = self.ring.submitter().submit_with_args(0, &args);
+                let before = cqes.len();
+                cqes.extend(
+                    self.ring
+                        .completion()
+                        .map(|cqe| (cqe.user_data(), cqe.result())),
+                );
+                if cqes.len() == before {
+                    break;
+                }
+            }
 
             for (user_data, res) in cqes {
                 if user_data == INTERNAL_CANCEL_USER_DATA {
@@ -1356,8 +1463,10 @@ mod io_uring_completion {
             }
 
             // If any operations are still active past the bounded drop deadline,
-            // intentionally leak their buffers and duplicated descriptors so the
-            // kernel never writes to or reads from freed/reused memory.
+            // intentionally leak their buffers so the kernel never writes to or
+            // reads from freed/reused memory. Their duplicated descriptors can be
+            // closed: the kernel holds a file of its own for every entry that it
+            // has taken, and the ring ends here with the entries it has not.
             let mut leaked_buffers = 0u64;
             for slot in &mut self.slots {
                 if matches!(
@@ -1365,17 +1474,14 @@ mod io_uring_completion {
                     UringSlotState::Queued { .. } | UringSlotState::InFlight { .. }
                 ) {
                     let prev = std::mem::replace(&mut slot.state, UringSlotState::Vacant);
-                    let (buffer, dup_fd) = match prev {
-                        UringSlotState::Queued { buffer, dup_fd, .. }
-                        | UringSlotState::InFlight { buffer, dup_fd, .. } => (buffer, dup_fd),
-                        _ => (None, None),
+                    let buffer = match prev {
+                        UringSlotState::Queued { buffer, .. }
+                        | UringSlotState::InFlight { buffer, .. } => buffer,
+                        _ => None,
                     };
                     if let Some(buf) = buffer {
                         std::mem::forget(buf);
                         leaked_buffers = leaked_buffers.saturating_add(1);
-                    }
-                    if let Some(fd) = dup_fd {
-                        std::mem::forget(fd);
                     }
                 }
             }
@@ -1395,18 +1501,52 @@ mod io_uring_completion {
     /// **Experimental:** not used by the runtime. See the [module](crate::runtime::reactor::completion).
     pub struct IoUringCompletionReactor {
         watcher: Mutex<Option<std::thread::JoinHandle<()>>>,
-        watcher_active: AtomicBool,
-        inner: Mutex<UringCompletionInner>,
+        inner: Arc<Mutex<UringCompletionInner>>,
         eventfds: Arc<UringEventFds>,
-        pump_waker_slot: Arc<Mutex<Option<CompletionPumpWaker>>>,
+    }
+
+    /// Announces completions while no caller is inside the reactor, and hands
+    /// over what the kernel has refused at first. Ends at the stop signal.
+    fn watch_completions(inner: &Mutex<UringCompletionInner>, eventfds: &UringEventFds) {
+        let fds = [eventfds.cqe_fd.as_raw_fd(), eventfds.stop_fd.as_raw_fd()];
+        let mut retry = None;
+        while let Ok([completed, stopped]) = wait_readable(fds, retry) {
+            if stopped {
+                break;
+            }
+            if completed {
+                drain_eventfd(fds[0]);
+            }
+            let (announce, waker) = {
+                let mut inner = inner.lock();
+                let refused = inner.flush_submissions().err();
+                // A refusal that stays is for the caller, who gets it from `reap`.
+                let refused = refused.is_some_and(|err| !is_transient(&err));
+                retry = (inner.hand_over_pending && !refused).then_some(HAND_OVER_RETRY);
+                let ready = !inner.ready.is_empty() || !inner.ring.completion().is_empty();
+                (refused || ready, inner.pump_waker.clone())
+            };
+            if announce {
+                signal_eventfd(eventfds.wake_fd.as_raw_fd());
+                if let Some(wake) = waker {
+                    // A panic in the callback must not end the announcements.
+                    let _ = catch_unwind(AssertUnwindSafe(|| wake()));
+                }
+            }
+        }
     }
 
     impl Drop for IoUringCompletionReactor {
         fn drop(&mut self) {
             // Stop and join the autonomous CQE eventfd watcher before tearing
             // down the ring so it never races Drop or fires callbacks after Drop.
+            // When the pump waker drops the last reference, this is the watcher's
+            // own thread. It cannot wait for itself: it ends after the callback
+            // and takes the ring down.
             signal_eventfd(self.eventfds.stop_fd.as_raw_fd());
-            if let Some(handle) = self.watcher.lock().take() {
+            if let Some(handle) = self.watcher.lock().take()
+                && handle.thread().id() != std::thread::current().id()
+            {
                 let _ = handle.join();
             }
             // Also wake any concurrent reap waiter (cannot exist during &mut self
@@ -1450,7 +1590,10 @@ mod io_uring_completion {
                 .saturating_mul(2)
                 .next_power_of_two()
                 .max(8);
-            let ring = IoUring::new(ring_entries)?;
+            Self::with_ring(capacity, IoUring::new(ring_entries)?)
+        }
+
+        fn with_ring(capacity: usize, ring: IoUring) -> io::Result<Self> {
             if !ring.params().is_feature_ext_arg() {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -1458,10 +1601,14 @@ mod io_uring_completion {
                 ));
             }
 
-            let cqe_fd = create_eventfd()?;
-            let wake_fd = create_eventfd()?;
-            let stop_fd = create_eventfd()?;
-            ring.submitter().register_eventfd(cqe_fd.as_raw_fd())?;
+            let eventfds = Arc::new(UringEventFds {
+                cqe_fd: create_eventfd()?,
+                wake_fd: create_eventfd()?,
+                stop_fd: create_eventfd()?,
+                watcher_active: AtomicBool::new(false),
+            });
+            ring.submitter()
+                .register_eventfd(eventfds.cqe_fd.as_raw_fd())?;
 
             let mut slots = Vec::with_capacity(capacity);
             let mut free_slots = VecDeque::with_capacity(capacity);
@@ -1474,8 +1621,7 @@ mod io_uring_completion {
             }
             Ok(Self {
                 watcher: Mutex::new(None),
-                watcher_active: AtomicBool::new(false),
-                inner: Mutex::new(UringCompletionInner {
+                inner: Arc::new(Mutex::new(UringCompletionInner {
                     ring,
                     capacity,
                     slots,
@@ -1490,17 +1636,15 @@ mod io_uring_completion {
                     wake_notifications: 0,
                     cq_overflow_observations: 0,
                     pump_waker: None,
+                    eventfds: Arc::clone(&eventfds),
+                    hand_over_pending: false,
+                    parked_reapers: 0,
                     #[cfg(any(test, feature = "test-internals"))]
-                    inject_next_submit_errno: None,
+                    inject_submit_errnos: VecDeque::new(),
                     #[cfg(any(test, feature = "test-internals"))]
                     withhold_teardown_cancel: false,
-                }),
-                eventfds: Arc::new(UringEventFds {
-                    cqe_fd,
-                    wake_fd,
-                    stop_fd,
-                }),
-                pump_waker_slot: Arc::new(Mutex::new(None)),
+                })),
+                eventfds,
             })
         }
 
@@ -1513,75 +1657,48 @@ mod io_uring_completion {
         /// Attach or replace a pump wake callback invoked when CQEs become ready,
         /// including autonomously via the registered `eventfd` when no caller is
         /// inside the reactor.
+        ///
+        /// The callback asks for a `reap`. It can run on any thread, also when
+        /// another caller has already collected the completion. Let it hold a
+        /// `Weak` reference to the reactor: with an `Arc` the two keep each other
+        /// alive. If the thread that watches the kernel cannot be started, only
+        /// calls into the reactor announce completions.
         pub fn attach_pump_waker(&self, waker: CompletionPumpWaker) {
-            *self.pump_waker_slot.lock() = Some(Arc::clone(&waker));
-            self.inner.lock().pump_waker = Some(waker);
+            // The old callback is foreign code too, so it is dropped without the lock.
+            let replaced = self.inner.lock().pump_waker.replace(waker);
+            drop(replaced);
 
-            let mut watcher_guard = self.watcher.lock();
-            if watcher_guard.is_none() {
-                let eventfds = Arc::clone(&self.eventfds);
-                let waker_slot = Arc::clone(&self.pump_waker_slot);
-                let spawned = std::thread::Builder::new()
-                    .name("asupersync-uring-cqe-wake".to_owned())
-                    .spawn(move || {
-                        let cqe_raw = eventfds.cqe_fd.as_raw_fd();
-                        let wake_raw = eventfds.wake_fd.as_raw_fd();
-                        let stop_raw = eventfds.stop_fd.as_raw_fd();
-                        loop {
-                            let mut pfds = [
-                                libc::pollfd {
-                                    fd: cqe_raw,
-                                    events: libc::POLLIN,
-                                    revents: 0,
-                                },
-                                libc::pollfd {
-                                    fd: stop_raw,
-                                    events: libc::POLLIN,
-                                    revents: 0,
-                                },
-                            ];
-                            // SAFETY: `pfds` is a valid 2-element array of `pollfd`
-                            // pointing to descriptors kept alive by `eventfds: Arc<_>`.
-                            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-                            if rc < 0 {
-                                let err = io::Error::last_os_error();
-                                if err.kind() == io::ErrorKind::Interrupted {
-                                    continue;
-                                }
-                                break;
-                            }
-                            if (pfds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP))
-                                != 0
-                            {
-                                break;
-                            }
-                            if (pfds[0].revents & libc::POLLIN) != 0 {
-                                drain_eventfd(cqe_raw);
-                                // Forward wakeup to any thread blocked in `reap()`.
-                                signal_eventfd(wake_raw);
-                                // Invoke callback strictly without holding any lock.
-                                let cb = waker_slot.lock().clone();
-                                if let Some(wake) = cb {
-                                    wake();
-                                }
-                            }
-                        }
-                    });
-                if let Ok(handle) = spawned {
-                    *watcher_guard = Some(handle);
-                    self.watcher_active.store(true, Ordering::Release);
-                    // Wake any thread currently polling `[cqe_fd, wake_fd]` so it
-                    // observes `watcher_active == true`.
-                    signal_eventfd(self.eventfds.wake_fd.as_raw_fd());
-                }
+            let mut watcher = self.watcher.lock();
+            if watcher.as_ref().is_some_and(|handle| !handle.is_finished()) {
+                return;
+            }
+            let inner = Arc::clone(&self.inner);
+            let eventfds = Arc::clone(&self.eventfds);
+            eventfds.watcher_active.store(true, Ordering::Release);
+            let spawned = std::thread::Builder::new()
+                .name("asupersync-uring-cqe-wake".to_owned())
+                .spawn(move || {
+                    watch_completions(&inner, &eventfds);
+                    // From here on `reap` has to watch the kernel by itself.
+                    eventfds.watcher_active.store(false, Ordering::Release);
+                    signal_eventfd(eventfds.wake_fd.as_raw_fd());
+                });
+            match spawned {
+                Ok(handle) => *watcher = Some(handle),
+                Err(_) => self.eventfds.watcher_active.store(false, Ordering::Release),
             }
         }
 
         /// Test-only hook: inject an OS error on the next `ring.submit()` call
-        /// after the SQE has already been pushed into the submission ring.
+        /// after the SQE has already been pushed into the submission ring. Each
+        /// call adds one refusal, and `None` withdraws those that are left.
         #[cfg(any(test, feature = "test-internals"))]
         pub fn set_inject_next_submit_error_for_test(&self, errno: Option<i32>) {
-            self.inner.lock().inject_next_submit_errno = errno;
+            let refusals = &mut self.inner.lock().inject_submit_errnos;
+            match errno {
+                Some(errno) => refusals.push_back(errno),
+                None => refusals.clear(),
+            }
         }
 
         /// Test-only hook: withhold `AsyncCancel` SQEs during `Drop` and
@@ -1599,7 +1716,8 @@ mod io_uring_completion {
         }
 
         fn submit(&self, op: CompletionOp) -> Result<CompletionOpId, CompletionSubmitError> {
-            let (result, waker) = {
+            let mut announce = Announce::default();
+            let id = {
                 let mut inner = self.inner.lock();
                 if inner.shutting_down {
                     return Err(CompletionSubmitError {
@@ -1611,7 +1729,7 @@ mod io_uring_completion {
                 // Flush previously queued SQEs and drain ready CQEs before checking
                 // capacity so backpressure reflects current ring space accurately.
                 let _ = inner.flush_submissions();
-                let waker = inner.drain_cqes();
+                announce.0 = inner.drain_cqes();
 
                 if inner.ring.submission().is_full() {
                     inner.queue_full_rejections = inner.queue_full_rejections.saturating_add(1);
@@ -1633,6 +1751,17 @@ mod io_uring_completion {
                     });
                 };
 
+                let dup_fd = match target_fd(&op).map_or(Ok(None), dup_fd_cloexec) {
+                    Ok(dup_fd) => dup_fd,
+                    Err(kind) => {
+                        inner.free_slots.push_front(slot_idx);
+                        return Err(CompletionSubmitError {
+                            kind,
+                            buffer: op.into_buffer(),
+                        });
+                    }
+                };
+                let sqe_fd = types::Fd(dup_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd));
                 let id = CompletionOpId::new(slot_idx, inner.slots[slot_idx as usize].generation);
                 let user_data = id.to_user_data();
 
@@ -1640,16 +1769,7 @@ mod io_uring_completion {
                 // building the SQE so the heap address inside `Box<[u8]>` stays
                 // pinned for the kernel's lifetime.
                 let sqe: squeue::Entry = match op {
-                    CompletionOp::FileReadAt { fd, offset, buffer } => {
-                        let Ok(raw_fd) = i32::try_from(fd) else {
-                            inner.free_slots.push_front(slot_idx);
-                            return Err(CompletionSubmitError {
-                                kind: CompletionSubmitErrorKind::InvalidOperation {
-                                    reason: "file descriptor out of i32 range",
-                                },
-                                buffer: Some(buffer),
-                            });
-                        };
+                    CompletionOp::FileReadAt { offset, buffer, .. } => {
                         let Ok(len_u32) = u32::try_from(buffer.capacity()) else {
                             inner.free_slots.push_front(slot_idx);
                             return Err(CompletionSubmitError {
@@ -1659,8 +1779,6 @@ mod io_uring_completion {
                                 buffer: Some(buffer),
                             });
                         };
-                        let dup_fd = dup_fd_cloexec(raw_fd);
-                        let sqe_fd = dup_fd.as_ref().map_or(raw_fd, AsRawFd::as_raw_fd);
                         inner.slots[slot_idx as usize].state = UringSlotState::Queued {
                             buffer: Some(buffer),
                             dup_fd,
@@ -1674,21 +1792,12 @@ mod io_uring_completion {
                             } => buf.as_mut_capacity_slice().as_mut_ptr(),
                             _ => unreachable!("just installed buffer"),
                         };
-                        opcode::Read::new(types::Fd(sqe_fd), ptr, len_u32)
+                        opcode::Read::new(sqe_fd, ptr, len_u32)
                             .offset(offset)
                             .build()
                             .user_data(user_data)
                     }
-                    CompletionOp::FileWriteAt { fd, offset, buffer } => {
-                        let Ok(raw_fd) = i32::try_from(fd) else {
-                            inner.free_slots.push_front(slot_idx);
-                            return Err(CompletionSubmitError {
-                                kind: CompletionSubmitErrorKind::InvalidOperation {
-                                    reason: "file descriptor out of i32 range",
-                                },
-                                buffer: Some(buffer),
-                            });
-                        };
+                    CompletionOp::FileWriteAt { offset, buffer, .. } => {
                         let Ok(len_u32) = u32::try_from(buffer.len()) else {
                             inner.free_slots.push_front(slot_idx);
                             return Err(CompletionSubmitError {
@@ -1698,8 +1807,6 @@ mod io_uring_completion {
                                 buffer: Some(buffer),
                             });
                         };
-                        let dup_fd = dup_fd_cloexec(raw_fd);
-                        let sqe_fd = dup_fd.as_ref().map_or(raw_fd, AsRawFd::as_raw_fd);
                         inner.slots[slot_idx as usize].state = UringSlotState::Queued {
                             buffer: Some(buffer),
                             dup_fd,
@@ -1713,23 +1820,12 @@ mod io_uring_completion {
                             } => buf.as_slice().as_ptr(),
                             _ => unreachable!("just installed buffer"),
                         };
-                        opcode::Write::new(types::Fd(sqe_fd), ptr, len_u32)
+                        opcode::Write::new(sqe_fd, ptr, len_u32)
                             .offset(offset)
                             .build()
                             .user_data(user_data)
                     }
-                    CompletionOp::FileSync { fd, datasync } => {
-                        let Ok(raw_fd) = i32::try_from(fd) else {
-                            inner.free_slots.push_front(slot_idx);
-                            return Err(CompletionSubmitError {
-                                kind: CompletionSubmitErrorKind::InvalidOperation {
-                                    reason: "file descriptor out of i32 range",
-                                },
-                                buffer: None,
-                            });
-                        };
-                        let dup_fd = dup_fd_cloexec(raw_fd);
-                        let sqe_fd = dup_fd.as_ref().map_or(raw_fd, AsRawFd::as_raw_fd);
+                    CompletionOp::FileSync { datasync, .. } => {
                         inner.slots[slot_idx as usize].state = UringSlotState::Queued {
                             buffer: None,
                             dup_fd,
@@ -1737,24 +1833,13 @@ mod io_uring_completion {
                             cancel_requested: false,
                             cancel_sqe_pushed: false,
                         };
-                        let mut fsync = opcode::Fsync::new(types::Fd(sqe_fd));
+                        let mut fsync = opcode::Fsync::new(sqe_fd);
                         if datasync {
                             fsync = fsync.flags(types::FsyncFlags::DATASYNC);
                         }
                         fsync.build().user_data(user_data)
                     }
-                    CompletionOp::EventWait { fd, interest } => {
-                        let Ok(raw_fd) = i32::try_from(fd) else {
-                            inner.free_slots.push_front(slot_idx);
-                            return Err(CompletionSubmitError {
-                                kind: CompletionSubmitErrorKind::InvalidOperation {
-                                    reason: "event descriptor out of i32 range",
-                                },
-                                buffer: None,
-                            });
-                        };
-                        let dup_fd = dup_fd_cloexec(raw_fd);
-                        let sqe_fd = dup_fd.as_ref().map_or(raw_fd, AsRawFd::as_raw_fd);
+                    CompletionOp::EventWait { interest, .. } => {
                         inner.slots[slot_idx as usize].state = UringSlotState::Queued {
                             buffer: None,
                             dup_fd,
@@ -1763,7 +1848,7 @@ mod io_uring_completion {
                             cancel_sqe_pushed: false,
                         };
                         let mask = UringCompletionInner::interest_to_poll_mask(interest);
-                        opcode::PollAdd::new(types::Fd(sqe_fd), mask)
+                        opcode::PollAdd::new(sqe_fd, mask)
                             .build()
                             .user_data(user_data)
                     }
@@ -1809,22 +1894,20 @@ mod io_uring_completion {
                 // recycle the slot or return the buffer before a terminal CQE.
                 inner.submitted_total = inner.submitted_total.saturating_add(1);
                 let _ = inner.flush_submissions();
-                (Ok(id), waker)
+                id
             };
 
             signal_eventfd(self.eventfds.wake_fd.as_raw_fd());
-            if let Some(wake) = waker {
-                wake();
-            }
-            result
+            Ok(id)
         }
 
         fn cancel(&self, id: CompletionOpId) -> CompletionCancelOutcome {
-            let (outcome, waker, should_wake_reaper) = {
+            let mut announce = Announce::default();
+            let (outcome, should_wake_reaper) = {
                 let mut inner = self.inner.lock();
                 // First harvest any already-posted kernel CQEs so cancel-after-completion
                 // observes the true completed state accurately.
-                let mut waker = inner.drain_cqes();
+                announce.0 = inner.drain_cqes();
 
                 let Some(slot) = inner.slots.get_mut(id.slot() as usize) else {
                     return CompletionCancelOutcome::NotFoundOrStale;
@@ -1832,7 +1915,7 @@ mod io_uring_completion {
                 if slot.generation != id.generation() {
                     return CompletionCancelOutcome::NotFoundOrStale;
                 }
-                let (outcome, wake_reaper) = match &mut slot.state {
+                match &mut slot.state {
                     UringSlotState::Vacant => (CompletionCancelOutcome::NotFoundOrStale, false),
                     UringSlotState::ReadyNotReaped => {
                         (CompletionCancelOutcome::AlreadyCompleted, false)
@@ -1845,19 +1928,15 @@ mod io_uring_completion {
                     } => {
                         *cancel_requested = true;
                         let _ = inner.flush_submissions();
-                        if let Some(w) = inner.drain_cqes() {
-                            waker = Some(w);
+                        if let Some(waker) = inner.drain_cqes() {
+                            announce.0 = Some(waker);
                         }
                         (CompletionCancelOutcome::CancelRequested, true)
                     }
-                };
-                (outcome, waker, wake_reaper)
+                }
             };
             if should_wake_reaper {
                 signal_eventfd(self.eventfds.wake_fd.as_raw_fd());
-            }
-            if let Some(wake) = waker {
-                wake();
             }
             outcome
         }
@@ -1871,19 +1950,22 @@ mod io_uring_completion {
             if max_events == 0 {
                 return Ok(0);
             }
-            let deadline = timeout.map(|dur| Instant::now() + dur);
-            let mut total_reaped = 0usize;
-            let mut waker_to_fire: Option<CompletionPumpWaker> = None;
-
+            let deadline = timeout.and_then(|left| Instant::now().checked_add(left));
+            let mut announce = Announce::default();
+            let mut parked = false;
             loop {
-                let (reaped_now, has_active, more_ready) = {
+                let wait = {
                     let mut inner = self.inner.lock();
-                    let _ = inner.flush_submissions();
-                    if let Some(w) = inner.drain_cqes() {
-                        waker_to_fire = Some(w);
+                    if parked {
+                        inner.parked_reapers -= 1;
+                    }
+                    let refused = inner.flush_submissions().err();
+                    let refused = refused.filter(|err| !is_transient(err));
+                    if let Some(waker) = inner.drain_cqes() {
+                        announce.0 = Some(waker);
                     }
                     let mut reaped = 0usize;
-                    while total_reaped + reaped < max_events {
+                    while reaped < max_events {
                         let Some(event) = inner.ready.pop_front() else {
                             break;
                         };
@@ -1899,97 +1981,49 @@ mod io_uring_completion {
                         out.push(event);
                         reaped += 1;
                     }
-                    (reaped, inner.count_active() > 0, !inner.ready.is_empty())
+                    let now = Instant::now();
+                    if reaped > 0
+                        || inner.count_active() == 0
+                        || refused.is_some()
+                        || deadline.is_some_and(|end| end <= now)
+                    {
+                        // A wakeup reaches one waiting caller only. Whoever leaves
+                        // passes it on, so that the next one looks for itself.
+                        if inner.parked_reapers > 0 {
+                            signal_eventfd(self.eventfds.wake_fd.as_raw_fd());
+                        }
+                        return match refused {
+                            Some(err) if reaped == 0 => Err(err),
+                            _ => Ok(reaped),
+                        };
+                    }
+                    inner.parked_reapers += 1;
+                    parked = true;
+                    let retry = inner.hand_over_pending.then(|| now + HAND_OVER_RETRY);
+                    let next = deadline.into_iter().chain(retry).min();
+                    next.map(|next| next.saturating_duration_since(now))
                 };
-                total_reaped += reaped_now;
 
-                if total_reaped > 0 || !has_active {
-                    if more_ready {
-                        signal_eventfd(self.eventfds.wake_fd.as_raw_fd());
-                    }
-                    break;
-                }
-
-                let poll_timeout_ms: libc::c_int = match deadline {
-                    Some(dl) => {
-                        let now = Instant::now();
-                        if now >= dl {
-                            break;
+                // Wait strictly OUTSIDE the mutex so other threads can concurrently
+                // call `submit()`, `cancel()`, `accounting()`, or `shutdown()`.
+                let watched = self.eventfds.watcher_active.load(Ordering::Acquire);
+                let cqe_fd = self.eventfds.cqe_fd.as_raw_fd();
+                let wake_fd = self.eventfds.wake_fd.as_raw_fd();
+                match wait_readable([if watched { -1 } else { cqe_fd }, wake_fd], wait) {
+                    Ok([completed, woken]) => {
+                        if completed {
+                            drain_eventfd(cqe_fd);
                         }
-                        let rem_ms = dl.saturating_duration_since(now).as_millis();
-                        let clamped = rem_ms.clamp(1, u128::from(libc::c_int::MAX as u32));
-                        clamped as libc::c_int
-                    }
-                    None => -1,
-                };
-
-                // Wait strictly OUTSIDE `self.inner` mutex so other threads can
-                // concurrently call `submit()`, `cancel()`, `accounting()`, or
-                // `shutdown()` without deadlocking.
-                let watcher_on = self.watcher_active.load(Ordering::Acquire);
-                let wake_raw = self.eventfds.wake_fd.as_raw_fd();
-                if watcher_on {
-                    let mut pfd = [libc::pollfd {
-                        fd: wake_raw,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    }];
-                    // SAFETY: `pfd` points to a valid 1-element `pollfd` array
-                    // referencing `wake_fd` owned by `self.eventfds`.
-                    let rc = unsafe { libc::poll(pfd.as_mut_ptr(), 1, poll_timeout_ms) };
-                    if rc < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            continue;
+                        if woken {
+                            drain_eventfd(wake_fd);
                         }
+                    }
+                    Err(err) => {
+                        self.inner.lock().parked_reapers -= 1;
                         return Err(err);
-                    }
-                    if rc == 0 {
-                        break;
-                    }
-                    if (pfd[0].revents & libc::POLLIN) != 0 {
-                        drain_eventfd(wake_raw);
-                    }
-                } else {
-                    let cqe_raw = self.eventfds.cqe_fd.as_raw_fd();
-                    let mut pfds = [
-                        libc::pollfd {
-                            fd: cqe_raw,
-                            events: libc::POLLIN,
-                            revents: 0,
-                        },
-                        libc::pollfd {
-                            fd: wake_raw,
-                            events: libc::POLLIN,
-                            revents: 0,
-                        },
-                    ];
-                    // SAFETY: `pfds` points to a valid 2-element `pollfd` array
-                    // referencing `cqe_fd` and `wake_fd` owned by `self.eventfds`.
-                    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_timeout_ms) };
-                    if rc < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                    if rc == 0 {
-                        break;
-                    }
-                    if (pfds[0].revents & libc::POLLIN) != 0 {
-                        drain_eventfd(cqe_raw);
-                    }
-                    if (pfds[1].revents & libc::POLLIN) != 0 {
-                        drain_eventfd(wake_raw);
                     }
                 }
             }
-
-            if let Some(wake) = waker_to_fire {
-                wake();
-            }
-            Ok(total_reaped)
         }
 
         fn accounting(&self) -> CompletionAccountingSnapshot {
@@ -2087,6 +2121,70 @@ mod io_uring_completion {
                 wake();
             }
             Ok(report)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::AtomicUsize;
+
+        /// Sixteen operations end at once in a ring for eight completions, which
+        /// [`IoUringCompletionReactor::new`] never builds: it makes room for all.
+        #[test]
+        fn completions_that_overflow_the_ring_are_all_reaped() {
+            let ring = match IoUring::builder().setup_cqsize(8).build(8) {
+                Ok(ring) => ring,
+                Err(err) => panic!("io_uring is not available: {err}"),
+            };
+            let reactor = IoUringCompletionReactor::with_ring(16, ring).unwrap();
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            for _ in 0..16 {
+                let fd = i64::from(reader.as_raw_fd());
+                let interest = Interest::READABLE;
+                reactor
+                    .submit(CompletionOp::EventWait { fd, interest })
+                    .unwrap();
+            }
+            writer.write_all(b"x").unwrap();
+            let mut events = Vec::new();
+            while events.len() < 16 {
+                let left = Some(Duration::from_secs(5));
+                let reaped = reactor.reap(&mut events, 16, left).unwrap();
+                assert!(reaped > 0, "{} of 16 completions", events.len());
+            }
+            assert!(events.iter().all(CompletionEvent::is_completed));
+            assert!(reactor.inner.lock().cq_overflow_observations > 0);
+        }
+
+        #[test]
+        fn a_refused_submit_announces_the_completions_it_found() {
+            let reactor = IoUringCompletionReactor::new(1).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&calls);
+            // Not attached: the watcher would announce the completion as well.
+            reactor.inner.lock().pump_waker = Some(Arc::new(move || {
+                counted.fetch_add(1, Ordering::AcqRel);
+            }));
+            reactor.submit(CompletionOp::Nop).unwrap();
+            let refused = reactor.submit(CompletionOp::Nop).unwrap_err();
+            assert!(matches!(
+                refused.kind,
+                CompletionSubmitErrorKind::QueueFull { .. }
+            ));
+            assert_eq!(calls.load(Ordering::Acquire), 1);
+        }
+
+        #[test]
+        fn a_descriptor_that_is_not_open_is_left_to_the_kernel() {
+            assert!(matches!(dup_fd_cloexec(-1), Ok(None)));
+            assert!(matches!(dup_fd_cloexec(i64::from(i32::MAX)), Ok(None)));
+            assert!(matches!(
+                dup_fd_cloexec(i64::MAX),
+                Err(CompletionSubmitErrorKind::InvalidOperation { .. })
+            ));
         }
     }
 }
