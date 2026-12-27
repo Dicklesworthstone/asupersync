@@ -1184,6 +1184,11 @@ pub(crate) fn apply_obligation_posts_with_observers(
                 }
                 _ => {
                     mailbox.refused.fetch_add(1, Ordering::Relaxed);
+                    // A checked caller has a decided credit. A default caller
+                    // already holds its permit, and no record will name it.
+                    if admission.is_none() {
+                        state.note_untracked_permit(post.kind, post.region, post.holder);
+                    }
                 }
             },
             ObligationOp::Commit => match ticket_id {

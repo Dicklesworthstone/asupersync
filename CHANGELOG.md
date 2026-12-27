@@ -18,6 +18,15 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Permits without a record show up in the conservation report
+    (`asupersync-bi2462.152`)**: `reserve`, `acquire`, `try_acquire` and the other
+    default calls return their permit before the runtime decides about its
+    reservation. At a region's obligation limit, or while the region closes, the
+    runtime can refuse it, and the permit works without a record.
+    `ObligationConservationReport` answered `is_verified()` and did not mention
+    it. Its new field `untracked` counts these permits per kind and names the
+    region and task of the first one. It is not a violation, and no run fails
+    because of it. The checked calls never appear there.
   - **Stack use of native gRPC streaming calls in debug builds
     (`asupersync-8w3v3t`)**: opening a server-streaming, client-streaming or
     bidirectional call kept the whole connection setup inside the caller's

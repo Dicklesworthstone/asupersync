@@ -19,6 +19,13 @@
 //! Finalized region buckets are retired after verification; aggregate lifetime
 //! totals survive. Neither ledger proves conservation of credits whose ownership
 //! projection is still queued, including unprojected legacy registration posts.
+//!
+//! The default calls (`Sender::reserve`, `Semaphore::acquire`, ...) return their
+//! permit before the runtime decides about the reservation. A refused one, at a
+//! region's obligation limit or once the region is closing, leaves a permit that
+//! works but that no record describes. No equation above can see it, so the
+//! monitor counts it in [`ObligationConservationReport::untracked`]. The checked
+//! calls refuse before they return a permit and never appear there.
 
 use super::obligation_mailbox::{
     AdmittedObligation, ObligationCreditProjection, ObligationMailbox,
@@ -438,6 +445,24 @@ impl std::fmt::Display for ObligationConservationViolation {
 
 impl std::error::Error for ObligationConservationViolation {}
 
+/// Permits of one kind that no obligation record describes.
+///
+/// A default call returned each of them before the runtime refused its
+/// reservation. The permit works, but it takes no part in the region's quota,
+/// its close barrier, the lifetime counts or leak detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UntrackedPermits {
+    /// Obligation kind the refused reservations asked for.
+    pub kind: ObligationKind,
+    /// Refused reservations since monitoring was enabled.
+    pub count: u64,
+    /// Region of the first refused reservation of this kind.
+    pub first_region: RegionId,
+    /// Task that holds, or held, the permit of that first reservation.
+    pub first_holder: TaskId,
+}
+
 /// Coverage and evidence from online obligation projection inspection.
 ///
 /// A monitor latches its first violation, even if later drains happen to repair
@@ -460,6 +485,11 @@ pub struct ObligationConservationReport {
     /// Aggregate historical arena counts when this checkpoint collected them.
     /// `None` means no aggregate lifetime snapshot was collected.
     pub lifetime: Option<ObligationLifetimeReport>,
+    /// Permits in use without an obligation record, in kind order. They are not
+    /// a violation, because the default calls have always returned them, but
+    /// every other field of this report says nothing about them. Always empty
+    /// for an inspection without an enabled monitor.
+    pub untracked: Vec<UntrackedPermits>,
     /// First disagreement seen by this inspection or enabled monitor.
     pub violation: Option<ObligationConservationViolation>,
 }
@@ -472,12 +502,15 @@ impl ObligationConservationReport {
             deferred_regions: Vec::new(),
             pending_ownership_projection: false,
             lifetime: None,
+            untracked: Vec::new(),
             violation: None,
         }
     }
 
     /// Whether this checkpoint established projection equality without a fault.
     /// Historical conservation is included only when `lifetime` is present.
+    /// Permits counted in `untracked` have no projection and do not change the
+    /// answer.
     #[must_use]
     pub fn is_verified(&self) -> bool {
         self.violation.is_none()
@@ -502,7 +535,31 @@ impl ObligationConservationMonitor {
         if self.latest.violation.is_some() {
             report.violation.clone_from(&self.latest.violation);
         }
+        report.untracked = std::mem::take(&mut self.latest.untracked);
         self.latest = report;
+    }
+
+    /// Counts a default-path reservation the state refused although its permit
+    /// had already been returned.
+    pub(crate) fn note_untracked(
+        &mut self,
+        kind: ObligationKind,
+        region: RegionId,
+        holder: TaskId,
+    ) {
+        let untracked = &mut self.latest.untracked;
+        match untracked.binary_search_by_key(&kind, |entry| entry.kind) {
+            Ok(at) => untracked[at].count = untracked[at].count.saturating_add(1),
+            Err(at) => untracked.insert(
+                at,
+                UntrackedPermits {
+                    kind,
+                    count: 1,
+                    first_region: region,
+                    first_holder: holder,
+                },
+            ),
+        }
     }
 
     pub(crate) fn snapshot(&self) -> ObligationConservationReport {

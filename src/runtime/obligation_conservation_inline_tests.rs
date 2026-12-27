@@ -444,6 +444,78 @@ fn queued_reserve_defers_but_decided_terminal_reconciles_before_application() {
     );
 }
 
+/// At the region's limit a default registration still returns its token, and
+/// the runtime refuses the reservation afterwards. The report must name it: a
+/// balanced ledger alone would say that every permit is accounted for.
+#[test]
+fn a_permit_the_runtime_refused_afterwards_is_counted_and_a_checked_refusal_is_not() {
+    let (mut runtime, region, task, cx) = checked_runtime();
+    assert!(runtime.state.set_region_limits(
+        region,
+        crate::record::RegionLimits {
+            max_obligations: Some(1),
+            ..crate::record::RegionLimits::UNLIMITED
+        },
+    ));
+    let mut tokens: Vec<_> = (0..3)
+        .map(|_| {
+            cx.try_register_obligation(ObligationKind::SemaphorePermit, task)
+                .expect("a default registration always returns its token")
+        })
+        .collect();
+    tokens.push(
+        cx.try_register_obligation(ObligationKind::SendPermit, task)
+            .expect("a default registration always returns its token"),
+    );
+    assert_eq!(runtime.state.drain_obligation_posts(8), 4);
+
+    let expected = vec![
+        UntrackedPermits {
+            kind: ObligationKind::SendPermit,
+            count: 1,
+            first_region: region,
+            first_holder: task,
+        },
+        UntrackedPermits {
+            kind: ObligationKind::SemaphorePermit,
+            count: 2,
+            first_region: region,
+            first_holder: task,
+        },
+    ];
+    let report = runtime.state.obligation_conservation_report().unwrap();
+    assert_eq!(report.untracked, expected);
+    assert!(
+        report.is_verified(),
+        "the one record is conserved: {report:?}"
+    );
+
+    // A checked refusal reaches the caller, so there is no permit to count.
+    assert_eq!(
+        cx.try_register_obligation_checked(ObligationKind::Lease, task)
+            .unwrap_err(),
+        crate::runtime::obligation_mailbox::ObligationAdmissionError::LimitReached {
+            limit: 1,
+            live: 1,
+        }
+    );
+    // Terminals of refused reservations change neither the count nor the books,
+    // and later checkpoints keep it.
+    for token in tokens {
+        assert!(token.commit());
+    }
+    assert_eq!(runtime.state.drain_obligation_posts(8), 4);
+    let report = runtime.state.check_obligation_conservation();
+    assert_eq!(report.untracked, expected);
+    assert!(report.is_verified(), "{report:?}");
+    let by_kind = report.lifetime.unwrap().by_kind;
+    assert_eq!(by_kind.len(), 1, "only one reservation has a record");
+    assert_eq!(by_kind[0].kind, ObligationKind::SemaphorePermit);
+    assert_eq!(by_kind[0].counts.reserved, 1);
+    assert_eq!(by_kind[0].counts.committed, 1);
+    assert_eq!(by_kind[0].counts.live, 0);
+}
+
 #[test]
 fn queued_credit_cannot_verify_zero_after_its_region_row_disappears() {
     let (mut runtime, region, task, cx) = checked_runtime();

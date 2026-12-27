@@ -10174,9 +10174,12 @@ impl Runtime {
     /// An arena lifetime ledger also counts reservations, terminal outcomes and
     /// cross-region transfers after enablement, retaining totals when resolved
     /// records are reaped. Existing pending records form an explicit baseline.
-    /// Unprojected legacy posts remain outside its coverage. Inspection scans
-    /// live regions and retained records. It is disabled by default and adds no
-    /// producer-side credit registry.
+    /// Queued posts remain outside its coverage. The default calls return a
+    /// permit before the runtime decides about its reservation; one refused
+    /// then, at a region's obligation limit or while the region closes, is
+    /// counted in the report's `untracked`. Inspection scans live regions and
+    /// retained records. It is disabled by default and adds no producer-side
+    /// credit registry.
     /// Calling this again preserves the first detected fault.
     pub fn enable_obligation_conservation_checks(&self) {
         self.inner

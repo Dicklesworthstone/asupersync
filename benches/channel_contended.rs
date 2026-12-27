@@ -14,6 +14,10 @@
 //!   their disjoint 256/N items through a capacity-64 channel (spin-retry on
 //!   Full) while the measured thread drains exactly 256 items. Producer-side
 //!   CAS traffic plus consumer wakeover is the flat-combining target.
+//! - `sched/channel_permit_ledger/{checks_off,checks_on,checks_off_again}`: the
+//!   two-phase path in a task of the native runtime, where each permit is an
+//!   obligation record, without and with the opt-in conservation checks. The
+//!   second run without them shows the noise (br-asupersync-bi2462.152).
 //!
 //! Fixed item counts and capacities, no randomness: iteration totals are
 //! identical every round (interleavings vary, as with any real contention).
@@ -29,6 +33,7 @@ use std::sync::{Arc, Barrier};
 
 use asupersync::Cx;
 use asupersync::channel::mpsc;
+use asupersync::runtime::{RuntimeBuilder, yield_now};
 
 mod phase6_gate;
 
@@ -74,6 +79,70 @@ fn bench_single_thread(c: &mut Criterion) {
             assert_eq!(received, ITEMS_PER_ITER, "cycle must drain fully");
         });
     });
+
+    group.finish();
+}
+
+/// `Cx::for_testing` above belongs to no runtime, so its permits never become
+/// obligation records. These do: the task yields while it holds each permit, and
+/// the scheduler applies the reservation before it polls the task again.
+fn bench_permit_ledger(c: &mut Criterion) {
+    let mut group = c.benchmark_group("sched/channel_permit_ledger");
+    group.throughput(Throughput::Elements(ITEMS_PER_ITER as u64));
+    group.sample_size(50);
+
+    for (name, checks) in [
+        ("checks_off", false),
+        ("checks_on", true),
+        ("checks_off_again", false),
+    ] {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("build native runtime");
+        if checks {
+            runtime.enable_obligation_conservation_checks();
+        }
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let received = runtime.block_on(async {
+                    let cx = Cx::current().expect("block_on installs a root Cx");
+                    let mut task = cx
+                        .spawn(|cx| async move {
+                            let (tx, mut rx) = mpsc::channel::<u64>(AMPLE_CAPACITY);
+                            for i in 0..ITEMS_PER_ITER as u64 {
+                                let permit = tx.reserve(&cx).await.expect("ample capacity");
+                                yield_now().await;
+                                permit.send(black_box(i));
+                            }
+                            let mut received = 0usize;
+                            while let Ok(value) = rx.try_recv() {
+                                black_box(value);
+                                received += 1;
+                            }
+                            received
+                        })
+                        .expect("spawn the sender");
+                    task.join(&cx).await.expect("the sender ends")
+                });
+                assert_eq!(received, ITEMS_PER_ITER, "cycle must drain fully");
+            });
+        });
+
+        if checks {
+            // Keeps the ledger and collects its totals, which a drain does not.
+            runtime.enable_obligation_conservation_checks();
+        }
+        let counted = runtime.obligation_conservation_report().map(|report| {
+            assert!(report.violation.is_none(), "{report:?}");
+            let lifetime = report.lifetime.expect("a lifetime ledger");
+            lifetime
+                .by_kind
+                .iter()
+                .map(|kind| kind.counts.reserved)
+                .sum::<u128>()
+        });
+        println!("{name}: permits in the ledger: {counted:?}");
+    }
 
     group.finish();
 }
@@ -170,7 +239,7 @@ fn bench_contended_producers(c: &mut Criterion) {
 criterion_group! {
     name = benches;
     config = phase6_gate::phase6_criterion();
-    targets = bench_single_thread, bench_contended_producers
+    targets = bench_single_thread, bench_permit_ledger, bench_contended_producers
 }
 
 fn main() {

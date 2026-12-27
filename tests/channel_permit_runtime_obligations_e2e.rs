@@ -23,10 +23,16 @@
 //! holds a permit, or ended by its region's close, aborts the permit
 //! instead of leaking it.
 //!
+//! The generated programs at the end mix all of these ends with limits,
+//! waiting, cancellation and early closes, and compare the runtime's online
+//! conservation report with what the tasks themselves saw.
+//!
 //! No-claim: `Mutex` / `RwLock` guards are not obligations and are not
 //! covered here. Futurelock detection is a lab facility and is proved only
 //! on the lab.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
@@ -35,12 +41,18 @@ use asupersync::channel::{broadcast, mpsc, oneshot};
 use asupersync::cx::ChildRegionSpec;
 use asupersync::lab::{LabConfig, LabRuntime};
 use asupersync::observability::{Diagnostics, ObligationLeak};
-use asupersync::record::ObligationKind;
+use asupersync::record::{ObligationAbortReason, ObligationKind, RegionLimits};
 use asupersync::runtime::config::ObligationLeakResponse;
+use asupersync::runtime::obligation_conservation::ObligationConservationReport;
+use asupersync::runtime::obligation_mailbox::ObligationToken;
 use asupersync::runtime::{Runtime, RuntimeBuilder, yield_now};
-use asupersync::sync::Semaphore;
+use asupersync::sync::{Semaphore, SemaphorePermit};
 use asupersync::trace::{TraceData, TraceEvent, TraceEventKind};
-use asupersync::types::{Budget, CancelReason, TaskId};
+use asupersync::types::{Budget, CancelReason, RegionId, TaskId};
+use proptest::prelude::{
+    Just, ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof,
+};
+use proptest::test_runner::{RngSeed, TestCaseError, TestRunner};
 
 fn lab(seed: u64) -> LabRuntime {
     LabRuntime::new(LabConfig::new(seed).max_steps(10_000).panic_on_leak(false))
@@ -973,6 +985,625 @@ fn native_cancelled_oneshot_owner_returns_sender_for_a_live_owner_to_retry() {
         assert!(
             runtime.is_quiescent(),
             "{flavor}: no retained task or obligation"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generated programs: every permit stays accounted for (br-asupersync-bi2462.152)
+// ---------------------------------------------------------------------------
+//
+// One generated program runs unchanged on the lab and on the native
+// current-thread runtime with the online conservation checks on. Its tasks
+// keep books of every permit they were handed and of how each one ended. The
+// runtime's report must agree with them, kind by kind:
+//
+//     permits handed out = reservations on record + untracked permits
+//
+// The untracked ones are the permits a default call returned before the
+// runtime refused the reservation. The books come from what the tasks saw at
+// the public API, never from the runtime's own counters.
+
+/// Programs per run. Each one runs on both runtimes.
+const PERMIT_PROGRAMS: u32 = 1_024;
+
+#[derive(Debug, Clone, Copy)]
+enum Settlement {
+    Commit,
+    Abort,
+    Drop,
+    Forget,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PermitStep {
+    /// Reserve a channel slot, waiting for room.
+    Reserve {
+        checked: bool,
+    },
+    /// Acquire a semaphore unit, waiting for one.
+    Acquire {
+        checked: bool,
+    },
+    /// Take a semaphore unit without a context or a cancellation check, as
+    /// cleanup code may do while its region closes.
+    TryAcquire,
+    /// Take a lease token, which has no primitive behind it.
+    Lease,
+    /// End one of the permits in hand; `pick` chooses it.
+    Settle {
+        pick: usize,
+        how: Settlement,
+    },
+    Yield,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum OwnerStep {
+    Yield,
+    Receive,
+    CancelTask { pick: usize },
+    CancelRegion,
+}
+
+#[derive(Debug, Clone)]
+struct PermitProgram {
+    lab_seed: u64,
+    /// The region's obligation limit.
+    limit: Option<usize>,
+    tasks: Vec<Vec<PermitStep>>,
+    /// What the owner does before it closes the region on its tasks. `None`:
+    /// it leaves them alone and joins them first.
+    interference: Option<Vec<OwnerStep>>,
+}
+
+fn permit_step() -> impl Strategy<Value = PermitStep> {
+    let settlement = prop_oneof![
+        3 => Just(Settlement::Commit),
+        2 => Just(Settlement::Abort),
+        2 => Just(Settlement::Drop),
+        1 => Just(Settlement::Forget),
+    ];
+    prop_oneof![
+        3 => any::<bool>().prop_map(|checked| PermitStep::Reserve { checked }),
+        3 => any::<bool>().prop_map(|checked| PermitStep::Acquire { checked }),
+        1 => Just(PermitStep::TryAcquire),
+        1 => Just(PermitStep::Lease),
+        4 => (any::<usize>(), settlement)
+            .prop_map(|(pick, how)| PermitStep::Settle { pick, how }),
+        3 => Just(PermitStep::Yield),
+    ]
+}
+
+fn owner_step() -> impl Strategy<Value = OwnerStep> {
+    prop_oneof![
+        6 => Just(OwnerStep::Yield),
+        2 => Just(OwnerStep::Receive),
+        2 => any::<usize>().prop_map(|pick| OwnerStep::CancelTask { pick }),
+        1 => Just(OwnerStep::CancelRegion),
+    ]
+}
+
+fn permit_program() -> impl Strategy<Value = PermitProgram> {
+    (
+        any::<u64>(),
+        proptest::option::of(0_usize..5),
+        proptest::collection::vec(proptest::collection::vec(permit_step(), 1..12), 1..5),
+        proptest::option::weighted(0.7, proptest::collection::vec(owner_step(), 0..12)),
+    )
+        .prop_map(|(lab_seed, limit, tasks, interference)| PermitProgram {
+            lab_seed,
+            limit,
+            tasks,
+            interference,
+        })
+}
+
+/// What the tasks of one program did with their permits of one kind.
+#[derive(Debug, Clone, Copy, Default)]
+struct KindBooks {
+    from_default_calls: u64,
+    from_checked_calls: u64,
+    committed: u64,
+    aborted: u64,
+    leaked: u64,
+    /// Never settled at all. The runtime ends these with their task: as leaks,
+    /// or as aborts when the task ends cancelled.
+    forgotten: u64,
+}
+
+type PermitBooks = BTreeMap<ObligationKind, KindBooks>;
+
+enum Permit<'a> {
+    Slot(mpsc::SendPermit<'a, u8>),
+    Unit(SemaphorePermit<'a>),
+    Lease(ObligationToken),
+}
+
+impl Permit<'_> {
+    const fn kind(&self) -> ObligationKind {
+        match self {
+            Self::Slot(_) => ObligationKind::SendPermit,
+            Self::Unit(_) => ObligationKind::SemaphorePermit,
+            Self::Lease(_) => ObligationKind::Lease,
+        }
+    }
+
+    /// Ends the permit through its own API and books the end that this has to
+    /// put on record.
+    fn settle(self, how: Settlement, books: &mut KindBooks) {
+        let end = match (self, how) {
+            (permit, Settlement::Forget) => {
+                std::mem::forget(permit);
+                &mut books.forgotten
+            }
+            (Self::Slot(slot), Settlement::Commit) => {
+                slot.try_send(0).expect("the receiver outlives the region");
+                &mut books.committed
+            }
+            (Self::Slot(slot), Settlement::Abort) => {
+                slot.abort();
+                &mut books.aborted
+            }
+            (Self::Slot(slot), Settlement::Drop) => {
+                drop(slot);
+                &mut books.aborted
+            }
+            // Dropping a semaphore permit gives its unit back: that is its commit.
+            (Self::Unit(unit), Settlement::Commit | Settlement::Drop) => {
+                drop(unit);
+                &mut books.committed
+            }
+            (Self::Unit(unit), Settlement::Abort) => {
+                unit.forget();
+                &mut books.aborted
+            }
+            (Self::Lease(token), Settlement::Commit) => {
+                assert!(token.commit(), "a live holder's commit wins");
+                &mut books.committed
+            }
+            (Self::Lease(token), Settlement::Abort) => {
+                assert!(
+                    token.abort(ObligationAbortReason::Explicit),
+                    "a live holder's abort wins"
+                );
+                &mut books.aborted
+            }
+            // A token has no default end: dropping it unsettled is the leak.
+            (Self::Lease(token), Settlement::Drop) => {
+                drop(token);
+                &mut books.leaked
+            }
+        };
+        *end += 1;
+    }
+}
+
+/// The permits a task holds. What is left when the task ends, by itself or by
+/// cancellation, is dropped, and booked as dropped.
+struct Hand<'a> {
+    permits: Vec<Permit<'a>>,
+    books: &'a Mutex<PermitBooks>,
+}
+
+impl<'a> Hand<'a> {
+    fn take(&mut self, permit: Permit<'a>, checked: bool) {
+        {
+            let mut books = self.books.lock().expect("permit books");
+            let entry = books.entry(permit.kind()).or_default();
+            if checked {
+                entry.from_checked_calls += 1;
+            } else {
+                entry.from_default_calls += 1;
+            }
+        }
+        self.permits.push(permit);
+    }
+
+    fn settle(&mut self, pick: usize, how: Settlement) {
+        if self.permits.is_empty() {
+            return;
+        }
+        let permit = self.permits.swap_remove(pick % self.permits.len());
+        let mut books = self.books.lock().expect("permit books");
+        let entry = books.entry(permit.kind()).or_default();
+        permit.settle(how, entry);
+    }
+}
+
+impl Drop for Hand<'_> {
+    fn drop(&mut self) {
+        while !self.permits.is_empty() {
+            self.settle(0, Settlement::Drop);
+        }
+    }
+}
+
+/// One generated task. A refusal or a cancellation hands out nothing, and the
+/// task goes on, so it can still settle what it holds and try again.
+async fn run_permit_steps(
+    cx: Cx,
+    slots: mpsc::Sender<u8>,
+    units: Arc<Semaphore>,
+    steps: Vec<PermitStep>,
+    books: Arc<Mutex<PermitBooks>>,
+) {
+    let mut hand = Hand {
+        permits: Vec::new(),
+        books: &books,
+    };
+    for step in steps {
+        match step {
+            PermitStep::Reserve { checked: false } => {
+                if let Ok(slot) = slots.reserve(&cx).await {
+                    hand.take(Permit::Slot(slot), false);
+                }
+            }
+            PermitStep::Reserve { checked: true } => {
+                if let Ok(slot) = slots.reserve_checked(&cx).await {
+                    hand.take(Permit::Slot(slot), true);
+                }
+            }
+            PermitStep::Acquire { checked: false } => {
+                if let Ok(unit) = units.acquire(&cx, 1).await {
+                    hand.take(Permit::Unit(unit), false);
+                }
+            }
+            PermitStep::Acquire { checked: true } => {
+                if let Ok(unit) = units.acquire_checked(&cx, 1).await {
+                    hand.take(Permit::Unit(unit), true);
+                }
+            }
+            PermitStep::TryAcquire => {
+                if let Ok(unit) = units.try_acquire(1) {
+                    hand.take(Permit::Unit(unit), false);
+                }
+            }
+            PermitStep::Lease => {
+                if let Ok(Some(token)) =
+                    cx.try_register_obligation_checked(ObligationKind::Lease, cx.task_id())
+                {
+                    hand.take(Permit::Lease(token), true);
+                }
+            }
+            PermitStep::Settle { pick, how } => hand.settle(pick, how),
+            PermitStep::Yield => yield_now().await,
+        }
+    }
+}
+
+/// Runs the tasks in a region of their own, closes it, and returns their books.
+async fn run_permit_program(cx: Cx, program: PermitProgram) -> PermitBooks {
+    // Tasks left alone must never wait for room that nobody makes.
+    let room = if program.interference.is_none() {
+        64
+    } else {
+        3
+    };
+    let region = cx
+        .open_child_region_with_limits(
+            ChildRegionSpec::inherit(),
+            RegionLimits {
+                max_obligations: program.limit,
+                ..RegionLimits::UNLIMITED
+            },
+        )
+        .await
+        .expect("open the program's region");
+    let (slots, mut arrivals) = mpsc::channel::<u8>(room);
+    let units = Arc::new(Semaphore::new(room));
+    let books = Arc::new(Mutex::new(PermitBooks::new()));
+    let mut tasks = Vec::new();
+    for steps in program.tasks {
+        let (slots, units, books) = (slots.clone(), Arc::clone(&units), Arc::clone(&books));
+        let task = region
+            .cx()
+            .spawn(move |task_cx| run_permit_steps(task_cx, slots, units, steps, books))
+            .expect("spawn into the program's region");
+        tasks.push(task);
+    }
+
+    if let Some(steps) = program.interference {
+        for step in steps {
+            match step {
+                OwnerStep::Yield => yield_now().await,
+                OwnerStep::Receive => {
+                    let _ = arrivals.try_recv();
+                }
+                OwnerStep::CancelTask { pick } => {
+                    tasks[pick % tasks.len()].abort_with_reason(CancelReason::user("generated"));
+                }
+                OwnerStep::CancelRegion => region
+                    .cancel(CancelReason::user("generated"))
+                    .expect("the runtime takes the cancellation"),
+            }
+        }
+    } else {
+        for task in &mut tasks {
+            task.join(&cx).await.expect("a task left alone returns");
+        }
+    }
+    region.close().await.expect("close the program's region");
+    drop(arrivals);
+    books.lock().expect("permit books").clone()
+}
+
+/// Runs `body` as a lab task and returns its result with the lab's report.
+fn conserved_on_lab<T, F, Fut>(seed: u64, body: F) -> (T, ObligationConservationReport)
+where
+    T: Send + 'static,
+    F: FnOnce(Cx) -> Fut + Send + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+{
+    let mut lab = lab(seed);
+    let result = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&result);
+    run_task(&mut lab, async move {
+        let cx = Cx::current().expect("lab task installs a current Cx");
+        let value = body(cx).await;
+        *slot.lock().expect("result slot") = Some(value);
+    });
+    let value = result
+        .lock()
+        .expect("result slot")
+        .take()
+        .expect("the lab runs the body to its end");
+    (value, lab.state.check_obligation_conservation())
+}
+
+/// Runs `body` on the native current-thread runtime with the opt-in checks.
+fn conserved_on_native<T, F, Fut>(body: F) -> (T, ObligationConservationReport)
+where
+    F: FnOnce(Cx) -> Fut,
+    Fut: Future<Output = T>,
+{
+    let runtime = RuntimeBuilder::current_thread()
+        .obligation_leak_response(ObligationLeakResponse::Silent)
+        .build()
+        .expect("build native runtime");
+    runtime.enable_obligation_conservation_checks();
+    let value = runtime.block_on(async {
+        let cx = Cx::current().expect("block_on installs a root Cx");
+        let limit = std::time::Duration::from_secs(30);
+        asupersync::time::timeout(cx.now(), limit, Box::pin(body(cx)))
+            .await
+            .expect("the body ends")
+    });
+    // Enabling twice keeps the ledger and the first fault, and inspects anew.
+    runtime.enable_obligation_conservation_checks();
+    let report = runtime
+        .obligation_conservation_report()
+        .expect("the checks are enabled");
+    (value, report)
+}
+
+/// How often the generated programs reached each end, so that a green run
+/// cannot come from programs that never got there.
+#[derive(Debug, Default)]
+struct Reached {
+    committed: u128,
+    aborted: u128,
+    leaked: u128,
+    untracked: u128,
+}
+
+fn check_permit_books(
+    runtime: &str,
+    program: &PermitProgram,
+    books: &PermitBooks,
+    report: &ObligationConservationReport,
+    reached: &mut Reached,
+) -> Result<(), TestCaseError> {
+    prop_assert!(report.is_verified(), "{runtime}: {report:?}");
+    let lifetime = report.lifetime.as_ref().expect("a lifetime ledger");
+    for kind in [
+        ObligationKind::SendPermit,
+        ObligationKind::Ack,
+        ObligationKind::Lease,
+        ObligationKind::IoOp,
+        ObligationKind::SemaphorePermit,
+        ObligationKind::Transaction,
+    ] {
+        let mine = books.get(&kind).copied().unwrap_or_default();
+        let record = lifetime
+            .by_kind
+            .iter()
+            .find(|entry| entry.kind == kind)
+            .map(|entry| entry.counts)
+            .unwrap_or_default();
+        let untracked = report
+            .untracked
+            .iter()
+            .find(|entry| entry.kind == kind)
+            .map_or(0, |entry| entry.count);
+        let context = format!(
+            "{runtime}, {kind:?}: tasks {mine:?}, record {record:?}, untracked {untracked}"
+        );
+
+        prop_assert_eq!(record.live, 0, "pending after the close: {}", &context);
+        prop_assert!(untracked <= mine.from_default_calls, "{}", &context);
+        let untracked = u128::from(untracked);
+        prop_assert_eq!(
+            u128::from(mine.from_default_calls + mine.from_checked_calls),
+            record.reserved + untracked,
+            "a permit is neither on record nor reported as untracked: {}",
+            &context
+        );
+        prop_assert_eq!(
+            u128::from(mine.committed + mine.aborted + mine.leaked + mine.forgotten),
+            record.committed + record.aborted + record.leaked + untracked,
+            "{}",
+            &context
+        );
+        // Each end on record is the tasks' own count, less the permits that
+        // have no record, plus the forgotten ones that ended this way.
+        let forgotten_by_cancelled = if program.interference.is_some() {
+            mine.forgotten
+        } else {
+            0
+        };
+        for (on_record, settled, forgotten) in [
+            (record.committed, mine.committed, 0),
+            (record.aborted, mine.aborted, forgotten_by_cancelled),
+            (record.leaked, mine.leaked, mine.forgotten),
+        ] {
+            prop_assert!(
+                on_record <= u128::from(settled + forgotten)
+                    && on_record + untracked >= u128::from(settled),
+                "a permit ended differently on record: {}",
+                &context
+            );
+        }
+        reached.committed += record.committed;
+        reached.aborted += record.aborted;
+        reached.leaked += record.leaked;
+        reached.untracked += untracked;
+    }
+    if program.limit.is_none() && program.interference.is_none() {
+        prop_assert!(
+            report.untracked.is_empty(),
+            "{runtime}: nothing refuses the reservations of a program left alone: {report:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn generated_permit_programs_stay_accounted_for_on_lab_and_native() {
+    let mut config = ProptestConfig::with_cases(PERMIT_PROGRAMS);
+    config.rng_seed = RngSeed::Fixed(0x2462_0152);
+    config.failure_persistence = None;
+    // A program that hangs costs its whole time limit in every shrink step.
+    config.max_shrink_time = 120_000;
+    let reached = RefCell::new([
+        ("lab", Reached::default()),
+        ("native current-thread", Reached::default()),
+    ]);
+    let result = TestRunner::new(config).run(&permit_program(), |program| {
+        let (on_lab, on_native) = (program.clone(), program.clone());
+        let runs = [
+            conserved_on_lab(program.lab_seed, move |cx| run_permit_program(cx, on_lab)),
+            conserved_on_native(move |cx| run_permit_program(cx, on_native)),
+        ];
+        let mut reached = reached.borrow_mut();
+        for ((books, report), (runtime, reached)) in runs.iter().zip(reached.iter_mut()) {
+            check_permit_books(runtime, &program, books, report, reached)?;
+        }
+        Ok(())
+    });
+    if let Err(failure) = result {
+        panic!("{failure}");
+    }
+    for (runtime, reached) in reached.into_inner() {
+        println!("{PERMIT_PROGRAMS} permit programs, {runtime}: {reached:?}");
+        assert!(
+            reached.committed > 0
+                && reached.aborted > 0
+                && reached.leaked > 0
+                && reached.untracked > 0,
+            "{runtime}: some end was never reached: {reached:?}"
+        );
+    }
+}
+
+/// The case that asked for the online check: a default call returns a permit,
+/// the runtime refuses its reservation, and the message is delivered all the
+/// same. It happens at a region's limit and in a region that is closing. The
+/// permits keep working, and the report names them.
+#[test]
+fn a_default_permit_refused_afterwards_still_works_and_is_reported() {
+    async fn body(cx: Cx) -> (TaskId, RegionId) {
+        let region = cx
+            .open_child_region_with_limits(
+                ChildRegionSpec::inherit(),
+                RegionLimits {
+                    max_obligations: Some(1),
+                    ..RegionLimits::UNLIMITED
+                },
+            )
+            .await
+            .expect("open a region for one obligation");
+        let region_id = region.region_id();
+        let (slots, mut arrivals) = mpsc::channel::<u8>(4);
+        let (at_limit, mut reached_limit) = oneshot::channel::<()>();
+        let mut task = region
+            .cx()
+            .spawn(move |task_cx| async move {
+                // A checked call has its place when it returns, so the region is
+                // at its limit from here until `first` is sent.
+                let first = slots
+                    .reserve_checked(&task_cx)
+                    .await
+                    .expect("the only place is free");
+                assert!(
+                    matches!(
+                        slots.reserve_checked(&task_cx).await,
+                        Err(mpsc::CheckedSendError::Admission { .. })
+                    ),
+                    "a checked call returns no permit at the limit"
+                );
+                let second = slots.reserve(&task_cx).await.expect("a default permit");
+                second.try_send(2).expect("the untracked permit sends");
+                at_limit.send_blocking(()).expect("the owner is waiting");
+
+                while task_cx.checkpoint().is_ok() {
+                    yield_now().await;
+                }
+                // The region is closing. Cleanup code still gets its unit.
+                let units = Semaphore::new(1);
+                drop(units.try_acquire(1).expect("the unit is free"));
+                first.try_send(1).expect("the tracked permit sends");
+                task_cx.task_id()
+            })
+            .expect("spawn into the region");
+        reached_limit
+            .recv(&cx)
+            .await
+            .expect("the task went past the limit");
+        assert_eq!(arrivals.try_recv(), Ok(2));
+        region.close().await.expect("close the region");
+        assert_eq!(arrivals.try_recv(), Ok(1));
+        let holder = task.join(&cx).await.expect("the task returns its id");
+        (holder, region_id)
+    }
+
+    for (runtime, ((holder, region), report)) in [
+        ("lab", conserved_on_lab(0xC5_0152, body)),
+        ("native current-thread", conserved_on_native(body)),
+    ] {
+        assert!(report.is_verified(), "{runtime}: {report:?}");
+        let untracked: Vec<_> = report
+            .untracked
+            .iter()
+            .map(|entry| {
+                (
+                    entry.kind,
+                    entry.count,
+                    entry.first_region,
+                    entry.first_holder,
+                )
+            })
+            .collect();
+        assert_eq!(
+            untracked,
+            [
+                (ObligationKind::SendPermit, 1, region, holder),
+                (ObligationKind::SemaphorePermit, 1, region, holder),
+            ],
+            "{runtime}: the second slot at the limit, the unit in the closing region"
+        );
+        let on_record = report.lifetime.expect("a lifetime ledger").by_kind;
+        let sent = on_record
+            .iter()
+            .find(|entry| entry.kind == ObligationKind::SendPermit)
+            .expect("the first slot is on record");
+        assert_eq!(sent.counts.committed, 1, "{runtime}: {on_record:?}");
+        assert_eq!(sent.counts.live, 0, "{runtime}: {on_record:?}");
+        assert!(
+            on_record
+                .iter()
+                .all(|entry| entry.kind != ObligationKind::SemaphorePermit),
+            "{runtime}: the refused unit has no record: {on_record:?}"
         );
     }
 }

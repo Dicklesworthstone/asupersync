@@ -35,8 +35,16 @@ Reserved arena record survives a supposedly empty close barrier.
 Queued checked Reserve/Handoff receipts produce explicit deferred coverage, not
 this error. A terminal decision before terminal application is also valid: it
 uses an unapplied barrier but no live quota. These checks cover current projection
-consistency, not lifetime totals, queued-credit conservation, or unprojected
-legacy unchecked posts.
+consistency and the lifetime totals of arena records, not queued-credit
+conservation.
+
+The default calls, such as `tx.reserve(&cx)` and `semaphore.acquire(&cx, n)`,
+return their permit before the runtime decides about its reservation. If the
+runtime then refuses it, because the region is at its obligation limit or already
+closing, the permit works but has no record. That is not this error either. The
+report counts such permits per kind in `untracked`, with the region and task of
+the first one. Use the checked calls (`reserve_checked`, `acquire_checked`, ...)
+where a refusal must reach the caller instead.
 
 ## Related
 

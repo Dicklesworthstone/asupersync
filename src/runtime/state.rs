@@ -4588,8 +4588,9 @@ impl RuntimeState {
     /// explicitly defer equality; terminal receipts can be checked before they
     /// apply. A lifetime arena ledger starts with the current pending marking
     /// and preserves subsequent terminal counts across record reaping. Queued
-    /// and unprojected legacy posts remain outside its coverage. The native
-    /// runtime defaults to disabled; the lab enables it.
+    /// posts remain outside its coverage. A permit whose reservation this state
+    /// refused after a default call had returned it is counted in the report's
+    /// `untracked`. The native runtime defaults to disabled; the lab enables it.
     pub fn enable_obligation_conservation_checks(&mut self) {
         if let Some(shards) = self.shard_tables.as_ref() {
             shards
@@ -4633,6 +4634,18 @@ impl RuntimeState {
             monitor.snapshot()
         } else {
             report
+        }
+    }
+
+    /// A default call holds a permit whose reservation was just refused.
+    pub(crate) fn note_untracked_permit(
+        &mut self,
+        kind: ObligationKind,
+        region: RegionId,
+        holder: TaskId,
+    ) {
+        if let Some(monitor) = self.obligation_conservation.as_mut() {
+            monitor.note_untracked(kind, region, holder);
         }
     }
 
