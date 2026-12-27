@@ -433,12 +433,15 @@ fn dropping_wait_after_effect_drains_the_child_but_leaves_a_restart_persistent_f
     run(&native, async {
         let cx = Cx::current().unwrap();
         let region = cx.open_child_region(ChildRegionSpec::inherit()).await.unwrap();
-        let owner = membership(region.cx(), MembershipKind::Alive);
+        // The membership lease needs a live holder; the region's own context
+        // has none.
+        let caller = region.register_context().await.unwrap();
+        let owner = membership(caller.cx(), MembershipKind::Alive);
         let mut running = Box::pin(execute(
             prepare(Arc::clone(&workload), 19, 42),
             &authority,
             &owner,
-            region.cx(),
+            caller.cx(),
         ));
         poll_fn(|task| {
             assert!(running.as_mut().poll(task).is_pending());
@@ -450,6 +453,7 @@ fn dropping_wait_after_effect_drains_the_child_but_leaves_a_restart_persistent_f
             }
         }).await;
         drop(running);
+        drop(caller);
         region.close().await.unwrap();
         assert_eq!(owner.live_leases(), 0);
         owner.close();
@@ -814,11 +818,14 @@ async fn abandoned_attempt(
     sequence: u64,
 ) -> (SnapshotIdentity, [u8; 32]) {
     let region = cx.open_child_region(ChildRegionSpec::inherit()).await.unwrap();
-    let owner = membership(region.cx(), MembershipKind::Alive);
+    // The membership lease needs a live holder; the region's own context has
+    // none.
+    let caller = region.register_context().await.unwrap();
+    let owner = membership(caller.cx(), MembershipKind::Alive);
     let prepared = prepare(Arc::clone(workload), sequence, 42);
     let source = prepared.source();
     let digest = prepared.state_digest();
-    let mut running = Box::pin(execute(prepared, authority, &owner, region.cx()));
+    let mut running = Box::pin(execute(prepared, authority, &owner, caller.cx()));
     let mut entered = Box::pin(workload.entered());
     poll_fn(|task| {
         assert!(running.as_mut().poll(task).is_pending());
@@ -836,6 +843,7 @@ async fn abandoned_attempt(
     drop(running);
     // Abandoning the membership runner aborts its uncommitted lease; closing
     // its actual ancestor proves the child and its finalizers have drained.
+    drop(caller);
     region.close().await.unwrap();
     assert_eq!(owner.live_leases(), 0);
     owner.close();
