@@ -297,6 +297,38 @@ fn a_download_that_fails_gives_its_place_back() {
     assert!(record.downloads_failed >= 1, "{record:?}");
 }
 
+/// From its last piece until its connection ended, a download counted twice: as a completed one and
+/// as a running one. So the last caller that a share was for could be refused.
+#[test]
+fn a_download_that_is_counted_takes_no_second_place() {
+    let fixture = Fixture::new();
+    let content = vec![7_u8; 1000];
+    let share = fixture.share(&fixture.file("notes.bin", &content), 2);
+    let shared = &fixture.service.shared;
+    let bob = Caller {
+        account: shared.accounts.by_label["bob"].clone(),
+        local: true,
+    };
+    let begin = || {
+        let begun = shared.begin_download(&bob, &share);
+        begun.map(|(_, download)| download)
+    };
+    let refusal = || begin().err().expect("there is no third place");
+
+    let mut first = begin().expect("the first place");
+    assert_eq!(first.next_piece().expect("the only piece"), content);
+    assert_eq!(fixture.service.in_flight_transfer_count(), 1);
+    assert_eq!(fixture.share_record(&share).downloads_completed, 1);
+
+    let second = begin().expect("the second place");
+    assert_eq!(refusal().error_code(), "atp_quota_exceeded");
+    drop(first);
+    assert_eq!(refusal().error_code(), "atp_quota_exceeded");
+    // The second one failed, so its place is there again.
+    drop(second);
+    drop(begin().expect("the second place"));
+}
+
 #[test]
 fn a_caller_that_cannot_store_the_file_does_not_use_the_share_up() {
     let fixture = Fixture::new();

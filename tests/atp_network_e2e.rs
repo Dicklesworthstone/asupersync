@@ -391,14 +391,14 @@ impl Scene {
 
     /// What both ends of the relay and the donor need: a peer, its token, the common secret and a
     /// directory for the state.
-    fn with_keys(&self, mut command: Command, peer: &str) -> Command {
+    fn with_keys(&self, mut command: Command, peer: &str, state: &str) -> Command {
         command
             .args(["--peer", peer, "--auth-token-file"])
             .arg(self.root.join(format!("keys/{peer}.token")))
             .arg("--secret-file")
             .arg(self.root.join("keys/end-to-end.secret"))
             .arg("--state-dir")
-            .arg(self.root.join(format!("{peer}-state")));
+            .arg(self.root.join(state));
         command
     }
 
@@ -409,7 +409,7 @@ impl Scene {
             .args(["--service", service, "--timeout-ms", "20000"])
             .args(["--recipient", "bob", "--source"])
             .arg(source);
-        self.with_keys(command, "alice")
+        self.with_keys(command, "alice", "alice-state")
     }
 
     /// Bob fetches a file from the relay into the directory `to`.
@@ -419,16 +419,17 @@ impl Scene {
             .args(["--service", service, "--timeout-ms", "20000"])
             .args(["--transfer-id", transfer_id, "--dest"])
             .arg(self.root.join(to));
-        self.with_keys(command, "bob")
+        self.with_keys(command, "bob", "bob-state")
     }
 
-    /// Bob fetches the donor's file into the directory `to`.
+    /// Bob fetches the donor's file into the directory `to`. Each directory has its own state:
+    /// with the state of a finished transfer he would copy that file and ask nobody.
     fn collect(&self, donor: &str, to: &str) -> Command {
         let mut command = command(&self.root, &["--format", "json", "swarm", "get"]);
         command
             .args(["--donor", donor, "--transfer-id", &self.sealed, "--dest"])
             .arg(self.root.join(to));
-        self.with_keys(command, "bob")
+        self.with_keys(command, "bob", &format!("{to}-state"))
     }
 
     /// Ends everything, and looks for what must not be left.

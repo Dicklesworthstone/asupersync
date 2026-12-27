@@ -747,14 +747,22 @@ struct Unsaved {
     seeds: bool,
 }
 
+/// A download whose connection has not ended yet.
+struct RunningDownload {
+    /// The id of its share or seed.
+    object_id: String,
+    running: Arc<Running>,
+    /// It is among the completed downloads already, because its last piece may be out.
+    counted: bool,
+}
+
 #[derive(Default)]
 struct DiscoveryState {
     clock_override_secs: Option<u64>,
     pairings: BTreeMap<String, PairingSessionRecord>,
     shares: BTreeMap<String, ShareGrantRecord>,
     seeds: BTreeMap<String, SeedRecord>,
-    /// The downloads that are running, each with the id of its share or seed.
-    downloads: BTreeMap<u64, (String, Arc<Running>)>,
+    downloads: BTreeMap<u64, RunningDownload>,
     next_download: u64,
     /// When the next piece of a seed with a bandwidth limit may go out.
     paces: BTreeMap<String, Time>,
@@ -793,8 +801,8 @@ impl DiscoveryState {
     fn running(&self, object_id: &str) -> impl Iterator<Item = &Arc<Running>> {
         self.downloads
             .values()
-            .filter(move |(object, _)| object == object_id)
-            .map(|(_, running)| running)
+            .filter(move |download| download.object_id == object_id)
+            .map(|download| &download.running)
     }
 
     /// Ends the pairing sessions and seeds whose time is over. A download that runs already may
@@ -983,7 +991,12 @@ impl DiscoveryState {
             });
         }
         // A download that runs has its place. It gives it back if it fails.
-        let running = u32::try_from(self.running(&share.share_id).count()).unwrap_or(u32::MAX);
+        let running = self
+            .downloads
+            .values()
+            .filter(|download| download.object_id == share.share_id && !download.counted)
+            .count();
+        let running = u32::try_from(running).unwrap_or(u32::MAX);
         if share.downloads_completed.saturating_add(running) >= share.max_downloads {
             let state = if running == 0 {
                 "exhausted".to_owned()
@@ -1106,7 +1119,11 @@ impl Place {
         state.next_download += 1;
         let running = Arc::<Running>::default();
         let object_id = granted.object_id.clone();
-        let download = (object_id.clone(), Arc::clone(&running));
+        let download = RunningDownload {
+            object_id: object_id.clone(),
+            running: Arc::clone(&running),
+            counted: false,
+        };
         state.downloads.insert(number, download);
         Self {
             shared: Arc::clone(shared),
@@ -1125,6 +1142,9 @@ impl Place {
         let mut state = self.shared.state.lock();
         self.running.check()?;
         state.count_download(&self.object_id, Some(self.byte_len));
+        if let Some(download) = state.downloads.get_mut(&self.number) {
+            download.counted = true;
+        }
         self.used_up = true;
         drop(state);
         self.shared.save(&files)
