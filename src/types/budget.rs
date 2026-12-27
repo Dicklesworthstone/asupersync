@@ -920,17 +920,42 @@ impl std::error::Error for CapabilityBudgetRefusal {}
 /// `None` means no explicit envelope for that dimension. Admission can still
 /// fail closed by requiring dimensions with [`CapabilityBudgetRequirements`].
 /// Child envelopes inherit parent limits and can only tighten them.
+///
+/// # Declared, not enforced
+///
+/// The runtime does not measure any use against these fields. A region that
+/// declares 1 KiB of memory can hold any amount, and no allocation, read,
+/// write or poll fails because of a value set here. Do not separate tenants
+/// with it.
+///
+/// What a value does:
+///
+/// - Children inherit it ([`Self::plan_child`]).
+/// - Work that requires a dimension is refused before it starts if that
+///   dimension has no value or the value 0 ([`CapabilityBudgetRequirements`]).
+/// - Two callers read it as advice: the ATP rendezvous context allows more
+///   kinds of candidates and longer lifetimes for larger numbers, and
+///   [`RuntimePressureRegionMemoryBudgetSnapshot`] compares `memory_bytes`
+///   with a use that its caller supplies.
+///
+/// [`RegionLimits`](crate::record::RegionLimits) is enforced. It bounds the
+/// tasks, child regions, obligations and region-heap bytes of one region; see
+/// [`Cx::open_child_region_with_limits`](crate::cx::Cx::open_child_region_with_limits).
+///
+/// [`RuntimePressureRegionMemoryBudgetSnapshot`]: crate::runtime::resource_monitor::RuntimePressureRegionMemoryBudgetSnapshot
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CapabilityBudget {
-    /// Resident memory envelope in bytes.
+    /// Declared resident memory in bytes. Not enforced.
     pub memory_bytes: Option<u64>,
-    /// Abstract CPU unit envelope.
+    /// Declared CPU use in abstract units. Not enforced, and not a time: no
+    /// conversion to seconds is defined.
     pub cpu_units: Option<u64>,
-    /// I/O byte envelope.
+    /// Declared I/O in bytes. Not enforced.
     pub io_bytes: Option<u64>,
-    /// Cleanup/drain budget envelope.
+    /// Declared budget for cleanup and drain. Not enforced: cancellation and
+    /// region close do not read it.
     pub cleanup_budget: Option<Budget>,
-    /// Artifact-emission byte envelope.
+    /// Declared bytes of emitted artifacts. Not enforced.
     pub artifact_bytes: Option<u64>,
 }
 

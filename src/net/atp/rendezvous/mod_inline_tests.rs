@@ -506,6 +506,51 @@ fn capability_context_bounds_transport_and_candidate_ttl() {
 }
 
 #[test]
+fn a_cleanup_deadline_bounds_a_candidate_lifetime_by_the_time_left() {
+    use crate::time::{TimerDriverHandle, VirtualClock};
+    use crate::types::{
+        Budget, CapabilityBudget, CapabilityBudgetRequirements, RegionId, TaskId, Time,
+    };
+
+    // The clock of a program that has been running for an hour.
+    let clock = std::sync::Arc::new(VirtualClock::starting_at(Time::from_secs(3_600)));
+    let lifetime_with_deadline_at = |secs| {
+        let cx = Cx::new_with_drivers(
+            RegionId::new_for_test(1, 0),
+            TaskId::new_for_test(1, 0),
+            Budget::INFINITE,
+            None,
+            None,
+            None,
+            Some(TimerDriverHandle::with_virtual_clock(clock.clone())),
+            None,
+        );
+        cx.apply_child_capability_budget(
+            CapabilityBudget::new()
+                .with_cleanup_budget(Budget::INFINITE.with_deadline(Time::from_secs(secs))),
+            CapabilityBudgetRequirements::NONE,
+        )
+        .expect("no dimension is required");
+        block_on(CapabilityContext::from_cx(&cx, "cleanup-deadline"))
+            .map(|context| context.max_candidate_ttl_micros())
+    };
+
+    assert_eq!(lifetime_with_deadline_at(3_640), Ok(40_000_000));
+    assert_eq!(
+        lifetime_with_deadline_at(3_605),
+        Ok(CANDIDATE_TTL_MIN_MICROS)
+    );
+    assert_eq!(
+        lifetime_with_deadline_at(7_200),
+        Ok(CANDIDATE_TTL_DEFAULT_MICROS)
+    );
+    assert_eq!(
+        lifetime_with_deadline_at(3_600),
+        Err(Error::InvalidCapabilityContext)
+    );
+}
+
+#[test]
 fn relay_candidates_require_authorization_and_trusted_relay_identity() {
     let mut service = Service::new();
     let transfer_nonce = nonce(7);

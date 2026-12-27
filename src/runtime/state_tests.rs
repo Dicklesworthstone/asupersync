@@ -9232,6 +9232,57 @@ fn priority_aware_child_region_registers_shedding_priority() {
     crate::test_complete!("priority_aware_child_region_registers_shedding_priority");
 }
 
+#[cfg(feature = "full-runtime")]
+#[test]
+fn a_deadline_and_a_cost_quota_do_not_change_the_declared_envelope() {
+    init_test("a_deadline_and_a_cost_quota_do_not_change_the_declared_envelope");
+    let defaults = SwarmPressureGovernorConfig::default();
+    let mut state = RuntimeState::new();
+    let root = state.create_root_region(Budget::INFINITE);
+    let limited = Budget::INFINITE
+        .with_deadline(Time::from_secs(5))
+        .with_cost_quota(7);
+
+    for (declared, memory_expected) in [
+        (None, defaults.default_memory_budget_bytes),
+        (Some(1024), 1024),
+    ] {
+        for budget in [Budget::INFINITE, limited] {
+            let region = state
+                .create_child_region_with_capability_budget(
+                    root,
+                    budget,
+                    CapabilityBudget {
+                        memory_bytes: declared,
+                        cpu_units: Some(3),
+                        io_bytes: Some(11),
+                        ..CapabilityBudget::UNSPECIFIED
+                    },
+                    CapabilityBudgetRequirements::NONE,
+                )
+                .expect("a child region without pressure is admitted");
+            let envelope = state
+                .swarm_pressure_governor
+                .get_region_envelope(region)
+                .expect("a child region registers its envelope");
+            assert_eq!(
+                (
+                    envelope.memory_budget,
+                    envelope.cpu_budget_ns_per_sec,
+                    envelope.io_budget_ops_per_sec,
+                ),
+                (
+                    memory_expected,
+                    defaults.default_cpu_budget_ns_per_sec,
+                    defaults.default_io_budget_ops_per_sec,
+                ),
+                "declared {declared:?}, budget {budget:?}"
+            );
+        }
+    }
+    crate::test_complete!("a_deadline_and_a_cost_quota_do_not_change_the_declared_envelope");
+}
+
 #[test]
 fn leak_count_exact_for_multiple_obligations() {
     // Regression: handle_obligation_leaks was reentrant via

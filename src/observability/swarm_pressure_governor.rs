@@ -1,20 +1,34 @@
-//! Swarm-aware admission control and resource envelope management.
+//! Swarm-aware admission control and declared resource envelopes.
 //!
-//! This module implements production-ready swarm pressure governance by combining
-//! the existing pressure governor with resource monitoring and cross-runtime
-//! coordination. It provides:
+//! The runtime uses two parts of this module:
 //!
-//! - **Admission Control**: Enforced region creation throttling
-//! - **Resource Envelopes**: Budget tracking and enforcement
-//! - **Backpressure Propagation**: Cross-component pressure signaling
-//! - **Swarm Coordination**: Multi-runtime pressure awareness
+//! - **Admission control**: `RuntimeState` asks
+//!   [`SwarmPressureGovernor::check_region_admission`] before it creates a
+//!   child region of `Normal` or lower priority, and refuses the region when
+//!   the answer is `Reject`.
+//! - **Resource envelopes**: it registers a [`ResourceEnvelope`] with the
+//!   declared numbers of each child region, and removes it on close.
+//!
+//! The rest answers a caller that runs an admission of its own: workload
+//! requests and leases, workload feedback and pressure reports of other
+//! instances. The runtime never calls these functions, and nothing here
+//! exchanges reports between instances.
+//!
+//! # Envelopes are declared, not enforced
+//!
+//! The runtime charges nothing to an envelope. Only the `reserve_*` functions
+//! of [`ResourceEnvelope`] count, and only what their caller reports, so a
+//! region that declares 1 KiB can use any amount, and the utilization in
+//! [`SwarmPressureMetrics`] is 0 for it.
+//! [`RegionLimits`](crate::record::RegionLimits) is enforced: it bounds the
+//! tasks, child regions, obligations and region-heap bytes of one region.
 //!
 //! # Architecture
 //!
 //! ```text
 //! ┌─────────────────┐    ┌──────────────────┐    ┌─────────────────┐
 //! │ Region Creation │───▶│ SwarmPressure    │───▶│ ResourceEnvelope│
-//! │ Request         │    │ Governor         │    │ Enforcement     │
+//! │ Request         │    │ Governor         │    │ (declared)      │
 //! └─────────────────┘    └──────────────────┘    └─────────────────┘
 //!                               │
 //!                               ▼
@@ -29,8 +43,7 @@
 //! Integrates with existing runtime components:
 //! - Builds on `PressureGovernor` for internal runtime pressure
 //! - Uses `ResourceMonitor` for system-level resource tracking
-//! - Enforces decisions in `RuntimeState::create_child_region()`
-//! - Propagates pressure signals across swarm instances
+//! - Enforces admission decisions in `RuntimeState::create_child_region()`
 
 use crate::cx::Cx;
 use crate::error::Error;
@@ -96,7 +109,12 @@ pub enum SwarmPressureError {
     PressureGovernor(#[from] Error),
 }
 
-/// Resource envelope tracking for a region.
+/// Declared resource envelope of a region, with counters for its caller.
+///
+/// The runtime registers one for each child region and never charges it. The
+/// counters hold the amounts that an admission request declared and those that
+/// a caller passed to [`Self::reserve_memory`], [`Self::reserve_cpu`] and
+/// [`Self::reserve_io`]. They are not a measurement.
 #[derive(Debug, Clone)]
 pub struct ResourceEnvelope {
     /// Region this envelope tracks.
@@ -298,7 +316,8 @@ pub struct SwarmPressureGovernorConfig {
     pub default_cpu_budget_ns_per_sec: u64,
     /// Default IO budget per region in operations per second.
     pub default_io_budget_ops_per_sec: u64,
-    /// Envelope budget enforcement enabled.
+    /// Refuse an admission request that declares more than the default budgets
+    /// above. The use of an admitted region is not compared with anything.
     pub envelope_enforcement_enabled: bool,
     /// Swarm coordination timeout.
     pub swarm_coordination_timeout: Duration,
@@ -4541,13 +4560,15 @@ pub struct SwarmPressureMetrics {
     pub regions_admitted: u64,
     /// Total regions rejected.
     pub regions_rejected: u64,
-    /// Total envelope budget violations.
+    /// Total admission requests that declared more than an envelope allows.
     pub envelope_budget_violations: u64,
     /// Maximum observed swarm admission decision latency in nanoseconds.
     pub max_decision_latency_ns: u64,
     /// Number of active regions with envelopes.
     pub active_region_count: u64,
-    /// Maximum active memory-envelope utilization scaled by 10_000.
+    /// Maximum active memory-envelope utilization scaled by 10_000. Counts only
+    /// what callers reserved; the runtime reserves nothing. The same holds for
+    /// the CPU and IO values.
     pub max_memory_utilization_scaled: i64,
     /// Maximum active CPU-envelope utilization scaled by 10_000.
     pub max_cpu_utilization_scaled: i64,

@@ -3455,9 +3455,11 @@ pub struct AppBudgetSpecV1 {
     pub poll_quota: Option<u64>,
     /// Optional deadline in milliseconds.
     pub deadline_ms: Option<u64>,
-    /// Optional I/O byte budget.
+    /// Optional I/O byte budget. Declared, not enforced; see
+    /// [`CapabilityBudget`](crate::types::CapabilityBudget).
     pub io_bytes: Option<u64>,
-    /// Optional memory budget.
+    /// Optional memory budget. Declared, not enforced; see
+    /// [`CapabilityBudget`](crate::types::CapabilityBudget).
     pub memory_bytes: Option<u64>,
 }
 

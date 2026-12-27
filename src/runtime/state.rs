@@ -13299,10 +13299,8 @@ impl RuntimeState {
 
         // Register resource envelope with swarm pressure governor
         #[cfg(feature = "full-runtime")]
-        if let Some((budget, capability_budget)) = envelope_budgets
-            && let Ok(envelope) =
-                self.create_resource_envelope_for_region(region_id, &budget, &capability_budget)
-        {
+        if let Some((_, capability_budget)) = envelope_budgets {
+            let envelope = Self::declared_envelope_of_region(region_id, capability_budget);
             self.swarm_pressure_governor
                 .register_region_envelope(region_id, envelope);
         }
@@ -14195,33 +14193,25 @@ impl RuntimeState {
         )
     }
 
-    /// Creates a resource envelope for a region based on its budgets.
+    /// The envelope that a region declares; nothing is charged to it.
+    ///
+    /// Only `memory_bytes` has the unit of an envelope field. `cpu_units` and
+    /// a cost quota count abstract units, a deadline is a point in time and
+    /// `io_bytes` are not operations, so CPU and I/O keep the defaults.
     #[cfg(feature = "full-runtime")]
-    fn create_resource_envelope_for_region(
-        &self,
+    fn declared_envelope_of_region(
         region_id: RegionId,
-        budget: &Budget,
-        capability_budget: &CapabilityBudget,
-    ) -> Result<crate::observability::swarm_pressure_governor::ResourceEnvelope, Error> {
-        use crate::observability::swarm_pressure_governor::ResourceEnvelope;
-
-        // Extract resource limits from budget and capability budget
+        capability_budget: CapabilityBudget,
+    ) -> crate::observability::swarm_pressure_governor::ResourceEnvelope {
         let config = SwarmPressureGovernorConfig::default();
-        let memory_budget = capability_budget
-            .memory_bytes
-            .or(budget.cost_quota)
-            .unwrap_or(config.default_memory_budget_bytes);
-        let cpu_budget_ns_per_sec = budget
-            .deadline
-            .map_or(config.default_cpu_budget_ns_per_sec, Time::as_nanos);
-        let io_budget_ops_per_sec = config.default_io_budget_ops_per_sec;
-
-        Ok(ResourceEnvelope::new(
+        crate::observability::swarm_pressure_governor::ResourceEnvelope::new(
             region_id,
-            memory_budget,
-            cpu_budget_ns_per_sec,
-            io_budget_ops_per_sec,
-        ))
+            capability_budget
+                .memory_bytes
+                .unwrap_or(config.default_memory_budget_bytes),
+            config.default_cpu_budget_ns_per_sec,
+            config.default_io_budget_ops_per_sec,
+        )
     }
 }
 

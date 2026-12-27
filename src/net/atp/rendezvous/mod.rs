@@ -285,12 +285,13 @@ impl CapabilityContext {
             if cleanup_budget.is_exhausted() {
                 return Err(Error::InvalidCapabilityContext);
             }
-            if let Some(deadline) = cleanup_budget.deadline {
-                let deadline_micros = deadline.as_nanos() / 1_000;
-                if deadline_micros == 0 {
-                    return Err(Error::InvalidCapabilityContext);
-                }
-                ttl = ttl.min(deadline_micros);
+            if cleanup_budget.deadline.is_some() {
+                // A deadline is a point in time. The time left until then is
+                // what bounds a lifetime.
+                let left = cleanup_budget
+                    .remaining_time(cx.now())
+                    .ok_or(Error::InvalidCapabilityContext)?;
+                ttl = ttl.min(u64::try_from(left.as_micros()).unwrap_or(u64::MAX));
             }
         }
 

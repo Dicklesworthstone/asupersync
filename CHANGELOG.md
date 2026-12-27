@@ -18,6 +18,20 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **`CapabilityBudget` declares limits and does not enforce them
+    (`asupersync-bi2462.285`)**: the documentation called its fields envelopes, and
+    the module of the swarm pressure governor spoke of "budget tracking and
+    enforcement". No use is measured against them, in any release: a region that
+    declares 1 KiB of memory can hold any amount. The documentation now says so and
+    points to `RegionLimits`, which is enforced.
+  - The envelope that the runtime registers for a child region took the deadline of
+    the region as CPU time per second and its cost quota as bytes of memory. It no
+    longer does. Nothing outside the runtime could read these two values
+    (`asupersync-bi2462.285`).
+  - `net::atp::rendezvous::CapabilityContext::from_cx` took the deadline of a cleanup
+    budget as the longest lifetime of a candidate, although a deadline is a point in
+    time. It now takes the time that is left, and refuses a deadline that has passed
+    (`asupersync-bi2462.285`).
   - From v0.6.0 to v0.7.0, the `Finished` event of a managed AppSpec route or worker could
     name a task that no other event names: the provisional id from before the runtime
     admitted the task. It now has the id of the `Started` event (`asupersync-bi2462.46`).
