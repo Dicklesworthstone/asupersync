@@ -97,15 +97,18 @@ artifacts.
     when the program first asked for it keeps that disposition. Signals do not
     come back to the program afterwards: open the first stream after closing
     descriptors. Affected: v0.4.3 to v0.7.0.
-  - **A cancelled NATS request no longer closes the connection of a client
-    without a supervisor (`asupersync-bi2462.204.1`)**: a `NatsClient` that was
-    connected with a `Cx` without a spawn gateway shut its healthy connection
-    down when a request, a confirmed JetStream acknowledgement or a pull was
-    cancelled or met the deadline of its `Cx`. Every later call failed with
-    `NotConnected`. The client now keeps the connection and ends the
-    subscription with its next command. An answer that comes too late is
-    discarded and counted by the new `NatsClient::unmatched_messages`. Affected:
-    v0.7.0. Supervised clients were not affected.
+  - **A cancelled NATS call no longer closes a healthy connection
+    (`asupersync-bi2462.204.1`)**: a `NatsClient` that was connected with a `Cx`
+    without a spawn gateway shut its connection down when a request, a confirmed
+    JetStream acknowledgement or a pull was cancelled or met the deadline of its
+    `Cx`. Every later call failed with `NotConnected`. The client now keeps the
+    connection and ends the subscription with its next command. An answer that
+    comes too late is discarded and counted by the new
+    `NatsClient::unmatched_messages`. Affected: v0.7.0. Every client, also one
+    with a supervisor, gave its connection up and had to connect again when the
+    cancellation came just before the first byte of a command or just after the
+    last one. Only a command that was cut off ends the connection now. Affected:
+    v0.6.0 to v0.7.0.
   - **A deadline that passes during an upload is answered with 503 by every
     HTTP/1.1 server (`asupersync-bi2462.310`)**: when the deadline of an HTTP/1.1 request passed
     while its handler still read the body, `serve_owned`, `serve_produced` and

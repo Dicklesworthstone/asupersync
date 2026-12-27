@@ -1746,9 +1746,12 @@ impl AsyncWrite for NatsStream {
         }
     }
 
+    #[cfg_attr(not(feature = "tls"), allow(unused_variables))]
     fn poll_flush(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            // The kernel already has what this socket has accepted. Its own flush would only look
+            // at the cancellation of the task once more, see `send_frame`.
+            Self::Plain(_) => Poll::Ready(Ok(())),
             #[cfg(feature = "tls")]
             Self::Tls(stream) => Pin::new(stream).poll_flush(cx),
             Self::Closed => Poll::Ready(Ok(())),
@@ -2020,6 +2023,34 @@ where
         future.as_mut().poll(task_cx).map_err(Into::into)
     })
     .await
+}
+
+/// Sends one frame, or several complete ones, and flushes the transport.
+///
+/// The connection is not `usable` from the first byte to the last, because the server would read the
+/// next command as the rest of a frame that was cut off. All of this is a single operation for
+/// [`nats_io`]. If it looked at the cancellation in between, a frame that has not begun or that has
+/// left completely would count as cut off, and its caller would lose a healthy connection.
+///
+/// Every command goes through here. The declared `Send` ends the compiler's search at this function;
+/// as an `async fn` it would take a caller's `request` past the default recursion limit.
+fn send_frame<'a, S>(
+    cx: &'a Cx,
+    stream: &'a mut S,
+    usable: &'a mut bool,
+    frame: &'a [u8],
+) -> impl Future<Output = Result<(), NatsError>> + Send + 'a
+where
+    S: AsyncWrite + Unpin + Send,
+{
+    let before = *usable;
+    nats_io(cx, async move {
+        *usable = false;
+        stream.write_all(frame).await?;
+        stream.flush().await?;
+        *usable = before;
+        Ok::<_, io::Error>(())
+    })
 }
 
 /// Keep request and ping bounds on their explicit owner's clock. As with the
@@ -2363,8 +2394,7 @@ impl NatsConnection {
         connect.push('}');
 
         let cmd = format!("CONNECT {connect}\r\n");
-        nats_io(cx, self.stream.write_all(cmd.as_bytes())).await?;
-        nats_io(cx, self.stream.flush()).await?;
+        self.send(cx, cmd.as_bytes()).await?;
 
         // If verbose mode, wait for +OK
         if self.config.verbose {
@@ -2788,43 +2818,25 @@ impl NatsConnection {
         }
     }
 
+    /// Writes a complete command. The connection stays usable unless the command was cut off.
+    fn send<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        frame: &'a [u8],
+    ) -> impl Future<Output = Result<(), NatsError>> + Send + 'a {
+        send_frame(cx, &mut self.stream, &mut self.connected, frame)
+    }
+
     /// Write a server-required `PONG` response.
-    ///
-    /// If the client is currently considered connected, fail closed around
-    /// the write so a partial `PONG` cannot leave the connection reusable.
     pub(crate) async fn send_server_pong(&mut self, cx: &Cx) -> Result<(), NatsError> {
-        let restore_connected = self.connected;
-        if restore_connected {
-            self.connected = false;
-        }
-
-        nats_io(cx, self.stream.write_all(b"PONG\r\n")).await?;
-        nats_io(cx, self.stream.flush()).await?;
-
-        if restore_connected {
-            self.connected = true;
-        }
-
-        Ok(())
+        self.send(cx, b"PONG\r\n").await
     }
 
     /// Write a client keepalive `PING`. Its `PONG` is not awaited here:
-    /// whichever read parses it counts it (see [`NatsKeepalive`]). Fails
-    /// closed around the write like [`Self::send_server_pong`].
+    /// whichever read parses it counts it (see [`NatsKeepalive`]).
     async fn send_keepalive_ping(&mut self, cx: &Cx) -> Result<(), NatsError> {
-        let restore_connected = self.connected;
-        if restore_connected {
-            self.connected = false;
-        }
-
-        nats_io(cx, self.stream.write_all(b"PING\r\n")).await?;
-        nats_io(cx, self.stream.flush()).await?;
+        self.send(cx, b"PING\r\n").await?;
         self.state.pings_sent.fetch_add(1, Ordering::AcqRel);
-
-        if restore_connected {
-            self.connected = true;
-        }
-
         Ok(())
     }
 
@@ -2834,10 +2846,7 @@ impl NatsConnection {
         sent.saturating_sub(self.state.pongs.load(Ordering::Acquire))
     }
 
-    /// Send UNSUB for subscriptions dropped without an unsubscribe.
-    ///
-    /// Like every multi-part write, the connection stays marked unusable
-    /// until the whole batch is flushed.
+    /// Send UNSUB for the queued subscriptions.
     async fn flush_dropped_subscriptions(&mut self, cx: &Cx) -> Result<(), NatsError> {
         self.flush_dropped_subscriptions_excluding(cx, None).await
     }
@@ -2866,23 +2875,19 @@ impl NatsConnection {
             return Ok(());
         }
         let mut cmd = String::new();
-        for sid in sids {
+        for sid in &sids {
             use std::fmt::Write as _;
             let _ = write!(cmd, "UNSUB {sid}\r\n");
         }
-        self.connected = false;
-        let write_res = async {
-            nats_io(cx, self.stream.write_all(cmd.as_bytes())).await?;
-            nats_io(cx, self.stream.flush()).await
-        }
-        .await;
-        if let Err(err) = write_res {
-            self.state.connected.store(false, Ordering::Release);
-            let _ = self.stream.shutdown(std::net::Shutdown::Both);
-            self.stream = NatsStream::Closed;
+        if let Err(err) = self.send(cx, cmd.as_bytes()).await {
+            if self.connected {
+                // Nothing was sent. The next command ends these subscriptions.
+                self.state.dropped_sids.lock().extend(sids);
+            } else {
+                self.close_transport_fail_closed();
+            }
             return Err(err);
         }
-        self.connected = true;
         Ok(())
     }
 
@@ -3151,19 +3156,12 @@ impl NatsConnection {
         self.handle_pending_messages(cx).await?;
         self.flush_dropped_subscriptions(cx).await?;
 
-        // Mark disconnected before the write so that if this
-        // future is dropped mid-write, the connection is not reused in a
-        // desynchronized state (partial PUB command on the wire).
-        self.connected = false;
-
+        // Once this returns `Ok`, PUB is definitively on the wire. Commit to
+        // Ok — any post-flush wire-read error must NOT roll the publish back
+        // via Err, or callers will retry and the broker will see the message
+        // twice.
         let command = format!("PUB {subject} {}\r\n", payload.len());
-        self.write_message(cx, command, &[payload]).await?;
-
-        // PUB is now definitively on the wire. Commit to Ok — any post-flush
-        // wire-read error must NOT roll the publish back via Err, or callers
-        // will retry and the broker will see the message twice.
-        self.connected = true;
-        Ok(())
+        self.write_message(cx, command, &[payload]).await
     }
 
     /// Sends a command with its parts and the closing line break in one write.
@@ -3182,8 +3180,7 @@ impl NatsConnection {
             message.extend_from_slice(part);
         }
         message.extend_from_slice(b"\r\n");
-        nats_io(cx, self.stream.write_all(&message)).await?;
-        nats_io(cx, self.stream.flush()).await
+        self.send(cx, &message).await
     }
 
     /// Publish a message with a reply-to subject.
@@ -3212,16 +3209,8 @@ impl NatsConnection {
 
         self.flush_dropped_subscriptions(cx).await?;
 
-        // Mark disconnected before the write so that if this
-        // future is dropped mid-write, the connection is not reused in a
-        // desynchronized state (partial PUB command on the wire).
-        self.connected = false;
-
         let command = format!("PUB {subject} {reply_to} {}\r\n", payload.len());
-        self.write_message(cx, command, &[payload]).await?;
-
-        self.connected = true;
-        Ok(())
+        self.write_message(cx, command, &[payload]).await
     }
 
     /// Publish a message with NATS v1 headers and a reply-to subject.
@@ -3284,17 +3273,9 @@ impl NatsConnection {
 
         self.flush_dropped_subscriptions(cx).await?;
 
-        // Mark disconnected before the write so that if this
-        // future is dropped mid-write, the connection is not reused in a
-        // desynchronized state (partial HPUB command on the wire).
-        self.connected = false;
-
         let command = format!("HPUB {subject} {reply_to} {header_len} {total_len}\r\n");
         self.write_message(cx, command, &[&header_block, payload])
-            .await?;
-
-        self.connected = true;
-        Ok(())
+            .await
     }
 
     /// Request/reply pattern with NATS v1 headers.
@@ -3568,17 +3549,10 @@ impl NatsConnection {
             defused: false,
         };
 
-        // Mark disconnected before write so partial command on cancellation
-        // prevents further use of the desynchronized stream.
-        self.connected = false;
-
         // Send SUB command. The guard prevents a leaked sender on write failure
         // or cancellation.
         let cmd = format!("SUB {subject} {sid}\r\n");
-        nats_io(cx, self.stream.write_all(cmd.as_bytes())).await?;
-        nats_io(cx, self.stream.flush()).await?;
-
-        self.connected = true;
+        send_frame(cx, &mut self.stream, &mut self.connected, cmd.as_bytes()).await?;
         guard.defused = true;
 
         cx.trace(&format!("nats: subscribed to {subject} (sid={sid})"));
@@ -3633,16 +3607,10 @@ impl NatsConnection {
             defused: false,
         };
 
-        // Mark disconnected before write to prevent reuse on partial write.
-        self.connected = false;
-
         // Send SUB command. Clean up the subscription entry on write failure
         // or cancellation (same as subscribe()).
         let cmd = format!("SUB {subject} {queue_group} {sid}\r\n");
-        nats_io(cx, self.stream.write_all(cmd.as_bytes())).await?;
-        nats_io(cx, self.stream.flush()).await?;
-
-        self.connected = true;
+        send_frame(cx, &mut self.stream, &mut self.connected, cmd.as_bytes()).await?;
         guard.defused = true;
 
         Ok(Subscription {
@@ -3666,17 +3634,14 @@ impl NatsConnection {
             return Err(NatsError::NotConnected);
         }
 
-        self.flush_dropped_subscriptions_excluding(cx, Some(sid))
-            .await?;
-
-        // Send UNSUB command. Mark disconnected to prevent reuse on partial write.
-        self.connected = false;
-        let cmd = format!("UNSUB {sid}\r\n");
-        nats_io(cx, self.stream.write_all(cmd.as_bytes())).await?;
-        nats_io(cx, self.stream.flush()).await?;
-        self.connected = true;
-
-        Ok(())
+        // The queue keeps it for the next command when nothing can be sent.
+        {
+            let mut dropped = self.state.dropped_sids.lock();
+            if !dropped.contains(&sid) {
+                dropped.push(sid);
+            }
+        }
+        self.flush_dropped_subscriptions(cx).await
     }
 
     /// Send PING and wait for PONG.
@@ -3689,13 +3654,11 @@ impl NatsConnection {
 
         self.flush_dropped_subscriptions(cx).await?;
 
-        // Mark disconnected before write+read so that if this future is
-        // dropped mid-exchange, the connection is not reused in a
-        // desynchronized state.
+        self.send(cx, b"PING\r\n").await?;
+        // Mark disconnected until the PONG so that if this future is dropped
+        // mid-exchange, the connection is not reused in a desynchronized
+        // state.
         self.connected = false;
-
-        nats_io(cx, self.stream.write_all(b"PING\r\n")).await?;
-        nats_io(cx, self.stream.flush()).await?;
         // The server answers PINGs in order. A PONG for an earlier keepalive
         // PING is not this one's: the commands written before this PING may
         // still be unprocessed when it arrives.

@@ -349,6 +349,143 @@ fn nats_io_observes_cancellation_published_while_retiring_waker() {
     assert!(driver.inner.read().cancel_waker_registrations.is_empty());
 }
 
+/// Has room for some bytes and cancels its caller with the last one.
+struct NarrowSocket {
+    room: usize,
+    sent: Vec<u8>,
+    caller: Cx,
+}
+
+impl AsyncWrite for NarrowSocket {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let size = bytes.len().min(this.room);
+        if size == 0 {
+            return Poll::Pending;
+        }
+        this.sent.extend_from_slice(&bytes[..size]);
+        this.room -= size;
+        if this.room == 0 {
+            this.caller
+                .cancel_with(crate::types::CancelKind::User, None);
+        }
+        Poll::Ready(Ok(size))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn a_cancellation_costs_the_connection_only_when_it_cuts_a_frame_off() {
+    const FRAME: &[u8] = b"PUB svc 5\r\nhello\r\n";
+    // Room in the socket, whether the connection was usable, whether the frame counts as sent, and
+    // whether the connection is usable afterwards.
+    for (room, usable, sent, afterwards) in [
+        (FRAME.len(), true, true, true),
+        (0, true, false, true),
+        (4, true, false, false),
+        // During the handshake the connection is not usable yet.
+        (FRAME.len(), false, true, false),
+    ] {
+        let caller: Cx = Cx::for_testing();
+        if room == 0 {
+            caller.cancel_with(crate::types::CancelKind::User, None);
+        }
+        let mut socket = NarrowSocket {
+            room,
+            sent: Vec::new(),
+            caller: caller.clone(),
+        };
+        let mut connected = usable;
+        let result = {
+            let mut send = std::pin::pin!(send_frame(&caller, &mut socket, &mut connected, FRAME));
+            let mut task = std::task::Context::from_waker(Waker::noop());
+            match send.as_mut().poll(&mut task) {
+                // The socket is full. The cancellation wakes the task.
+                Poll::Pending => send.as_mut().poll(&mut task),
+                ready => ready,
+            }
+        };
+        let seen = match result {
+            Poll::Ready(Ok(())) => true,
+            Poll::Ready(Err(NatsError::Cancelled)) => false,
+            other => panic!("{room} bytes: {other:?}"),
+        };
+        assert_eq!((seen, connected), (sent, afterwards), "{room} bytes");
+        assert_eq!(socket.sent, FRAME[..room], "{room} bytes");
+        assert!(caller.is_cancel_requested(), "{room} bytes");
+    }
+}
+
+#[test]
+fn a_plain_socket_has_nothing_to_flush_for_a_cancelled_task() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("port of the test");
+    let address = listener.local_addr().expect("address of the test");
+    let socket = std::net::TcpStream::connect(address).expect("connect to the test");
+    let mut stream = NatsStream::Plain(TcpStream::from_std(socket).expect("socket of the client"));
+    let task: Cx = Cx::for_testing();
+    task.cancel_with(crate::types::CancelKind::User, None);
+    let _current = Cx::set_current(Some(task));
+    let mut task_cx = std::task::Context::from_waker(Waker::noop());
+    assert!(matches!(
+        Pin::new(&mut stream).poll_flush(&mut task_cx),
+        Poll::Ready(Ok(()))
+    ));
+}
+
+/// The task that drives a call can be cancelled although the `Cx` of the call is not. The call then
+/// ends after its first checkpoint and before its first byte.
+#[test]
+fn a_call_that_ends_before_its_first_byte_keeps_the_connection() {
+    let caller: Cx = Cx::for_testing();
+    let driver: Cx = Cx::for_testing();
+    driver.cancel_with(crate::types::CancelKind::User, None);
+    let _current = Cx::set_current(Some(driver));
+    let mut task = std::task::Context::from_waker(Waker::noop());
+    // With a queued UNSUB the call ends there. The next command has to send what is in the queue.
+    for queued in [Vec::new(), vec![7]] {
+        for call in ["PUB", "SUB", "UNSUB", "PING"] {
+            let (mut connection, _subscription) = subscription_event_fixture(1);
+            let state = Arc::clone(&connection.state);
+            state.connected.store(true, Ordering::Release);
+            state.dropped_sids.lock().clone_from(&queued);
+            let error = {
+                let connection = &mut connection;
+                let caller = &caller;
+                let mut running = Box::pin(async move {
+                    match call {
+                        "PUB" => connection.publish_request(caller, "svc", "me", b"x").await,
+                        "SUB" => connection.subscribe(caller, "svc").await.map(drop),
+                        "UNSUB" => connection.unsubscribe(caller, 1).await,
+                        _ => connection.ping(caller).await,
+                    }
+                });
+                running.as_mut().poll(&mut task)
+            };
+            let case = format!("{call} with {queued:?} in the queue");
+            assert!(
+                matches!(error, Poll::Ready(Err(NatsError::Cancelled))),
+                "{case}: {error:?}"
+            );
+            assert!(connection.connected, "{case} lost the connection");
+            assert!(state.connected.load(Ordering::Acquire), "{case}");
+            let mut expected = queued.clone();
+            expected.extend((call == "UNSUB").then_some(1));
+            assert_eq!(*state.dropped_sids.lock(), expected, "{case}");
+        }
+    }
+}
+
 /// A budget deadline must wake work parked on a silent server; a
 /// checkpoint alone notices an expired deadline only when something
 /// polls. With two deadlines, an earlier one that does not end the call
