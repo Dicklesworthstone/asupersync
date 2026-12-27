@@ -63,9 +63,11 @@ fn truncated_datagram(error: &io::Error) -> bool {
 /// than the current view-zero encoding needs; standalone adapter users must
 /// additionally observe `max_datagram_bytes` before sending.
 ///
-/// Broadcast sends are sequential and exclude the local replica. Failure or
-/// cancellation can leave an arbitrary delivered prefix; retries are not an
-/// exactly-once transport guarantee. Unknown sources and full-buffer packets
+/// Broadcast sends are sequential and exclude the local replica. A peer that
+/// cannot be reached does not keep the packet from the ones behind it; the
+/// first failure is returned after the last peer. Cancellation can leave an
+/// arbitrary delivered prefix. Retries are not an exactly-once transport
+/// guarantee. Unknown sources and full-buffer packets
 /// are discarded with a scheduler yield, allowing controller cancellation to
 /// wake even under continuous hostile traffic. OS-level I/O errors propagate.
 pub struct UdpPbftTransport {
@@ -221,20 +223,23 @@ impl PbftPacketTransport for UdpPbftTransport {
     async fn broadcast_packet(&self, packet: Vec<u8>) -> Result<()> {
         self.validate_size(packet.len())?;
         let mut socket = self.lease()?;
+        let mut outcome = Ok(());
         for (index, address) in self.peers.iter().enumerate() {
             if index == self.local {
                 continue;
             }
-            let written = socket
-                .socket()
-                .send_to(&packet, *address)
-                .await
-                .map_err(socket_error)?;
-            if written != packet.len() {
-                return Err(invalid("PBFT UDP did not send a complete datagram"));
-            }
+            let sent = match socket.socket().send_to(&packet, *address).await {
+                Ok(written) if written == packet.len() => Ok(()),
+                Ok(_) => Err(invalid("PBFT UDP did not send a complete datagram")),
+                // Cancelled: the owner of this broadcast is going away.
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    return Err(socket_error(error));
+                }
+                Err(error) => Err(socket_error(error)),
+            };
+            outcome = outcome.and(sent);
         }
-        Ok(())
+        outcome
     }
 
     async fn receive_packet(&self, max_packet_bytes: usize) -> Result<Vec<u8>> {

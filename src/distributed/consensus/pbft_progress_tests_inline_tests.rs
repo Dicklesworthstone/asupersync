@@ -1,5 +1,6 @@
 use super::*;
 use std::future::{Future, ready};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Default)]
 struct RecordingTransport {
@@ -618,4 +619,385 @@ fn execution_retry_retains_proposal_after_ambiguous_transport_error() {
     assert_eq!(response.sequence, SequenceNumber::new(1));
     assert_eq!(response.result, Outcome::Ok(vec![6]));
     assert_eq!(driver.last_applied().unwrap(), SequenceNumber::new(1));
+}
+
+/// What a [`Script`] hands to a message loop: a message, a refusal of the
+/// transport, or the end of the transport.
+type Incoming = Result<Result<PbftMessage>>;
+
+/// Hands out `incoming` in order and reports a closed channel afterwards.
+/// Records every broadcast, and fails those that `fails` selects.
+#[derive(Default)]
+struct Script {
+    incoming: Mutex<VecDeque<Incoming>>,
+    fails: Option<fn(&PbftMessage) -> bool>,
+    sent: Mutex<Vec<PbftMessage>>,
+}
+
+impl Script {
+    fn new(incoming: impl IntoIterator<Item = Incoming>) -> Self {
+        Self {
+            incoming: Mutex::new(incoming.into_iter().collect()),
+            ..Self::default()
+        }
+    }
+
+    fn failing(mut self, fails: fn(&PbftMessage) -> bool) -> Self {
+        self.fails = Some(fails);
+        self
+    }
+
+    fn sent_phases(&self) -> Vec<PhaseKind> {
+        self.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(PbftMessage::phase)
+            .collect()
+    }
+}
+
+impl PbftTransport for Script {
+    fn send_to_replica(
+        &self,
+        _replica_id: &ReplicaId,
+        message: PbftMessage,
+    ) -> impl Future<Output = Result<()>> + Send {
+        self.broadcast(message)
+    }
+
+    fn broadcast(&self, message: PbftMessage) -> impl Future<Output = Result<()>> + Send {
+        let fails = self.fails.is_some_and(|fails| fails(&message));
+        self.sent.lock().unwrap().push(message);
+        ready(if fails {
+            Err(Error::new(ErrorKind::ConnectionLost).with_message("one peer is unreachable"))
+        } else {
+            Ok(())
+        })
+    }
+
+    fn receive(&self) -> impl Future<Output = Result<PbftMessage>> + Send {
+        ready(Err(Error::new(ErrorKind::InvalidInput).with_message(
+            "the message loops have to use receive_checked",
+        )))
+    }
+
+    fn receive_checked(&self) -> impl Future<Output = Incoming> + Send {
+        let next = self.incoming.lock().unwrap().pop_front();
+        ready(next.unwrap_or_else(|| Err(Error::new(ErrorKind::ChannelClosed))))
+    }
+}
+
+fn numbered_batch(sequence: u64) -> ConsensusBatch {
+    ConsensusBatch::new(vec![ConsensusRequest::new(
+        "client".to_owned(),
+        Time::from_millis(sequence),
+        sequence.to_le_bytes().to_vec(),
+    )])
+}
+
+fn proposal_from(sender: &str, sequence: u64) -> PbftMessage {
+    let batch = numbered_batch(sequence);
+    PbftMessage::PrePrepare {
+        view: ViewNumber::new(0),
+        sequence: SequenceNumber::new(sequence),
+        digest: MessageDigest::of(&batch).unwrap(),
+        batch,
+        replica_id: ReplicaId::new(sender.to_owned()),
+    }
+}
+
+/// Everything that replica 1 needs to execute `sequence` with replica 3 silent.
+fn round(sequence: u64) -> Vec<Incoming> {
+    let digest = MessageDigest::of(&numbered_batch(sequence)).unwrap();
+    let votes = (0..4).map(|event| vote(sequence, &digest, event));
+    std::iter::once(proposal_from("0", sequence))
+        .chain(votes)
+        .map(|message| Ok(Ok(message)))
+        .collect()
+}
+
+fn replica(id: &str, transport: Script) -> PbftExecution<Script, impl PbftStateMachine> {
+    PbftExecution::new_with_watermarks(
+        ReplicaId::new(id.to_owned()),
+        PbftConfig::new(4, 1).unwrap(),
+        transport,
+        |request: &ConsensusRequest| Outcome::Ok(request.operation.clone()),
+        PbftWatermarkConfig::new(1, 8).unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_refused_message_does_not_end_the_message_loop() {
+    // Replica 3 is faulty. It claims to be the primary, sends a vote far above
+    // the watermarks, and a packet that the transport refuses. Each of them
+    // used to end the loop of every replica that it reached.
+    let bad = || -> Vec<Incoming> {
+        vec![
+            Ok(Ok(proposal_from("3", 1))),
+            Ok(Err(
+                Error::new(ErrorKind::InvalidInput).with_message("wrong signature")
+            )),
+            Ok(Ok(vote(9_999, &MessageDigest::from_bytes([3; 32]), 1))),
+        ]
+    };
+    let incoming = || {
+        [bad(), round(1), bad(), round(2)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+    };
+    let cx = Cx::for_testing();
+
+    let execution = replica("1", Script::new(incoming()));
+    let end = futures_lite::future::block_on(execution.run(&cx)).unwrap_err();
+    assert_eq!(end.kind(), ErrorKind::ChannelClosed);
+    assert_eq!(execution.last_applied().unwrap(), SequenceNumber::new(2));
+    assert_eq!(execution.rejected_messages(), 6);
+
+    let consensus = PbftConsensus::new(
+        ReplicaId::new("1".to_owned()),
+        PbftConfig::new(4, 1).unwrap(),
+        Script::new(incoming()),
+    )
+    .unwrap();
+    let end = futures_lite::future::block_on(consensus.run(&cx)).unwrap_err();
+    assert_eq!(end.kind(), ErrorKind::ChannelClosed);
+    assert_eq!(consensus.node.last_executed(), SequenceNumber::new(2));
+    assert_eq!(consensus.rejected_messages(), 6);
+}
+
+#[test]
+fn a_transport_that_knows_no_difference_ends_the_message_loop() {
+    // The default of `receive_checked`: any error of `receive` is final.
+    let cx = Cx::for_testing();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let driver = execution(calls);
+    let end = futures_lite::future::block_on(driver.run(&cx)).unwrap_err();
+    assert_eq!(end.kind(), ErrorKind::ChannelEmpty);
+    assert_eq!(driver.rejected_messages(), 0);
+}
+
+#[test]
+fn a_vote_that_misses_a_peer_holds_back_neither_the_next_vote_nor_the_batch() {
+    // Every broadcast fails for one peer, and reaches the two others.
+    let cx = Cx::for_testing();
+    let incoming = round(1).into_iter().chain(round(2));
+    let driver = replica("1", Script::new(incoming).failing(|_| true));
+    let end = futures_lite::future::block_on(driver.run(&cx)).unwrap_err();
+    assert_eq!(end.kind(), ErrorKind::ChannelClosed);
+    assert_eq!(driver.last_applied().unwrap(), SequenceNumber::new(2));
+    assert_eq!(
+        driver.node.transport.sent_phases(),
+        [
+            PhaseKind::Prepare,
+            PhaseKind::Commit,
+            PhaseKind::Checkpoint,
+            PhaseKind::Prepare,
+            PhaseKind::Commit,
+            PhaseKind::Checkpoint,
+        ]
+    );
+    assert_eq!(driver.rejected_messages(), 6);
+}
+
+#[test]
+fn a_checkpoint_that_misses_a_peer_does_not_hold_back_the_batches_behind_it() {
+    // Sequences 2 and 3 are complete before 1, so one vote executes all three.
+    let cx = Cx::for_testing();
+    let incoming = [2, 3, 1].into_iter().flat_map(round);
+    let driver = replica(
+        "1",
+        Script::new(incoming).failing(|message| matches!(message, PbftMessage::Checkpoint { .. })),
+    );
+    let end = futures_lite::future::block_on(driver.run(&cx)).unwrap_err();
+    assert_eq!(end.kind(), ErrorKind::ChannelClosed);
+    assert_eq!(driver.last_applied().unwrap(), SequenceNumber::new(3));
+    assert_eq!(
+        driver.rejected_messages(),
+        1,
+        "one message answered with three checkpoints"
+    );
+}
+
+#[test]
+fn the_vote_of_the_primary_follows_a_proposal_that_missed_a_peer() {
+    // With replica 3 unreachable, replicas 1 and 2 need the vote of the
+    // primary: their own two are no quorum.
+    let cx = Cx::for_testing();
+    let transport =
+        Script::default().failing(|message| matches!(message, PbftMessage::PrePrepare { .. }));
+    let driver = replica("0", transport);
+    let request = numbered_batch(1).requests.remove(0);
+    let error = futures_lite::future::block_on(driver.submit_request(&cx, request)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost);
+    assert_eq!(
+        driver.node.transport.sent_phases(),
+        [PhaseKind::PrePrepare, PhaseKind::Prepare]
+    );
+}
+
+#[test]
+fn a_new_view_follows_a_view_change_that_missed_a_peer() {
+    // Replica 1 leads view 1 and installs it with its own `ViewChange` as the
+    // third one. Without the `NewView` the others would wait for it for ever.
+    let cx = Cx::for_testing();
+    let transport =
+        Script::default().failing(|message| matches!(message, PbftMessage::ViewChange { .. }));
+    let driver = replica("1", transport);
+    let error = futures_lite::future::block_on(async {
+        let first = driver.initiate_view_change(&cx).await.unwrap_err();
+        for sender in ["2", "3"] {
+            let message = PbftMessage::ViewChange {
+                new_view: ViewNumber::new(1),
+                replica_id: ReplicaId::new(sender.to_owned()),
+                certificates: Vec::new(),
+            };
+            driver.process_message(&cx, message).await.unwrap();
+        }
+        first
+    });
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost);
+    assert_eq!(driver.view(), ViewNumber::new(1));
+    assert_eq!(
+        driver.node.transport.sent_phases(),
+        [PhaseKind::ViewChange, PhaseKind::NewView]
+    );
+
+    // The same the other way round: its own `ViewChange` completes the quorum.
+    let transport =
+        Script::default().failing(|message| matches!(message, PbftMessage::ViewChange { .. }));
+    let driver = replica("1", transport);
+    futures_lite::future::block_on(async {
+        for sender in ["2", "3"] {
+            let message = PbftMessage::ViewChange {
+                new_view: ViewNumber::new(1),
+                replica_id: ReplicaId::new(sender.to_owned()),
+                certificates: Vec::new(),
+            };
+            // The second one makes `f + 1`, and replica 1 joins by itself.
+            let _ = driver.process_message(&cx, message).await;
+        }
+    });
+    assert_eq!(driver.view(), ViewNumber::new(1));
+    assert_eq!(
+        driver.node.transport.sent_phases(),
+        [PhaseKind::ViewChange, PhaseKind::NewView]
+    );
+}
+
+#[test]
+fn a_history_that_a_checkpoint_contradicts_ends_the_message_loop() {
+    let cx = Cx::for_testing();
+    let forged = |sender: &str| {
+        Ok(Ok(PbftMessage::Checkpoint {
+            sequence: SequenceNumber::new(1),
+            state_digest: MessageDigest::from_bytes([0xEE; 32]),
+            replica_id: ReplicaId::new(sender.to_owned()),
+        }))
+    };
+    let mut incoming = round(1);
+    incoming.extend(["0", "2", "3"].map(forged));
+    incoming.extend(round(2));
+    let driver = replica("1", Script::new(incoming));
+    let end = futures_lite::future::block_on(driver.run(&cx)).unwrap_err();
+    assert_eq!(end.kind(), ErrorKind::InvalidStateTransition);
+    assert!(end.to_string().contains("contradicts the checkpoint"));
+    assert_eq!(driver.last_applied().unwrap(), SequenceNumber::new(1));
+    assert_eq!(
+        driver.node.transport.incoming.lock().unwrap().len(),
+        5,
+        "the loop has not taken anything behind the contradiction"
+    );
+    // A loop that is started again does not take a single message.
+    let again = futures_lite::future::block_on(driver.run(&cx)).unwrap_err();
+    assert!(again.to_string().contains("contradicts the checkpoint"));
+    assert_eq!(driver.node.transport.incoming.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn an_application_that_has_panicked_ends_the_message_loop() {
+    let cx = Cx::for_testing();
+    let calls = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&calls);
+    let driver = PbftExecution::new(
+        ReplicaId::new("1".to_owned()),
+        PbftConfig::new(4, 1).unwrap(),
+        Script::new([1, 2, 3].into_iter().flat_map(round)),
+        move |_request: &ConsensusRequest| -> Outcome<Vec<u8>, String> {
+            seen.fetch_add(1, Ordering::SeqCst);
+            panic!("application failed after mutation")
+        },
+    )
+    .unwrap();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        futures_lite::future::block_on(driver.run(&cx))
+    }));
+    assert!(panicked.is_err());
+    let left = driver.node.transport.incoming.lock().unwrap().len();
+    assert_eq!(left, 10);
+    let end = futures_lite::future::block_on(driver.run(&cx)).unwrap_err();
+    assert_eq!(end.kind(), ErrorKind::InvalidStateTransition);
+    assert_eq!(
+        driver.node.transport.incoming.lock().unwrap().len(),
+        left - 1,
+        "the first message ended it"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Refuses every message, for ever, and cancels its owner at the hundredth.
+struct EndlessRefusals {
+    cx: Cx,
+    received: AtomicU64,
+}
+
+impl PbftTransport for EndlessRefusals {
+    fn send_to_replica(
+        &self,
+        _replica_id: &ReplicaId,
+        _message: PbftMessage,
+    ) -> impl Future<Output = Result<()>> + Send {
+        ready(Ok(()))
+    }
+
+    fn broadcast(&self, _message: PbftMessage) -> impl Future<Output = Result<()>> + Send {
+        ready(Ok(()))
+    }
+
+    fn receive(&self) -> impl Future<Output = Result<PbftMessage>> + Send {
+        ready(Err(Error::new(ErrorKind::ChannelClosed)))
+    }
+
+    fn receive_checked(&self) -> impl Future<Output = Incoming> + Send {
+        let received = self.received.fetch_add(1, Ordering::SeqCst) + 1;
+        if received == 100 {
+            self.cx.cancel_fast(crate::types::CancelKind::User);
+        }
+        ready(Ok(if received.is_multiple_of(2) {
+            Err(Error::new(ErrorKind::InvalidInput))
+        } else {
+            Ok(proposal_from("3", 1))
+        }))
+    }
+}
+
+#[test]
+fn a_cancelled_message_loop_ends_in_an_endless_row_of_refused_messages() {
+    let cx = Cx::for_testing();
+    let driver = PbftExecution::new(
+        ReplicaId::new("1".to_owned()),
+        PbftConfig::new(4, 1).unwrap(),
+        EndlessRefusals {
+            cx: cx.clone(),
+            received: AtomicU64::new(0),
+        },
+        |request: &ConsensusRequest| Outcome::Ok(request.operation.clone()),
+    )
+    .unwrap();
+    let end = futures_lite::future::block_on(driver.run(&cx)).unwrap_err();
+    assert!(end.is_cancelled(), "{end}");
+    assert_eq!(driver.node.transport.received.load(Ordering::SeqCst), 100);
+    assert_eq!(driver.rejected_messages(), 100);
 }

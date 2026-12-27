@@ -1,11 +1,13 @@
 use super::*;
 use crate::cx::Cx;
 use crate::distributed::consensus::authenticated::{
-    AuthenticatedPbftNode, PbftIngressOutcome, PbftMembership,
+    AuthenticatedPbftNode, AuthenticatedPbftTransport, PbftIngressOutcome, PbftMembership,
 };
-use crate::distributed::consensus::pbft::{PbftConfig, PbftMessage, PbftStateMachine};
+use crate::distributed::consensus::pbft::{
+    PbftConfig, PbftExecution, PbftMessage, PbftStateMachine,
+};
 use crate::distributed::consensus::types::{
-    ConsensusRequest, ConsensusResponse, MessageDigest, SequenceNumber, ViewNumber,
+    ConsensusBatch, ConsensusRequest, ConsensusResponse, MessageDigest, SequenceNumber, ViewNumber,
 };
 use crate::runtime::RuntimeBuilder;
 use crate::types::{CancelKind, Outcome, Time};
@@ -421,4 +423,125 @@ fn native_constructor_and_send_bounds_fail_before_datagram_delivery() {
         assert!(wire.socket.lock().is_some());
     });
     assert!(runtime.is_quiescent());
+}
+
+#[test]
+fn a_broadcast_reaches_the_peers_behind_one_that_cannot_be_reached() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    runtime.block_on(async {
+        let (mut sockets, mut routes) = sockets();
+        // The first peer lives at a documentation address (RFC 5737), to which
+        // no system sends from a socket that is bound to the loopback address.
+        routes[1] = "192.0.2.1:9".parse().unwrap();
+        let authority = auth(0, 4096);
+        let sender = UdpSocket::from_std(sockets.remove(0)).unwrap();
+        let wire = UdpPbftTransport::new(sender, &authority, routes).unwrap();
+        for packet in [b"first".to_vec(), b"second".to_vec()] {
+            assert!(wire.broadcast_packet(packet.clone()).await.is_err());
+            for peer in [2, 3] {
+                let socket = &sockets[peer - 1];
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut received = [0; 16];
+                let (length, _) = socket.recv_from(&mut received).unwrap();
+                assert_eq!(received[..length], packet, "replica {peer}");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_message_loop_over_udp_outlives_forged_cut_off_and_oversized_packets() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    runtime.block_on(async {
+        let cx = Cx::current().unwrap();
+        let (mut sockets, routes) = sockets();
+        let authority = auth(1, 4096);
+        let replica = PbftExecution::new(
+            authority.local_replica().clone(),
+            PbftConfig::new(4, 1).unwrap(),
+            AuthenticatedPbftTransport::new(
+                UdpPbftTransport::new(
+                    UdpSocket::from_std(sockets.remove(1)).unwrap(),
+                    &authority,
+                    routes.clone(),
+                )
+                .unwrap(),
+                Arc::clone(&authority),
+            ),
+            Application::default(),
+        )
+        .unwrap();
+        // The sockets of replicas 0, 2 and 3 are left.
+        let send = |from: usize, packet: &[u8]| {
+            let socket = &sockets[from.saturating_sub(1)];
+            assert_eq!(socket.send_to(packet, routes[1]).unwrap(), packet.len());
+        };
+        let good = auth(3, 4096)
+            .seal(
+                None,
+                &PbftMessage::Prepare {
+                    view: ViewNumber::new(0),
+                    sequence: SequenceNumber::new(1),
+                    digest: MessageDigest::of(&"no proposal").unwrap(),
+                    replica_id: ReplicaId::new("3".into()),
+                },
+            )
+            .unwrap();
+        let mut forged = good.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        let cut_off = good[..good.len() / 2].to_vec();
+        let oversized = vec![0; authority.max_packet_bytes() + 1];
+
+        let mut run = Box::pin(replica.run(&cx));
+        // The oversized one never gets out of the transport, so it is not counted.
+        for (sequence, bad, counted) in [(1, forged, 1), (2, cut_off, 2), (3, oversized, 2)] {
+            send(3, &bad);
+            let mut request = request();
+            request.timestamp = Time::from_millis(sequence);
+            let batch = ConsensusBatch::new(vec![request]);
+            let digest = MessageDigest::of(&batch).unwrap();
+            let (view, sequence) = (ViewNumber::new(0), SequenceNumber::new(sequence));
+            let proposal = PbftMessage::PrePrepare {
+                view,
+                sequence,
+                digest: digest.clone(),
+                batch,
+                replica_id: ReplicaId::new("0".into()),
+            };
+            send(0, &auth(0, 4096).seal(None, &proposal).unwrap());
+            for from in [0, 2] {
+                let replica_id = ReplicaId::new(from.to_string());
+                let prepare = PbftMessage::Prepare {
+                    view,
+                    sequence,
+                    digest: digest.clone(),
+                    replica_id: replica_id.clone(),
+                };
+                let commit = PbftMessage::Commit {
+                    view,
+                    sequence,
+                    digest: digest.clone(),
+                    replica_id,
+                };
+                for vote in [prepare, commit] {
+                    send(from, &auth(from, 4096).seal(None, &vote).unwrap());
+                }
+            }
+            let applied = poll_fn(|task| {
+                if let Poll::Ready(end) = run.as_mut().poll(task) {
+                    panic!("the message loop ended: {end:?}");
+                }
+                if replica.last_applied().unwrap() == sequence {
+                    return Poll::Ready(());
+                }
+                Poll::Pending
+            });
+            crate::time::timeout(cx.now(), Duration::from_secs(5), applied)
+                .await
+                .expect("the valid messages behind a bad packet");
+            assert_eq!(replica.rejected_messages(), counted);
+        }
+    });
 }

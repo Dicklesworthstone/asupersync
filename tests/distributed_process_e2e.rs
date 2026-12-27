@@ -4,7 +4,8 @@
 //! runtime, and so is the node that takes the region over. Each scenario prints rows behind
 //! `E2E_ROW `, one JSON object per step. Suite: asupersync-bi2462.294.11; its other scenarios join
 //! this file together with the repairs that they prove. E2E-DIST-01 is about the symbol router and
-//! needs sockets, but no second process. In E2E-DIST-05 the other process is a worker that
+//! needs sockets, but no second process. E2E-DIST-04 runs a PBFT group with a faulty replica, each
+//! replica in a task with a socket of its own. In E2E-DIST-05 the other process is a worker that
 //! learns from signed epochs which capability tokens are revoked.
 //!
 //! `E2E_DIST_PLANT=old_sync` puts `RegionBridge::sync`, which sends nothing, in the place of
@@ -20,8 +21,12 @@
 // `recursion_limit`; see tests/symbol_durable_process.rs.
 #![recursion_limit = "256"]
 
-use asupersync::Cx;
 use asupersync::cx::{MacaroonToken, RevocationClocks, RevocationLimits, RevocationSet};
+use asupersync::distributed::consensus::pbft::{PbftExecution, PbftMessage};
+use asupersync::distributed::consensus::{
+    AuthenticatedPbftTransport, ConsensusRequest, MessageDigest, PbftAuthenticator, PbftConfig,
+    PbftMembership, PbftPacketTransport, ReplicaId, SequenceNumber, UdpPbftTransport, ViewNumber,
+};
 use asupersync::distributed::distribution::{DistributionConfig, SymbolDistributor};
 use asupersync::distributed::symbol_service::checkpoint::{
     CheckpointConfig, CheckpointError, ManifestLimits, RecoveryManifest, ReplicatedCheckpoint,
@@ -48,6 +53,7 @@ use asupersync::remote::{
 };
 use asupersync::runtime::{JoinError, RuntimeBuilder, SpawnError, TaskHandle};
 use asupersync::security::{AuthKey, SecurityContext};
+use asupersync::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use asupersync::tls::{
     Certificate, CertificateChain, CertificatePin, CertificatePinSet, ClientAuth, PrivateKey,
     RootCertStore, TlsAcceptor, TlsAcceptorBuilder, TlsConnector, TlsConnectorBuilder,
@@ -56,8 +62,12 @@ use asupersync::transport::{
     DispatchConfig, DispatchStrategy, Endpoint, EndpointId, RoutingTable, SymbolDatagramLimits,
     SymbolDispatcher, SymbolRouter, UdpSymbolSink,
 };
-use asupersync::types::{Budget, ObjectId, RegionId, Symbol, SymbolId, SymbolKind, TaskId, Time};
+use asupersync::types::{
+    Budget, ObjectId, Outcome, RegionId, Symbol, SymbolId, SymbolKind, TaskId, Time,
+};
 use asupersync::util::DetRng;
+use asupersync::{Cx, Error, ErrorKind};
+use nkeys::{KeyPair, KeyPairType};
 use std::io::{self, BufRead, Read, Write};
 use std::net::{SocketAddr, TcpListener, UdpSocket as StdUdpSocket};
 use std::path::PathBuf;
@@ -1102,6 +1112,181 @@ fn e2e_dist_03_no_level_says_synced_without_a_replica() {
                 assert!(origin.bridge.sync_state.pending_ops > 0);
                 assert_eq!(origin.bridge.sync_state.last_synced_sequence, 0);
             }
+        }
+    });
+}
+
+/// The packets of one replica, over two clones of its socket. A [`UdpPbftTransport`] allows one
+/// operation at a time, and the message loop always receives, so a second one has to send.
+struct Packets {
+    receiver: UdpPbftTransport,
+    sender: Arc<AsyncMutex<UdpPbftTransport>>,
+}
+
+impl Packets {
+    async fn sender(&self) -> Result<OwnedMutexGuard<UdpPbftTransport>, Error> {
+        let cx = Cx::current().expect("inside a task");
+        OwnedMutexGuard::lock(Arc::clone(&self.sender), &cx)
+            .await
+            .map_err(|_| Error::new(ErrorKind::Cancelled))
+    }
+}
+
+impl PbftPacketTransport for Packets {
+    async fn send_packet(&self, to: &ReplicaId, packet: Vec<u8>) -> Result<(), Error> {
+        self.sender().await?.send_packet(to, packet).await
+    }
+
+    async fn broadcast_packet(&self, packet: Vec<u8>) -> Result<(), Error> {
+        self.sender().await?.broadcast_packet(packet).await
+    }
+
+    async fn receive_packet(&self, limit: usize) -> Result<Vec<u8>, Error> {
+        self.receiver.receive_packet(limit).await
+    }
+}
+
+/// Four replicas on sockets of their own. Replica 3 is the faulty one: it has its key and its
+/// address, but no message of it is valid. Before every second request it sends each of the others
+/// a datagram with a wrong signature and one that is cut off. The first of them used to end the
+/// message loop of a replica.
+#[test]
+fn e2e_dist_04_a_faulty_replica_ends_no_message_loop() {
+    const REQUESTS: u64 = 50;
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    run(|cx| async move {
+        let sockets = [(); 4].map(|()| StdUdpSocket::bind("127.0.0.1:0").unwrap());
+        let routes = sockets.each_ref().map(|it| it.local_addr().unwrap());
+        let ports = routes.map(|address| address.port());
+        let key = |index| KeyPair::new_from_raw(KeyPairType::User, [index + 1; 32]).unwrap();
+        let keys = [0, 1, 2, 3].map(|index| key(index).public_key());
+        let members = PbftMembership::new([4; 32], 1, &keys).unwrap();
+        let authority = |index: u8| {
+            let id = ReplicaId::new(index.to_string());
+            Arc::new(PbftAuthenticator::new(members.clone(), id, key(index), 4096).unwrap())
+        };
+
+        let mut replicas = Vec::new();
+        let mut loops = Vec::new();
+        for (index, socket) in (0..3).zip(&sockets) {
+            let authority = authority(index);
+            let udp = || {
+                let socket = UdpSocket::from_std(socket.try_clone().unwrap()).unwrap();
+                UdpPbftTransport::new(socket, &authority, routes.to_vec()).unwrap()
+            };
+            let packets = Packets {
+                receiver: udp(),
+                sender: Arc::new(AsyncMutex::new(udp())),
+            };
+            // A result names the place of its request, so equal results mean an equal order.
+            let mut place = 0;
+            let application = move |request: &ConsensusRequest| {
+                place += 1;
+                let operation = String::from_utf8_lossy(&request.operation);
+                Outcome::Ok(format!("{place}: {operation}").into_bytes())
+            };
+            let replica = PbftExecution::new(
+                authority.local_replica().clone(),
+                PbftConfig::new(4, 1).unwrap(),
+                AuthenticatedPbftTransport::new(packets, authority),
+                application,
+            );
+            let replica = Arc::new(replica.unwrap());
+            replicas.push(Arc::clone(&replica));
+            loops.push(
+                cx.spawn(move |cx| async move { replica.run(&cx).await })
+                    .unwrap(),
+            );
+        }
+
+        let vote = PbftMessage::Prepare {
+            view: ViewNumber::new(0),
+            sequence: SequenceNumber::new(1),
+            digest: MessageDigest::of(&"nothing that anybody proposed").unwrap(),
+            replica_id: ReplicaId::new("3".to_owned()),
+        };
+        let mut forged = authority(3).seal(None, &vote).unwrap();
+        let cut_off = forged[..forged.len() / 2].to_vec();
+        *forged.last_mut().unwrap() ^= 1;
+
+        let row = |step: &str, expected: &str, observed: &str, started: Instant| {
+            let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
+            println!(
+                "E2E_ROW {{\"schema_version\":1,\"bead_id\":\"asupersync-bi2462.183\",\
+                 \"scenario_id\":\"E2E-DIST-04\",\"step\":\"{step}\",\"commit\":\"{commit}\",\
+                 \"pid\":{},\"ports\":{ports:?},\"faulty_replica\":3,\"truncated_at\":{},\
+                 \"expected_outcome\":\"{expected}\",\"observed_outcome\":\"{observed}\",\
+                 \"duration_ms\":{}}}",
+                std::process::id(),
+                cut_off.len(),
+                started.elapsed().as_millis()
+            );
+            assert_eq!(observed, expected, "{step}");
+        };
+        let started = Instant::now();
+        let mut committed = 0;
+        for number in 1..=REQUESTS {
+            if number % 2 == 1 {
+                for datagram in [&forged, &cut_off] {
+                    for peer in &routes[..3] {
+                        let sent = sockets[3].send_to(datagram, peer).unwrap();
+                        assert_eq!(sent, datagram.len());
+                    }
+                }
+            }
+            let operation = format!("request {number}");
+            let time = Time::from_millis(number);
+            let request =
+                ConsensusRequest::new("client".to_owned(), time, operation.clone().into_bytes());
+            replicas[0]
+                .submit_request(&cx, request.clone())
+                .await
+                .unwrap();
+            let expected = (
+                SequenceNumber::new(number),
+                Outcome::Ok(format!("{number}: {operation}").into_bytes()),
+            );
+            let limit = Instant::now() + PATIENT;
+            let everywhere = || {
+                replicas.iter().all(|replica| {
+                    let response = replica.committed_response(&request).unwrap();
+                    response.is_some_and(|it| (it.sequence, it.result) == expected)
+                })
+            };
+            while !everywhere() && Instant::now() < limit {
+                asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+            }
+            if !everywhere() {
+                break;
+            }
+            committed = number;
+        }
+        row(
+            "fifty requests beside a faulty replica",
+            "50 committed on replicas 0 to 2 with the same results",
+            &format!("{committed} committed on replicas 0 to 2 with the same results"),
+            started,
+        );
+        let started = Instant::now();
+        let active = loops.iter().filter(|task| !task.is_finished()).count();
+        row(
+            "the message loops afterwards",
+            "3 active",
+            &format!("{active} active"),
+            started,
+        );
+        let rejected: Vec<_> = replicas.iter().map(|it| it.rejected_messages()).collect();
+        row(
+            "the bad datagrams that each replica counted",
+            "[50, 50, 50]",
+            &format!("{rejected:?}"),
+            started,
+        );
+        for mut task in loops {
+            task.abort();
+            let end = asupersync::time::timeout(cx.now(), PATIENT, task.join(&cx)).await;
+            let end = end.expect("a cancelled message loop ends");
+            assert!(!matches!(end, Ok(Ok(()))), "{end:?}");
         }
     });
 }

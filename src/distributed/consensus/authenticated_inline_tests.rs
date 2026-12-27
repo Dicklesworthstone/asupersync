@@ -388,3 +388,42 @@ fn transport_signs_actual_sends_and_verifies_actual_receives() {
     assert!(futures_lite::future::block_on(sender.broadcast(vote("2"))).is_err());
     assert!(wire.sent.lock().unwrap().is_empty());
 }
+
+/// Hands out `packets` in order, then reports a closed channel.
+struct Packets(Mutex<std::collections::VecDeque<Vec<u8>>>);
+
+impl PbftPacketTransport for Packets {
+    async fn send_packet(&self, _recipient: &ReplicaId, _packet: Vec<u8>) -> Result<()> {
+        Ok(())
+    }
+    async fn broadcast_packet(&self, _packet: Vec<u8>) -> Result<()> {
+        Ok(())
+    }
+    async fn receive_packet(&self, _max_packet_bytes: usize) -> Result<Vec<u8>> {
+        let next = self.0.lock().unwrap().pop_front();
+        next.ok_or_else(|| Error::new(ErrorKind::ChannelClosed))
+    }
+}
+
+#[test]
+fn a_refused_packet_is_not_the_end_of_the_transport() {
+    let good = auth(0, 4096).seal(None, &vote("0")).unwrap();
+    let mut forged = good.clone();
+    *forged.last_mut().unwrap() ^= 1;
+    let cut_off = good[..good.len() / 2].to_vec();
+    let oversized = vec![0; auth(1, 4096).max_packet_bytes() + 1];
+    let bad = [forged, cut_off, oversized, Vec::new()];
+    let packets = bad.iter().cloned().chain([good]).collect();
+    let receiver =
+        AuthenticatedPbftTransport::new(Packets(Mutex::new(packets)), Arc::new(auth(1, 4096)));
+    futures_lite::future::block_on(async {
+        for _ in &bad {
+            let refused = receiver.receive_checked().await.expect("the wire is open");
+            assert_eq!(refused.unwrap_err().kind(), ErrorKind::InvalidInput);
+        }
+        let message = receiver.receive_checked().await.unwrap().unwrap();
+        assert!(matches!(message, PbftMessage::Prepare { .. }));
+        let end = receiver.receive_checked().await.unwrap_err();
+        assert_eq!(end.kind(), ErrorKind::ChannelClosed);
+    });
+}

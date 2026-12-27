@@ -506,3 +506,89 @@ fn native_idle_udp_retry_ticks_recover_loss_and_retire_owned_receives() {
         assert!(runtime.is_quiescent());
     }
 }
+
+/// Receives nothing. Every send fails, and the fifth packet cancels the owner.
+struct DeadWire {
+    cx: Cx,
+    sent: InboxMutex<Vec<Vec<u8>>>,
+}
+
+impl PbftPacketTransport for Arc<DeadWire> {
+    async fn send_packet(&self, _: &ReplicaId, packet: Vec<u8>) -> Result<()> {
+        self.broadcast_packet(packet).await
+    }
+    async fn broadcast_packet(&self, packet: Vec<u8>) -> Result<()> {
+        let mut sent = self.sent.lock();
+        sent.push(packet);
+        if sent.len() == 5 {
+            self.cx.cancel_fast(CancelKind::User);
+        }
+        Err(Error::new(ErrorKind::ConnectionLost))
+    }
+    async fn receive_packet(&self, _: usize) -> Result<Vec<u8>> {
+        std::future::pending().await
+    }
+}
+
+#[test]
+fn a_retry_that_misses_a_peer_does_not_end_the_pump_and_goes_on_with_the_next_frame() {
+    let cx = Cx::for_testing();
+    let wire = Arc::new(DeadWire {
+        cx: cx.clone(),
+        sent: InboxMutex::default(),
+    });
+    let mut node = AuthenticatedPbftNode::new_with_recovery(
+        PbftConfig::new(4, 1).unwrap(),
+        Arc::clone(&wire),
+        auth(0),
+        |request: &ConsensusRequest| Outcome::Ok(request.operation.clone()),
+    )
+    .unwrap();
+    futures_lite::future::block_on(async {
+        // The proposal and the vote of the primary, both kept for a retry.
+        let submitted = node.submit_request(&cx, request()).await.unwrap_err();
+        assert_eq!(submitted.kind(), ErrorKind::ConnectionLost);
+        assert_eq!(wire.sent.lock().len(), 2);
+        // Single steps report the failure and stay at their frame.
+        for _ in 0..2 {
+            let step = node.retry_pending(&cx, 1).await.unwrap_err();
+            assert_eq!(step.kind(), ErrorKind::ConnectionLost);
+        }
+        assert!(node.outbox.as_ref().unwrap().lock().cursor.is_none());
+        wire.sent.lock().truncate(2);
+        assert_eq!(node.rejected_messages(), 0);
+
+        let end = node
+            .run_with_retries(&cx, Duration::from_millis(1), 1)
+            .await
+            .unwrap_err();
+        assert!(end.is_cancelled(), "{end}");
+    });
+    let sent = wire.sent.lock();
+    assert_eq!(sent.len(), 5);
+    assert_eq!(sent[2..4], sent[..2], "both frames, one in each step");
+    assert_eq!(sent[4], sent[0]);
+    assert!(node.rejected_messages() >= 2);
+}
+
+#[test]
+fn a_spawned_task_can_own_every_loop_of_a_signed_node() {
+    fn spawnable(_: impl Future + Send) {}
+    let cx = Cx::for_testing();
+    let wire = Arc::new(DeadWire {
+        cx: cx.clone(),
+        sent: InboxMutex::default(),
+    });
+    let mut node = AuthenticatedPbftNode::new_with_recovery(
+        PbftConfig::new(4, 1).unwrap(),
+        wire,
+        auth(0),
+        |request: &ConsensusRequest| Outcome::Ok(request.operation.clone()),
+    )
+    .unwrap();
+    let pause = Duration::from_millis(1);
+    spawnable(node.run(&cx));
+    spawnable(node.run_with_retries(&cx, pause, 1));
+    spawnable(node.submit_and_wait(&cx, request()));
+    spawnable(node.submit_with_retries(&cx, request(), pause, pause, 1));
+}

@@ -7,9 +7,10 @@
 //! from [`crate::types::symbol`].
 //!
 //! Additionally provides an experimental PBFT consensus implementation.
-//! Only its normal-case path exists: view changes, stable checkpoints and
-//! log pruning are unfinished, so it is not yet Byzantine-fault-tolerant.
-//! See [`consensus`] for the supported boundary.
+//! The normal case, view changes, checkpoints and log pruning exist, but the
+//! caller has to start a view change, the signed transport refuses its messages,
+//! and nothing survives a restart. Do not rely on it for Byzantine fault
+//! tolerance. See [`consensus`] for the supported boundary.
 //!
 //! # Modules
 //!
@@ -20,7 +21,7 @@
 //! - [`distribution`]: Quorum-based symbol distribution
 //! - [`recovery`]: Region recovery protocol
 //! - [`bridge`]: Local-to-distributed region bridge
-//! - [`consensus`]: Experimental PBFT consensus (normal-case path only)
+//! - [`consensus`]: Experimental PBFT consensus
 //! - [`membership`]: SWIM-style cluster membership and failure detection
 
 pub mod adaptive_layout;

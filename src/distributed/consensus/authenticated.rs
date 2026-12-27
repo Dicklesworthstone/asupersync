@@ -465,6 +465,14 @@ impl<T: PbftPacketTransport> PbftTransport for AuthenticatedPbftTransport<T> {
             .await?;
         self.auth.open(&packet).map_err(protocol_error)
     }
+
+    async fn receive_checked(&self) -> Result<Result<PbftMessage>> {
+        let packet = self
+            .packets
+            .receive_packet(self.auth.max_packet_bytes())
+            .await?;
+        Ok(self.auth.open(&packet).map_err(protocol_error))
+    }
 }
 
 #[cfg(test)]

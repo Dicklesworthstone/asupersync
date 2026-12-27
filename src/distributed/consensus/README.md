@@ -14,6 +14,8 @@ This module contains an **experimental** implementation of Practical Byzantine F
 
 - **Unsigned core message boundary**: `PbftNode` / `PbftExecution` validate structural quorum certificates (`2f+1` distinct canonical replica witnesses) without cryptographic signatures; authenticated view-change wire support is not yet wired into `PbftAuthenticator`.
 - **No durable crash recovery or checkpoint state transfer**: state is process-local; a replica that falls behind a pruned stable checkpoint requires external catch-up rather than built-in state transfer.
+- **Nothing starts a view change by itself**: a caller that sees no progress has to call `initiate_view_change` on the live replicas. A group behind the authenticated adapter does not survive the loss of its primary, because that adapter refuses the messages of a view change.
+- **Lost messages are not repeated by `run`**: a retry of the request sends the proposal again, but not the votes. The retransmission of `AuthenticatedPbftNode` is opt-in.
 - **Progress depends on synchrony assumptions**: safety requires `<= f` faulty replicas among `3f+1` and honest certificate assumptions; liveness additionally requires eventually bounded message delivery, at least `2f+1` responsive replicas, and a non-faulty primary in the installed view.
 - **No dynamic reconfiguration**.
 
@@ -30,6 +32,6 @@ Tracked by `asupersync-v8mszr` (implementation) and `asupersync-bi2462.124` (whe
 
 ## Usage
 
-Use `PbftExecution` with your own `PbftStateMachine` to execute requests and drive view changes. See the rustdoc of `pbft::PbftExecution` and the module's tests for complete examples.
+Use `PbftExecution` with your own `PbftStateMachine` to execute requests and drive view changes. `PbftExecution::run` skips and counts messages that the transport or the protocol refuses (`rejected_messages`); it ends when the transport is finished, when its context is cancelled, or when the replica itself cannot go on. See the rustdoc of `pbft::PbftExecution` and the module's tests for complete examples.
 
 `PbftConsensus::submit` is **deprecated**: it forwards the request and then returns a fixed placeholder response (`b"consensus result"`, view 0, sequence 0). It does not wait for, or return, the replicated result. It remains exported only for compatibility.

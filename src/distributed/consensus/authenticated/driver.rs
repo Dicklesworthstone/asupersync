@@ -118,6 +118,7 @@ impl<T: PbftPacketTransport> PbftTransport for PrimaryVotingTransport<T> {
             }),
             _ => None,
         };
+        let mut outcome = Ok(());
         if let Some(cache) = &self.2 {
             let mut frames = vec![retry::Frame::signed(&self.0.auth, None, &message)?];
             if let Some(prepare) = &prepare {
@@ -127,15 +128,16 @@ impl<T: PbftPacketTransport> PbftTransport for PrimaryVotingTransport<T> {
             // A retry uses these exact signatures, not a newly assigned slot.
             let frames = cache.lock().remember(frames)?;
             for frame in frames {
-                self.0.packets.broadcast_packet(frame.bytes.clone()).await?;
+                let sent = self.0.packets.broadcast_packet(frame.bytes.clone()).await;
+                outcome = outcome.and(sent);
             }
-            return Ok(());
+            return outcome;
         }
-        self.0.broadcast(message).await?;
-        if let Some(prepare) = prepare {
-            self.0.broadcast(prepare).await?;
+        // The vote of the primary follows a proposal that missed one peer.
+        for message in std::iter::once(message).chain(prepare) {
+            outcome = outcome.and(self.0.broadcast(message).await);
         }
-        Ok(())
+        outcome
     }
 
     async fn receive(&self) -> Result<PbftMessage> {
@@ -277,7 +279,7 @@ impl<T: PbftPacketTransport, S: PbftStateMachine> AuthenticatedPbftNode<T, S> {
         until_stopped(cx, async {
             self.prepare_submission(&request)?;
             self.driver.submit_request(cx, request).await?;
-            self.drain_reordered(cx).await?;
+            self.drain_reordered(cx, false).await?;
             Ok(())
         })
         .await
@@ -290,7 +292,16 @@ impl<T: PbftPacketTransport, S: PbftStateMachine> AuthenticatedPbftNode<T, S> {
     /// log, so delayed duplicate proposals cannot terminate a healthy pump.
     /// Application or protocol errors after admission are returned as `Err`.
     pub async fn process_packet(&mut self, cx: &Cx, packet: &[u8]) -> Result<PbftIngressOutcome> {
-        until_stopped(cx, self.admit_packet(cx, packet)).await
+        until_stopped(cx, self.admit_packet(cx, packet, false)).await
+    }
+
+    /// Number of messages that the pumps of this node skipped: packets that the
+    /// signature check or the reorder window refused, and signed messages that
+    /// the protocol refused or whose answer did not reach every peer.
+    /// `receive_one` and `process_packet` report those to their caller instead
+    /// and do not count them.
+    pub fn rejected_messages(&self) -> u64 {
+        self.driver.rejected_messages()
     }
 
     /// Receive, authenticate, and process one packet in the calling task.
@@ -302,28 +313,65 @@ impl<T: PbftPacketTransport, S: PbftStateMachine> AuthenticatedPbftNode<T, S> {
     /// first and can return `Processed` without requiring a new network packet.
     pub async fn receive_one(&mut self, cx: &Cx) -> Result<PbftIngressOutcome> {
         until_stopped(cx, async {
-            if self.drain_reordered(cx).await? {
+            if self.drain_reordered(cx, false).await? {
                 return Ok(PbftIngressOutcome::Processed);
             }
             let packet = self
                 .packets
                 .receive_packet(self.auth.max_packet_bytes())
                 .await?;
-            self.admit_packet(cx, &packet).await
+            self.admit_packet(cx, &packet, false).await
         })
         .await
     }
 
-    /// Run the authenticated pump until cancellation or an admitted/I/O error.
+    /// Run the authenticated pump until cancellation or an I/O error.
     ///
-    /// Unauthenticated packets are discarded without stopping the node. For
-    /// per-rejection diagnostics, drive `receive_one` explicitly instead. A
-    /// scheduler yield after each packet prevents a ready invalid-packet stream
-    /// from monopolizing the worker.
+    /// Unauthenticated packets are discarded without stopping the node, and so
+    /// is a signed message that the protocol refuses: a member can be faulty and
+    /// still hold its key. Both are traced and counted in
+    /// [`Self::rejected_messages`]. An application that has panicked ends the
+    /// pump. For per-rejection diagnostics, drive `receive_one` explicitly
+    /// instead. A scheduler yield after each packet prevents a ready
+    /// invalid-packet stream from monopolizing the worker.
     pub async fn run(&mut self, cx: &Cx) -> Result<()> {
         loop {
-            self.receive_one(cx).await?;
+            self.pump_one(cx).await?;
             crate::runtime::yield_now().await;
+        }
+    }
+
+    /// [`Self::receive_one`] for a pump: what fails for one message is skipped.
+    async fn pump_one(&self, cx: &Cx) -> Result<()> {
+        until_stopped(cx, async {
+            if self.drain_reordered(cx, true).await? {
+                return Ok(());
+            }
+            let packet = self
+                .packets
+                .receive_packet(self.auth.max_packet_bytes())
+                .await?;
+            self.pump_packet(cx, &packet).await
+        })
+        .await
+    }
+
+    async fn pump_packet(&self, cx: &Cx, packet: &[u8]) -> Result<()> {
+        let refused = match self.admit_packet(cx, packet, true).await? {
+            PbftIngressOutcome::Processed | PbftIngressOutcome::AlreadyApplied(_) => return Ok(()),
+            PbftIngressOutcome::Rejected(error) => protocol_error(error),
+            outcome => Error::new(ErrorKind::InvalidInput)
+                .with_message(format!("PBFT packet was not admitted: {outcome:?}")),
+        };
+        self.driver.skip_message(cx, &refused)
+    }
+
+    /// Hands one message to the engine. A pump goes on behind a failure, see
+    /// [`PbftExecution::run`]; a caller that drives packet by packet gets it.
+    async fn deliver(&self, cx: &Cx, message: PbftMessage, pump: bool) -> Result<()> {
+        match self.driver.process_message(cx, message).await {
+            Err(error) if pump => self.driver.skip_message(cx, &error),
+            outcome => outcome,
         }
     }
 
@@ -344,7 +392,7 @@ impl<T: PbftPacketTransport, S: PbftStateMachine> AuthenticatedPbftNode<T, S> {
         until_stopped(cx, async {
             self.prepare_submission(&request)?;
             self.driver.submit_request(cx, request.clone()).await?;
-            self.drain_reordered(cx).await?;
+            self.drain_reordered(cx, true).await?;
             Ok(())
         })
         .await?;
@@ -352,7 +400,7 @@ impl<T: PbftPacketTransport, S: PbftStateMachine> AuthenticatedPbftNode<T, S> {
             if let Some(response) = self.committed_response(&request)? {
                 return Ok(response);
             }
-            self.receive_one(cx).await?;
+            self.pump_one(cx).await?;
             crate::runtime::yield_now().await;
         }
     }
@@ -375,7 +423,7 @@ impl<T: PbftPacketTransport, S: PbftStateMachine> AuthenticatedPbftNode<T, S> {
             .map_err(|_| Error::new(ErrorKind::DeadlineExceeded))?
     }
 
-    async fn admit_packet(&self, cx: &Cx, packet: &[u8]) -> Result<PbftIngressOutcome> {
+    async fn admit_packet(&self, cx: &Cx, packet: &[u8], pump: bool) -> Result<PbftIngressOutcome> {
         let message = match self.auth.open(packet) {
             Ok(message) => message,
             Err(error) => return Ok(PbftIngressOutcome::Rejected(error)),
@@ -429,7 +477,7 @@ impl<T: PbftPacketTransport, S: PbftStateMachine> AuthenticatedPbftNode<T, S> {
                     if let Err(outcome) = result {
                         return Ok(outcome);
                     }
-                    self.drain_reordered(cx).await?;
+                    self.drain_reordered(cx, pump).await?;
                     return Ok(PbftIngressOutcome::Processed);
                 }
                 PbftMessage::Request(request) if !self.has_submission_credit(request)? => {
@@ -438,12 +486,14 @@ impl<T: PbftPacketTransport, S: PbftStateMachine> AuthenticatedPbftNode<T, S> {
                 _ => {}
             }
         }
-        self.driver.process_message(cx, message).await?;
-        self.drain_reordered(cx).await?;
+        self.deliver(cx, message, pump).await?;
+        self.drain_reordered(cx, pump).await?;
         Ok(PbftIngressOutcome::Processed)
     }
 
-    async fn drain_reordered(&self, cx: &Cx) -> Result<bool> {
+    /// Without `pump`, a delivery that failed stays ready for the next call. A
+    /// pump retires it: a peer that cannot be reached would hold back the rest.
+    async fn drain_reordered(&self, cx: &Cx, pump: bool) -> Result<bool> {
         let Some(inbox) = &self.reorder else {
             return Ok(false);
         };
@@ -459,7 +509,7 @@ impl<T: PbftPacketTransport, S: PbftStateMachine> AuthenticatedPbftNode<T, S> {
             let Some(next) = next else {
                 return Ok(delivered != 0);
             };
-            self.driver.process_message(cx, next.message()).await?;
+            self.deliver(cx, next.message(), pump).await?;
             inbox.lock().acknowledge(&next);
             delivered += 1;
             if delivered % 64 == 0 {

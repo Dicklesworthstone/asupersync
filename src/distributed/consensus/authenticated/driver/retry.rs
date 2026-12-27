@@ -240,6 +240,11 @@ impl<T: PbftPacketTransport, S: PbftStateMachine> AuthenticatedPbftNode<T, S> {
     /// and can fan out to every configured peer. Partial delivery is ambiguous.
     /// The caller owns cadence and must continue driving ingress separately.
     pub async fn retry_pending(&mut self, cx: &Cx, max_packets: usize) -> Result<usize> {
+        self.resend(cx, max_packets, false).await
+    }
+
+    /// A pump goes past a frame that could not be sent to every peer.
+    async fn resend(&self, cx: &Cx, max_packets: usize, pump: bool) -> Result<usize> {
         self.validate_retries(Duration::from_nanos(1), max_packets)?;
         until_stopped(cx, async {
             self.sync_outbox()?;
@@ -249,12 +254,16 @@ impl<T: PbftPacketTransport, S: PbftStateMachine> AuthenticatedPbftNode<T, S> {
             for _ in 0..budget {
                 let frame = cache.lock().next();
                 let Some(frame) = frame else { break };
-                if let Some(recipient) = &frame.recipient {
+                let outcome = if let Some(recipient) = &frame.recipient {
                     self.packets
                         .send_packet(recipient, frame.bytes.clone())
-                        .await?;
+                        .await
                 } else {
-                    self.packets.broadcast_packet(frame.bytes.clone()).await?;
+                    self.packets.broadcast_packet(frame.bytes.clone()).await
+                };
+                match outcome {
+                    Err(error) if pump => self.driver.skip_message(cx, &error)?,
+                    outcome => outcome?,
                 }
                 cache.lock().cursor = Some(frame.key);
                 sent += 1;
@@ -274,7 +283,8 @@ impl<T: PbftPacketTransport, S: PbftStateMachine> AuthenticatedPbftNode<T, S> {
     /// An idle receive is dropped before sending a retry, releasing transports
     /// with exclusive socket ownership. Protocol/application processing is not
     /// raced against the retry timer and is never interrupted just for a tick.
-    /// Errors propagate with the cache intact. Cancellation leaves no detached
+    /// Refused messages and failed sends are skipped as in [`Self::run`], and
+    /// the cache keeps the frames. Cancellation leaves no detached
     /// receive or timer future. This adds no transport congestion controller.
     pub async fn run_with_retries(
         &mut self,
@@ -316,7 +326,7 @@ impl<T: PbftPacketTransport, S: PbftStateMachine> AuthenticatedPbftNode<T, S> {
         let operation = until_stopped(cx, async {
             self.prepare_submission(&request)?;
             self.driver.submit_request(cx, request.clone()).await?;
-            self.drain_reordered(cx).await?;
+            self.drain_reordered(cx, true).await?;
             let mut deadline = next_deadline(cx.now(), interval)?;
             loop {
                 if let Some(response) = self.driver.committed_response(&request)? {
@@ -339,7 +349,7 @@ impl<T: PbftPacketTransport, S: PbftStateMachine> AuthenticatedPbftNode<T, S> {
         interval: Duration,
         max_packets: usize,
     ) -> Result<()> {
-        self.drain_reordered(cx).await?;
+        self.drain_reordered(cx, true).await?;
         self.sync_outbox()?;
         let now = cx.now();
         if now < *deadline {
@@ -354,11 +364,10 @@ impl<T: PbftPacketTransport, S: PbftStateMachine> AuthenticatedPbftNode<T, S> {
             .await;
             if let Ok(packet) = received {
                 let packet = packet?;
-                self.admit_packet(cx, &packet).await?;
-                return Ok(());
+                return self.pump_packet(cx, &packet).await;
             }
         }
-        self.retry_pending(cx, max_packets).await?;
+        self.resend(cx, max_packets, true).await?;
         *deadline = next_deadline(cx.now(), interval)?;
         Ok(())
     }

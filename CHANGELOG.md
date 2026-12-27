@@ -87,6 +87,20 @@ artifacts.
   - In `docs/error_codes/registry.json` the codes ASUP-E902 to ASUP-E908 have the status
     `lint` instead of `live`: only a check of this repository's source prints them, and no
     program can (`asupersync-bi2462.283`).
+  - **One bad message no longer stops a PBFT replica (`asupersync-bi2462.183`)**: the
+    message loops of `PbftExecution`, `PbftConsensus` and `AuthenticatedPbftNode` returned at
+    the first message with a wrong signature, and also at a correctly signed one that the
+    protocol refuses. A single faulty member could stop a group that is built to outlive it.
+    They now skip such a message and count it in the new `rejected_messages`. A broadcast
+    that misses a peer does not end them either, and no longer holds back the vote behind
+    it: with a transport that reports one unreachable peer, a group of four never committed
+    anything. Affects 0.4.3 to 0.7.0. The module stays experimental, and nothing starts a
+    view change by itself.
+  - `Cx::spawn` accepts these loops: the futures of `PbftExecution::run` and of the loops of
+    `AuthenticatedPbftNode` were not `Send` (`asupersync-bi2462.183`).
+  - A `PbftTransport` that checks what it receives can implement the new method
+    `receive_checked`, which tells a refused message from the end of the transport. By default
+    every error of `receive` still means the end (`asupersync-bi2462.183`).
   - **Capability tokens can be revoked (`asupersync-bi2462.241`)**: the contract of
     the token model promised revocation that cascades to descendants, and there was
     no code for it. A leaked token was good until it expired, or for ever, and the

@@ -466,3 +466,218 @@ fn membership_protocol_mismatch_is_rejected_before_io() {
     assert_eq!(state.sends.load(Ordering::SeqCst), 0);
     assert_eq!(state.receives.load(Ordering::SeqCst), 0);
 }
+
+/// Hands out `incoming` in order, then reports a lost connection. A broadcast
+/// reaches every peer but one if `misses_a_peer` is set, and then fails.
+#[derive(Default)]
+struct ScriptedWire {
+    incoming: Mutex<VecDeque<Vec<u8>>>,
+    sent: Mutex<Vec<Vec<u8>>>,
+    misses_a_peer: AtomicBool,
+}
+
+impl PbftPacketTransport for Arc<ScriptedWire> {
+    async fn send_packet(&self, _recipient: &ReplicaId, packet: Vec<u8>) -> Result<()> {
+        self.broadcast_packet(packet).await
+    }
+    async fn broadcast_packet(&self, packet: Vec<u8>) -> Result<()> {
+        self.sent.lock().unwrap().push(packet);
+        if self.misses_a_peer.load(Ordering::SeqCst) {
+            return Err(Error::new(ErrorKind::DeadlineExceeded));
+        }
+        Ok(())
+    }
+    async fn receive_packet(&self, _limit: usize) -> Result<Vec<u8>> {
+        let next = self.incoming.lock().unwrap().pop_front();
+        next.ok_or_else(|| Error::new(ErrorKind::ConnectionLost))
+    }
+}
+
+type Build = fn(
+    PbftConfig,
+    Arc<ScriptedWire>,
+    Arc<PbftAuthenticator>,
+    Application,
+) -> Result<AuthenticatedPbftNode<Arc<ScriptedWire>, Application>>;
+
+const CONSTRUCTORS: [Build; 3] = [
+    AuthenticatedPbftNode::new,
+    AuthenticatedPbftNode::new_with_reordering,
+    AuthenticatedPbftNode::new_with_recovery,
+];
+
+/// What replica 1 receives in a round for `request` with replica 3 faulty. All
+/// packets carry the right signature of their sender. Before the valid ones,
+/// replica 3 proposes in a view that it leads and nobody has installed, and
+/// sends a vote far above the watermarks. It also repeats a packet of the
+/// primary with one bit changed.
+fn round_with_a_faulty_member(sequence: u64, request: ConsensusRequest) -> Vec<Vec<u8>> {
+    let batch = ConsensusBatch::new(vec![request]);
+    let digest = MessageDigest::of(&batch).unwrap();
+    let id = |index: usize| ReplicaId::new(index.to_string());
+    let view = ViewNumber::new(0);
+    let proposal = |index| PbftMessage::PrePrepare {
+        view: ViewNumber::new(index as u64),
+        sequence: SequenceNumber::new(sequence),
+        digest: digest.clone(),
+        batch: batch.clone(),
+        replica_id: id(index),
+    };
+    let prepare = |index, sequence| PbftMessage::Prepare {
+        view,
+        sequence: SequenceNumber::new(sequence),
+        digest: digest.clone(),
+        replica_id: id(index),
+    };
+    let commit = |index| PbftMessage::Commit {
+        view,
+        sequence: SequenceNumber::new(sequence),
+        digest: digest.clone(),
+        replica_id: id(index),
+    };
+    let messages = [
+        (3, proposal(3)),
+        (3, prepare(3, 1 << 40)),
+        (0, proposal(0)),
+        (0, prepare(0, sequence)),
+        (2, prepare(2, sequence)),
+        (0, commit(0)),
+        (2, commit(2)),
+    ];
+    let mut packets: Vec<_> = messages
+        .into_iter()
+        .map(|(sender, message)| authority(sender, 4, 4096).seal(None, &message).unwrap())
+        .collect();
+    let mut forged = packets[2].clone();
+    *forged.last_mut().unwrap() ^= 1;
+    packets.insert(2, forged);
+    packets
+}
+
+fn numbered_request(number: u64) -> ConsensusRequest {
+    ConsensusRequest::new(
+        "caller".into(),
+        Time::from_millis(number),
+        number.to_be_bytes().to_vec(),
+    )
+}
+
+#[test]
+fn a_signed_message_that_the_protocol_refuses_does_not_end_the_pump() {
+    // The signature is right, the message is not: a member can be faulty and
+    // still hold its key. The first of these packets used to end `run`.
+    for build in CONSTRUCTORS {
+        for misses_a_peer in [false, true] {
+            let cx = Cx::for_testing();
+            let wire = Arc::new(ScriptedWire::default());
+            wire.misses_a_peer.store(misses_a_peer, Ordering::SeqCst);
+            for number in 1..=2 {
+                let packets = round_with_a_faulty_member(number, numbered_request(number));
+                wire.incoming.lock().unwrap().extend(packets);
+            }
+            let app = Application::default();
+            let mut node = build(
+                PbftConfig::new(4, 1).unwrap(),
+                Arc::clone(&wire),
+                authority(1, 4, 4096),
+                app.clone(),
+            )
+            .unwrap();
+            let end = futures_lite::future::block_on(node.run(&cx)).unwrap_err();
+            assert_eq!(end.kind(), ErrorKind::ConnectionLost, "the wire is gone");
+            assert_eq!(node.last_applied().unwrap(), SequenceNumber::new(2));
+            assert_eq!(app.0.lock().unwrap().len(), 2);
+            // Three bad packets in each round, and the two votes of this node.
+            let unsent = if misses_a_peer { 4 } else { 0 };
+            assert_eq!(node.rejected_messages(), 6 + unsent);
+            assert_eq!(wire.sent.lock().unwrap().len(), 4);
+        }
+    }
+}
+
+#[test]
+fn a_waiting_submission_outlives_the_messages_of_a_faulty_member() {
+    for build in CONSTRUCTORS {
+        let cx = Cx::for_testing();
+        let wire = Arc::new(ScriptedWire::default());
+        let request = numbered_request(1);
+        let packets = round_with_a_faulty_member(1, request.clone());
+        wire.incoming.lock().unwrap().extend(packets);
+        let mut node = build(
+            PbftConfig::new(4, 1).unwrap(),
+            Arc::clone(&wire),
+            authority(1, 4, 4096),
+            Application::default(),
+        )
+        .unwrap();
+        let response =
+            futures_lite::future::block_on(node.submit_and_wait(&cx, request.clone())).unwrap();
+        assert_eq!(response.sequence, SequenceNumber::new(1));
+        assert_eq!(node.rejected_messages(), 3);
+    }
+}
+
+#[test]
+fn a_caller_that_drives_packet_by_packet_still_gets_every_failure() {
+    for build in CONSTRUCTORS {
+        let cx = Cx::for_testing();
+        let wire = Arc::new(ScriptedWire::default());
+        let packets = round_with_a_faulty_member(1, numbered_request(1));
+        wire.incoming.lock().unwrap().extend(packets);
+        let mut node = build(
+            PbftConfig::new(4, 1).unwrap(),
+            Arc::clone(&wire),
+            authority(1, 4, 4096),
+            Application::default(),
+        )
+        .unwrap();
+        futures_lite::future::block_on(async {
+            assert!(!matches!(
+                node.receive_one(&cx).await,
+                Ok(PbftIngressOutcome::Processed)
+            ));
+            assert!(!matches!(
+                node.receive_one(&cx).await,
+                Ok(PbftIngressOutcome::Processed)
+            ));
+            assert!(matches!(
+                node.receive_one(&cx).await,
+                Ok(PbftIngressOutcome::Rejected(_))
+            ));
+            assert_eq!(
+                node.receive_one(&cx).await.unwrap(),
+                PbftIngressOutcome::Processed
+            );
+        });
+        assert_eq!(node.rejected_messages(), 0);
+    }
+}
+
+#[test]
+fn the_vote_of_the_primary_follows_a_proposal_that_missed_a_peer() {
+    for build in CONSTRUCTORS {
+        let cx = Cx::for_testing();
+        let wire = Arc::new(ScriptedWire::default());
+        wire.misses_a_peer.store(true, Ordering::SeqCst);
+        let mut node = build(
+            PbftConfig::new(4, 1).unwrap(),
+            Arc::clone(&wire),
+            authority(0, 4, 4096),
+            Application::default(),
+        )
+        .unwrap();
+        let sent = futures_lite::future::block_on(node.submit_request(&cx, numbered_request(1)));
+        assert_eq!(sent.unwrap_err().kind(), ErrorKind::DeadlineExceeded);
+        let sent: Vec<_> = wire
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|packet| authority(1, 4, 4096).open(packet).unwrap())
+            .collect();
+        assert!(matches!(
+            sent.as_slice(),
+            [PbftMessage::PrePrepare { .. }, PbftMessage::Prepare { .. }]
+        ));
+    }
+}

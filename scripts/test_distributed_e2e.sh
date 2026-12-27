@@ -112,8 +112,8 @@ else
     INVARIANT_RESULT=$?
 fi
 
-# Real sockets (E2E-DIST-01), separate replica processes (E2E-DIST-02, E2E-DIST-03) and a
-# separate worker process (E2E-DIST-05)
+# Real sockets (E2E-DIST-01), separate replica processes (E2E-DIST-02, E2E-DIST-03), a PBFT
+# group with a faulty replica (E2E-DIST-04) and a separate worker process (E2E-DIST-05)
 PROCESS_RESULT=0
 if run_cargo test --test distributed_process_e2e --features test-internals,tls -- --nocapture --test-threads=1 2>&1 | tee "$PROCESS_LOG"; then
     PROCESS_RESULT=0
@@ -174,8 +174,8 @@ echo ">>> [4/4] Collecting artifacts..."
 read -r E2E_PASSED E2E_FAILED <<< "$(suite_test_counts "$LOG_FILE")"
 read -r INV_PASSED INV_FAILED <<< "$(suite_test_counts "$INVARIANT_LOG")"
 read -r PROCESS_PASSED PROCESS_FAILED <<< "$(suite_test_counts "$PROCESS_LOG")"
-if [ "$PROCESS_RESULT" -eq 0 ] && [ "$PROCESS_PASSED" -ne 5 ]; then
-    echo "  ERROR: the five process tests did not all run and pass"
+if [ "$PROCESS_RESULT" -eq 0 ] && [ "$PROCESS_PASSED" -ne 6 ]; then
+    echo "  ERROR: the six process tests did not all run and pass"
     PROCESS_RESULT=1
 fi
 

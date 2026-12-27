@@ -35,6 +35,8 @@
 //! - Progress/liveness requires synchrony assumptions (eventually bounded
 //!   message delivery, at least `2f + 1` responsive replicas, and a non-faulty
 //!   primary for the installed view).
+//! - Nothing starts a view change by itself. When the primary is silent, the
+//!   caller has to notice it and call [`PbftExecution::initiate_view_change`].
 //!
 //! Do not rely on it as certified production Byzantine fault tolerance until
 //! live replicated execution, authenticated view changes, durable recovery,
@@ -52,6 +54,7 @@ use crate::types::{Outcome, Time};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -351,6 +354,20 @@ pub trait PbftTransport: Send + Sync {
 
     /// Receive next message (blocking).
     fn receive(&self) -> impl std::future::Future<Output = Result<PbftMessage>> + Send;
+
+    /// Receive the next message, and tell a refused message from a finished
+    /// transport.
+    ///
+    /// The outer error ends [`PbftExecution::run`] and [`PbftConsensus::run`].
+    /// The inner one belongs to a single message, which they skip. A transport
+    /// that checks what it receives overrides this method, because otherwise
+    /// one bad packet of a faulty peer ends the replica. The default knows no
+    /// difference: every error of [`Self::receive`] is an outer one.
+    fn receive_checked(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Result<PbftMessage>>> + Send {
+        async move { self.receive().await.map(Ok) }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -414,6 +431,9 @@ struct PbftProtocolMeta {
     /// When `true` (used by `AuthenticatedPbftNode`'s `PrimaryVotingTransport`),
     /// the transport already emits the primary's `Prepare` alongside `PrePrepare`.
     transport_emits_primary_prepare: bool,
+    /// The checkpoint of `2f + 1` replicas that this replica's own executed
+    /// history contradicts. Such a replica must not go on.
+    contradicted_checkpoint: Option<SequenceNumber>,
 }
 
 impl PbftProtocolMeta {
@@ -437,6 +457,7 @@ impl PbftProtocolMeta {
             defer_log_pruning: false,
             prunable_applied_watermark: SequenceNumber::new(0),
             transport_emits_primary_prepare: false,
+            contradicted_checkpoint: None,
         }
     }
 
@@ -500,6 +521,8 @@ pub struct PbftNode<T: PbftTransport> {
     /// Lock ordering invariant: ALWAYS acquire `state` before `meta`
     /// (enforced via [`Self::lock_both`]).
     meta: Mutex<PbftProtocolMeta>,
+    /// Messages that a message pump skipped.
+    rejected: AtomicU64,
     /// Transport for message delivery.
     transport: T,
 }
@@ -551,6 +574,7 @@ impl<T: PbftTransport> PbftNode<T> {
             config,
             state: Arc::new(Mutex::new(state)),
             meta: Mutex::new(PbftProtocolMeta::new(watermarks)),
+            rejected: AtomicU64::new(0),
             transport,
         })
     }
@@ -617,6 +641,89 @@ impl<T: PbftTransport> PbftNode<T> {
     pub fn committed_digest(&self, sequence: SequenceNumber) -> Option<MessageDigest> {
         let (_state, meta) = self.lock_both();
         meta.recent_executed_digests.get(&sequence).cloned()
+    }
+
+    /// Number of messages that a message pump skipped, because the transport or
+    /// the protocol refused them or because the answer did not reach every peer.
+    ///
+    /// A number that keeps growing is a sign of a faulty peer, or of a replica
+    /// that has fallen behind the others by more than the watermark window.
+    pub fn rejected_messages(&self) -> u64 {
+        self.rejected.load(Ordering::Relaxed)
+    }
+
+    /// The next message that the transport does not refuse.
+    async fn receive(&self, cx: &Cx) -> Result<PbftMessage> {
+        loop {
+            match self.transport.receive_checked().await? {
+                Ok(message) => return Ok(message),
+                Err(refused) => self.skip_message(cx, &refused)?,
+            }
+            pause(cx).await?;
+        }
+    }
+
+    /// Go on behind a message that failed with `error`.
+    ///
+    /// The kind of an error cannot tell a bad message from a broken replica,
+    /// both use the same ones. So this looks at the replica itself. An error
+    /// here ends the pump: the executed history contradicts a checkpoint of
+    /// `2f + 1` replicas.
+    fn skip_message(&self, cx: &Cx, error: &Error) -> Result<()> {
+        let rejected = self.rejected.fetch_add(1, Ordering::Relaxed) + 1;
+        // The text can quote a name that the peer chose.
+        let reason: String = error.to_string().chars().take(160).collect();
+        cx.trace_with_fields(
+            "PBFT message skipped",
+            &[
+                ("replica", self.replica_id.as_str()),
+                ("view", &self.view().to_string()),
+                ("reason", &reason),
+                ("rejected_messages", &rejected.to_string()),
+            ],
+        );
+        self.check_history()
+    }
+
+    /// Refuse to go on with a history that `2f + 1` replicas contradict.
+    fn check_history(&self) -> Result<()> {
+        let (_state, meta) = self.lock_both();
+        meta.contradicted_checkpoint.map_or(Ok(()), |sequence| {
+            Err(
+                Error::new(ErrorKind::InvalidStateTransition).with_message(format!(
+                    "PBFT replica stopped: its history contradicts the checkpoint at {sequence}"
+                )),
+            )
+        })
+    }
+
+    /// Broadcast `messages` in order.
+    ///
+    /// A broadcast that failed does not hold back what is behind it: it may
+    /// have reached every replica but one, and those wait for the next vote.
+    /// The first error is returned at the end.
+    async fn broadcast_all(&self, cx: &Cx, messages: Vec<PbftMessage>) -> Result<()> {
+        let mut outcome = Ok(());
+        for message in messages {
+            let limit = match message {
+                PbftMessage::PrePrepare { .. } => self.config.preprepare_timeout,
+                PbftMessage::Prepare { .. } => self.config.prepare_timeout,
+                PbftMessage::Commit { .. } => self.config.commit_timeout,
+                _ => self.config.view_change_timeout,
+            };
+            let sent = timeout(cx.now(), limit, self.transport.broadcast(message))
+                .await
+                .unwrap_or_else(|_| Err(Error::new(ErrorKind::DeadlineExceeded)));
+            outcome = outcome.and(sent);
+        }
+        outcome
+    }
+
+    /// Broadcast `votes`, then execute whatever is ready, even if a vote did
+    /// not reach every peer.
+    async fn vote_and_drain(&self, cx: &Cx, votes: Vec<PbftMessage>) -> Result<()> {
+        let sent = self.broadcast_all(cx, votes).await;
+        sent.and(self.drain_committed(cx).await)
     }
 
     fn set_defer_log_pruning(&self, enabled: bool) {
@@ -734,19 +841,8 @@ impl<T: PbftTransport> PbftNode<T> {
             (vc_msg, maybe_new_view)
         };
 
-        timeout(
-            cx.now(),
-            self.config.view_change_timeout,
-            self.transport.broadcast(outbound_vc),
-        )
-        .await
-        .map_err(|_| Error::new(ErrorKind::DeadlineExceeded))??;
-
-        if let Some((new_view_msg, follow_up_msgs)) = outbound_new_view {
-            self.broadcast_new_view_and_follow_ups(cx, new_view_msg, follow_up_msgs)
-                .await?;
-        }
-
+        self.send_view_change(cx, Some(outbound_vc), outbound_new_view)
+            .await?;
         Ok(target_view)
     }
 
@@ -913,24 +1009,11 @@ impl<T: PbftTransport> PbftNode<T> {
             }
         };
 
-        // Broadcast pre-prepare to all replicas
-        timeout(
-            cx.now(),
-            self.config.preprepare_timeout,
-            self.transport.broadcast(message),
-        )
-        .await
-        .map_err(|_| Error::new(ErrorKind::DeadlineExceeded))??;
-
-        if let Some(prepare_msg) = primary_prepare {
-            timeout(
-                cx.now(),
-                self.config.prepare_timeout,
-                self.transport.broadcast(prepare_msg),
-            )
-            .await
-            .map_err(|_| Error::new(ErrorKind::DeadlineExceeded))??;
-        }
+        // With one silent replica the others need the vote of the primary, so
+        // it follows the proposal even when that did not reach every peer.
+        let mut messages = vec![message];
+        messages.extend(primary_prepare);
+        self.broadcast_all(cx, messages).await?;
 
         // A one-replica configuration already has both local quorums. There
         // will be no remote prepare/commit packet to trigger execution.
@@ -1087,39 +1170,21 @@ impl<T: PbftTransport> PbftNode<T> {
             entry.prepare_msgs.len() + 1 >= self.config.quorum_size()
         };
 
-        // Send prepare message
-        let prepare_msg = PbftMessage::Prepare {
+        let mut votes = vec![PbftMessage::Prepare {
             view,
             sequence,
             digest: digest.clone(),
             replica_id: self.replica_id.clone(),
-        };
-
-        timeout(
-            cx.now(),
-            self.config.prepare_timeout,
-            self.transport.broadcast(prepare_msg),
-        )
-        .await
-        .map_err(|_| Error::new(ErrorKind::DeadlineExceeded))??;
-
+        }];
         if should_commit {
-            let commit_msg = PbftMessage::Commit {
+            votes.push(PbftMessage::Commit {
                 view,
                 sequence,
                 digest,
                 replica_id: self.replica_id.clone(),
-            };
-            timeout(
-                cx.now(),
-                self.config.commit_timeout,
-                self.transport.broadcast(commit_msg),
-            )
-            .await
-            .map_err(|_| Error::new(ErrorKind::DeadlineExceeded))??;
+            });
         }
-
-        self.drain_committed(cx).await
+        self.vote_and_drain(cx, votes).await
     }
 
     /// Handle prepare message from replica.
@@ -1192,18 +1257,10 @@ impl<T: PbftTransport> PbftNode<T> {
                 replica_id: self.replica_id.clone(),
             };
 
-            timeout(
-                cx.now(),
-                self.config.commit_timeout,
-                self.transport.broadcast(commit_msg),
-            )
-            .await
-            .map_err(|_| Error::new(ErrorKind::DeadlineExceeded))??;
-
             // Commit votes may arrive before the last prepare vote. Recheck
             // execution here as well: a completed certificate must not need
             // an extra duplicate commit packet to make progress.
-            self.drain_committed(cx).await?;
+            self.vote_and_drain(cx, vec![commit_msg]).await?;
         }
 
         Ok(())
@@ -1289,11 +1346,21 @@ impl<T: PbftTransport> PbftNode<T> {
 
     /// Execute the entire contiguous prefix whose prepare and commit
     /// certificates are complete, regardless of which phase completed last.
+    ///
+    /// A checkpoint that did not reach every peer does not hold back the
+    /// batches behind it. The first error is returned at the end.
     async fn drain_committed(&self, cx: &Cx) -> Result<()> {
+        let mut outcome = Ok(());
         while let Some(next) = self.next_executable_sequence() {
-            self.execute_batch(cx, next).await?;
+            let executed = self.execute_batch(cx, next).await;
+            let stopped =
+                executed.is_err() && (self.last_executed() < next || self.check_history().is_err());
+            outcome = outcome.and(executed);
+            if stopped {
+                break;
+            }
         }
-        Ok(())
+        outcome
     }
 
     /// The next sequence that is prepared, committed, and not yet executed.
@@ -1349,6 +1416,7 @@ impl<T: PbftTransport> PbftNode<T> {
                 && pending.sequence == sequence
             {
                 if pending.state_digest != new_prefix_digest {
+                    meta.contradicted_checkpoint = Some(sequence);
                     return Err(Error::new(ErrorKind::InvalidStateTransition).with_message(
                         format!(
                             "PBFT executed prefix digest at {sequence} conflicts with verified checkpoint"
@@ -1510,6 +1578,7 @@ impl<T: PbftTransport> PbftNode<T> {
             if let Some(local_prefix) = meta.prefix_digests.get(&sequence)
                 && local_prefix != state_digest
             {
+                meta.contradicted_checkpoint = Some(sequence);
                 return Err(Error::new(ErrorKind::InvalidStateTransition).with_message(format!(
                     "PBFT checkpoint certificate at {sequence} conflicts with locally executed prefix"
                 )));
@@ -1835,38 +1904,42 @@ impl<T: PbftTransport> PbftNode<T> {
         Ok(follow_up_msgs)
     }
 
+    /// Send what a view change has produced. A `NewView` is installed here
+    /// already, so it goes out even when the `ViewChange` missed a peer.
+    async fn send_view_change(
+        &self,
+        cx: &Cx,
+        view_change: Option<PbftMessage>,
+        new_view: Option<(PbftMessage, Vec<PbftMessage>)>,
+    ) -> Result<()> {
+        let sent = self
+            .broadcast_all(cx, view_change.into_iter().collect())
+            .await;
+        let Some((new_view_msg, follow_up_msgs)) = new_view else {
+            return sent;
+        };
+        sent.and(
+            self.broadcast_new_view_and_follow_ups(cx, new_view_msg, follow_up_msgs)
+                .await,
+        )
+    }
+
     async fn broadcast_new_view_and_follow_ups(
         &self,
         cx: &Cx,
         new_view_msg: PbftMessage,
         follow_up_msgs: Vec<PbftMessage>,
     ) -> Result<()> {
-        timeout(
-            cx.now(),
-            self.config.view_change_timeout,
-            self.transport.broadcast(new_view_msg),
-        )
-        .await
-        .map_err(|_| Error::new(ErrorKind::DeadlineExceeded))??;
-
-        for msg in follow_up_msgs {
-            let limit = match msg {
-                PbftMessage::Commit { .. } => self.config.commit_timeout,
-                _ => self.config.prepare_timeout,
-            };
-            timeout(cx.now(), limit, self.transport.broadcast(msg))
-                .await
-                .map_err(|_| Error::new(ErrorKind::DeadlineExceeded))??;
-        }
-
-        self.drain_committed(cx).await?;
+        let mut messages = vec![new_view_msg];
+        messages.extend(follow_up_msgs);
+        let mut outcome = self.vote_and_drain(cx, messages).await;
         if self.is_primary() {
             let has_pending = !self.state.lock().unwrap().pending_requests.is_empty();
             if has_pending {
-                self.try_create_batch(cx).await?;
+                outcome = outcome.and(self.try_create_batch(cx).await);
             }
         }
-        Ok(())
+        outcome
     }
 
     fn validate_remote_replica(&self, replica_id: &ReplicaId) -> Result<ReplicaId> {
@@ -2009,22 +2082,8 @@ impl<T: PbftTransport> PbftNode<T> {
             (outbound_vc, outbound_new_view)
         };
 
-        if let Some(vc_msg) = outbound_vc {
-            timeout(
-                cx.now(),
-                self.config.view_change_timeout,
-                self.transport.broadcast(vc_msg),
-            )
+        self.send_view_change(cx, outbound_vc, outbound_new_view)
             .await
-            .map_err(|_| Error::new(ErrorKind::DeadlineExceeded))??;
-        }
-
-        if let Some((new_view_msg, follow_up_msgs)) = outbound_new_view {
-            self.broadcast_new_view_and_follow_ups(cx, new_view_msg, follow_up_msgs)
-                .await?;
-        }
-
-        Ok(())
     }
 
     /// Handle a `NewView` message from the primary of `view`.
@@ -2124,17 +2183,7 @@ impl<T: PbftTransport> PbftNode<T> {
             )?
         };
 
-        for msg in follow_up_msgs {
-            let limit = match msg {
-                PbftMessage::Commit { .. } => self.config.commit_timeout,
-                _ => self.config.prepare_timeout,
-            };
-            timeout(cx.now(), limit, self.transport.broadcast(msg))
-                .await
-                .map_err(|_| Error::new(ErrorKind::DeadlineExceeded))??;
-        }
-
-        self.drain_committed(cx).await
+        self.vote_and_drain(cx, follow_up_msgs).await
     }
 }
 
@@ -2561,6 +2610,14 @@ fn validate_reconciled_preprepares(
     Ok(())
 }
 
+/// The step between a message that a pump skipped and the next one. An endless
+/// row of bad messages must neither keep the worker for itself nor hide a
+/// cancellation.
+async fn pause(cx: &Cx) -> Result<()> {
+    crate::runtime::yield_now().await;
+    cx.checkpoint()
+}
+
 fn parse_replica_index(replica_id: &ReplicaId, replica_count: usize) -> Result<usize> {
     let index = replica_id.as_str().parse::<usize>().map_err(|_| {
         Error::new(ErrorKind::InvalidInput).with_message(format!(
@@ -2619,12 +2676,25 @@ impl<T: PbftTransport> PbftConsensus<T> {
     }
 
     /// Run the consensus protocol message loop.
+    ///
+    /// A message that is refused does not end the loop, see
+    /// [`PbftExecution::run`]. This returns when the transport is finished, when
+    /// `cx` is cancelled, or when the history of this replica contradicts a
+    /// checkpoint of `2f + 1` replicas.
     pub async fn run(&self, cx: &Cx) -> Result<()> {
+        self.node.check_history()?;
         loop {
-            // Receive and process messages
-            let message = self.node.transport.receive().await?;
-            self.node.process_message(cx, message).await?;
+            let message = self.node.receive(cx).await?;
+            if let Err(error) = self.node.process_message(cx, message).await {
+                self.node.skip_message(cx, &error)?;
+                pause(cx).await?;
+            }
         }
+    }
+
+    /// Number of messages that [`Self::run`] skipped.
+    pub fn rejected_messages(&self) -> u64 {
+        self.node.rejected_messages()
     }
 }
 
@@ -2676,7 +2746,8 @@ pub struct PbftExecution<T: PbftTransport, S: PbftStateMachine> {
     application: Mutex<ApplicationState<S>>,
     // Serialize proposal writers without holding a blocking mutex across
     // transport awaits. The reserved proposal itself survives cancellation.
-    proposals: crate::sync::Mutex<()>,
+    // Shared, because only an owned guard keeps the pump's future `Send`.
+    proposals: Arc<crate::sync::Mutex<()>>,
 }
 
 impl<T: PbftTransport, S: PbftStateMachine> PbftExecution<T, S> {
@@ -2731,7 +2802,7 @@ impl<T: PbftTransport, S: PbftStateMachine> PbftExecution<T, S> {
                 responses: HashMap::new(),
                 identities: HashSet::new(),
             }),
-            proposals: crate::sync::Mutex::new(()),
+            proposals: Arc::new(crate::sync::Mutex::new(())),
         })
     }
 
@@ -2834,7 +2905,8 @@ impl<T: PbftTransport, S: PbftStateMachine> PbftExecution<T, S> {
     /// primary, retrying an unfinished request retransmits its original
     /// proposal and sequence, including after cancellation or an ambiguous send.
     pub async fn submit_request(&self, cx: &Cx, request: ConsensusRequest) -> Result<()> {
-        let _proposal = self.proposals.lock(cx).await.map_err(|error| {
+        let turn = crate::sync::OwnedMutexGuard::lock(Arc::clone(&self.proposals), cx).await;
+        let _proposal = turn.map_err(|error| {
             let kind = match error {
                 crate::sync::LockError::Cancelled => ErrorKind::Cancelled,
                 _ => ErrorKind::InvalidStateTransition,
@@ -2967,11 +3039,41 @@ impl<T: PbftTransport, S: PbftStateMachine> PbftExecution<T, S> {
     ///
     /// This does not spawn or detach any work. The transport is responsible for
     /// terminating its receive operation when its owning task is shutting down.
+    ///
+    /// A message that the transport or the protocol refuses is skipped, counted
+    /// in [`Self::rejected_messages`] and traced: a group that is built to
+    /// survive a faulty replica must not stop because that replica sends one bad
+    /// message. The same holds for a broadcast that failed; it is not repeated.
+    /// A request that a peer forwarded and that was refused is lost, and its
+    /// client has to send it again. This returns when the transport is
+    /// finished, `cx` is cancelled, the application has panicked, the committed
+    /// log is damaged, or the history of this replica contradicts a checkpoint
+    /// of `2f + 1` replicas.
+    ///
+    /// It never starts a view change. A caller that sees no progress has to call
+    /// [`Self::initiate_view_change`].
     pub async fn run(&self, cx: &Cx) -> Result<()> {
+        self.node.check_history()?;
         loop {
-            let message = self.node.transport.receive().await?;
-            self.process_message(cx, message).await?;
+            let message = self.node.receive(cx).await?;
+            if let Err(error) = self.process_message(cx, message).await {
+                self.skip_message(cx, &error)?;
+                pause(cx).await?;
+            }
         }
+    }
+
+    /// [`PbftNode::skip_message`], and an end for a pump whose application has
+    /// panicked or whose committed log is damaged: both fail here again.
+    pub(crate) fn skip_message(&self, cx: &Cx, error: &Error) -> Result<()> {
+        self.node.skip_message(cx, error)?;
+        self.apply_ready(cx)
+    }
+
+    /// Number of messages that [`Self::run`] skipped, see
+    /// [`PbftNode::rejected_messages`].
+    pub fn rejected_messages(&self) -> u64 {
+        self.node.rejected_messages()
     }
 
     fn lock_application(&self) -> Result<std::sync::MutexGuard<'_, ApplicationState<S>>> {

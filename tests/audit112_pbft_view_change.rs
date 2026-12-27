@@ -18,11 +18,15 @@ use asupersync::distributed::consensus::types::{
 };
 use asupersync::error::{Error, ErrorKind, Result};
 use asupersync::lab::{LabConfig, LabRuntime};
+use asupersync::time::sleep;
 use asupersync::types::{Budget, Outcome, Time};
 use asupersync::util::DetRng;
 use std::collections::{BTreeMap, VecDeque};
-use std::future::Future;
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Poll, Waker};
+use std::time::Duration;
 
 // ============================================================================
 // Deterministic replicated state machine + in-memory simulated network
@@ -1199,4 +1203,501 @@ fn audit112_frozen_regression_trace_and_safety_vs_progress_separation() {
         frozen_trace.len(),
         original_stub_failures
     );
+}
+
+// ============================================================================
+// Acceptance Test 4 (bi2462.183): each replica in its own `PbftExecution::run`.
+// Every choice of at most f silent replicas commits every request, and an
+// equivocating primary never gets two batches committed at one sequence.
+// Progress needs a caller that starts the view change; the tests are that caller.
+// ============================================================================
+
+#[derive(Default)]
+struct Inbox {
+    messages: VecDeque<PbftMessage>,
+    waker: Option<Waker>,
+    closed: bool,
+}
+
+struct Wire {
+    inboxes: Vec<Mutex<Inbox>>,
+    /// Replicas that take no message. They do not run and send nothing.
+    silent: Vec<usize>,
+    /// A message that a silent replica misses is an error of its sender, as on
+    /// a connection. Otherwise it vanishes, as a datagram does.
+    unreachable: bool,
+    /// Prepare and Commit broadcasts by replica.
+    votes: Mutex<Vec<[usize; 2]>>,
+    /// Virtual milliseconds of the first message of each phase.
+    first_sent: Mutex<BTreeMap<String, u64>>,
+}
+
+impl Wire {
+    fn new(replica_count: usize, silent: &[usize], unreachable: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inboxes: (0..replica_count).map(|_| Mutex::default()).collect(),
+            silent: silent.to_vec(),
+            unreachable,
+            votes: Mutex::new(vec![[0; 2]; replica_count]),
+            first_sent: Mutex::default(),
+        })
+    }
+
+    fn change(&self, to: usize, change: impl FnOnce(&mut Inbox)) {
+        let waker = {
+            let mut inbox = self.inboxes[to].lock().unwrap();
+            change(&mut inbox);
+            inbox.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn deliver(&self, to: usize, message: PbftMessage) -> Result<()> {
+        if self.silent.contains(&to) {
+            return if self.unreachable {
+                Err(Error::new(ErrorKind::ConnectionLost))
+            } else {
+                Ok(())
+            };
+        }
+        self.change(to, |inbox| inbox.messages.push_back(message));
+        Ok(())
+    }
+
+    fn close(&self) {
+        for to in 0..self.inboxes.len() {
+            self.change(to, |inbox| inbox.closed = true);
+        }
+    }
+
+    fn note(&self, from: usize, message: &PbftMessage) {
+        match message {
+            PbftMessage::Prepare { .. } => self.votes.lock().unwrap()[from][0] += 1,
+            PbftMessage::Commit { .. } => self.votes.lock().unwrap()[from][1] += 1,
+            _ => {}
+        }
+        self.first_sent
+            .lock()
+            .unwrap()
+            .entry(format!("{:?}", message.phase()))
+            .or_insert_with(|| lab_time().as_millis());
+    }
+}
+
+fn lab_time() -> Time {
+    Cx::current().expect("inside a lab task").now()
+}
+
+/// A replica's side of the [`Wire`]. A send takes one to five milliseconds, by
+/// the seed, so the messages of different replicas overtake each other.
+struct LiveTransport {
+    index: usize,
+    wire: Arc<Wire>,
+    delays: Mutex<DetRng>,
+}
+
+impl LiveTransport {
+    async fn delay(&self) {
+        let millis = 1 + self.delays.lock().unwrap().next_u64() % 5;
+        sleep(lab_time(), Duration::from_millis(millis)).await;
+    }
+}
+
+impl PbftTransport for LiveTransport {
+    async fn send_to_replica(&self, replica_id: &ReplicaId, message: PbftMessage) -> Result<()> {
+        self.delay().await;
+        self.wire
+            .deliver(replica_id.as_str().parse().unwrap(), message)
+    }
+
+    async fn broadcast(&self, message: PbftMessage) -> Result<()> {
+        self.wire.note(self.index, &message);
+        self.delay().await;
+        let mut outcome = Ok(());
+        for to in (0..self.wire.inboxes.len()).filter(|to| *to != self.index) {
+            outcome = outcome.and(self.wire.deliver(to, message.clone()));
+        }
+        outcome
+    }
+
+    async fn receive(&self) -> Result<PbftMessage> {
+        poll_fn(|task| {
+            let mut inbox = self.wire.inboxes[self.index].lock().unwrap();
+            if let Some(message) = inbox.messages.pop_front() {
+                return Poll::Ready(Ok(message));
+            }
+            if inbox.closed {
+                return Poll::Ready(Err(Error::new(ErrorKind::ChannelClosed)));
+            }
+            inbox.waker = Some(task.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+type LiveNode = Arc<PbftExecution<LiveTransport, KvLedger>>;
+
+/// The replicas of one run that take part, by index.
+struct LiveGroup {
+    wire: Arc<Wire>,
+    nodes: BTreeMap<usize, LiveNode>,
+    ledgers: BTreeMap<usize, Arc<Mutex<KvLedgerState>>>,
+}
+
+impl LiveGroup {
+    fn new(f: usize, members: impl Iterator<Item = usize>, wire: Arc<Wire>, seed: u64) -> Self {
+        let config = PbftConfig::new(3 * f + 1, f).unwrap();
+        let mut nodes = BTreeMap::new();
+        let mut ledgers = BTreeMap::new();
+        for index in members {
+            let (ledger, state) = KvLedger::new();
+            let transport = LiveTransport {
+                index,
+                wire: Arc::clone(&wire),
+                delays: Mutex::new(DetRng::new(seed ^ ((index as u64 + 1) << 32))),
+            };
+            let id = ReplicaId::new(index.to_string());
+            let node = PbftExecution::new(id, config.clone(), transport, ledger).unwrap();
+            nodes.insert(index, Arc::new(node));
+            ledgers.insert(index, state);
+        }
+        Self {
+            wire,
+            nodes,
+            ledgers,
+        }
+    }
+
+    async fn eventually(&self, done: impl Fn(&LiveNode) -> bool) -> bool {
+        for _ in 0..200 {
+            if self.nodes.values().all(&done) {
+                return true;
+            }
+            sleep(lab_time(), Duration::from_millis(1)).await;
+        }
+        false
+    }
+
+    /// Submits `request` until every member has executed it. After each time
+    /// without success it moves the group to the next view, as a caller has to.
+    async fn commit(&self, cx: &Cx, request: &ConsensusRequest, view: &mut ViewNumber) {
+        for _ in 0..=self.wire.inboxes.len() {
+            // A backup forwards the request to the primary of its view. The
+            // result says nothing: one unreachable peer makes it an error.
+            let contact = self.nodes.last_key_value().unwrap().1;
+            let _ = contact.submit_request(cx, request.clone()).await;
+            let committed = |node: &LiveNode| node.committed_response(request).unwrap().is_some();
+            if self.eventually(committed).await {
+                return;
+            }
+            *view = view.next();
+            for node in self.nodes.values() {
+                let _ = node.initiate_view_change_to(cx, *view).await;
+            }
+            self.eventually(|node| node.view() == *view).await;
+        }
+        panic!("no progress for {request:?}");
+    }
+
+    /// Runs the message loop of every member and `caller` as tasks of a lab. No
+    /// loop may end before the caller has, and each has to end with the wire.
+    fn run<C>(self, seed: u64, caller: impl FnOnce(Cx, Arc<Self>) -> C) -> Arc<Self>
+    where
+        C: Future<Output = ()> + Send + 'static,
+    {
+        type LabTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+        let group = Arc::new(self);
+        let ends: Arc<Mutex<Vec<(usize, ErrorKind)>>> = Arc::default();
+        let mut lab = LabRuntime::new(LabConfig::new(seed).max_steps(1_000_000));
+        let region = lab.state.create_root_region(Budget::INFINITE);
+        let mut tasks: Vec<LabTask> = Vec::new();
+        for (index, node) in &group.nodes {
+            let (index, node, ends) = (*index, Arc::clone(node), Arc::clone(&ends));
+            tasks.push(Box::pin(async move {
+                let cx = Cx::current().unwrap();
+                let end = node.run(&cx).await.expect_err("a loop has no other end");
+                ends.lock().unwrap().push((index, end.kind()));
+            }));
+        }
+        let steps = caller(Cx::for_testing(), Arc::clone(&group));
+        let (wire, early) = (Arc::clone(&group.wire), Arc::clone(&ends));
+        tasks.push(Box::pin(async move {
+            steps.await;
+            let early = early.lock().unwrap().clone();
+            wire.close();
+            assert_eq!(early, [], "message loops that ended early");
+        }));
+        for task in tasks {
+            let (id, _handle) = lab
+                .state
+                .create_task(region, Budget::INFINITE, task)
+                .expect("spawn a lab task");
+            lab.scheduler.lock().schedule(id, 0);
+        }
+        lab.run_with_auto_advance();
+        assert!(lab.is_quiescent(), "seed {seed:#x}");
+        let mut ends = ends.lock().unwrap().clone();
+        ends.sort_unstable_by_key(|end| end.0);
+        let expected: Vec<_> = group
+            .nodes
+            .keys()
+            .map(|index| (*index, ErrorKind::ChannelClosed))
+            .collect();
+        assert_eq!(ends, expected, "seed {seed:#x}");
+        group
+    }
+
+    fn rejected(&self) -> Vec<u64> {
+        self.nodes
+            .values()
+            .map(|node| node.rejected_messages())
+            .collect()
+    }
+}
+
+/// Commits three requests with the replicas of `silent` gone from the start.
+fn commit_with_silent_replicas(f: usize, silent: &[usize], unreachable: bool, seed: u64) {
+    let replica_count = 3 * f + 1;
+    let wire = Wire::new(replica_count, silent, unreachable);
+    let members = (0..replica_count).filter(|index| !silent.contains(index));
+    let requests = ["a=1", "b=2", "a=3"];
+    let request = move |number: usize| req("client", number as u64 + 1, requests[number]);
+    let group = LiveGroup::new(f, members, wire, seed).run(seed, |cx, group| async move {
+        let mut view = ViewNumber::new(0);
+        for number in 0..requests.len() {
+            group.commit(&cx, &request(number), &mut view).await;
+        }
+    });
+
+    let context = format!("f={f} silent={silent:?} unreachable={unreachable} seed={seed:#x}");
+    // The first view whose primary is there: view 0 whenever replica 0 is.
+    let view = ViewNumber::new(*group.nodes.first_key_value().unwrap().0 as u64);
+    let mut sequences = Vec::new();
+    for (index, node) in &group.nodes {
+        assert_eq!(node.view(), view, "replica {index}, {context}");
+        let responses: Vec<_> = (0..requests.len())
+            .map(|number| node.committed_response(&request(number)).unwrap().unwrap())
+            .collect();
+        for response in &responses {
+            assert_eq!(response.view, view, "replica {index}, {context}");
+        }
+        sequences.push(responses.iter().map(|r| r.sequence.0).collect::<Vec<_>>());
+        let applied = group.ledgers[index].lock().unwrap().applied_order.clone();
+        let applied: Vec<_> = applied
+            .into_iter()
+            .map(|(_, operation)| operation)
+            .collect();
+        assert_eq!(applied, requests.map(str::as_bytes), "{context}");
+    }
+    assert!(sequences.iter().all(|other| *other == sequences[0]));
+    let rejected = group.rejected();
+    if unreachable && !silent.is_empty() {
+        // Every vote misses a peer. Each of these used to end a loop.
+        assert!(rejected.iter().all(|count| *count > 0), "{context}");
+    } else if view == ViewNumber::new(0) {
+        assert!(rejected.iter().all(|count| *count == 0), "{context}");
+    }
+    println!(
+        "PBFT_LIVENESS {}",
+        serde_json::json!({
+            "f": f, "silent": silent, "unreachable": unreachable, "seed": seed,
+            "view": view.0, "sequences": sequences[0], "rejected": rejected,
+            "prepares_and_commits": *group.wire.votes.lock().unwrap(),
+            "first_sent_ms": *group.wire.first_sent.lock().unwrap(),
+        })
+    );
+}
+
+/// Every set of at most `f` silent replicas, once with messages to them that
+/// vanish and once with messages that fail. Returns how many sets there are,
+/// and how many of them leave the first primary alive.
+fn commit_with_every_silent_set(f: usize) -> (usize, usize) {
+    let mut sets = (0, 0);
+    for members in 0..1_u32 << (3 * f + 1) {
+        if members.count_ones() as usize > f {
+            continue;
+        }
+        let silent: Vec<_> = (0..=3 * f)
+            .filter(|index| members >> index & 1 == 1)
+            .collect();
+        sets.0 += 1;
+        sets.1 += usize::from(!silent.contains(&0));
+        for unreachable in [false, true] {
+            let seed = 0x1830_0000 + (u64::from(members) << 1) + u64::from(unreachable);
+            commit_with_silent_replicas(f, &silent, unreachable, seed);
+        }
+    }
+    sets
+}
+
+#[test]
+fn every_choice_of_at_most_one_silent_replica_of_four_commits() {
+    assert_eq!(commit_with_every_silent_set(1), (5, 4));
+}
+
+#[test]
+fn every_choice_of_at_most_two_silent_replicas_of_seven_commits() {
+    assert_eq!(commit_with_every_silent_set(2), (29, 22));
+}
+
+#[test]
+fn every_choice_of_at_most_three_silent_replicas_of_ten_commits() {
+    assert_eq!(commit_with_every_silent_set(3), (176, 130));
+}
+
+/// The primary gives each correct replica batch 0, batch 1 or nothing, as
+/// `proposals` says, and later the other batch as well. All `f` faulty replicas
+/// vote for both batches. Returns the batch that a correct replica committed.
+fn equivocate(f: usize, proposals: &[Option<usize>], seed: u64) -> Option<usize> {
+    let correct = 1..=2 * f + 1;
+    let faulty: Vec<_> = (0..=3 * f)
+        .filter(|index| !correct.contains(index))
+        .collect();
+    assert_eq!((faulty.len(), proposals.len()), (f, 2 * f + 1));
+    let batches = ["k=left", "k=right"].map(|operation| {
+        let batch = ConsensusBatch::new(vec![req(operation, 1, operation)]);
+        (MessageDigest::of(&batch).unwrap(), batch)
+    });
+    let (view, sequence) = (ViewNumber::new(0), SequenceNumber::new(1));
+    let mut attack = Vec::new();
+    let mut late = Vec::new();
+    for (to, proposal) in correct.clone().zip(proposals) {
+        for (number, (digest, batch)) in batches.iter().enumerate() {
+            let message = PbftMessage::PrePrepare {
+                view,
+                sequence,
+                digest: digest.clone(),
+                batch: batch.clone(),
+                replica_id: ReplicaId::new("0".to_owned()),
+            };
+            if *proposal == Some(number) {
+                attack.push((to, message));
+            } else if proposal.is_some() {
+                late.push((to, message));
+            }
+            for from in &faulty {
+                let (digest, replica_id) = (digest.clone(), ReplicaId::new(from.to_string()));
+                attack.push((
+                    to,
+                    PbftMessage::Prepare {
+                        view,
+                        sequence,
+                        digest: digest.clone(),
+                        replica_id: replica_id.clone(),
+                    },
+                ));
+                attack.push((
+                    to,
+                    PbftMessage::Commit {
+                        view,
+                        sequence,
+                        digest,
+                        replica_id,
+                    },
+                ));
+            }
+        }
+    }
+
+    let mut order = DetRng::new(seed);
+    for last in (1..attack.len()).rev() {
+        attack.swap(last, order.next_usize(last + 1));
+    }
+    let digests = batches.clone().map(|batch| batch.0);
+    let committed: Arc<Mutex<Vec<Option<usize>>>> = Arc::default();
+    let seen = Arc::clone(&committed);
+    let wire = Wire::new(3 * f + 1, &faulty, false);
+    let request = req("client", 1, "after=attack");
+    let submitted = request.clone();
+    let group = LiveGroup::new(f, correct, wire, seed).run(seed, |cx, group| async move {
+        for (to, message) in attack.into_iter().chain(late) {
+            group.wire.deliver(to, message).unwrap();
+            if order.next_usize(4) == 0 {
+                sleep(lab_time(), Duration::from_millis(1)).await;
+            }
+        }
+        sleep(lab_time(), Duration::from_millis(200)).await;
+        *seen.lock().unwrap() = group
+            .nodes
+            .values()
+            .filter_map(|node| node.committed_digest(sequence))
+            .map(|digest| digests.iter().position(|other| *other == digest))
+            .collect();
+        // The correct replicas go on in the next view without the faulty ones.
+        let mut view = ViewNumber::new(1);
+        for node in group.nodes.values() {
+            let _ = node.initiate_view_change_to(&cx, view).await;
+        }
+        assert!(group.eventually(|node| node.view() == view).await);
+        group.commit(&cx, &submitted, &mut view).await;
+        assert_eq!(view, ViewNumber::new(1));
+    });
+
+    let context = format!("f={f} proposals={proposals:?} seed={seed:#x}");
+    let committed = committed.lock().unwrap().clone();
+    let first = committed.first().copied().flatten();
+    assert!(committed.iter().all(|other| *other == first), "{context}");
+    let logs: Vec<_> = group
+        .ledgers
+        .values()
+        .map(|ledger| ledger.lock().unwrap().applied_order.clone())
+        .collect();
+    assert!(
+        logs.iter().all(|log| *log == logs[0]),
+        "{context}: {logs:?}"
+    );
+    let operations: Vec<_> = logs[0].iter().map(|entry| entry.1.as_slice()).collect();
+    assert_eq!(
+        operations.last(),
+        Some(&&request.operation[..]),
+        "{context}"
+    );
+    let of_attack = &operations[..operations.len() - 1];
+    assert!(of_attack.len() <= 1, "{context}: {operations:?}");
+    if let Some(number) = first {
+        assert_eq!(
+            of_attack,
+            [batches[number].1.requests[0].operation.as_slice()]
+        );
+    }
+    // The second proposal is refused, and that used to end the loop.
+    for (rejected, proposal) in group.rejected().iter().zip(proposals) {
+        assert_eq!(*rejected > 0, proposal.is_some(), "{context}");
+    }
+    first
+}
+
+/// Every way to give the correct replicas one batch, the other, or none.
+/// Returns how often batch 0, batch 1 and neither was committed in view 0.
+fn equivocate_in_every_way(f: usize) -> [usize; 3] {
+    let correct = 2 * f + 1;
+    let mut committed = [0; 3];
+    for way in 0..3_usize.pow(correct as u32) {
+        let proposals: Vec<_> = (0..correct as u32)
+            .map(|digit| (way / 3_usize.pow(digit) % 3).checked_sub(1))
+            .collect();
+        let seed = 0x1831_0000 + way as u64;
+        committed[equivocate(f, &proposals, seed).unwrap_or(2)] += 1;
+    }
+    println!(
+        "PBFT_EQUIVOCATION f={f} left={} right={} neither={}",
+        committed[0], committed[1], committed[2]
+    );
+    committed
+}
+
+// A batch needs 2f + 1 votes. The f faulty replicas vote for both, so exactly
+// the ways that give one batch to at least f + 1 correct replicas commit it.
+
+#[test]
+fn an_equivocating_primary_of_four_never_gets_two_batches_committed() {
+    assert_eq!(equivocate_in_every_way(1), [7, 7, 13]);
+}
+
+#[test]
+fn two_faulty_replicas_of_seven_never_get_two_batches_committed() {
+    assert_eq!(equivocate_in_every_way(2), [51, 51, 141]);
 }
