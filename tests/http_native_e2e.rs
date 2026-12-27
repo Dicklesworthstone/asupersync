@@ -322,12 +322,16 @@ fn split_writer_delivers_when_every_waker_clone_differs() {
 mod bi2462_181_response_write_progress_e2e {
     use asupersync::Cx;
     use asupersync::http::h1::listener::{Http1Listener, Http1ListenerConfig};
-    use asupersync::http::h1::server::{HostPolicy, Http1Config, Http1Server};
+    use asupersync::http::h1::server::{
+        HostPolicy, Http1Config, Http1Server, Http1StreamingServer,
+    };
     use asupersync::http::h1::stream::Http1ProducedResponse;
     use asupersync::http::h1::types::Response;
+    use asupersync::http::h2::listener::{Http2Listener, Http2ListenerConfig};
     use asupersync::net::tcp::listener::TcpListener as AsyncTcpListener;
     use asupersync::net::tcp::stream::TcpStream as AsyncTcpStream;
     use asupersync::runtime::RuntimeBuilder;
+    use asupersync::time::{sleep, wall_now};
     use std::io::{ErrorKind, Read, Write};
     use std::net::{SocketAddr, TcpStream as StdTcpStream};
     use std::num::NonZeroUsize;
@@ -696,6 +700,197 @@ mod bi2462_181_response_write_progress_e2e {
                 assert_eq!(slots_after, (0, 0), "slots must return to zero");
             });
         }
+    }
+
+    /// The third write path of E2E-HTTP-01: `Http1StreamingServer` answers with a complete response.
+    fn read_from_the_streaming_server(
+        payload: Arc<Vec<u8>>,
+        idle: Duration,
+    ) -> (u16, Result<Vec<u8>, String>) {
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(2)
+            .build()
+            .expect("build runtime");
+        runtime.block_on(async move {
+            let (listener, address) = bind_small_buf_listener();
+            let reader = std::thread::spawn(move || {
+                let mut stream = connect_small_buf_client(address, Duration::from_secs(10));
+                stream
+                    .write_all(b"GET /whole HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .expect("send the request");
+                read_throttled_response(stream, 4096, Duration::from_millis(10))
+            });
+            let (stream, _) = listener.accept().await.expect("accept the reader");
+            let config = Http1Config {
+                allowed_hosts: HostPolicy::allow_list(vec!["localhost".to_owned()]),
+                idle_timeout: Some(idle),
+                keep_alive: false,
+                ..Http1Config::default()
+            };
+            let server = Http1StreamingServer::with_config(
+                move |_cx, _request| {
+                    let body = Arc::clone(&payload);
+                    async move { Response::new(200, "OK", body.as_ref().clone()) }
+                },
+                config,
+            );
+            let cx = Cx::current().expect("the context of the runtime");
+            // The connection closes with its end, so the reader ends too.
+            let outcome = server.serve(&cx, stream).await.map(drop);
+            let body = match (outcome, reader.join().expect("the reader")) {
+                (Ok(()), Ok((raw, _, _))) => {
+                    let head = raw.windows(4).position(|part| part == b"\r\n\r\n");
+                    Ok(raw[head.expect("a complete head") + 4..].to_vec())
+                }
+                (outcome, Ok((raw, _, _)) | Err((_, raw, _))) => {
+                    Err(format!("cut after {} bytes: {outcome:?}", raw.len()))
+                }
+            };
+            (address.port(), body)
+        })
+    }
+
+    fn http2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+        let length = u32::try_from(payload.len()).expect("a short frame");
+        let mut frame = length.to_be_bytes()[1..].to_vec();
+        frame.extend([kind, flags]);
+        frame.extend(stream.to_be_bytes());
+        frame.extend(payload);
+        frame
+    }
+
+    /// A plain HTTP/2 peer. It opens the flow-control windows at once, so that only its slow reads
+    /// hold the server's writes back, and allows a frame of `BODY_LEN`: the whole body is one write.
+    fn read_over_http2(server: SocketAddr, pace: Duration) -> Result<Vec<u8>, String> {
+        const DATA: u8 = 0;
+        const HEADERS: u8 = 1;
+        const RST_STREAM: u8 = 3;
+        const SETTINGS: u8 = 4;
+        const GOAWAY: u8 = 7;
+        const WINDOW_UPDATE: u8 = 8;
+        let largest = u32::try_from(BODY_LEN).expect("a valid size").to_be_bytes();
+        // SETTINGS_INITIAL_WINDOW_SIZE and SETTINGS_MAX_FRAME_SIZE.
+        let settings = [&[0, 4], &largest[..], &[0, 5], &largest[..]].concat();
+        // `GET http /` from HPACK's static table, and the authority as text.
+        let head = [&[0x82, 0x86, 0x84, 0x41, 9], &b"localhost"[..]].concat();
+        let (end_stream, end_headers) = (1, 4);
+        let opening = [
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec(),
+            http2_frame(SETTINGS, 0, 0, &settings),
+            http2_frame(WINDOW_UPDATE, 0, 0, &largest),
+            http2_frame(HEADERS, end_stream | end_headers, 1, &head),
+        ];
+
+        let mut stream = connect_small_buf_client(server, Duration::from_secs(15));
+        stream
+            .write_all(&opening.concat())
+            .expect("send the request");
+        let (mut raw, mut body, mut piece) = (Vec::new(), Vec::new(), [0; 4096]);
+        loop {
+            while raw.len() >= 9 {
+                let length = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
+                let end = 9 + usize::try_from(length).expect("a frame that fits");
+                if raw.len() < end {
+                    break;
+                }
+                let frame: Vec<u8> = raw.drain(..end).collect();
+                match (frame[3], frame[4]) {
+                    (DATA, flags) => {
+                        body.extend_from_slice(&frame[9..]);
+                        if flags & end_stream != 0 {
+                            return Ok(body);
+                        }
+                    }
+                    (SETTINGS, 0) => stream
+                        .write_all(&http2_frame(SETTINGS, 1, 0, &[]))
+                        .expect("acknowledge the settings"),
+                    (RST_STREAM | GOAWAY, _) => return Err(format!("refused: {frame:?}")),
+                    _ => {}
+                }
+            }
+            let end = match stream.read(&mut piece) {
+                Ok(0) => "the end".to_owned(),
+                Ok(read) => {
+                    raw.extend_from_slice(&piece[..read]);
+                    std::thread::sleep(pace);
+                    continue;
+                }
+                Err(error) => error.to_string(),
+            };
+            return Err(format!("cut after {} bytes: {end}", body.len() + raw.len()));
+        }
+    }
+
+    /// The fourth: the HTTP/2 listener, whose window for a write is fixed at 10 s.
+    fn read_from_the_http2_listener(payload: Arc<Vec<u8>>) -> (u16, Result<Vec<u8>, String>) {
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(2)
+            .build()
+            .expect("build runtime");
+        let handle = runtime.handle();
+        runtime.block_on(async move {
+            let (tcp_listener, address) = bind_small_buf_listener();
+            let hosts = HostPolicy::allow_list(vec!["localhost".to_owned()]);
+            let listener = Http2Listener::from_listener(
+                tcp_listener,
+                move |_request| {
+                    let body = Arc::clone(&payload);
+                    async move { Response::new(200, "OK", body.as_ref().clone()) }
+                },
+                Http2ListenerConfig::default().host_policy(hosts),
+            );
+            let manager = listener.connection_manager().clone();
+            let serving = handle
+                .clone()
+                .try_spawn(async move { listener.run(&handle).await })
+                .expect("spawn the listener");
+            // At most 4 KiB every 100 ms: at least 12.8 s for the body.
+            let reader =
+                std::thread::spawn(move || read_over_http2(address, Duration::from_millis(100)));
+            while !reader.is_finished() {
+                sleep(wall_now(), Duration::from_millis(20)).await;
+            }
+            let body = reader.join().expect("the reader");
+            assert!(manager.begin_drain(Duration::from_secs(1)));
+            let _ = serving.await;
+            (address.port(), body)
+        })
+    }
+
+    fn judge_steady_reader(
+        step: &str,
+        window: Duration,
+        serve: impl FnOnce(Arc<Vec<u8>>) -> (u16, Result<Vec<u8>, String>),
+    ) {
+        let payload = Arc::new(make_payload(BODY_LEN));
+        let describe = |body: &[u8]| format!("len={} digest={:#x}", body.len(), fnv1a_64(body));
+        let expected = describe(&payload);
+        let started = Instant::now();
+        let (port, body) = serve(payload);
+        let elapsed = started.elapsed();
+        let observed = body.map_or_else(|error| error, |body| describe(&body));
+        // The text of an I/O error may hold quotes.
+        let shown = observed.replace('"', "'");
+        emit_row("E2E-HTTP-01", step, port, &expected, &shown, started);
+        assert_eq!(observed, expected, "{step}");
+        assert!(
+            elapsed > window,
+            "{step}: {elapsed:?} says nothing about a window of {window:?}"
+        );
+    }
+
+    #[test]
+    fn e2e_http01_steady_slow_reader_of_the_streaming_server_completes() {
+        let idle = Duration::from_millis(300);
+        judge_steady_reader("h1_streaming_server_whole_response", idle, |payload| {
+            read_from_the_streaming_server(payload, idle)
+        });
+    }
+
+    #[test]
+    fn e2e_http01_steady_slow_reader_over_http2_completes() {
+        let window = Duration::from_secs(10);
+        judge_steady_reader("h2_one_large_frame", window, read_from_the_http2_listener);
     }
 
     /// E2E-HTTP-02: Stalled reader is cut at `idle_timeout` and trickle reader

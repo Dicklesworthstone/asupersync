@@ -2761,6 +2761,11 @@ PROCESS_TREE_SUITES = ("bi2462_251_owned_process_tree_cleanup", "tokio_process_l
 
 TELEMETRY_SUITES = ("bi2462_226_otlp_resource_and_gauge_race", "otlp_metrics_request_golden")
 
+NATIVE_SUITES = (
+    "e2e_h1_graceful_drain", "e2e_h2_graceful_drain", "http2_listener_connect", "http_native_e2e", "native_runtime_e2e",
+    "quic_h3_wire_e2e", "websocket_heartbeat_native",
+)
+
 PERIODIC_LANES = (
     Periodic("suite[gate-controls]", ("scripts/run_all_e2e.sh", "--suite", "gate-controls"), dt.timedelta(days=1)),
     # The suites of scripts/ci/lanes/run_lane.sh that test ATP itself: real processes with kills, resumes and
@@ -2819,6 +2824,21 @@ PERIODIC_LANES = (
         "test",
         expected_targets=TELEMETRY_SUITES,
         min_passed=25,
+    ),
+    # The native runtime and its HTTP/1, HTTP/2, WebSocket and HTTP/3 servers against slow, silent and refused peers
+    # on real sockets. No other lane runs these suites. Some rows measure time, so the tests run one by one
+    # (bi2462.181, bi2462.202, bi2462.294).
+    Periodic(
+        "native-suites",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "-p", "asupersync", "--no-fail-fast", "--features",
+            "http2-streaming,http3,test-internals,tls", *(part for suite in NATIVE_SUITES for part in ("--test", suite)),
+            "--", "--nocapture", "--test-threads=1",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=NATIVE_SUITES,
+        min_passed=75,
     ),
 )
 

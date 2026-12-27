@@ -54,7 +54,7 @@ where
     let (send, receive) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         let result = catch_unwind(AssertUnwindSafe(|| {
-            for workers in [1, 2] {
+            for workers in [1, 2, 4] {
                 let builder = if workers == 1 {
                     RuntimeBuilder::current_thread()
                 } else {
@@ -365,6 +365,26 @@ async fn retired(in_flight: &AtomicUsize) {
     }
 }
 
+/// One line of E2E-HTTP-04 (`asupersync-bi2462.294.2`). The case has already checked the exact reset or
+/// echo, the in-flight count and a further request on the same connection. The time is checked here.
+fn row(case: &str, workers: usize, outcome: &str, started: Instant) {
+    let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
+    let elapsed = started.elapsed();
+    let in_time = elapsed < Duration::from_secs(5);
+    let observed = if in_time { "in time" } else { "late" };
+    println!(
+        "E2E_ROW {{\"schema_version\":1,\"bead_id\":\"asupersync-bi2462.202\",\
+         \"scenario_id\":\"E2E-HTTP-04\",\"step\":\"{case}, workers: {workers}\",\
+         \"commit\":\"{commit}\",\"expected_outcome\":\"{outcome}, in time\",\
+         \"observed_outcome\":\"{outcome}, {observed}\",\"duration_ms\":{}}}",
+        elapsed.as_millis()
+    );
+    assert!(
+        in_time,
+        "case={case} workers={workers} took {elapsed:?} (>= 5s budget)"
+    );
+}
+
 #[test]
 fn ordinary_connect_is_default_off_and_separate_from_extended_connect() {
     native(|owner| async move {
@@ -487,8 +507,9 @@ fn malformed_destinations_host_conflicts_and_http_framing_never_reach_handler() 
 
 #[test]
 fn validated_target_bypasses_service_host_policy_and_echoes_across_flow_windows() {
-    native(|owner| async move {
+    native_with_workers(|owner, workers| async move {
         const TOTAL: usize = 4 * 65_535 + 37;
+        let started = Instant::now();
         exercise(
             owner,
             |mut request| async move {
@@ -542,6 +563,7 @@ fn validated_target_bypasses_service_host_policy_and_echoes_across_flow_windows(
             },
         )
         .await;
+        row("an accepted tunnel", workers, "echo", started);
     });
 }
 
@@ -722,10 +744,7 @@ fn run_tunnel_refusal_case(action: &'static str) {
             stream_seen.load(Ordering::SeqCst),
             elapsed.as_millis()
         );
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "case={action} workers={workers} took {elapsed:?} (>= 5s budget)"
-        );
+        row(action, workers, &format!("{expected_code:?}"), started);
     });
 }
 
@@ -819,10 +838,7 @@ fn extended_connect_input_limit_refusal_retires_owner() {
             stream_seen.load(Ordering::SeqCst),
             elapsed.as_millis()
         );
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "extended-input-limit workers={workers} took {elapsed:?} (>= 5s budget)"
-        );
+        row("extended-input-limit", workers, "EnhanceYourCalm", started);
     });
 }
 
