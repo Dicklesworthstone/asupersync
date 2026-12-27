@@ -2853,6 +2853,19 @@ PERIODIC_LANES = (
         expected_targets=("bi2462_211_kafka_security_bypass",),
         min_passed=6,
     ),
+    # The bridge to hyper, tower and Tokio's I/O traits with all its features, among others against hyper on both ends
+    # of a socket (bi2462.223). No other lane runs its tests with a feature on.
+    Periodic(
+        "tokio-bridge",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "-p", "asupersync-tokio-compat", "--features", "full",
+            "--", "--nocapture",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=("bi2462_223_compat_safety",),
+        min_passed=90,
+    ),
 )
 
 BROWSER_PROFILES = ("wasm-browser-dev", "wasm-browser-prod", "wasm-browser-deterministic", "wasm-browser-minimal")

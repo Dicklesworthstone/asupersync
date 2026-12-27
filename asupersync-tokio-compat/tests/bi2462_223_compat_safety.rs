@@ -716,3 +716,391 @@ mod tower_tests {
         handle.join().expect("foreign worker thread must not panic");
     }
 }
+
+/// E2E-COMPAT-01 and -02 of the compatibility suite (asupersync-bi2462.294.8): hyper on both ends of
+/// a socket with this crate's executor, and work that is cancelled in the middle of a write.
+#[cfg(all(feature = "hyper-bridge", feature = "tower-bridge"))]
+mod e2e_compat {
+    use super::MultiPollWork;
+    use asupersync::Cx;
+    use asupersync::net::{TcpListener, TcpStream};
+    use asupersync::runtime::{Runtime, RuntimeBuilder, RuntimeHandle};
+    use asupersync::time::{sleep, timeout, wall_now};
+    use asupersync::types::CancelKind;
+    use asupersync_tokio_compat::cancel::CancelResult;
+    use asupersync_tokio_compat::hyper_bridge::{AsupersyncExecutor, AsupersyncTimer};
+    use asupersync_tokio_compat::io::TokioIo;
+    use asupersync_tokio_compat::runtime::with_tokio_context_with_config;
+    use asupersync_tokio_compat::tower_bridge::{FromTower, IntoTowerSend};
+    use asupersync_tokio_compat::{AdapterConfig, AdapterError, CancellationMode};
+    use futures_lite::FutureExt;
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::{Bytes, Incoming};
+    use hyper::client::conn::http2::SendRequest;
+    use hyper::{Request, Response};
+    use std::collections::HashSet;
+    use std::convert::Infallible;
+    use std::future::Future;
+    use std::io::Write;
+    use std::panic::AssertUnwindSafe;
+    use std::path::{Path, PathBuf};
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+    use std::thread::ThreadId;
+    use std::time::{Duration, Instant};
+    use tower::Service;
+
+    const REQUESTS: usize = 100;
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    fn row(scenario: &str, step: &str, expected: &str, observed: &str, started: Instant) {
+        let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
+        println!(
+            "E2E_ROW {{\"schema_version\":1,\"bead_id\":\"asupersync-bi2462.223\",\
+             \"scenario_id\":\"{scenario}\",\"step\":\"{step}\",\"commit\":\"{commit}\",\
+             \"expected_outcome\":\"{expected}\",\"observed_outcome\":\"{observed}\",\
+             \"duration_ms\":{}}}",
+            started.elapsed().as_millis()
+        );
+    }
+
+    /// What the server's service saw.
+    #[derive(Default)]
+    struct Seen {
+        inside: AtomicUsize,
+        threads: Mutex<HashSet<ThreadId>>,
+    }
+
+    /// The asupersync service. It answers only once `together` requests are inside it, so all of
+    /// them are under way at the same time, and it notes every thread that polls it.
+    async fn answer(
+        cx: Cx,
+        request: Request<Incoming>,
+        seen: Arc<Seen>,
+        together: usize,
+    ) -> Result<Response<Full<Bytes>>, Infallible> {
+        let path = request.uri().path().to_owned();
+        let body = request.into_body().collect().await;
+        let body = body.expect("the request body").to_bytes();
+        seen.inside.fetch_add(1, Ordering::AcqRel);
+        loop {
+            let current = Cx::current().expect("the adapter installs its context");
+            assert_eq!(current.region_id(), cx.region_id(), "it is the carried one");
+            seen.threads
+                .lock()
+                .expect("threads")
+                .insert(std::thread::current().id());
+            if seen.inside.load(Ordering::Acquire) >= together {
+                break;
+            }
+            sleep(wall_now(), Duration::from_millis(1)).await;
+        }
+        let sum: u64 = body.iter().copied().map(u64::from).sum();
+        let text = format!("{path} {} {sum}", body.len());
+        Ok(Response::new(Full::new(Bytes::from(text))))
+    }
+
+    fn body_of(index: usize) -> Vec<u8> {
+        (0..index * 37)
+            .map(|at| u8::try_from((at + index) % 251).expect("below 251"))
+            .collect()
+    }
+
+    fn answer_to(index: usize) -> String {
+        let body = body_of(index);
+        let sum: u64 = body.iter().copied().map(u64::from).sum();
+        format!("/item/{index} {} {sum}", body.len())
+    }
+
+    /// Serves one connection with hyper's own HTTP/2 server. `Err` holds the message with which it
+    /// stopped, a panic included.
+    async fn serve_one(
+        listener: TcpListener,
+        executor: AsupersyncExecutor,
+        seen: Arc<Seen>,
+        together: usize,
+    ) -> Result<(), String> {
+        let (stream, _) = listener.accept().await.map_err(|error| error.to_string())?;
+        let cx = Cx::current().expect("a task has a context");
+        let adapter = IntoTowerSend::from_fn(cx, move |cx, request: Request<Incoming>| {
+            answer(cx, request, Arc::clone(&seen), together)
+        });
+        let service = hyper::service::service_fn(move |request| adapter.clone().call(request));
+        let connection = hyper::server::conn::http2::Builder::new(executor)
+            .timer(AsupersyncTimer::new())
+            .serve_connection(TokioIo::new(stream), service);
+        match AssertUnwindSafe(connection).catch_unwind().await {
+            Ok(ended) => ended.map_err(|error| error.to_string()),
+            Err(payload) => Err(payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(ToString::to_string))
+                .unwrap_or_else(|| "a panic without a message".to_owned())),
+        }
+    }
+
+    fn wired(handle: &RuntimeHandle) -> AsupersyncExecutor {
+        let handle = handle.clone();
+        AsupersyncExecutor::with_spawn_fn(move |task| drop(handle.spawn(task)))
+    }
+
+    async fn connect(
+        address: std::net::SocketAddr,
+        handle: &RuntimeHandle,
+    ) -> SendRequest<Full<Bytes>> {
+        let stream = TcpStream::connect(address).await.expect("connect");
+        let (sender, connection) = hyper::client::conn::http2::Builder::new(wired(handle))
+            .timer(AsupersyncTimer::new())
+            .handshake(TokioIo::new(stream))
+            .await
+            .expect("the HTTP/2 handshake");
+        drop(handle.spawn(async move { drop(connection.await) }));
+        sender
+    }
+
+    async fn ask(mut sender: SendRequest<Full<Bytes>>, index: usize) -> Result<String, String> {
+        let request = Request::post(format!("http://localhost/item/{index}"))
+            .body(Full::new(Bytes::from(body_of(index))))
+            .expect("a valid request");
+        sender.ready().await.map_err(|error| error.to_string())?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|error| error.to_string())?;
+        let body = response.into_body().collect().await;
+        let body = body.map_err(|error| error.to_string())?.to_bytes();
+        String::from_utf8(body.to_vec()).map_err(|error| error.to_string())
+    }
+
+    fn runtime() -> Runtime {
+        RuntimeBuilder::multi_thread()
+            .worker_threads(4)
+            .build()
+            .expect("build the runtime")
+    }
+
+    #[test]
+    fn e2e_compat01_hyper_serves_100_requests_at_once_on_the_wired_executor() {
+        let started = Instant::now();
+        let runtime = runtime();
+        let handle = runtime.handle();
+        let seen = Arc::new(Seen::default());
+        let correct = runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let address = listener.local_addr().expect("address");
+            let serving = serve_one(listener, wired(&handle), Arc::clone(&seen), REQUESTS);
+            let server = handle.spawn(serving);
+            let sender = connect(address, &handle).await;
+            let asked: Vec<_> = (0..REQUESTS)
+                .map(|index| handle.spawn(ask(sender.clone(), index)))
+                .collect();
+            drop(sender);
+            let mut correct = 0;
+            for (index, answer) in asked.into_iter().enumerate() {
+                let answer = timeout(wall_now(), LIMIT, answer).await;
+                if answer == Ok(Ok(answer_to(index))) {
+                    correct += 1;
+                } else {
+                    eprintln!("request {index}: {answer:?}");
+                }
+            }
+            // The last sender is gone, so the client closes and the server's task ends.
+            let ended = timeout(wall_now(), LIMIT, server).await;
+            assert!(ended.is_ok(), "the server ends with its connection");
+            correct
+        });
+        let threads = seen.threads.lock().expect("threads").len();
+        let observed = format!("{correct} correct answers");
+        row(
+            "E2E-COMPAT-01",
+            "100 requests at once, wired executor",
+            "100 correct answers",
+            &observed,
+            started,
+        );
+        let measured = format!("{threads} threads polled the service");
+        row(
+            "E2E-COMPAT-01",
+            "threads",
+            "a measurement",
+            &measured,
+            started,
+        );
+        assert_eq!(correct, REQUESTS);
+        assert!(threads > 1, "{measured}");
+    }
+
+    /// One request to a server on `executor`. Gives the answer, if there is one, and the message
+    /// with which the server stopped.
+    fn ask_a_server_on(executor: AsupersyncExecutor) -> (Option<String>, String) {
+        let runtime = runtime();
+        let handle = runtime.handle();
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let address = listener.local_addr().expect("address");
+            let server = handle.spawn(serve_one(listener, executor, Arc::default(), 1));
+            let sender = connect(address, &handle).await;
+            let limit = Duration::from_secs(5);
+            let answer = timeout(wall_now(), limit, ask(sender, 3)).await;
+            let ended = timeout(wall_now(), limit, server).await;
+            let stopped = match ended {
+                Ok(Ok(())) => "it served to the end".to_owned(),
+                Ok(Err(message)) => message,
+                Err(_) => "it never stopped".to_owned(),
+            };
+            (answer.ok().and_then(Result::ok), stopped)
+        })
+    }
+
+    #[test]
+    fn e2e_compat01_a_server_on_the_default_executor_stops_and_names_the_remedy() {
+        let started = Instant::now();
+        let (default_answer, default_stop) = ask_a_server_on(AsupersyncExecutor::default());
+        let observed = if default_stop.contains("with_spawn_fn") {
+            "stopped, names with_spawn_fn"
+        } else {
+            "no word of with_spawn_fn"
+        };
+        row(
+            "E2E-COMPAT-01",
+            "default executor",
+            "stopped, names with_spawn_fn",
+            observed,
+            started,
+        );
+
+        let started = Instant::now();
+        let (answer, stopped) = ask_a_server_on(AsupersyncExecutor::noop());
+        let observed = answer
+            .as_ref()
+            .map_or("no answer, no message", |_| "an answer");
+        row(
+            "E2E-COMPAT-01",
+            "control: noop executor",
+            "no answer, no message",
+            observed,
+            started,
+        );
+        assert_eq!(answer, None, "the control discards every task");
+        assert!(!stopped.contains("with_spawn_fn"), "{stopped}");
+        assert_eq!(default_answer, None, "nobody ran the request");
+        assert!(default_stop.contains("with_spawn_fn"), "{default_stop}");
+    }
+
+    /// A write in three steps over 200 ms, by code that knows nothing of the cancellation.
+    async fn write_three_lines(path: PathBuf) {
+        for (index, line) in ["one\n", "two\n", "three\n"].into_iter().enumerate() {
+            if index > 0 {
+                let pause = Duration::from_millis(100);
+                MultiPollWork::new(1, pause, Arc::default(), Arc::default()).await;
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .expect("open the file");
+            file.write_all(line.as_bytes()).expect("write a line");
+        }
+    }
+
+    #[derive(Clone)]
+    struct Writer;
+
+    impl Service<PathBuf> for Writer {
+        type Response = ();
+        type Error = Infallible;
+        type Future = Pin<Box<dyn Future<Output = Result<(), Infallible>> + Send>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, path: PathBuf) -> Self::Future {
+            Box::pin(async move {
+                write_three_lines(path).await;
+                Ok(())
+            })
+        }
+    }
+
+    fn lines(path: &Path) -> usize {
+        std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
+    }
+
+    /// Writes through one entry point and cancels after the first line. Gives what the caller is
+    /// told and what is in the file once a write that went on would be over.
+    fn write_and_cancel(through: &str, fallback: Option<Duration>) -> String {
+        static RUN: AtomicUsize = AtomicUsize::new(0);
+        let run = RUN.fetch_add(1, Ordering::Relaxed);
+        let name = format!("bi2462-223-{}-{run}", std::process::id());
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let mut config =
+            AdapterConfig::new().with_cancellation_mode(CancellationMode::TimeoutFallback);
+        config.fallback_timeout = fallback;
+
+        let cx = Cx::for_testing();
+        let canceller = {
+            let (cx, path) = (cx.clone(), path.clone());
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                while lines(&path) == 0 && started.elapsed() < LIMIT {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                cx.cancel_fast(CancelKind::User);
+                lines(&path)
+            })
+        };
+        let told = futures_lite::future::block_on(async {
+            if through == "FromTower" {
+                let bridge = FromTower::with_config(Writer, config);
+                match bridge.call_with_adapter_error(&cx, path.clone()).await {
+                    Ok(()) => "completed",
+                    Err(AdapterError::Timeout) => "cut by the time limit",
+                    Err(AdapterError::Cancelled) => "cancelled",
+                    Err(_) => "another error",
+                }
+            } else {
+                let write = || write_three_lines(path.clone());
+                match with_tokio_context_with_config(&cx, &config, write).await {
+                    Ok(CancelResult::Completed(())) => "completed",
+                    Err(AdapterError::Timeout) => "cut by the time limit",
+                    Ok(CancelResult::Cancelled) => "cancelled",
+                    Ok(_) | Err(_) => "another result",
+                }
+            }
+        });
+        let at_cancellation = canceller.join().expect("the canceller");
+        assert!(at_cancellation < 3, "cancelled in the middle of the write");
+        std::thread::sleep(Duration::from_millis(400));
+        let written = if lines(&path) == 3 {
+            "the whole file"
+        } else {
+            "a part of it"
+        };
+        format!("{told}, {written}")
+    }
+
+    #[test]
+    fn e2e_compat02_a_cancelled_write_completes_or_its_caller_learns_that_it_was_cut() {
+        let cases = [
+            (Some(1_000), "1 s", "completed, the whole file"),
+            (Some(50), "50 ms", "cut by the time limit, a part of it"),
+            (None, "off (control)", "cancelled, a part of it"),
+        ];
+        let mut wrong = Vec::new();
+        for through in ["FromTower", "with_tokio_context_with_config"] {
+            for (fallback_ms, name, expected) in cases {
+                let started = Instant::now();
+                let observed = write_and_cancel(through, fallback_ms.map(Duration::from_millis));
+                let step = format!("{through}, fallback {name}");
+                row("E2E-COMPAT-02", &step, expected, &observed, started);
+                if observed != expected {
+                    wrong.push(format!("{step}: {observed}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}
