@@ -22,9 +22,9 @@ Local Cargo output is not acceptable evidence for this lane.
 
 ## Enablement Prerequisites
 
-`MemoryResidencyPolicy::default()` recommends the fallback, which is what the
-runtime does in any case. A caller must keep to it unless all of these prerequisites
-are true:
+The policy is default-off: `MemoryResidencyPolicy::default()` recommends the
+fallback, which is what the runtime does in any case. A caller must keep to it unless
+all of these prerequisites are true:
 
 - M1 inventory evidence exists at
   `artifacts/memory_residency_inventory_v1.json`.

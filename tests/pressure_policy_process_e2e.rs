@@ -585,7 +585,9 @@ mod under_a_memory_limit {
             );
             let report = stdout
                 .lines()
-                .find_map(|line| line.strip_prefix("CHILD_REPORT "))
+                // The harness of the child has printed the name of the test on this line.
+                .find_map(|line| line.split_once("CHILD_REPORT "))
+                .map(|(_, report)| report)
                 .expect("the child reports");
             let mut report: Value = serde_json::from_str(report).unwrap();
             assert!(report["admitted"].as_u64().unwrap() > 0, "{report}");

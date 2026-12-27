@@ -410,6 +410,27 @@ fn after_wake<F: Future>(mut wait: Pin<&mut F>, probe: &Arc<WakeProbe>) -> F::Ou
     }
 }
 
+/// Waits until a thread of this process is in a system call on `descriptor`. The dispatcher has
+/// nothing else to do there than to wait, so from then on the fault meets it in its read.
+#[cfg(target_os = "linux")]
+fn until_a_thread_waits_on(descriptor: i32) {
+    let descriptor = format!("{descriptor:#x}");
+    let until = Instant::now() + DELIVERY_BOUND;
+    loop {
+        let threads = std::fs::read_dir("/proc/self/task").expect("the threads");
+        // The number of the call and its first argument come first.
+        let waits = threads.flatten().any(|thread| {
+            std::fs::read_to_string(thread.path().join("syscall"))
+                .is_ok_and(|call| call.split_whitespace().nth(1) == Some(descriptor.as_str()))
+        });
+        if waits {
+            return;
+        }
+        assert!(Instant::now() < until, "no thread waits on {descriptor}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// The child: loses the self-pipe of its dispatcher while three receivers are
 /// parked, then raises `raw`. Returns whether it is still alive after that.
 fn lose_the_self_pipe(fault: &str, before_us: &str, name: &str) {
@@ -450,6 +471,8 @@ fn lose_the_self_pipe(fault: &str, before_us: &str, name: &str) {
         let received_probe = park(received.as_mut());
         let mut resize = std::pin::pin!(resized.recv());
         let resize_probe = park(resize.as_mut());
+        #[cfg(target_os = "linux")]
+        until_a_thread_waits_on(read_end);
         match fault {
             // What a program does that closes all its descriptors in bulk.
             "both_ends" => {

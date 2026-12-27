@@ -1324,6 +1324,12 @@ mod finished_requests {
                     .router
                     .max_pending_requests(OPEN)
                     .max_in_flight_dispatches(OPEN);
+                // The listener never lets a connection have more streams than these parameters
+                // say in all. `OPEN` of them at a time comes from the router's limit.
+                let advertised = NativeQuicConnectionConfig {
+                    max_local_bidi: config.max_requests_per_connection,
+                    ..transport
+                };
                 if streaming {
                     config.streaming_request_body_buffer_bytes = NonZeroUsize::new(4_096);
                 }
@@ -1332,7 +1338,7 @@ mod finished_requests {
                     "127.0.0.1:0".parse().unwrap(),
                     router,
                     tls,
-                    parameters(transport),
+                    parameters(advertised),
                     config,
                 )
                 .await

@@ -653,7 +653,7 @@ fn a_lost_socket_ends_its_transfers_and_comes_back_at_the_same_port() {
         let ended = receiver.finished(&cx).await.expect_err("the silent client");
         assert_eq!(
             ended.to_string(),
-            "native QUIC error: udp endpoint: planted"
+            "native QUIC error: udp endpoint: I/O error: planted"
         );
         crate::time::sleep(cx.now(), Duration::from_millis(400)).await;
         drop(holder);

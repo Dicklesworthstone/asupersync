@@ -1800,13 +1800,17 @@ fn a_stateless_reset_ends_a_client_connection_without_another_packet() {
                     .expect("the application can still read why it ended");
                 endpoint.shutdown(&cx).await.unwrap();
             } else {
-                for (dropped, wait) in [(1, 100), (0, 10)] {
+                // The first pass takes the reset. The second one finds what the server had
+                // sent before, however much that is, and throws it away unanswered.
+                for (dropped, wait) in [(Some(1), 100), (None, 10)] {
                     let progress = client
                         .drive_io_once(&cx, Duration::from_millis(wait))
                         .await
                         .unwrap();
-                    assert_eq!(progress.packets_dropped, dropped);
-                    assert_eq!(progress.packets_sent, 0);
+                    if let Some(dropped) = dropped {
+                        assert_eq!(progress.packets_dropped, dropped);
+                    }
+                    assert_eq!((progress.packets_received, progress.packets_sent), (0, 0));
                     ended(&client.connection);
                 }
             }

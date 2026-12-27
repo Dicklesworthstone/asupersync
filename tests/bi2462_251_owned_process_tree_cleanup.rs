@@ -783,6 +783,19 @@ mod linux_containment {
         (child, pid, cgroup.to_owned())
     }
 
+    /// What `/proc` says about a process that is not a zombie yet, and whether the kernel is
+    /// ending it. Such a process has left its cgroup and runs no instruction of its program.
+    fn left_over(pid: u32) -> Option<(String, bool)> {
+        const PF_EXITING: u64 = 0x4;
+        if !is_pid_alive(pid) {
+            return None;
+        }
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, fields) = stat.rsplit_once(") ")?;
+        let flags: u64 = fields.split(' ').nth(6)?.parse().ok()?;
+        Some((fields.trim_end().to_owned(), flags & PF_EXITING != 0))
+    }
+
     #[test]
     fn e2e_proc03_a_descendant_with_its_own_session_outlives_a_process_group() {
         let started = Instant::now();
@@ -834,7 +847,8 @@ mod linux_containment {
         };
         let mut guard = CleanupGuard(Vec::new());
         native(async |cx| {
-            let (mut inside, mut alive, mut escapable) = (0, 0, 0);
+            let (mut inside, mut alive, mut ending, mut escapable) = (0, 0, 0, 0);
+            let mut seen = Vec::new();
             for _ in 0..ROUNDS {
                 let config = OwnedProcessConfig::new(Duration::from_millis(20))
                     .with_linux_cgroup(cgroup.0.as_path());
@@ -843,13 +857,18 @@ mod linux_containment {
                 inside += usize::from(Path::new(&born).file_name() == cgroup.0.file_name());
                 child.cancel().expect("cancel the tree");
                 let report = child.join(&cx).await.expect("join the tree");
-                alive += usize::from(is_pid_alive(pid));
+                if let Some((stat, is_ending)) = left_over(pid) {
+                    alive += usize::from(!is_ending);
+                    ending += usize::from(is_ending);
+                    seen.push(stat);
+                }
                 escapable += usize::from(report.descendant_escape_possible);
             }
             let observed =
                 format!("{inside} inside, {alive} alive, {escapable} reported as escapable");
-            row(SCENARIO, step, &expected, &observed, "", started);
-            assert_eq!(observed, expected);
+            let fields = format!("\"ending\":{ending},\"seen\":{seen:?},");
+            row(SCENARIO, step, &expected, &observed, &fields, started);
+            assert_eq!(observed, expected, "{seen:?}");
         });
     }
 
