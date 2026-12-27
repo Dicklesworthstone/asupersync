@@ -184,12 +184,6 @@ mod std_impl {
         }
 
         #[inline]
-        #[allow(dead_code)]
-        pub fn read_recursive(&self) -> RwLockReadGuard<'_, T> {
-            self.read()
-        }
-
-        #[inline]
         pub fn write(&self) -> RwLockWriteGuard<'_, T> {
             RwLockWriteGuard {
                 inner: self.inner.write().unwrap_or_else(PoisonError::into_inner),

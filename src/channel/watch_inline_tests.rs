@@ -81,19 +81,19 @@ fn sender_drop_wakes_every_parked_receiver_despite_a_panicking_waker() {
     crate::test_complete!("sender_drop_wakes_every_parked_receiver_despite_a_panicking_waker");
 }
 
-/// `has_changed()` under a held `borrow()` must not queue behind a sender
-/// that is waiting for that borrow: the lock is fair, so a plain read
-/// would, and neither thread could proceed.
+/// `has_changed()` and `subscribe()` under a held `borrow()` must not queue
+/// behind a sender that is waiting for that borrow: a read of the value would,
+/// and neither thread could proceed. The slim profile has its own lock here.
 #[test]
 fn has_changed_under_a_held_borrow_does_not_wait_for_a_blocked_sender() {
     init_test("has_changed_under_a_held_borrow_does_not_wait_for_a_blocked_sender");
     let (tx, rx) = channel(0_u32);
-    let rx_ref = &rx;
+    let (tx_ref, rx_ref) = (&tx, &rx);
     let answered = std::thread::scope(|scope| {
         let held = rx.borrow();
         let sender = scope.spawn(|| tx.send(1));
         // The sender claims the writer bit before it waits for readers;
-        // from then on only recursive reads get in.
+        // from then on no plain read gets in.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while tx.inner.value.try_read().is_some() {
             assert!(
@@ -104,7 +104,7 @@ fn has_changed_under_a_held_borrow_does_not_wait_for_a_blocked_sender() {
         }
         let (answer_tx, answer_rx) = std::sync::mpsc::channel();
         scope.spawn(move || {
-            let _ = answer_tx.send(rx_ref.has_changed());
+            let _ = answer_tx.send((rx_ref.has_changed(), tx_ref.subscribe().seen_version()));
         });
         let answered = answer_rx.recv_timeout(std::time::Duration::from_secs(5));
         // Release the sender either way, so the scope can join.
@@ -117,8 +117,8 @@ fn has_changed_under_a_held_borrow_does_not_wait_for_a_blocked_sender() {
     });
     assert_eq!(
         answered,
-        Ok(false),
-        "has_changed answered while the sender waited"
+        Ok((false, 0)),
+        "has_changed and subscribe answered while the sender waited"
     );
     assert!(
         rx.has_changed(),
@@ -509,6 +509,7 @@ fn version_wraparound_still_detects_changes() {
     {
         let mut guard = tx.inner.value.write();
         guard.1 = u64::MAX - 1;
+        *tx.inner.version.lock() = guard.1;
         drop(guard);
     }
     rx.seen_version = u64::MAX - 1;
@@ -1458,9 +1459,8 @@ fn subscribe_version_is_consistent_with_send() {
 
 #[test]
 fn subscribe_under_read_lock_blocks_concurrent_send() {
-    // Demonstrates the lock ordering: subscribe holds value.read()
-    // so a concurrent send (which needs value.write()) must wait,
-    // ensuring the version + count are consistent.
+    // A send changes the version only under value.write(), so whoever holds
+    // value.read() sees one version, in the value and beside it.
     init_test("subscribe_under_read_lock_blocks_concurrent_send");
     let (tx, _rx) = channel(0i32);
 

@@ -2899,6 +2899,20 @@ PERIODIC_LANES = (
         expected_targets=("bi2462_223_compat_safety",),
         min_passed=90,
     ),
+    # The runtime without `full-runtime`: locks, queues and an epoch collector of its own, which no other test reaches,
+    # because the package's dev-dependencies turn `full-runtime` on (bi2462.323).
+    Periodic(
+        "slim-profile",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "--locked", "--manifest-path",
+            "tests/fixtures/process-gate-consumer/Cargo.toml", "--lib", "--no-default-features", "--features", "slim",
+            "--", "--nocapture", "--test-threads=1",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=("lib",),
+        min_passed=100,
+    ),
     # What a user of the `asupersync` program meets: a daemon and its clients, local trees, stored traces, and the
     # programs behind the README's links and in the map of the API (bi2462.233, .282, .283). No other lane runs these
     # suites, and they build the crate once for each feature set that an entry point needs.

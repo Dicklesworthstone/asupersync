@@ -165,8 +165,12 @@ struct WatchInner<T> {
     /// Keep all three under the same lock: an overwritten version must never
     /// donate its predecessor to the value a receiver actually acquires.
     value: RwLock<(T, u64, Option<MessageCausality>)>,
-    // NOTE: Previously had version: AtomicU64 shadow counter, but this
-    // created race conditions. Now we read version from value RwLock directly.
+    /// The version of `value` again, for callers that may hold a [`Ref`]. A
+    /// read of `value` would queue them behind a sender that waits for that
+    /// `Ref`, and both would wait forever. It changes only under the write lock
+    /// of `value`, so the two agree for everyone who holds a read lock. Lock
+    /// order is `value` -> `version` -> `receiver_versions`.
+    version: Mutex<u64>,
     /// Serializes writers (`send` / `send_modify`) so a read-modify-write in
     /// `send_modify` cannot be annihilated by a concurrent write (lost update).
     ///
@@ -194,6 +198,7 @@ impl<T> WatchInner<T> {
     fn new(initial: T) -> Self {
         Self {
             value: RwLock::new((initial, 0, MessageCausality::capture_current())),
+            version: Mutex::new(0),
             send_lock: Mutex::new(()),
             receiver_count: AtomicUsize::new(1), // Counts the Receiver returned by channel()
             sender_dropped: AtomicBool::new(false),
@@ -220,10 +225,7 @@ impl<T> WatchInner<T> {
     }
 
     fn current_version(&self) -> u64 {
-        // Recursive: the caller may already hold a `Ref`. The lock is fair, so
-        // a plain read queues behind a waiting writer that is itself waiting
-        // for that `Ref`, and both threads deadlock.
-        self.value.read_recursive().1
+        *self.version.lock()
     }
 
     fn insert_receiver_version(&self, version: u64) -> ArenaIndex {
@@ -506,6 +508,7 @@ impl<T> Sender<T> {
             let causality = MessageCausality::capture_current();
             let old = std::mem::replace(&mut guard.0, value);
             guard.1 = guard.1.wrapping_add(1);
+            *self.inner.version.lock() = guard.1;
             guard.2 = causality;
             old
         };
@@ -587,6 +590,7 @@ impl<T> Sender<T> {
                     .expect("candidate initialized before publication"),
             );
             guard.1 = guard.1.wrapping_add(1);
+            *self.inner.version.lock() = guard.1;
             guard.2 = causality;
             old
         };
@@ -615,18 +619,16 @@ impl<T> Sender<T> {
     /// version, so it will only see future changes.
     #[must_use]
     pub fn subscribe(&self) -> Receiver<T> {
-        // Hold the value read-lock while incrementing receiver_count and
-        // sampling the version.  send() holds the write-lock when it
-        // updates the version, so this guarantees we cannot observe a
-        // post-send version while the sender believed there were fewer
-        // receivers (the same TOCTOU class fixed in broadcast subscribe
-        // by commit e9314df5).
+        // Hold the version lock while incrementing receiver_count and
+        // sampling the version. send() updates the version under this lock
+        // and counts the receivers after it: it either counts this one, or
+        // this one starts at the version it published (the same TOCTOU
+        // class fixed in broadcast subscribe by commit e9314df5).
         let (current_version, receiver_token) = {
-            // Recursive for the same reason as `current_version`.
-            let guard = self.inner.value.read_recursive();
+            let version = self.inner.version.lock();
             self.inner.receiver_count.fetch_add(1, Ordering::Relaxed);
-            let receiver_token = self.inner.insert_receiver_version(guard.1);
-            (guard.1, receiver_token)
+            let receiver_token = self.inner.insert_receiver_version(*version);
+            (*version, receiver_token)
         };
         Receiver {
             inner: Arc::clone(&self.inner),

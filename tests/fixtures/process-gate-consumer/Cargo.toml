@@ -44,3 +44,6 @@ services = ["asupersync/service-protocols"]
 # compiler logs. Cargo.lock was generated centrally with Cargo's offline
 # resolver and is committed via the .gitignore exception. Verification uses
 # --locked to retain that reviewed dependency graph.
+#
+# `cargo test --lib` runs the repository's own native tests in the graph selected here (src/lib.rs lists them). With
+# `--lib` no binary is built, so it works in the `slim` graph too.
