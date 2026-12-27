@@ -43,7 +43,8 @@ pub use metadata::{
     capture_directory_metadata_manifest_filtered, metadata_commitment, read_entry_metadata,
 };
 pub use mirror::{
-    MirrorEntryKind, MirrorError, MirrorExtra, MirrorPolicy, MirrorReport, mirror_dest,
+    MirrorEntryKind, MirrorError, MirrorExtra, MirrorListing, MirrorPolicy, MirrorReport,
+    MirrorRequest, MirrorSent, MirrorSummary, mirror_dest,
 };
 pub use multi_object::{
     ATP_RQ_DEFAULT_MULTI_OBJECT_BLOCK_SIZE, ATP_RQ_MAX_SOURCE_BLOCKS_PER_OBJECT, MultiObjectPlan,

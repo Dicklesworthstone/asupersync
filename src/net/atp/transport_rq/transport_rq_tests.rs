@@ -13079,3 +13079,365 @@ fn forbidden_blocking_pool_refuses_the_rq_metadata_read_and_an_open_pool_runs_it
     assert!(read.is_ok());
     assert!(open.shutdown_and_wait(Duration::from_secs(5)));
 }
+
+/// Mirrors on request of the sender, over each way in which a tree reaches the receiver.
+mod mirror_on_request {
+    use super::*;
+    use crate::net::atp::transport_common::MirrorEntryKind;
+    use crate::net::atp::transport_common::mirror::MIRROR_REQUEST_EXTENSION;
+    use std::sync::mpsc;
+    use std::time::SystemTime;
+
+    type Sent = Result<MirrorSent<SendReport>, RqError>;
+    type Received = Result<RqReceiveOutcome, RqError>;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Way {
+        /// The files travel over the TCP connection.
+        Stream,
+        /// The files travel in datagrams.
+        Datagrams,
+        /// As before with signed frames. Files that the receiver has are not sent again.
+        Signed,
+    }
+
+    fn config(way: Way) -> RqConfig {
+        RqConfig {
+            max_block_size: 64 * 1024,
+            udp_fanout: 1,
+            round0_loss_target: if way == Way::Stream { 0.0 } else { 0.01 },
+            round_tail_drain: Duration::from_millis(10),
+            accept_timeout: Duration::from_secs(10),
+            enable_delta: way == Way::Signed,
+            metadata_policy: MetadataPolicy {
+                preserve_timestamps: true,
+                ..MetadataPolicy::default()
+            },
+            ..RqConfig::default()
+        }
+        .with_symbol_auth(SecurityContext::for_testing(284))
+    }
+
+    fn on_runtime<F, Fut, T>(scenario: F) -> T
+    where
+        F: FnOnce(Cx) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let runtime = crate::runtime::RuntimeBuilder::multi_thread()
+            .worker_threads(2)
+            .enable_platform_reactor(true)
+            .build()
+            .unwrap();
+        runtime.block_on(runtime.handle().spawn(async move {
+            let cx = Cx::current().unwrap();
+            let transfer = Box::pin(scenario(cx.clone()));
+            crate::time::timeout(cx.now(), Duration::from_secs(60), transfer)
+                .await
+                .expect("the transfer comes to an end")
+        }))
+    }
+
+    /// A source `site` with two files. The receiver has a `site` with one of them, another file
+    /// and an empty directory, and a file next to it.
+    struct Trees {
+        _scratch: CanonTempDir,
+        source: PathBuf,
+        received: PathBuf,
+    }
+
+    impl Trees {
+        fn new() -> Self {
+            let scratch = canon_tempdir();
+            let root = scratch.path().to_path_buf();
+            let trees = Self {
+                source: root.join("source/site"),
+                received: root.join("received"),
+                _scratch: scratch,
+            };
+            for file in [
+                "source/site/index.html",
+                "source/site/img/new.png",
+                "received/site/index.html",
+                "received/site/img/old.png",
+                "received/other.txt",
+            ] {
+                let path = root.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, path.file_name().unwrap().to_str().unwrap()).unwrap();
+            }
+            std::fs::create_dir(trees.received.join("site/drafts")).unwrap();
+            if cfg!(unix) {
+                let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+                let directory = std::fs::File::open(trees.source.join("img")).unwrap();
+                directory.set_modified(long_ago).unwrap();
+            }
+            trees
+        }
+
+        fn has(&self, file: &str) -> bool {
+            self.received.join(file).exists()
+        }
+
+        /// The files of the receiver that are not in the source, and are not to be touched
+        /// without a granted deletion.
+        fn is_untouched(&self) -> bool {
+            self.has("site/img/old.png") && self.has("site/drafts")
+        }
+
+        fn mirror(
+            &self,
+            (sender, receiver): (RqConfig, RqConfig),
+            options: RqReceiveOptions,
+            request: MirrorRequest,
+        ) -> (Sent, Received) {
+            let (address, bound) = mpsc::channel();
+            let received = self.received.clone();
+            let receiving = std::thread::spawn(move || {
+                on_runtime(move |cx| async move {
+                    let listener = TcpListener::bind("127.0.0.1:0").await?;
+                    address.send(listener.local_addr()?).unwrap();
+                    receive_once_with_options_and_outcome(
+                        &cx,
+                        &listener,
+                        "127.0.0.1",
+                        &received,
+                        receiver,
+                        "receiver",
+                        options,
+                    )
+                    .await
+                })
+            });
+            let address = bound.recv_timeout(Duration::from_secs(30)).unwrap();
+            let source = self.source.clone();
+            let signed = options.authenticated_control();
+            let sent = on_runtime(move |cx| async move {
+                let options = RqSendOptions::new().with_authenticated_control(signed);
+                send_path_mirrored(&cx, address, &source, sender, "sender", options, request).await
+            });
+            (sent, receiving.join().unwrap())
+        }
+    }
+
+    #[test]
+    fn the_preview_lists_what_the_deletion_removes_whichever_way_the_files_take() {
+        for way in [Way::Stream, Way::Datagrams, Way::Signed] {
+            let trees = Trees::new();
+            let allowed = RqReceiveOptions::new()
+                .with_authenticated_control(way == Way::Signed)
+                .with_mirror_allowed(50);
+            let mirror = |request| trees.mirror((config(way), config(way)), allowed, request);
+
+            let (sent, received) = mirror(MirrorRequest::preview());
+            assert!(sent.is_ok(), "{way:?}: {sent:?}, {received:?}");
+            let MirrorSent {
+                report,
+                mirror: preview,
+            } = sent.unwrap();
+            assert_eq!(received.unwrap().mirror.as_ref(), Some(&preview));
+            assert_eq!(report.symbols_sent == 0, way == Way::Stream, "{way:?}");
+            assert!(preview.dry_run && preview.refused.is_none());
+            assert_eq!((preview.planned, preview.dest_entries), (2, 5));
+            let listed = preview.listed.iter();
+            let listed = listed.map(|entry| (entry.path.as_str(), entry.kind));
+            assert_eq!(
+                listed.collect::<Vec<_>>(),
+                [
+                    ("img/old.png", MirrorEntryKind::File),
+                    ("drafts", MirrorEntryKind::Dir)
+                ]
+            );
+            // The files are transferred, and nothing is deleted.
+            assert!(trees.has("site/img/new.png") && trees.is_untouched());
+
+            let (sent, received) = mirror(MirrorRequest::delete());
+            assert!(sent.is_ok(), "{way:?}: {sent:?}, {received:?}");
+            let real = sent.unwrap();
+            assert!(real.report.receipt.committed);
+            assert_eq!(real.report.bytes_sent == 0, way == Way::Signed, "{way:?}");
+            assert_eq!(received.unwrap().mirror.as_ref(), Some(&real.mirror));
+            assert_eq!(real.mirror.listed, preview.listed);
+            assert_eq!((real.mirror.deleted, real.mirror.refused), (2, None));
+            assert!(!trees.has("site/img/old.png") && !trees.has("site/drafts"));
+            assert!(trees.has("site/index.html") && trees.has("site/img/new.png"));
+            assert!(trees.has("other.txt"), "it is not below the sent directory");
+            if cfg!(unix) {
+                // The deletion comes before the times of the directories, or it would change them.
+                let modified = |path: PathBuf| std::fs::metadata(path).unwrap().modified().unwrap();
+                assert_eq!(
+                    modified(trees.received.join("site/img")),
+                    modified(trees.source.join("img")),
+                    "{way:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_receiver_that_did_not_agree_gets_no_file_and_deletes_none() {
+        for way in [Way::Stream, Way::Datagrams, Way::Signed] {
+            let trees = Trees::new();
+            let options = RqReceiveOptions::new().with_authenticated_control(way == Way::Signed);
+            let request = MirrorRequest::delete();
+            let (sent, received) = trees.mirror((config(way), config(way)), options, request);
+            let sent = sent.expect_err("a refusal").to_string();
+            assert!(sent.contains("--allow-mirror"), "{way:?}: {sent}");
+            let received = received.expect_err("a refusal").to_string();
+            assert!(received.contains("--allow-mirror"), "{way:?}: {received}");
+            assert!(trees.is_untouched() && !trees.has("site/img/new.png"));
+        }
+    }
+
+    #[test]
+    fn a_sender_without_the_key_of_the_receiver_cannot_mirror() {
+        let trees = Trees::new();
+        // The files of this way are not authenticated themselves.
+        let receiver = config(Way::Stream);
+        let sender = config(Way::Stream).with_symbol_auth(SecurityContext::for_testing(285));
+        let allowed = RqReceiveOptions::new().with_mirror_allowed(100);
+        let (sent, received) = trees.mirror((sender, receiver), allowed, MirrorRequest::delete());
+        assert!(sent.is_err(), "{sent:?}");
+        match received {
+            Err(RqError::Authentication(reason)) => {
+                assert!(reason.contains("did not prove its key"), "{reason}");
+            }
+            other => panic!("a refusal of the manifest, not {other:?}"),
+        }
+        assert!(trees.is_untouched() && !trees.has("site/img/new.png"));
+    }
+
+    #[test]
+    fn without_a_key_the_limit_of_the_receiver_still_holds() {
+        let trees = Trees::new();
+        let open = || config(Way::Datagrams).allow_unauthenticated_for_trusted_transport();
+        let strict = RqReceiveOptions::new().with_mirror_allowed(39);
+        let request = MirrorRequest::delete().with_max_delete_percent(100);
+        let (sent, received) = trees.mirror((open(), open()), strict, request);
+        let summary = sent.expect("the files arrive nevertheless").mirror;
+        assert_eq!(
+            summary.refused.as_deref(),
+            Some("2 of 5 entries are not in the source, more than the limit of 39 %")
+        );
+        assert_eq!(received.unwrap().mirror, Some(summary));
+        assert!(trees.is_untouched() && trees.has("site/img/new.png"));
+    }
+
+    #[test]
+    fn an_older_receiver_gets_nothing_but_the_handshake() {
+        let trees = Trees::new();
+        let (address, bound) = mpsc::channel();
+        // Receivers up to 0.7.0 accept, and say nothing about an extension they do not know.
+        let older = std::thread::spawn(move || {
+            on_runtime(move |_| async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                address.send(listener.local_addr().unwrap()).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut control = FrameTransport::new(stream);
+                let hello = control.recv().await.unwrap();
+                let ack = HelloAck {
+                    accepted: true,
+                    peer_id: "older".to_string(),
+                    udp_port: 9,
+                    udp_ports: Vec::new(),
+                    control_source_stream: true,
+                    reason: None,
+                    delta_transfer_nonce: None,
+                    delta_receiver_nonce: None,
+                    delta_destination_root: None,
+                    delta_server_auth_tag: None,
+                };
+                let ack = json_frame(FrameType::HandshakeAck, &ack).unwrap();
+                control.send(&ack).await.unwrap();
+                (hello, control.recv().await)
+            })
+        });
+        let address = bound.recv_timeout(Duration::from_secs(30)).unwrap();
+        let sent = on_runtime(move |cx| async move {
+            let (config, options) = (config(Way::Stream), RqSendOptions::new());
+            let request = MirrorRequest::delete();
+            send_path_mirrored(
+                &cx,
+                address,
+                &trees.source,
+                config,
+                "sender",
+                options,
+                request,
+            )
+            .await
+        });
+        match sent {
+            Err(RqError::HandshakeRejected(reason)) => {
+                assert!(reason.contains("does not know mirroring"), "{reason}");
+            }
+            other => panic!("a refusal by the sender, not {other:?}"),
+        }
+        let (hello, next) = older.join().unwrap();
+        let extensions = &hello.header.extensions;
+        assert!(extensions.contains_key(&MIRROR_REQUEST_EXTENSION));
+        assert!(next.is_err(), "the sender went on with {next:?}");
+    }
+
+    #[test]
+    fn packed_and_split_files_and_empty_directories_belong_to_the_source() {
+        let member = |rel_path: &str| PackedMember {
+            rel_path: rel_path.to_string(),
+            offset: 0,
+            len: 1,
+            sha256_hex: String::new(),
+        };
+        let entry = |rel_path: &str| ManifestEntry {
+            index: 0,
+            rel_path: rel_path.to_string(),
+            size: 1,
+            sha256_hex: String::new(),
+            members: Vec::new(),
+            fragment: None,
+        };
+        let shard = |shard_index| ManifestEntry {
+            fragment: Some(LargeObjectFragment {
+                rel_path: "video.mkv".to_string(),
+                shard_index,
+                shard_count: 2,
+                logical_offset: u64::from(shard_index),
+                len: 1,
+                logical_size: 2,
+                sha256_hex: String::new(),
+            }),
+            ..entry(&format!(".atp-shard-{shard_index}"))
+        };
+        let packed = ManifestEntry {
+            members: vec![member("a.txt"), member("sub/b.txt")],
+            ..entry(".atp-pack-0")
+        };
+        let directory = DirectoryMetadataEntry {
+            rel_path: "drafts".to_string(),
+            metadata: EntryMetadata::default(),
+        };
+        let manifest = TransferManifest {
+            transfer_id: "mirror".to_string(),
+            root_name: "tree".to_string(),
+            is_directory: true,
+            total_bytes: 5,
+            merkle_root_hex: String::new(),
+            metadata: Some(RqMetadataManifest {
+                version: 1,
+                commitment_hex: String::new(),
+                entries: Vec::new(),
+                directories: Some(DirectoryMetadataManifest {
+                    root: None,
+                    entries: vec![directory],
+                }),
+            }),
+            delta_manifest: None,
+            entries: vec![packed, shard(0), shard(1), entry("plain.txt")],
+        };
+        assert_eq!(
+            mirror_source_paths(&manifest)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["a.txt", "drafts", "plain.txt", "sub/b.txt", "video.mkv"]
+        );
+    }
+}

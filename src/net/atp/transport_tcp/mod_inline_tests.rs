@@ -27,6 +27,11 @@ fn filtered_single_file_refuses_before_connecting() {
     );
 }
 
+/// A connection for a commit that has no peer to talk to.
+fn no_peer() -> FrameTransport<std::io::Cursor<Vec<u8>>> {
+    FrameTransport::new(std::io::Cursor::new(Vec::new()))
+}
+
 /// Test scratch dir whose path has no symlinked ancestors.
 ///
 /// macOS `$TMPDIR` lives under `/var`, and `/var -> /private/var` is an
@@ -2955,6 +2960,7 @@ fn batched_regular_commits_cross_batch_boundaries_and_flush_before_a_hardlink() 
 
     let committed = futures_lite::future::block_on(commit_verified_staging(
         &Cx::for_testing(),
+        &mut no_peer(),
         &dest_dir,
         &manifest,
         &TransferConfig::default(),
@@ -3102,6 +3108,7 @@ fn empty_root_and_topology_only_trees_sync_before_restrictive_directory_metadata
         };
         let committed = futures_lite::future::block_on(commit_verified_staging(
             &Cx::for_testing(),
+            &mut no_peer(),
             &destination,
             &manifest,
             &TransferConfig::default(),
@@ -3166,6 +3173,7 @@ fn empty_directory_commit_paths_refuse_success_when_directory_sync_fails() {
         // are changed; its unsupported fsync must prevent success first.
         let error = futures_lite::future::block_on(commit_verified_staging(
             &Cx::for_testing(),
+            &mut no_peer(),
             Path::new("/proc"),
             &manifest,
             &TransferConfig::default(),
@@ -3654,6 +3662,7 @@ fn empty_directory_metadata_is_deferred_until_after_update_mirror_cleanup() {
 
     let first_committed = futures_lite::future::block_on(commit_verified_staging(
         &Cx::for_testing(),
+        &mut no_peer(),
         &dest_dir,
         &manifest,
         &config,
@@ -3674,6 +3683,7 @@ fn empty_directory_metadata_is_deferred_until_after_update_mirror_cleanup() {
 
     let second_committed = futures_lite::future::block_on(commit_verified_staging(
         &Cx::for_testing(),
+        &mut no_peer(),
         &dest_dir,
         &manifest,
         &config,
@@ -3881,6 +3891,7 @@ fn directory_metadata_preserves_root_and_nested_windows_attributes_and_mtime_on_
     std::fs::write(&first_staging, first_bytes).expect("write first staging file");
     let first_committed = futures_lite::future::block_on(commit_verified_staging(
         &Cx::for_testing(),
+        &mut no_peer(),
         &dest_dir,
         &manifest,
         &config,
@@ -3936,6 +3947,7 @@ fn directory_metadata_preserves_root_and_nested_windows_attributes_and_mtime_on_
     std::fs::write(&second_staging, second_bytes).expect("write second staging file");
     let second_committed = futures_lite::future::block_on(commit_verified_staging(
         &Cx::for_testing(),
+        &mut no_peer(),
         &dest_dir,
         &manifest,
         &config,
@@ -4000,6 +4012,7 @@ fn fifo_opt_in_does_not_replace_existing_file_on_windows() {
 
     let committed = futures_lite::future::block_on(commit_verified_staging(
         &cx,
+        &mut no_peer(),
         &dest_dir,
         &manifest,
         &config,
@@ -5320,6 +5333,325 @@ mod limited {
             let answer = timeout(cx.now(), PATIENCE, silent.recv()).await;
             assert!(answer.expect("an end in time").is_err());
             assert_eq!(receiver.end(&cx).await, 0);
+        });
+    }
+}
+
+/// Mirrors on request of the sender, over an in-memory stream between two runtimes.
+mod mirror_on_request {
+    use super::*;
+    use crate::io::DuplexStream;
+    use crate::net::atp::transport_common::MirrorEntryKind;
+    use crate::net::atp::transport_common::mirror::MIRROR_REQUEST_EXTENSION;
+
+    type Sent = Result<MirrorSent<SendReport>, TransportError>;
+    type Received = Result<ReceiveOutcome, TransportError>;
+
+    fn peer() -> SocketAddr {
+        "127.0.0.1:9000".parse().unwrap()
+    }
+
+    fn on_runtime<F, Fut, T>(scenario: F) -> T
+    where
+        F: FnOnce(Cx) -> Fut + Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let runtime = crate::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(
+            runtime
+                .handle()
+                .spawn(async move { scenario(Cx::current().unwrap()).await }),
+        )
+    }
+
+    fn send(stream: DuplexStream, source: PathBuf, request: MirrorRequest) -> Sent {
+        on_runtime(move |cx| async move {
+            send_path_mirrored_with_connector(
+                &cx,
+                async move { Ok((stream, peer())) },
+                &source,
+                merkle_transfer_config(),
+                "sender",
+                SendOptions::new(),
+                request,
+                |_, _| {},
+            )
+            .await
+        })
+    }
+
+    /// A source `site` with two files. The receiver has a `site` with one of them, another file
+    /// and an empty directory, and a file next to it.
+    struct Trees {
+        _scratch: tempfile::TempDir,
+        source: PathBuf,
+        received: PathBuf,
+    }
+
+    impl Trees {
+        fn new() -> Self {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = scratch.path().canonicalize().unwrap();
+            let trees = Self {
+                source: root.join("source/site"),
+                received: root.join("received"),
+                _scratch: scratch,
+            };
+            for file in [
+                "source/site/index.html",
+                "source/site/img/new.png",
+                "received/site/index.html",
+                "received/site/img/old.png",
+                "received/other.txt",
+            ] {
+                let path = root.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, path.file_name().unwrap().to_str().unwrap()).unwrap();
+            }
+            std::fs::create_dir(trees.received.join("site/drafts")).unwrap();
+            trees
+        }
+
+        fn has(&self, file: &str) -> bool {
+            self.received.join(file).exists()
+        }
+
+        /// The files of the receiver that are not in the source, and are not to be touched
+        /// without a granted deletion.
+        fn is_untouched(&self) -> bool {
+            self.has("site/img/old.png") && self.has("site/drafts")
+        }
+
+        fn mirror(&self, options: ReceiveOptions, request: MirrorRequest) -> (Sent, Received) {
+            let (near, far) = crate::io::duplex(4096);
+            let received = self.received.clone();
+            let receiver = std::thread::spawn(move || {
+                on_runtime(move |cx| async move {
+                    receive_stream_with_options_and_outcome(
+                        &cx,
+                        far,
+                        peer(),
+                        &received,
+                        merkle_transfer_config(),
+                        "receiver",
+                        options,
+                    )
+                    .await
+                })
+            });
+            let sent = send(near, self.source.clone(), request);
+            (sent, receiver.join().unwrap())
+        }
+    }
+
+    #[test]
+    fn the_preview_lists_what_the_deletion_removes() {
+        let trees = Trees::new();
+        let allowed = ReceiveOptions::new().with_mirror_allowed(50);
+        let (sent, received) = trees.mirror(allowed, MirrorRequest::preview());
+        let preview = sent.expect("a preview").mirror;
+        assert_eq!(received.unwrap().mirror.as_ref(), Some(&preview));
+        assert!(preview.dry_run && preview.refused.is_none());
+        assert_eq!((preview.planned, preview.dest_entries), (2, 5));
+        assert_eq!(preview.deleted, 0);
+        let listed = preview.listed.iter();
+        let listed = listed.map(|entry| (entry.path.as_str(), entry.kind));
+        assert_eq!(
+            listed.collect::<Vec<_>>(),
+            [
+                ("img/old.png", MirrorEntryKind::File),
+                ("drafts", MirrorEntryKind::Dir)
+            ]
+        );
+        // The files are transferred, and nothing is deleted.
+        assert!(trees.has("site/img/new.png") && trees.is_untouched());
+
+        let (sent, received) = trees.mirror(allowed, MirrorRequest::delete());
+        let real = sent.expect("a mirror");
+        assert!(real.report.receipt.committed);
+        assert_eq!(received.unwrap().mirror.as_ref(), Some(&real.mirror));
+        assert_eq!(real.mirror.listed, preview.listed);
+        assert_eq!((real.mirror.deleted, real.mirror.refused), (2, None));
+        assert!(!trees.has("site/img/old.png") && !trees.has("site/drafts"));
+        assert!(trees.has("site/index.html") && trees.has("site/img/new.png"));
+        assert!(trees.has("other.txt"), "it is not below the sent directory");
+
+        // The receiver has every file by now, which is another path through the commit.
+        std::fs::write(trees.received.join("site/planted.txt"), b"planted").unwrap();
+        let (sent, _) = trees.mirror(allowed, MirrorRequest::delete());
+        let again = sent.expect("a mirror without new files").mirror;
+        assert_eq!((again.planned, again.deleted), (1, 1));
+        assert_eq!(again.listed[0].path, "planted.txt");
+        assert!(!trees.has("site/planted.txt"));
+    }
+
+    #[test]
+    fn a_receiver_that_did_not_agree_gets_no_file_and_deletes_none() {
+        for request in [MirrorRequest::preview(), MirrorRequest::delete()] {
+            let trees = Trees::new();
+            let (sent, received) = trees.mirror(ReceiveOptions::new(), request);
+            for result in [sent.map(|_| ()), received.map(|_| ())] {
+                match result {
+                    Err(TransportError::HandshakeRejected(reason)) => {
+                        assert!(reason.contains("--allow-mirror"), "{reason}");
+                    }
+                    other => panic!("a refusal in the handshake, not {other:?}"),
+                }
+            }
+            assert!(trees.is_untouched() && !trees.has("site/img/new.png"));
+        }
+    }
+
+    #[test]
+    fn the_receiver_never_deletes_more_than_its_own_limit() {
+        let trees = Trees::new();
+        let strict = ReceiveOptions::new().with_mirror_allowed(39);
+        let request = MirrorRequest::delete().with_max_delete_percent(100);
+        let (sent, received) = trees.mirror(strict, request);
+        let summary = sent.expect("the files arrive nevertheless").mirror;
+        assert!(summary.is_incomplete());
+        assert_eq!(
+            summary.refused.as_deref(),
+            Some("2 of 5 entries are not in the source, more than the limit of 39 %")
+        );
+        assert_eq!(received.unwrap().mirror, Some(summary));
+        assert!(trees.is_untouched() && trees.has("site/img/new.png"));
+    }
+
+    #[test]
+    fn consent_alone_deletes_nothing() {
+        let trees = Trees::new();
+        let (near, far) = crate::io::duplex(4096);
+        let (source, received) = (trees.source.clone(), trees.received.clone());
+        let sender = std::thread::spawn(move || {
+            on_runtime(move |cx| async move {
+                send_path_with_connector(
+                    &cx,
+                    async move { Ok((near, peer())) },
+                    &source,
+                    merkle_transfer_config(),
+                    "sender",
+                    &FilterSet::new(),
+                    SendOptions::new(),
+                    |_, _| {},
+                )
+                .await
+            })
+        });
+        let outcome = on_runtime(move |cx| async move {
+            let options = ReceiveOptions::new().with_mirror_allowed(100);
+            let config = merkle_transfer_config();
+            receive_stream_with_options_and_outcome(
+                &cx,
+                far,
+                peer(),
+                &received,
+                config,
+                "receiver",
+                options,
+            )
+            .await
+        });
+        assert!(sender.join().unwrap().is_ok());
+        assert_eq!(outcome.expect("an ordinary transfer").mirror, None);
+        assert!(trees.is_untouched() && trees.has("site/img/new.png"));
+    }
+
+    #[test]
+    fn an_older_receiver_gets_nothing_but_the_handshake() {
+        let trees = Trees::new();
+        let (near, far) = crate::io::duplex(4096);
+        // Receivers up to 0.7.0 accept, and say nothing about an extension they do not know.
+        let older = std::thread::spawn(move || {
+            on_runtime(move |_| async move {
+                let mut transport = FrameTransport::new(far);
+                let hello = transport.recv().await.unwrap();
+                let ack = HelloAck {
+                    accepted: true,
+                    peer_id: "older".to_string(),
+                    reason: None,
+                };
+                let ack = json_frame(FrameType::HandshakeAck, &ack).unwrap();
+                transport.send(&ack).await.unwrap();
+                (hello, transport.recv().await)
+            })
+        });
+        match send(near, trees.source, MirrorRequest::delete()) {
+            Err(TransportError::HandshakeRejected(reason)) => {
+                assert!(reason.contains("does not know mirroring"), "{reason}");
+            }
+            other => panic!("a refusal by the sender, not {other:?}"),
+        }
+        let (hello, next) = older.join().unwrap();
+        assert!(
+            hello
+                .header
+                .extensions
+                .contains_key(&MIRROR_REQUEST_EXTENSION)
+        );
+        assert!(next.is_err(), "the sender went on with {next:?}");
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_mirrored_reaches_no_receiver() {
+        let trees = Trees::new();
+        let empty = trees.source.with_file_name("empty");
+        std::fs::create_dir(&empty).unwrap();
+        for source in [
+            trees.source.join("index.html"),
+            empty,
+            trees.source.join("missing"),
+        ] {
+            let (near, far) = crate::io::duplex(4096);
+            let sent = send(near, source.clone(), MirrorRequest::delete());
+            assert!(
+                matches!(sent, Err(TransportError::Source(_) | TransportError::Io(_))),
+                "{}: {sent:?}",
+                source.display()
+            );
+            let hello = on_runtime(move |_| async move { FrameTransport::new(far).recv().await });
+            assert!(hello.is_err(), "{hello:?}");
+        }
+    }
+
+    #[test]
+    fn a_receiver_that_is_still_deleting_keeps_its_sender_waiting() {
+        on_runtime(|cx| async move {
+            let (near, far) = crate::io::duplex(4096);
+            let (mut sender, mut receiver) = (FrameTransport::new(near), FrameTransport::new(far));
+            let config = TransferConfig {
+                idle_timeout: Duration::from_millis(400),
+                ..TransferConfig::default()
+            };
+            // Work that ends once the sender has heard from the receiver.
+            let patience = Duration::from_secs(30);
+            let work = with_transport_timeout(&cx, patience, "keep-alive", sender.recv());
+            let first = while_sending_keep_alives(&cx, &mut receiver, &config, work).await;
+            assert_eq!(first.unwrap().frame_type(), FrameType::KeepAlive);
+
+            let request = MirrorRequest::preview();
+            let summary = serde_json::json!({
+                "dry_run": true, "dest_entries": 3, "planned": 1, "deleted": 0,
+                "listed": [{"path": "old.png", "kind": "file", "size": 7}], "elapsed_ms": 9,
+            });
+            for frame in [
+                Frame::empty(FrameType::KeepAlive).unwrap(),
+                json_frame(FrameType::Control, &summary).unwrap(),
+                Frame::empty(FrameType::Close).unwrap(),
+            ] {
+                receiver.send(&frame).await.unwrap();
+            }
+            // Fields that a newer receiver adds are no error.
+            let told = recv_mirror_summary(&cx, &mut sender, &config, request).await;
+            assert_eq!(told.unwrap().unwrap().listed[0].path, "old.png");
+            // Another frame than the summary is left for the next receive.
+            let told = recv_mirror_summary(&cx, &mut sender, &config, request).await;
+            assert_eq!(told.unwrap(), None);
+            let next = sender.recv().await.unwrap();
+            assert_eq!(next.frame_type(), FrameType::Close);
         });
     }
 }

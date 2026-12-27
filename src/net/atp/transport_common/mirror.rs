@@ -2,38 +2,38 @@
 //!
 //! After a verified transfer commits, *mirror mode* makes the destination an
 //! exact one-way copy of the sender by deleting receiver files/dirs that are
-//! absent from the sender's manifest. This is `rsync --delete`: required for
-//! true one-way sync (backups, deploys), but dangerous without rails — so this
-//! module is built around the project's no-delete ethos:
+//! absent from the sender's manifest. That is dangerous without rails:
 //!
-//! - **Opt-in.** [`MirrorPolicy::default`] is a dry-run that deletes nothing; a
-//!   caller must explicitly set [`MirrorPolicy::enabled`] to remove anything.
+//! - **Opt-in.** [`MirrorPolicy::default`] is a dry-run that deletes nothing. A
+//!   sender's [`MirrorRequest`] counts only at a receiver that allows it.
 //! - **Previewable.** A dry-run returns the exact list of would-be deletions
 //!   ([`MirrorReport::planned`]) without touching the filesystem.
-//! - **Contained.** The walk never follows symlinks (a symlink is a leaf, so a
-//!   link is removed, never its target), every deletion path is verified to be
-//!   strictly under the destination root, and the destination root itself is
-//!   never removed.
-//! - **Bounded.** A max-delete fraction guard aborts before deleting anything if
-//!   more than [`MirrorPolicy::max_delete_fraction`] of the destination entries
-//!   would be removed — the classic "empty/corrupt manifest would wipe the
-//!   receiver" guard.
-//! - **Audited.** Every deletion (or, in dry-run, every would-be deletion) is
-//!   traced via [`Cx::trace_with_fields`].
+//! - **Contained.** The walk never follows symlinks (a link is removed, never
+//!   its target), every deletion path is verified to be strictly under the
+//!   destination root, and the root itself is never removed.
+//! - **Bounded.** Nothing is deleted for a sender whose source is empty, or if more
+//!   than a set share of the entries would go ([`MirrorPolicy::max_delete_fraction`]).
+//! - **Audited.** Every real or would-be deletion goes to [`Cx::trace_with_fields`].
 //!
-//! `mirror_dest` is transport-agnostic: the TCP, RaptorQ, and QUIC receive paths
-//! all build the manifest rel-path set and call it post-commit.
+//! The TCP, RaptorQ and QUIC receive paths do what the sender asked for once all
+//! files are in place. TCP also applies the receiver's own [`MirrorPolicy`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
 use crate::atp::safety::portable_path_collision_key;
 use crate::cx::Cx;
+use crate::net::atp::protocol::frames::{Frame, FrameType, ProtocolVersion};
+use crate::security::{AuthenticationTag, SecurityContext};
 
 use super::metadata::path_is_link_or_reparse;
 
 /// What kind of destination entry a mirror deletion targets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum MirrorEntryKind {
     /// A regular file.
     File,
@@ -430,6 +430,49 @@ pub async fn mirror_dest(
     keep_rel_paths: &BTreeSet<String>,
     policy: MirrorPolicy,
 ) -> Result<MirrorReport, MirrorError> {
+    let (dest_entries, extras) = find_extras(cx, dest_base, keep_rel_paths).await?;
+    if !policy.enabled {
+        trace_dry_run(cx, &extras);
+        return Ok(MirrorReport {
+            dry_run: true,
+            dest_entries,
+            planned: extras,
+            deleted: 0,
+        });
+    }
+
+    // Max-delete guard: refuse to delete a suspiciously large fraction.
+    let limit = policy.max_delete_fraction.clamp(0.0, 1.0);
+    if dest_entries > 0 {
+        #[allow(clippy::cast_precision_loss)]
+        let fraction = extras.len() as f64 / dest_entries as f64;
+        if fraction > limit {
+            return Err(MirrorError::MaxDeleteGuard {
+                would_delete: extras.len(),
+                dest_entries,
+                fraction: fraction * 100.0,
+                limit: limit * 100.0,
+            });
+        }
+    }
+
+    let (deleted, result) = delete_extras(cx, dest_base, &extras).await;
+    result?;
+    Ok(MirrorReport {
+        dry_run: false,
+        dest_entries,
+        planned: extras,
+        deleted,
+    })
+}
+
+/// Counts everything under `dest_base` and collects what is absent from
+/// `keep_rel_paths`, deepest first. A missing destination has no entries.
+async fn find_extras(
+    cx: &Cx,
+    dest_base: &Path,
+    keep_rel_paths: &BTreeSet<String>,
+) -> Result<(usize, Vec<MirrorExtra>), MirrorError> {
     cx.checkpoint().map_err(|_| MirrorError::Cancelled)?;
 
     match path_is_link_or_reparse(dest_base).await {
@@ -438,12 +481,7 @@ pub async fn mirror_dest(
         }
         Ok(false) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(MirrorReport {
-                dry_run: !policy.enabled,
-                dest_entries: 0,
-                planned: Vec::new(),
-                deleted: 0,
-            });
+            return Ok((0, Vec::new()));
         }
         Err(error) => return Err(MirrorError::Io(error)),
     }
@@ -451,22 +489,8 @@ pub async fn mirror_dest(
     // Nothing to reconcile if the destination is missing or not a directory.
     match crate::fs::symlink_metadata(dest_base).await {
         Ok(md) if md.is_dir() => {}
-        Ok(_) => {
-            return Ok(MirrorReport {
-                dry_run: !policy.enabled,
-                dest_entries: 0,
-                planned: Vec::new(),
-                deleted: 0,
-            });
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(MirrorReport {
-                dry_run: !policy.enabled,
-                dest_entries: 0,
-                planned: Vec::new(),
-                deleted: 0,
-            });
-        }
+        Ok(_) => return Ok((0, Vec::new())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new())),
         Err(e) => return Err(MirrorError::Io(e)),
     }
 
@@ -546,88 +570,71 @@ pub async fn mirror_dest(
             .cmp(&depth(&a.rel_path))
             .then_with(|| b.rel_path.cmp(&a.rel_path))
     });
+    Ok((dest_entries, extras))
+}
 
-    let would_delete = extras.len();
-    let dry_run = !policy.enabled;
-
-    if dry_run {
-        for x in &extras {
-            cx.trace_with_fields(
-                "atp.mirror.dry_run",
-                &[("rel_path", x.rel_path.as_str()), ("kind", x.kind.as_str())],
-            );
-        }
-        return Ok(MirrorReport {
-            dry_run: true,
-            dest_entries,
-            planned: extras,
-            deleted: 0,
-        });
-    }
-
-    // Max-delete guard: refuse to delete a suspiciously large fraction.
-    let limit = policy.max_delete_fraction.clamp(0.0, 1.0);
-    if dest_entries > 0 {
-        #[allow(clippy::cast_precision_loss)]
-        let fraction = would_delete as f64 / dest_entries as f64;
-        if fraction > limit {
-            return Err(MirrorError::MaxDeleteGuard {
-                would_delete,
-                dest_entries,
-                fraction: fraction * 100.0,
-                limit: limit * 100.0,
-            });
-        }
-    }
-
-    let mut deleted = 0usize;
-    for x in &extras {
-        cx.checkpoint().map_err(|_| MirrorError::Cancelled)?;
-        // Defensive containment check: never delete outside the destination root.
-        if !x.abs_path.starts_with(dest_base) {
-            return Err(MirrorError::PathEscape {
-                path: x.abs_path.display().to_string(),
-                root: dest_base.display().to_string(),
-            });
-        }
+fn trace_dry_run(cx: &Cx, extras: &[MirrorExtra]) {
+    for x in extras {
         cx.trace_with_fields(
-            "atp.mirror.delete",
+            "atp.mirror.dry_run",
             &[("rel_path", x.rel_path.as_str()), ("kind", x.kind.as_str())],
         );
-        // Re-check the complete real-directory chain immediately before the
-        // leaf operation. The earlier scan is planning evidence, not an
-        // authority to traverse a path that another process may have swapped.
-        reject_mirror_reparse_ancestors(dest_base, &x.abs_path, false).await?;
-        let current_link_like = path_is_link_or_reparse(&x.abs_path).await?;
-        let delete_kind = match (x.kind, current_link_like) {
-            // Files and symlinks: remove the entry itself (a symlink is unlinked,
-            // never its target).
-            (MirrorEntryKind::File, false) => MirrorEntryKind::File,
-            (_, true) => MirrorEntryKind::Symlink,
-            // Directories are empty by now (deepest-first ordering removed their
-            // extra children); remove_dir refuses a non-empty dir, which would
-            // surface an unexpected kept child rather than silently nuking it.
-            (MirrorEntryKind::Dir, false) => MirrorEntryKind::Dir,
-            (MirrorEntryKind::Symlink, false) => {
-                return Err(MirrorError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "mirror entry changed from link-like to regular: {}",
-                        x.abs_path.display()
-                    ),
-                )));
-            }
-        };
-        remove_mirror_entry(dest_base, &x.abs_path, delete_kind).await?;
-        deleted += 1;
     }
+}
 
-    Ok(MirrorReport {
-        dry_run: false,
-        dest_entries,
-        planned: extras,
-        deleted,
-    })
+/// Deletes `extras` in their order until one cannot be deleted. Returns how many
+/// are gone together with the reason for the stop.
+async fn delete_extras(
+    cx: &Cx,
+    dest_base: &Path,
+    extras: &[MirrorExtra],
+) -> (usize, Result<(), MirrorError>) {
+    for (deleted, x) in extras.iter().enumerate() {
+        if let Err(error) = delete_extra(cx, dest_base, x).await {
+            return (deleted, Err(error));
+        }
+    }
+    (extras.len(), Ok(()))
+}
+
+async fn delete_extra(cx: &Cx, dest_base: &Path, x: &MirrorExtra) -> Result<(), MirrorError> {
+    cx.checkpoint().map_err(|_| MirrorError::Cancelled)?;
+    // Defensive containment check: never delete outside the destination root.
+    if !x.abs_path.starts_with(dest_base) {
+        return Err(MirrorError::PathEscape {
+            path: x.abs_path.display().to_string(),
+            root: dest_base.display().to_string(),
+        });
+    }
+    cx.trace_with_fields(
+        "atp.mirror.delete",
+        &[("rel_path", x.rel_path.as_str()), ("kind", x.kind.as_str())],
+    );
+    // Re-check the complete real-directory chain immediately before the
+    // leaf operation. The earlier scan is planning evidence, not an
+    // authority to traverse a path that another process may have swapped.
+    reject_mirror_reparse_ancestors(dest_base, &x.abs_path, false).await?;
+    let current_link_like = path_is_link_or_reparse(&x.abs_path).await?;
+    let delete_kind = match (x.kind, current_link_like) {
+        // Files and symlinks: remove the entry itself (a symlink is unlinked,
+        // never its target).
+        (MirrorEntryKind::File, false) => MirrorEntryKind::File,
+        (_, true) => MirrorEntryKind::Symlink,
+        // Directories are empty by now (deepest-first ordering removed their
+        // extra children); remove_dir refuses a non-empty dir, which would
+        // surface an unexpected kept child rather than silently nuking it.
+        (MirrorEntryKind::Dir, false) => MirrorEntryKind::Dir,
+        (MirrorEntryKind::Symlink, false) => {
+            return Err(MirrorError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "mirror entry changed from link-like to regular: {}",
+                    x.abs_path.display()
+                ),
+            )));
+        }
+    };
+    remove_mirror_entry(dest_base, &x.abs_path, delete_kind).await
 }
 
 /// Expand the manifest's file rel-paths into the full keep set.
@@ -685,6 +692,443 @@ fn destination_entry_is_kept(
 /// Depth of a forward-slash rel-path (number of path components).
 fn depth(rel: &str) -> usize {
     rel.split('/').filter(|c| !c.is_empty()).count()
+}
+
+// ─── Mirroring on request of the sender ──────────────────────────────────────
+
+/// Handshake extension with which a sender asks for a mirror.
+pub(crate) const MIRROR_REQUEST_EXTENSION: u16 = 0x010A;
+/// Handshake-ack extension with which the receiver takes that request.
+pub(crate) const MIRROR_ACCEPT_EXTENSION: u16 = 0x010B;
+/// Manifest extension with which a sender proves its key, see [`MirrorGrant`].
+pub(crate) const MIRROR_PROOF_EXTENSION: u16 = 0x010C;
+
+const REQUEST_VERSION: u8 = 1;
+const REQUEST_DELETES: u8 = 1;
+const REQUEST_BYTES: usize = 4;
+const PROOF_DOMAIN: &[u8] = b"ATP-MIRROR-MANIFEST-V1\0";
+
+/// How many bytes of path names one [`MirrorSummary`] lists at most, as JSON.
+/// The whole summary has to fit into one frame of 1 MiB.
+const MAX_LISTED_BYTES: usize = 512 * 1024;
+
+/// What a sender asks the receiver to do with destination entries that its
+/// source does not have.
+///
+/// The receiver decides. It takes a request only if it was started for that,
+/// and never deletes more than its own limit allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirrorRequest {
+    delete: bool,
+    max_delete_percent: u8,
+}
+
+impl MirrorRequest {
+    /// The share of the destination that a request deletes at most, unless
+    /// [`Self::with_max_delete_percent`] sets another one.
+    pub const DEFAULT_MAX_DELETE_PERCENT: u8 = 50;
+
+    /// The receiver only lists what [`Self::delete`] would delete.
+    #[must_use]
+    pub const fn preview() -> Self {
+        Self {
+            delete: false,
+            max_delete_percent: Self::DEFAULT_MAX_DELETE_PERCENT,
+        }
+    }
+
+    /// The receiver deletes what the source does not have.
+    #[must_use]
+    pub const fn delete() -> Self {
+        Self {
+            delete: true,
+            max_delete_percent: Self::DEFAULT_MAX_DELETE_PERCENT,
+        }
+    }
+
+    /// Nothing is deleted if it would be more than `percent` of all files,
+    /// directories and links that the destination has after the transfer.
+    /// 100 or more switches the limit off.
+    #[must_use]
+    pub const fn with_max_delete_percent(mut self, percent: u8) -> Self {
+        self.max_delete_percent = if percent > 100 { 100 } else { percent };
+        self
+    }
+
+    /// Whether this request deletes. A preview does not.
+    #[must_use]
+    pub const fn deletes(self) -> bool {
+        self.delete
+    }
+
+    /// See [`Self::with_max_delete_percent`].
+    #[must_use]
+    pub const fn max_delete_percent(self) -> u8 {
+        self.max_delete_percent
+    }
+
+    const fn to_record(self) -> [u8; REQUEST_BYTES] {
+        let flags = if self.delete { REQUEST_DELETES } else { 0 };
+        [REQUEST_VERSION, flags, self.max_delete_percent, 0]
+    }
+
+    fn from_record(record: &[u8]) -> Option<Self> {
+        match *record {
+            [REQUEST_VERSION, flags, max_delete_percent, 0]
+                if flags <= REQUEST_DELETES && max_delete_percent <= 100 =>
+            {
+                Some(Self {
+                    delete: flags == REQUEST_DELETES,
+                    max_delete_percent,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Adds this request to a sender's Hello.
+    pub(crate) fn offer(self, hello: &mut Frame) {
+        hello
+            .header
+            .extensions
+            .insert(MIRROR_REQUEST_EXTENSION, self.to_record().to_vec());
+    }
+
+    /// Reads the request of a Hello and grants it up to `allowed_percent`, the
+    /// receiver's own limit. A receiver without one takes no request. The error
+    /// is the reason for turning the sender away.
+    pub(crate) fn admit(
+        hello: &Frame,
+        allowed_percent: Option<u8>,
+    ) -> Result<Option<Self>, &'static str> {
+        let Some(record) = hello.header.extensions.get(&MIRROR_REQUEST_EXTENSION) else {
+            return Ok(None);
+        };
+        let request =
+            Self::from_record(record).ok_or("the mirror request has an unknown format")?;
+        let allowed_percent = allowed_percent.ok_or(
+            "this receiver lets no sender mirror; it has to be started with --allow-mirror",
+        )?;
+        Ok(Some(Self {
+            max_delete_percent: request.max_delete_percent.min(allowed_percent),
+            ..request
+        }))
+    }
+
+    /// Reads what the receiver has granted of this request. Receivers up to
+    /// 0.7.0 ignore a request that they do not know, so the sender has to stop
+    /// here, before it sends anything of the source.
+    pub(crate) fn granted(self, ack: &Frame) -> Result<MirrorGrant, &'static str> {
+        let answer = ack
+            .header
+            .extensions
+            .get(&MIRROR_ACCEPT_EXTENSION)
+            .ok_or("the receiver does not know mirroring, its atp is too old")?;
+        let (record, challenge) = answer.split_at(answer.len().min(REQUEST_BYTES));
+        let request = Self::from_record(record).filter(|granted| {
+            granted.delete == self.delete && granted.max_delete_percent <= self.max_delete_percent
+        });
+        let challenge = match challenge {
+            [] => Some(None),
+            bytes => bytes.try_into().ok().map(Some),
+        };
+        request
+            .zip(challenge)
+            .map(|(request, challenge)| MirrorGrant { request, challenge })
+            .ok_or("the receiver granted another mirror request than this one")
+    }
+}
+
+/// A [`MirrorRequest`] that the receiver has taken.
+///
+/// A receiver with a key adds a fresh challenge to its answer. The sender signs it
+/// together with the manifest, because the manifest decides what is deleted. So
+/// nobody deletes anything there without the key, or by repeating or changing what
+/// a sender with the key has sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MirrorGrant {
+    request: MirrorRequest,
+    challenge: Option<[u8; 32]>,
+}
+
+impl MirrorGrant {
+    /// The grant of a receiver whose senders have to prove `key`, if there is one.
+    pub(crate) fn new(cx: &Cx, request: MirrorRequest, key: Option<&SecurityContext>) -> Self {
+        let challenge = key.map(|_| {
+            let mut challenge = [0; 32];
+            cx.random_bytes(&mut challenge);
+            challenge
+        });
+        Self { request, challenge }
+    }
+
+    /// What was granted, within the limits of both peers.
+    pub(crate) const fn request(self) -> MirrorRequest {
+        self.request
+    }
+
+    /// Adds the grant to the receiver's answer.
+    pub(crate) fn announce(self, ack: &mut Frame) {
+        let mut answer = self.request.to_record().to_vec();
+        answer.extend(self.challenge.iter().flatten());
+        ack.header
+            .extensions
+            .insert(MIRROR_ACCEPT_EXTENSION, answer);
+    }
+
+    fn transcript(self, challenge: [u8; 32], manifest: &Frame) -> Vec<u8> {
+        let mut transcript = challenge.to_vec();
+        transcript.extend(self.request.to_record());
+        transcript.extend(Sha256::digest(manifest.payload()));
+        transcript
+    }
+
+    /// Signs the sender's `manifest` frame, whose payload is complete by now, if the
+    /// receiver wants that.
+    pub(crate) fn prove(
+        self,
+        manifest: &mut Frame,
+        key: Option<&SecurityContext>,
+    ) -> Result<(), &'static str> {
+        let Some(challenge) = self.challenge else {
+            return Ok(());
+        };
+        let key = key.ok_or("the receiver mirrors only for a sender that has its key")?;
+        let proof = key.sign_domain_payload(PROOF_DOMAIN, &self.transcript(challenge, manifest));
+        manifest
+            .header
+            .extensions
+            .insert(MIRROR_PROOF_EXTENSION, proof.as_bytes().to_vec());
+        Ok(())
+    }
+
+    /// Checks the signature of [`Self::prove`], with the key of [`Self::new`].
+    pub(crate) fn check_proof(
+        self,
+        manifest: &Frame,
+        key: Option<&SecurityContext>,
+    ) -> Result<(), &'static str> {
+        let Some(challenge) = self.challenge else {
+            return Ok(());
+        };
+        let proof = manifest.header.extensions.get(&MIRROR_PROOF_EXTENSION);
+        let proof = proof.and_then(|bytes| bytes.as_slice().try_into().ok());
+        let proven = key.zip(proof).is_some_and(|(key, proof)| {
+            key.verify_domain_payload(
+                PROOF_DOMAIN,
+                &self.transcript(challenge, manifest),
+                &AuthenticationTag::from_bytes(proof),
+            )
+        });
+        if proven {
+            Ok(())
+        } else {
+            Err("a mirror request came from a sender that did not prove its key")
+        }
+    }
+}
+
+/// What a receiver did for a [`MirrorRequest`].
+///
+/// It describes the destination after the files of the transfer were in place.
+/// On the sender's side it is a statement of the receiver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MirrorSummary {
+    /// The request was a preview.
+    pub dry_run: bool,
+    /// Files, directories and links in the destination.
+    pub dest_entries: u64,
+    /// How many of them the source does not have.
+    pub planned: u64,
+    /// How many of those were deleted.
+    pub deleted: u64,
+    /// Why some of `planned` are still there after a deletion. In a preview, why
+    /// a deletion would leave them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    /// The entries that `planned` counts, in the order of their deletion. The
+    /// list ends early if there are very many.
+    pub listed: Vec<MirrorListing>,
+}
+
+/// One destination entry that the source does not have.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MirrorListing {
+    /// Its path below the transferred directory, with forward slashes.
+    pub path: String,
+    /// What it is.
+    pub kind: MirrorEntryKind,
+}
+
+impl MirrorSummary {
+    /// Whether a deletion was asked for and entries were left because of a limit
+    /// or an error.
+    #[must_use]
+    pub const fn is_incomplete(&self) -> bool {
+        !self.dry_run && self.refused.is_some()
+    }
+
+    /// The frame that tells the sender, just before the receipt.
+    pub(crate) fn to_frame(&self) -> Result<Frame, String> {
+        let payload = serde_json::to_vec(self).map_err(|error| error.to_string())?;
+        Frame::new(ProtocolVersion::CURRENT, FrameType::Control, payload)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Reads the frame of [`Self::to_frame`], the answer to `request`.
+    pub(crate) fn from_frame(frame: &Frame, request: MirrorRequest) -> Result<Self, String> {
+        let summary: Self = serde_json::from_slice(frame.payload())
+            .map_err(|error| format!("unreadable mirror report: {error}"))?;
+        summary.check(request)?;
+        Ok(summary)
+    }
+
+    /// Checks a summary from the network against the request it answers.
+    fn check(&self, request: MirrorRequest) -> Result<(), &'static str> {
+        let consistent = self.dry_run != request.delete
+            && self.planned <= self.dest_entries
+            && self.deleted <= self.planned
+            && self.listed.len() as u64 <= self.planned
+            && !(self.dry_run && self.deleted != 0)
+            && (self.dry_run || self.refused.is_some() || self.deleted == self.planned);
+        if consistent {
+            Ok(())
+        } else {
+            Err("the receiver's mirror report contradicts itself or the request")
+        }
+    }
+
+    fn list(&mut self, extras: &[MirrorExtra]) {
+        let mut budget = MAX_LISTED_BYTES;
+        for extra in extras {
+            // Around the path, one listing needs 27 bytes at most.
+            let size = serde_json::to_string(&extra.rel_path).map_or(usize::MAX, |json| json.len());
+            let Some(rest) = budget.checked_sub(size.saturating_add(27)) else {
+                break;
+            };
+            budget = rest;
+            self.listed.push(MirrorListing {
+                path: extra.rel_path.clone(),
+                kind: extra.kind,
+            });
+        }
+    }
+}
+
+/// The result of a transfer that made, or previewed, a mirror.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+#[must_use = "the transfer can succeed while the receiver refuses to delete, see MirrorSummary::refused"]
+pub struct MirrorSent<R> {
+    /// What the same transfer without a mirror request returns.
+    pub report: R,
+    /// What the receiver did with the entries that the source does not have.
+    pub mirror: MirrorSummary,
+}
+
+impl<R> MirrorSent<R> {
+    pub(crate) const fn new(report: R, mirror: MirrorSummary) -> Self {
+        Self { report, mirror }
+    }
+}
+
+/// Does below `dest_base` what `request` asks for, once the files of the
+/// transfer are in place. `keep_rel_paths` has every path of the source.
+///
+/// Only a cancellation is an error. The transfer has succeeded by now, so
+/// everything else that leaves entries in place is told in the summary.
+pub(crate) async fn mirror_for_sender(
+    cx: &Cx,
+    dest_base: &Path,
+    keep_rel_paths: &BTreeSet<String>,
+    request: MirrorRequest,
+) -> Result<MirrorSummary, MirrorError> {
+    let mut summary = MirrorSummary {
+        dry_run: !request.delete,
+        dest_entries: 0,
+        planned: 0,
+        deleted: 0,
+        refused: None,
+        listed: Vec::new(),
+    };
+    // Far more often a missing mount or a wrong path than a wish to empty the
+    // destination.
+    if keep_rel_paths.is_empty() {
+        summary.refused = Some("the source is empty".to_string());
+        return Ok(summary);
+    }
+    let (dest_entries, extras) = match find_extras(cx, dest_base, keep_rel_paths).await {
+        Ok(found) => found,
+        Err(MirrorError::Cancelled) => return Err(MirrorError::Cancelled),
+        Err(error) => {
+            summary.refused = Some(refusal_text(cx, &error));
+            return Ok(summary);
+        }
+    };
+    summary.dest_entries = dest_entries as u64;
+    summary.planned = extras.len() as u64;
+    summary.list(&extras);
+    let percent = request.max_delete_percent;
+    if u128::from(summary.planned) * 100 > u128::from(summary.dest_entries) * u128::from(percent) {
+        summary.refused = Some(format!(
+            "{} of {} entries are not in the source, more than the limit of {percent} %",
+            summary.planned, summary.dest_entries
+        ));
+    }
+    if summary.dry_run {
+        trace_dry_run(cx, &extras);
+    } else if summary.refused.is_none() {
+        let (deleted, result) = delete_extras(cx, dest_base, &extras).await;
+        summary.deleted = deleted as u64;
+        match result {
+            Ok(()) => {}
+            Err(MirrorError::Cancelled) => return Err(MirrorError::Cancelled),
+            Err(error) => summary.refused = Some(refusal_text(cx, &error)),
+        }
+    }
+    Ok(summary)
+}
+
+/// Polls `work` for at most `pause`. Between two such calls a receiver tells its
+/// sender that it is alive, since `work` can take longer than the sender waits.
+pub(crate) async fn poll_for<F: Future>(
+    cx: &Cx,
+    pause: std::time::Duration,
+    mut work: std::pin::Pin<&mut F>,
+) -> Option<F::Output> {
+    use std::task::Poll;
+
+    let mut timer = std::pin::pin!(crate::time::sleep(cx.now(), pause));
+    std::future::poll_fn(|task| {
+        if let Poll::Ready(done) = work.as_mut().poll(task) {
+            return Poll::Ready(Some(done));
+        }
+        timer.as_mut().poll(task).map(|()| None)
+    })
+    .await
+}
+
+/// The text of `error` for the sender, without the receiver's absolute paths.
+/// The whole error goes to the receiver's own trace.
+fn refusal_text(cx: &Cx, error: &MirrorError) -> String {
+    cx.trace_with_fields(
+        "atp.mirror.stopped",
+        &[("error", error.to_string().as_str())],
+    );
+    match error {
+        MirrorError::Io(error) => format!("the receiver's file system failed: {}", error.kind()),
+        MirrorError::NonUnicode(_) => {
+            "the destination has a name that is not valid Unicode".to_string()
+        }
+        MirrorError::ReparseRoot(_)
+        | MirrorError::ReparseAncestor(_)
+        | MirrorError::PathEscape { .. } => {
+            "the destination has a link where a directory belongs".to_string()
+        }
+        MirrorError::MaxDeleteGuard { .. } | MirrorError::Cancelled => error.to_string(),
+    }
 }
 
 #[cfg(test)]

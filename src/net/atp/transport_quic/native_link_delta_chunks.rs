@@ -542,6 +542,7 @@ async fn send_proof(
 ) -> Result<(), QuicTransportError> {
     #[cfg(test)]
     link.observe_outcome_proof(cx, &proof.receipt)?;
+    control.send_mirror_report(cx, &mut link.conn)?;
     control.send(cx, &mut link.conn, &json_frame(FrameType::Proof, proof)?)?;
     link.flush(cx).await?;
     let started = cx.now();
@@ -760,6 +761,7 @@ pub(super) async fn receive(
             report,
             receipt_error,
             cleanup_error: None,
+            mirror: control.mirror_summary.take(),
         })
     }
     .await;

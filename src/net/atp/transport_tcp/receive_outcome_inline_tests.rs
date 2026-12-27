@@ -350,6 +350,7 @@ fn transfer(
                     .map(|report| ReceiveOutcome {
                         report,
                         receipt_error: None,
+                        mirror: None,
                     })
                 } else {
                     receive_on_transport_with_outcome(
@@ -801,6 +802,7 @@ mod segmented_receipt {
                         .map(|report| ReceiveOutcome {
                             report,
                             receipt_error: None,
+                            mirror: None,
                         })
                     } else {
                         receive_on_transport_with_outcome(

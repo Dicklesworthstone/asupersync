@@ -129,9 +129,9 @@ use crate::net::atp::transport_common::metadata::{
 use crate::net::atp::transport_common::streaming::collect_entries_with_policy_filtered;
 use crate::net::atp::transport_common::{
     DeltaChunkWire, DeltaManifestWire, EntryDigest, EntryMetadata, FileKind, FilterSet,
-    MetadataApplyReport, StreamingError, capture_directory_metadata_manifest_filtered,
-    flat_merkle_root_from_digests, flat_merkle_root_from_slices, hash_file_streaming, hex_encode,
-    metadata_commitment,
+    MetadataApplyReport, MirrorRequest, MirrorSent, MirrorSummary, StreamingError,
+    capture_directory_metadata_manifest_filtered, flat_merkle_root_from_digests,
+    flat_merkle_root_from_slices, hash_file_streaming, hex_encode, metadata_commitment,
 };
 #[cfg(any(feature = "tls", test))]
 use crate::net::atp::transport_common::{DeltaObjectRequest, DeltaWireMode};
@@ -1046,6 +1046,7 @@ pub struct QuicReceiveOptions {
     cdc_delta: bool,
     tree_delta: bool,
     resume: bool,
+    mirror_limit: Option<u8>,
 }
 
 impl QuicReceiveOptions {
@@ -1058,6 +1059,7 @@ impl QuicReceiveOptions {
             cdc_delta: false,
             tree_delta: false,
             resume: false,
+            mirror_limit: None,
         }
     }
 
@@ -1158,11 +1160,40 @@ impl QuicReceiveOptions {
         self.resume
     }
 
+    /// Lets senders ask this receiver to delete what their source does not have,
+    /// each within the directory that it sends (see [`MirrorRequest`]). A request
+    /// never deletes more than `max_delete_percent` of that directory, whatever
+    /// limit the sender chose. 100 or more leaves the limit to the sender.
+    ///
+    /// With a delta control or symbol authentication key, the sender has to prove
+    /// the same key for the list of files from which the deletions follow. Without
+    /// one, everybody who can connect may delete.
+    #[must_use]
+    pub const fn with_mirror_allowed(mut self, max_delete_percent: u8) -> Self {
+        self.mirror_limit = Some(if max_delete_percent > 100 {
+            100
+        } else {
+            max_delete_percent
+        });
+        self
+    }
+
+    /// The limit of [`Self::with_mirror_allowed`]. `None` if no sender may mirror.
+    #[must_use]
+    pub const fn mirror_limit(&self) -> Option<u8> {
+        self.mirror_limit
+    }
+
     fn validate_detached(&self) -> Result<(), QuicTransportError> {
         self.validate()?;
         if self.delta_chunks() {
             return Err(QuicTransportError::Config(
                 "QUIC changed chunks require the native UDP receive path; detached connection receivers do not negotiate this mode".to_string(),
+            ));
+        }
+        if self.mirror_limit.is_some() {
+            return Err(QuicTransportError::Config(
+                "mirroring over QUIC requires the native UDP receive path; detached connection receivers never delete".to_string(),
             ));
         }
         Ok(())
@@ -1212,6 +1243,8 @@ pub struct QuicSendOptions {
     cdc_delta: bool,
     tree_delta: bool,
     resume: bool,
+    /// Set only by [`send_path_mirrored`], which returns what came of it.
+    mirror: Option<MirrorRequest>,
 }
 
 impl Default for QuicSendOptions {
@@ -1231,6 +1264,7 @@ impl QuicSendOptions {
             cdc_delta: false,
             tree_delta: false,
             resume: false,
+            mirror: None,
         }
     }
 
@@ -3098,6 +3132,8 @@ pub struct QuicReceiveOutcome {
     /// Existing best-effort file-close and connection-close behavior is
     /// unchanged. The staging guard remains the cleanup backstop on failure.
     pub cleanup_error: Option<QuicTransportError>,
+    /// What this receiver did for the sender's [`MirrorRequest`]. `None` without one.
+    pub mirror: Option<MirrorSummary>,
 }
 
 impl QuicReceiveOutcome {
@@ -7692,6 +7728,12 @@ struct NativeQuicFrameTransport {
     stream: StreamId,
     codec: AtpFrameCodec,
     rbuf: BytesMut,
+    /// Receiver: the mirror that it granted, and makes once the files are in place.
+    mirror_granted: Option<MirrorRequest>,
+    /// Sender: the mirror whose report it waits for.
+    mirror_awaited: Option<MirrorRequest>,
+    /// What came of the mirror: made here, or reported by the receiver.
+    mirror_summary: Option<MirrorSummary>,
 }
 
 #[allow(dead_code)]
@@ -7706,7 +7748,38 @@ impl NativeQuicFrameTransport {
             stream,
             codec: AtpFrameCodec::new(),
             rbuf: BytesMut::new(),
+            mirror_granted: None,
+            mirror_awaited: None,
+            mirror_summary: None,
         }
+    }
+
+    /// Keeps the report that the receiver of a mirror request sends before its Proof, and
+    /// returns every other frame. All readers of the control stream get their frames here.
+    fn take_mirror_report(&mut self, frame: Frame) -> Result<Option<Frame>, QuicTransportError> {
+        match self.mirror_awaited {
+            Some(request)
+                if frame.frame_type() == FrameType::Control && self.mirror_summary.is_none() =>
+            {
+                let summary = MirrorSummary::from_frame(&frame, request);
+                self.mirror_summary = Some(summary.map_err(QuicTransportError::Frame)?);
+                Ok(None)
+            }
+            _ => Ok(Some(frame)),
+        }
+    }
+
+    /// Queues what came of the sender's mirror request. The Proof has to follow it.
+    fn send_mirror_report(
+        &mut self,
+        cx: &Cx,
+        conn: &mut NativeQuicConnection,
+    ) -> Result<(), QuicTransportError> {
+        let Some(summary) = &self.mirror_summary else {
+            return Ok(());
+        };
+        let frame = summary.to_frame().map_err(QuicTransportError::Frame)?;
+        self.send(cx, conn, &frame)
     }
 
     fn send(
@@ -7744,7 +7817,10 @@ impl NativeQuicFrameTransport {
                 .decode(&mut self.rbuf)
                 .map_err(|err| QuicTransportError::Frame(err.to_string()))?
             {
-                return Ok(Some(frame));
+                match self.take_mirror_report(frame)? {
+                    Some(frame) => return Ok(Some(frame)),
+                    None => continue,
+                }
             }
 
             let chunk = match conn.read_stream_bytes(cx, self.stream, CONTROL_READ_CHUNK) {
@@ -12669,7 +12745,51 @@ pub async fn send_path_with_options_and_limiter_report_filtered(
     options: QuicSendOptions,
     filter: &FilterSet,
 ) -> Result<QuicSendOutcome, QuicTransportError> {
-    send_path_outcome_filtered(cx, addr, source, config, peer_id, options, filter, None).await
+    send_path_outcome_filtered(cx, addr, source, config, peer_id, options, filter, None)
+        .await
+        .map(|(outcome, _)| outcome)
+}
+
+/// Transfer a whole directory and ask the receiver to make its copy a mirror of it.
+///
+/// This is [`send_path_with_options_and_limiter_report`] plus the `request`. Once the files
+/// are in place, the receiver deletes what `source` does not have, or only lists it for a
+/// [`MirrorRequest::preview`]. The files are transferred in both cases.
+///
+/// Nothing is sent if `source` is empty, is a single file or cannot be read completely. A
+/// receiver that does not allow mirroring (see [`QuicReceiveOptions::with_mirror_allowed`]),
+/// or is too old to know it, ends the transfer with
+/// [`QuicTransportError::HandshakeRejected`] before any file is sent. A limit or an error that
+/// keeps entries at the receiver is no error here: see [`MirrorSummary::refused`].
+pub async fn send_path_mirrored(
+    cx: &Cx,
+    addr: SocketAddr,
+    source: &Path,
+    config: QuicConfig,
+    peer_id: &str,
+    mut options: QuicSendOptions,
+    request: MirrorRequest,
+) -> Result<MirrorSent<QuicSendOutcome>, QuicTransportError> {
+    options.mirror = Some(request);
+    // A filtered source would make the receiver delete what the filter left out.
+    let everything = FilterSet::new();
+    let (outcome, mirrored) = send_path_outcome_filtered(
+        cx,
+        addr,
+        source,
+        config,
+        peer_id,
+        options,
+        &everything,
+        None,
+    )
+    .await?;
+    let mirrored = mirrored.ok_or_else(|| {
+        QuicTransportError::Frame(
+            "the receiver has the files, but did not tell what it mirrored".to_string(),
+        )
+    })?;
+    Ok(MirrorSent::new(outcome, mirrored))
 }
 
 /// A snapshot of raw source bytes admitted to a native reliable stream.
@@ -12780,7 +12900,7 @@ pub async fn send_path_with_options_and_progress_filtered(
         Some(&mut on_progress),
     )
     .await
-    .map(|outcome| outcome.report)
+    .map(|(outcome, _)| outcome.report)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12804,8 +12924,10 @@ async fn send_path_outcome(
         on_progress,
     )
     .await
+    .map(|(outcome, _)| outcome)
 }
 
+/// Sends `source`, and tells what the receiver did for a mirror request in `options`.
 #[allow(clippy::too_many_arguments)]
 async fn send_path_outcome_filtered(
     cx: &Cx,
@@ -12816,19 +12938,27 @@ async fn send_path_outcome_filtered(
     options: QuicSendOptions,
     filter: &FilterSet,
     on_progress: QuicSendProgressObserver<'_>,
-) -> Result<QuicSendOutcome, QuicTransportError> {
+) -> Result<(QuicSendOutcome, Option<MirrorSummary>), QuicTransportError> {
     let work = async {
         cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
         options.validate(&config)?;
         config.validate()?;
         trace_config_summary(cx, "send_path", &config, peer_id, None);
         let prepared = prepare_source_manifest_filtered(cx, source, &config, filter).await?;
+        if options.mirror.is_some()
+            && (!prepared.manifest.is_directory || prepared.manifest.entries.is_empty())
+        {
+            return Err(QuicTransportError::Source(format!(
+                "only a directory that is not empty can be mirrored: {}",
+                source.display()
+            )));
+        }
         let config = prepared.effective_config(&config);
         config.validate()?;
         trace_quic_initial_fanout_dispatch(cx, 0, &config, usize::MAX, &prepared.manifest)?;
         #[cfg(feature = "tls")]
         {
-            let (report, limiter) = native_link::send_prepared_over_udp(
+            let (report, limiter, mirrored) = native_link::send_prepared_over_udp(
                 cx,
                 addr,
                 &prepared,
@@ -12838,7 +12968,7 @@ async fn send_path_outcome_filtered(
                 on_progress,
             )
             .await?;
-            Ok(QuicSendOutcome { report, limiter })
+            Ok((QuicSendOutcome { report, limiter }, mirrored))
         }
         #[cfg(not(feature = "tls"))]
         {

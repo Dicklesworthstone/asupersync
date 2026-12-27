@@ -380,7 +380,7 @@ fn transfer(case: Case) -> (Fixture, Observation) {
                     None,
                 )
                 .await
-                .map(|(report, _limiter)| report)
+                .map(|(report, _limiter, _mirrored)| report)
             })
             .unwrap();
         let early_sent = if case.sender_close_fault {
@@ -814,5 +814,397 @@ fn an_offer_that_is_not_taken_leaves_the_control_stream_its_credit() {
             limit
         });
         assert_eq!(limits[0], limits[1], "{mode:?}");
+    }
+}
+
+/// Mirrors on request of the sender, over each way in which a tree reaches the receiver.
+mod mirror_on_request {
+    use super::*;
+    use crate::net::atp::transport_common::mirror::MIRROR_REQUEST_EXTENSION;
+    use crate::net::atp::transport_common::{MirrorEntryKind, MirrorSent};
+    use crate::net::atp::transport_quic::{
+        self as quic, PackedMember, QuicHelloAck, QuicSendOptions, QuicSendOutcome,
+    };
+    use crate::runtime::TaskHandle;
+    use std::time::SystemTime;
+
+    type Sent = Result<MirrorSent<QuicSendOutcome>, QuicTransportError>;
+    type Received = Result<QuicReceiveOutcome, QuicTransportError>;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Way {
+        /// The files travel on a stream of the connection. No side has a key.
+        Stream,
+        /// The files travel in signed datagrams.
+        Datagrams,
+        /// Files that the receiver has are not sent again.
+        Reuse,
+    }
+
+    fn configs_of(way: Way) -> (QuicConfig, QuicConfig) {
+        let (mut sender, mut receiver) = configs(match way {
+            Way::Stream => TransferMode::FullStream,
+            Way::Datagrams => TransferMode::FullFountain,
+            Way::Reuse => TransferMode::ChangedChunks,
+        });
+        for config in [&mut sender, &mut receiver] {
+            config.metadata_policy = MetadataPolicy {
+                preserve_timestamps: true,
+                ..MetadataPolicy::default()
+            };
+        }
+        (sender, receiver)
+    }
+
+    fn options_of(way: Way) -> QuicReceiveOptions {
+        QuicReceiveOptions::new().with_tree_delta(way == Way::Reuse)
+    }
+
+    /// Bounds a wait for one side well below its idle timeout, so that no side is left waiting
+    /// for a peer that has given up.
+    async fn ended<T>(cx: &Cx, side: &str, mut task: TaskHandle<T>) -> T {
+        let joined = crate::time::timeout(cx.now(), TIMEOUT / 2, task.join(cx)).await;
+        let joined = joined.unwrap_or_else(|_| panic!("the {side} still waits"));
+        joined.unwrap_or_else(|error| panic!("the {side} did not return: {error:?}"))
+    }
+
+    /// A source `site` with two files. The receiver has a `site` with one of them, another file
+    /// and an empty directory, and a file next to it.
+    struct Trees {
+        _scratch: tempfile::TempDir,
+        source: PathBuf,
+        received: PathBuf,
+    }
+
+    impl Trees {
+        fn new() -> Self {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = scratch.path().canonicalize().unwrap();
+            let trees = Self {
+                source: root.join("source/site"),
+                received: root.join("received"),
+                _scratch: scratch,
+            };
+            for file in [
+                "source/site/index.html",
+                "source/site/img/new.png",
+                "received/site/index.html",
+                "received/site/img/old.png",
+                "received/other.txt",
+            ] {
+                let path = root.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, path.file_name().unwrap().to_str().unwrap()).unwrap();
+            }
+            std::fs::create_dir(trees.received.join("site/drafts")).unwrap();
+            if cfg!(unix) {
+                let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+                let directory = std::fs::File::open(trees.source.join("img")).unwrap();
+                directory.set_modified(long_ago).unwrap();
+            }
+            trees
+        }
+
+        fn has(&self, file: &str) -> bool {
+            self.received.join(file).exists()
+        }
+
+        /// The files of the receiver that are not in the source, and are not to be touched
+        /// without a granted deletion.
+        fn is_untouched(&self) -> bool {
+            self.has("site/img/old.png") && self.has("site/drafts")
+        }
+
+        fn mirror(
+            &self,
+            (sender, receiver): (QuicConfig, QuicConfig),
+            options: QuicReceiveOptions,
+            request: MirrorRequest,
+        ) -> (Sent, Received) {
+            let (source, destination) = (self.source.clone(), self.received.clone());
+            native(async move {
+                let cx = Cx::current().expect("native root authority");
+                let scope = cx.scope();
+                let endpoint = bind_server_endpoint(&cx, "127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let address = endpoint.local_addr();
+                let receiving = cx
+                    .spawn_in(&scope, move |child| async move {
+                        erase_send(receive_on_endpoint_with_options_and_outcome(
+                            &child,
+                            endpoint,
+                            &destination,
+                            &receiver,
+                            "mirror-receiver",
+                            options,
+                        ))
+                        .await
+                    })
+                    .unwrap();
+                let sending = cx
+                    .spawn_in(&scope, move |child| async move {
+                        erase_send(quic::send_path_mirrored(
+                            &child,
+                            address,
+                            &source,
+                            sender,
+                            "mirror-sender",
+                            QuicSendOptions::new().with_tree_delta(options.tree_delta()),
+                            request,
+                        ))
+                        .await
+                    })
+                    .unwrap();
+                let sent = ended(&cx, "sender", sending).await;
+                (sent, ended(&cx, "receiver", receiving).await)
+            })
+        }
+    }
+
+    #[test]
+    fn the_preview_lists_what_the_deletion_removes_whichever_way_the_files_take() {
+        for way in [Way::Stream, Way::Datagrams, Way::Reuse] {
+            let trees = Trees::new();
+            let allowed = options_of(way).with_mirror_allowed(50);
+            let mirror = |request| trees.mirror(configs_of(way), allowed, request);
+
+            let (sent, received) = mirror(MirrorRequest::preview());
+            assert!(sent.is_ok(), "{way:?}: {sent:?}, {received:?}");
+            let preview = sent.unwrap().mirror;
+            let received = received.unwrap();
+            assert_eq!(received.mirror.as_ref(), Some(&preview));
+            assert_eq!(
+                received.report.symbols_accepted > 0,
+                way == Way::Datagrams,
+                "{way:?}"
+            );
+            assert!(preview.dry_run && preview.refused.is_none());
+            assert_eq!((preview.planned, preview.dest_entries), (2, 5));
+            let listed = preview.listed.iter();
+            let listed = listed.map(|entry| (entry.path.as_str(), entry.kind));
+            assert_eq!(
+                listed.collect::<Vec<_>>(),
+                [
+                    ("img/old.png", MirrorEntryKind::File),
+                    ("drafts", MirrorEntryKind::Dir)
+                ]
+            );
+            // The files are transferred, and nothing is deleted.
+            assert!(trees.has("site/img/new.png") && trees.is_untouched());
+
+            let (sent, received) = mirror(MirrorRequest::delete());
+            assert!(sent.is_ok(), "{way:?}: {sent:?}, {received:?}");
+            let real = sent.unwrap();
+            let received = received.unwrap();
+            assert!(real.report.report.receipt.committed);
+            assert_eq!(
+                received.report.bytes_received == 0,
+                way == Way::Reuse,
+                "{way:?}"
+            );
+            assert_eq!(received.mirror.as_ref(), Some(&real.mirror));
+            assert_eq!(real.mirror.listed, preview.listed);
+            assert_eq!((real.mirror.deleted, real.mirror.refused), (2, None));
+            assert!(!trees.has("site/img/old.png") && !trees.has("site/drafts"));
+            assert!(trees.has("site/index.html") && trees.has("site/img/new.png"));
+            assert!(trees.has("other.txt"), "it is not below the sent directory");
+            if cfg!(unix) {
+                // The deletion comes before the times of the directories, or it would change them.
+                let modified = |path: PathBuf| std::fs::metadata(path).unwrap().modified().unwrap();
+                assert_eq!(
+                    modified(trees.received.join("site/img")),
+                    modified(trees.source.join("img")),
+                    "{way:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_receiver_that_did_not_agree_gets_no_file_and_deletes_none() {
+        for way in [Way::Stream, Way::Datagrams, Way::Reuse] {
+            let trees = Trees::new();
+            let request = MirrorRequest::delete();
+            let (sent, received) = trees.mirror(configs_of(way), options_of(way), request);
+            for result in [sent.map(|_| ()), received.map(|_| ())] {
+                match result {
+                    Err(QuicTransportError::HandshakeRejected(reason)) => {
+                        assert!(reason.contains("--allow-mirror"), "{way:?}: {reason}");
+                    }
+                    other => panic!("{way:?}: a refusal in the handshake, not {other:?}"),
+                }
+            }
+            assert!(trees.is_untouched() && !trees.has("site/img/new.png"));
+        }
+    }
+
+    #[test]
+    fn a_sender_without_the_key_of_the_receiver_cannot_mirror() {
+        let key = |seed| SecurityContext::for_testing(seed);
+        for signs in [false, true] {
+            let trees = Trees::new();
+            // The files of this way are not signed themselves.
+            let (mut sender, receiver) = configs_of(Way::Stream);
+            let receiver = receiver.with_delta_control_auth(key(284));
+            if signs {
+                sender = sender.with_delta_control_auth(key(285));
+            }
+            let allowed = options_of(Way::Stream).with_mirror_allowed(100);
+            let request = MirrorRequest::delete();
+            let (sent, received) = trees.mirror((sender, receiver), allowed, request);
+            let sent = sent.expect_err("a refusal");
+            let received = received.expect_err("a refusal");
+            if signs {
+                let unproven = "did not prove its key";
+                assert!(sent.to_string().contains(unproven), "{sent}");
+                assert!(received.to_string().contains(unproven), "{received}");
+            } else {
+                assert!(
+                    matches!(&sent, QuicTransportError::HandshakeRejected(reason)
+                        if reason.contains("only for a sender that has its key")),
+                    "{sent}"
+                );
+                assert!(
+                    matches!(&received, QuicTransportError::Unexpected { got, .. }
+                        if *got == FrameType::Close),
+                    "{received}"
+                );
+            }
+            assert!(trees.is_untouched() && !trees.has("site/img/new.png"));
+        }
+    }
+
+    #[test]
+    fn without_a_key_the_limit_of_the_receiver_still_holds() {
+        let trees = Trees::new();
+        let strict = options_of(Way::Stream).with_mirror_allowed(39);
+        let request = MirrorRequest::delete().with_max_delete_percent(100);
+        let (sent, received) = trees.mirror(configs_of(Way::Stream), strict, request);
+        let summary = sent.expect("the files arrive nevertheless").mirror;
+        assert_eq!(
+            summary.refused.as_deref(),
+            Some("2 of 5 entries are not in the source, more than the limit of 39 %")
+        );
+        assert_eq!(received.unwrap().mirror, Some(summary));
+        assert!(trees.is_untouched() && trees.has("site/img/new.png"));
+    }
+
+    #[test]
+    fn a_receiver_without_a_handshake_of_its_own_cannot_allow_mirrors() {
+        let allowed = QuicReceiveOptions::new().with_mirror_allowed(200);
+        assert_eq!(allowed.mirror_limit(), Some(100));
+        assert!(allowed.validate().is_ok());
+        assert!(matches!(
+            allowed.validate_detached(),
+            Err(QuicTransportError::Config(reason)) if reason.contains("mirroring")
+        ));
+        assert_eq!(QuicReceiveOptions::new().mirror_limit(), None);
+    }
+
+    #[test]
+    fn an_older_receiver_gets_nothing_but_the_handshake() {
+        let trees = Trees::new();
+        let source = trees.source.clone();
+        let (sent, hello, next) = native(async move {
+            let cx = Cx::current().expect("native root authority");
+            let scope = cx.scope();
+            let (sender, receiver) = configs_of(Way::Stream);
+            let endpoint = bind_server_endpoint(&cx, "127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let address = endpoint.local_addr();
+            // Receivers up to 0.7.0 accept, and say nothing about an extension they do not know.
+            let older = cx
+                .spawn_in(&scope, move |child| async move {
+                    let tls = receiver.server_tls.as_ref().unwrap();
+                    let (mut link, early) = accept(&child, endpoint, tls, &receiver).await?;
+                    link.queue_received_packets(early);
+                    let stream = quic::first_client_bidi_stream();
+                    let mut control = NativeQuicFrameTransport::for_stream(stream);
+                    let hello = link
+                        .next_control_frame(&child, &mut control, "older receiver: hello")
+                        .await?;
+                    let ack = QuicHelloAck {
+                        accepted: true,
+                        peer_id: "older".to_string(),
+                        source_stream: false,
+                        source_stream_recv_window: None,
+                        reason: None,
+                        delta_transfer_nonce: None,
+                        delta_receiver_nonce: None,
+                        delta_destination_root: None,
+                    };
+                    let ack = quic::json_frame(FrameType::HandshakeAck, &ack)?;
+                    control.send(&child, &mut link.conn, &ack)?;
+                    link.flush(&child).await?;
+                    let next = link
+                        .next_control_frame(&child, &mut control, "older receiver: manifest")
+                        .await?;
+                    Ok::<_, QuicTransportError>((hello, next))
+                })
+                .unwrap();
+            let sending = cx
+                .spawn_in(&scope, move |child| async move {
+                    erase_send(quic::send_path_mirrored(
+                        &child,
+                        address,
+                        &source,
+                        sender,
+                        "mirror-sender",
+                        QuicSendOptions::new(),
+                        MirrorRequest::delete(),
+                    ))
+                    .await
+                })
+                .unwrap();
+            let sent = ended(&cx, "sender", sending).await;
+            let (hello, next) = ended(&cx, "older receiver", older).await.unwrap();
+            (sent, hello, next)
+        });
+        match sent {
+            Err(QuicTransportError::HandshakeRejected(reason)) => {
+                assert!(reason.contains("does not know mirroring"), "{reason}");
+            }
+            other => panic!("a refusal by the sender, not {other:?}"),
+        }
+        let extensions = &hello.header.extensions;
+        assert!(extensions.contains_key(&MIRROR_REQUEST_EXTENSION));
+        assert_eq!(next.frame_type(), FrameType::Close);
+    }
+
+    #[test]
+    fn packed_files_and_empty_directories_belong_to_the_source() {
+        let trees = Trees::new();
+        std::fs::create_dir_all(trees.source.join("drafts/empty")).unwrap();
+        let source = trees.source.clone();
+        let mut manifest = native(async move {
+            let cx = Cx::current().expect("native root authority");
+            let (config, _) = configs_of(Way::Stream);
+            let prepared = quic::prepare_source_manifest(&cx, &source, &config).await;
+            prepared.unwrap().manifest
+        });
+        let paths =
+            |manifest: &TransferManifest| mirror_source_paths(manifest).into_iter().collect();
+        let files = ["drafts/empty", "img/new.png", "index.html"];
+        let found: Vec<String> = paths(&manifest);
+        for file in files {
+            assert!(found.iter().any(|path| path == file), "{file}: {found:?}");
+        }
+        assert!(!found.iter().any(|path| path.contains("pack")), "{found:?}");
+
+        manifest.directory_metadata = None;
+        manifest.entries.truncate(1);
+        manifest.entries[0].rel_path = ".atp-pack-0".to_string();
+        let member = |rel_path: &str| PackedMember {
+            rel_path: rel_path.to_string(),
+            offset: 0,
+            len: 1,
+            sha256_hex: String::new(),
+            metadata: None,
+        };
+        manifest.entries[0].members = vec![member("a.txt"), member("sub/b.txt")];
+        let found: Vec<String> = paths(&manifest);
+        assert_eq!(found, ["a.txt", "sub/b.txt"]);
     }
 }

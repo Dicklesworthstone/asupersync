@@ -66,7 +66,7 @@ pub(super) fn offered(
 
 /// Validation already checked packing and fragment groups. Each logical path
 /// must be hashed exactly once, independent of its wire representation.
-fn logical_files(manifest: &TransferManifest) -> Vec<(&str, u64, &str)> {
+pub(super) fn logical_files(manifest: &TransferManifest) -> Vec<(&str, u64, &str)> {
     let mut files = Vec::new();
     for entry in &manifest.entries {
         if let Some(fragment) = &entry.fragment {

@@ -75,6 +75,7 @@ fn start(
         if args.sparse_files {
             argv.push("--sparse-files".to_string());
         }
+        argv.extend(args.mirror.receiver_option());
         argv.extend(["--".to_string(), remote.remote_path.clone()]);
         // Ignore forwards configured in ssh_config. This channel runs only
         // the remote receiver command, with ATP frames on its stdin/stdout.
@@ -118,6 +119,7 @@ pub(super) fn run(args: SendArgs, remote: RemoteTarget) -> Result<(), String> {
     let source = args.source.clone();
     let peer_id = args.peer_id.clone();
     let filter = send_filter(&args);
+    let mirror_request = args.mirror.request();
     let cfg = tcp_config(args.max_bytes, !args.no_delta);
     let options = SendOptions::new()
         .with_compression(args.compress.mode())
@@ -141,25 +143,29 @@ pub(super) fn run(args: SendArgs, remote: RemoteTarget) -> Result<(), String> {
                 .map_err(|_| io::Error::other("SSH tunnel owner exited"))?;
             Ok((stream, peer))
         };
-        transport_tcp::send_path_with_connector(
-            &cx,
-            connect,
-            &source,
-            cfg,
-            &peer_id,
-            &filter,
-            options,
-            move |done, total| print_tcp_send_progress(started, done, total),
-        )
-        .await
+        let progress = move |done, total| print_tcp_send_progress(started, done, total);
+        if let Some(request) = mirror_request {
+            transport_tcp::send_path_mirrored_with_connector(
+                &cx, connect, &source, cfg, &peer_id, options, request, progress,
+            )
+            .await
+            .map(|sent| (sent.report, Some(sent.mirror)))
+        } else {
+            transport_tcp::send_path_with_connector(
+                &cx, connect, &source, cfg, &peer_id, &filter, options, progress,
+            )
+            .await
+            .map(|report| (report, None))
+        }
     }));
     // On any pre-receipt error, dropping the channel also drains and reaps
     // any children handed off by the connector. No failure is auto-retried.
-    let sent = result.map_err(|error| format!("send through SSH: {error}"))?;
+    let (sent, mirrored) = result.map_err(|error| format!("send through SSH: {error}"))?;
     let sessions = owner
         .try_recv()
         .map_err(|_| "missing SSH tunnel owner".to_owned())?;
     let mut report = tcp_send_json(&sent, Some(started.elapsed()));
+    mirror::finish_send_report(&mut report, mirrored.as_ref());
     let (receiver_error, forward_error) = match sessions {
         Sessions::Command(mut receiver) => {
             report["path"] = serde_json::json!("ssh-stdio");
@@ -188,7 +194,9 @@ pub(super) fn run(args: SendArgs, remote: RemoteTarget) -> Result<(), String> {
     if let Some(error) = &forward_error {
         report["ssh_tunnel_error"] = serde_json::json!(error);
     }
-    let error = receiver_error.or(forward_error);
+    let error = receiver_error
+        .or(forward_error)
+        .or_else(|| mirror::report_error(&report));
     if let Some(error) = &error {
         report["error"] = serde_json::json!(error);
     }

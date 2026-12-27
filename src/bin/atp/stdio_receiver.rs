@@ -3,7 +3,8 @@
 
 use super::{
     Cx, DEFAULT_MAX_TRANSFER_BYTES, build_runtime, cli_content_delta_enabled,
-    create_receive_destination, handle_post_receive_delta, tcp_receive_config, transport_tcp,
+    create_receive_destination, handle_post_receive_delta, mirror::MirrorReceiveArgs,
+    tcp_receive_config, tcp_receive_options, transport_tcp,
 };
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf, Stdin, Stdout};
 use std::io;
@@ -26,6 +27,8 @@ pub(super) struct StdioReceiverArgs {
     no_delta: bool,
     #[arg(long)]
     sparse_files: bool,
+    #[command(flatten)]
+    mirror: MirrorReceiveArgs,
 }
 
 pub(super) struct StdioStream {
@@ -76,6 +79,7 @@ pub(super) fn run(args: StdioReceiverArgs) -> Result<(), String> {
     }
     let runtime = build_runtime(args.workers)?;
     let config = tcp_receive_config(args.max_bytes, !args.no_delta, true, args.sparse_files);
+    let options = tcp_receive_options(&args.mirror);
     let result = runtime.block_on(runtime.handle().spawn(async move {
         let cx = Cx::current().expect("stdio receiver context");
         create_receive_destination(&args.dest).await?;
@@ -83,13 +87,14 @@ pub(super) fn run(args: StdioReceiverArgs) -> Result<(), String> {
         // SSH command channels have no ATP socket endpoint. Use port zero for
         // the diagnostic address; it grants no authority.
         let peer = SocketAddr::from(([127, 0, 0, 1], 0));
-        let outcome = transport_tcp::receive_stream_with_outcome(
+        let outcome = transport_tcp::receive_stream_with_options_and_outcome(
             &cx,
             stream,
             peer,
             &args.dest,
             config,
             &args.peer_id,
+            options,
         )
         .await
         .map_err(|error| error.to_string())?;

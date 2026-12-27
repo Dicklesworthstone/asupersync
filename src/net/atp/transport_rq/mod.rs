@@ -118,15 +118,19 @@ use crate::net::atp::transport_common::metadata::{
     validate_entry_metadata_for_receive, verify_reused_regular_file, write_sparse_zero_runs,
     write_sparse_zero_runs_sync,
 };
+use crate::net::atp::transport_common::mirror::{MirrorGrant, mirror_for_sender, poll_for};
+use crate::net::atp::transport_common::publication;
 use crate::net::atp::transport_common::{
     DeltaChunkWire, DeltaManifestWire, DeltaObjectRequest, DeltaWireMode, EntryDigest, FilterSet,
-    MultiObjectSplitConfig, StreamingError, capture_directory_metadata_manifest_filtered,
-    flat_merkle_root_from_digests, hash_file_streaming, hex_encode, plan_multi_object_split,
+    MirrorRequest, MirrorSent, MirrorSummary, MultiObjectSplitConfig, StreamingError,
+    capture_directory_metadata_manifest_filtered, flat_merkle_root_from_digests,
+    hash_file_streaming, hex_encode, plan_multi_object_split,
 };
 use crate::net::{TcpListener, TcpStream, UDP_MAX_GSO_SEGMENTS, UdpBufferConfig, UdpSocket};
 use crate::security::authenticated::AuthenticatedSymbol;
 use crate::security::tag::TAG_SIZE;
 use crate::security::{AuthMode, AuthenticationTag, SecurityContext};
+use crate::sync::OwnedSemaphorePermit;
 use crate::types::resource::{PoolConfig, SymbolPool};
 use crate::types::symbol::{ObjectId, ObjectParams, Symbol, SymbolId, SymbolKind};
 use crate::util::entropy::{EntropySource, OsEntropy};
@@ -771,6 +775,7 @@ pub struct RqReceiveOptions {
     authenticated_control: bool,
     delta_chunks: bool,
     cdc_delta: bool,
+    mirror_limit: Option<u8>,
 }
 
 impl RqReceiveOptions {
@@ -783,6 +788,7 @@ impl RqReceiveOptions {
             authenticated_control: false,
             delta_chunks: false,
             cdc_delta: false,
+            mirror_limit: None,
         }
     }
 
@@ -879,6 +885,30 @@ impl RqReceiveOptions {
     #[must_use]
     pub const fn sparse_files(&self) -> bool {
         self.sparse_files
+    }
+
+    /// Lets senders ask this receiver to delete what their source does not have,
+    /// each within the directory that it sends (see [`MirrorRequest`]). A request
+    /// never deletes more than `max_delete_percent` of that directory, whatever
+    /// limit the sender chose. 100 or more leaves the limit to the sender.
+    ///
+    /// With a symbol-authentication key, the sender has to prove the same key for
+    /// the list of files from which the deletions follow. Without one, everybody
+    /// who can connect may delete. Bonded transfers never mirror.
+    #[must_use]
+    pub const fn with_mirror_allowed(mut self, max_delete_percent: u8) -> Self {
+        self.mirror_limit = Some(if max_delete_percent > 100 {
+            100
+        } else {
+            max_delete_percent
+        });
+        self
+    }
+
+    /// The limit of [`Self::with_mirror_allowed`]. `None` if no sender may mirror.
+    #[must_use]
+    pub const fn mirror_limit(&self) -> Option<u8> {
+        self.mirror_limit
     }
 
     fn validate(self) -> Result<(), RqError> {
@@ -3514,6 +3544,8 @@ pub struct RqReceiveOutcome {
     /// Failure of cooperative staging-directory cleanup after publication.
     /// The armed staging guard remains the cleanup backstop on failure.
     pub cleanup_error: Option<RqError>,
+    /// What this receiver did for the sender's [`MirrorRequest`]. `None` without one.
+    pub mirror: Option<MirrorSummary>,
 }
 
 impl RqReceiveOutcome {
@@ -4117,6 +4149,10 @@ struct FrameTransport<S> {
     stashed: Option<Frame>,
     authenticated_control: Option<AuthenticatedControl>,
     merkle_v2: Option<RqMerkleCommitment>,
+    /// The mirror that both peers agreed on in the handshake.
+    mirror: Option<MirrorGrant>,
+    /// What came of it. The receiver sends it just before its receipt.
+    mirror_summary: Option<MirrorSummary>,
 }
 
 impl<S> FrameTransport<S>
@@ -4131,6 +4167,8 @@ where
             stashed: None,
             authenticated_control: None,
             merkle_v2: None,
+            mirror: None,
+            mirror_summary: None,
         }
     }
 
@@ -4163,6 +4201,58 @@ where
             ));
         }
         Ok(())
+    }
+
+    /// Signs the sender's manifest for a receiver that mirrors only with a key.
+    fn prove_mirror(
+        &self,
+        manifest_frame: &mut Frame,
+        key: Option<&SecurityContext>,
+    ) -> Result<(), RqError> {
+        let Some(grant) = self.mirror else {
+            return Ok(());
+        };
+        grant
+            .prove(manifest_frame, key)
+            .map_err(|reason| RqError::Authentication(reason.to_string()))
+    }
+
+    /// Refuses a manifest that must not decide what is deleted here.
+    fn check_mirror(
+        &self,
+        manifest_frame: &Frame,
+        key: Option<&SecurityContext>,
+        manifest: &TransferManifest,
+    ) -> Result<(), RqError> {
+        let Some(grant) = self.mirror else {
+            return Ok(());
+        };
+        grant
+            .check_proof(manifest_frame, key)
+            .map_err(|reason| RqError::Authentication(reason.to_string()))?;
+        if !manifest.is_directory {
+            return Err(RqError::Frame(
+                "a mirror request came with a single file".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Keeps what the receiver of a mirror request sends before its receipt, and returns
+    /// every other frame.
+    fn take_mirror_report(&mut self, frame: Frame) -> Result<Option<Frame>, RqError> {
+        let Some(grant) = self.mirror else {
+            return Ok(Some(frame));
+        };
+        match frame.frame_type() {
+            FrameType::KeepAlive => {}
+            FrameType::Control if self.mirror_summary.is_none() => {
+                let summary = MirrorSummary::from_frame(&frame, grant.request());
+                self.mirror_summary = Some(summary.map_err(RqError::Frame)?);
+            }
+            _ => return Ok(Some(frame)),
+        }
+        Ok(None)
     }
 
     fn enable_authenticated_control(
@@ -9385,7 +9475,10 @@ pub async fn send_path_with_options_filtered(
     options: RqSendOptions,
     filter: &FilterSet,
 ) -> Result<SendReport, RqError> {
-    send_path_inner(cx, addr, source, config, peer_id, options, filter).await
+    send_path_inner(
+        cx, addr, source, config, peer_id, options, filter, None, &mut None,
+    )
+    .await
 }
 
 /// Transfer files and directories with authenticated, sequenced control and
@@ -9478,6 +9571,50 @@ pub async fn send_path_with_cdc_delta(
     .await
 }
 
+/// Transfer a whole directory and ask the receiver to make its copy a mirror of it.
+///
+/// This is [`send_path_with_options`] plus the `request`. Once the files are in place, the
+/// receiver deletes what `source` does not have, or only lists it for a
+/// [`MirrorRequest::preview`]. The files are transferred in both cases.
+///
+/// Nothing is sent if `source` is empty, is a single file or cannot be read completely. A
+/// receiver that does not allow mirroring (see [`RqReceiveOptions::with_mirror_allowed`]), or
+/// is too old to know it, ends the transfer in the handshake, before any file is sent. The
+/// error is [`RqError::HandshakeRejected`], or [`RqError::Authentication`] with authenticated
+/// control. A limit or an error that keeps entries at the receiver is no error here: see
+/// [`MirrorSummary::refused`].
+pub async fn send_path_mirrored(
+    cx: &Cx,
+    addr: SocketAddr,
+    source: &Path,
+    config: RqConfig,
+    peer_id: &str,
+    options: RqSendOptions,
+    request: MirrorRequest,
+) -> Result<MirrorSent<SendReport>, RqError> {
+    // A filtered source would make the receiver delete what the filter left out.
+    let everything = FilterSet::new();
+    let mut mirrored = None;
+    let report = send_path_inner(
+        cx,
+        addr,
+        source,
+        config,
+        peer_id,
+        options,
+        &everything,
+        Some(request),
+        &mut mirrored,
+    )
+    .await?;
+    let mirrored = mirrored.ok_or_else(|| {
+        RqError::Frame("the receiver has the files, but did not tell what it mirrored".to_string())
+    })?;
+    Ok(MirrorSent::new(report, mirrored))
+}
+
+/// Sends `source`. With a `mirror` request, `mirrored` tells what the receiver did for it.
+#[allow(clippy::too_many_arguments)]
 async fn send_path_inner(
     cx: &Cx,
     addr: SocketAddr,
@@ -9486,6 +9623,8 @@ async fn send_path_inner(
     peer_id: &str,
     options: RqSendOptions,
     filter: &FilterSet,
+    mirror: Option<MirrorRequest>,
+    mirrored: &mut Option<MirrorSummary>,
 ) -> Result<SendReport, RqError> {
     cx.checkpoint().map_err(|_| RqError::Cancelled)?;
     let mut bandwidth_limiter = BandwidthLimiter::new(options.bandwidth_limit())?;
@@ -9505,6 +9644,12 @@ async fn send_path_inner(
 
     let (root_name, is_directory, mut raw_entries, empty_directories) =
         collect_entries_filtered(source, filter).await?;
+    if mirror.is_some() && (!is_directory || raw_entries.is_empty()) {
+        return Err(RqError::Source(format!(
+            "only a directory that is not empty can be mirrored: {}",
+            source.display()
+        )));
+    }
     capture_source_metadata(
         &mut raw_entries,
         &config.metadata_policy,
@@ -9539,7 +9684,8 @@ async fn send_path_inner(
         control_source_stream_eligible(preflight_total_bytes, &config)
             && !delta_hash_first_candidate
             && !require_authenticated_control;
-    if prefer_control_source_stream {
+    // A mirror takes the general path below, which sends the same source stream.
+    if prefer_control_source_stream && mirror.is_none() {
         // This streaming-first profile learns its digests in ObjectComplete.
         // It keeps the legacy commitment until a distinct final-root profile
         // is negotiated; v2 below requires a root in ObjectManifest and never
@@ -9835,6 +9981,9 @@ async fn send_path_inner(
         &hello,
         delta_auth.as_ref().filter(|_| delta_transfer_nonce.is_some()),
     )?;
+    if let Some(request) = mirror {
+        request.offer(&mut hello_frame);
+    }
     let offer_cdc_delta = offer_cdc_delta
         && delta_transfer_nonce.is_some()
         && delta_chunks::cdc_size_supported(total_bytes);
@@ -9876,6 +10025,10 @@ async fn send_path_inner(
                 error
             }
         })?;
+    control.mirror = mirror
+        .map(|request| request.granted(&ack_frame))
+        .transpose()
+        .map_err(|reason| RqError::HandshakeRejected(reason.to_string()))?;
     let delta_handshake = if let Some(context) = delta_auth.as_ref() {
         validate_rq_delta_ack(context, &hello, &ack)?
     } else if ack.delta_transfer_nonce.is_some()
@@ -10010,6 +10163,7 @@ async fn send_path_inner(
         if let Some(commitment) = &control.merkle_v2 {
             commitment.attach(&mut manifest_frame)?;
         }
+        control.prove_mirror(&mut manifest_frame, symbol_auth.as_ref())?;
         send_delta_control_frame(
             cx,
             &mut control,
@@ -10095,13 +10249,27 @@ async fn send_path_inner(
                     "send authenticated zero completion",
                 )
                 .await?;
-                let proof_frame = recv_delta_control_frame(
-                    cx,
-                    &mut control,
-                    config.delta_control_timeout,
-                    "receive authenticated no-op proof",
-                )
-                .await?;
+                if control.mirror.is_some() {
+                    // The proof is signed in itself, the report before it is not.
+                    control.enable_authenticated_control(
+                        context,
+                        session,
+                        &manifest.transfer_id,
+                        ControlRole::Sender,
+                    )?;
+                }
+                let proof_frame = loop {
+                    let frame = recv_delta_control_frame(
+                        cx,
+                        &mut control,
+                        config.delta_control_timeout,
+                        "receive authenticated no-op proof",
+                    )
+                    .await?;
+                    if let Some(frame) = control.take_mirror_report(frame)? {
+                        break frame;
+                    }
+                };
                 if proof_frame.frame_type() != FrameType::Proof {
                     return Err(RqError::Unexpected {
                         got: proof_frame.frame_type(),
@@ -10112,6 +10280,7 @@ async fn send_path_inner(
                 let receipt = validate_rq_delta_proof(context, session, &manifest, proof)?;
                 control.verify_merkle_proof(&proof_frame, receipt.committed)?;
                 control.close_after_proof().await;
+                *mirrored = control.mirror_summary.take();
                 return Ok(SendReport {
                     transfer_id,
                     bytes_sent: 0,
@@ -10155,6 +10324,7 @@ async fn send_path_inner(
         if let Some(commitment) = &control.merkle_v2 {
             commitment.attach(&mut manifest_frame)?;
         }
+        control.prove_mirror(&mut manifest_frame, symbol_auth.as_ref())?;
         control.send(&manifest_frame).await?;
     }
 
@@ -10188,7 +10358,12 @@ async fn send_path_inner(
                 },
             )?)
             .await?;
-        let reply = control.recv().await?;
+        let reply = loop {
+            let frame = control.recv().await?;
+            if let Some(frame) = control.take_mirror_report(frame)? {
+                break frame;
+            }
+        };
         if reply.frame_type() != FrameType::Proof {
             return Err(RqError::Unexpected {
                 got: reply.frame_type(),
@@ -10203,6 +10378,7 @@ async fn send_path_inner(
             u32::try_from(logical_digests.len()).unwrap_or(u32::MAX),
         )?;
         control.close_after_proof().await;
+        *mirrored = control.mirror_summary.take();
         return Ok(SendReport {
             transfer_id,
             bytes_sent: total_bytes,
@@ -10327,7 +10503,9 @@ async fn send_path_inner(
         // (asupersync-fjg6ng).
         let reply = loop {
             let reply = control.recv().await?;
-            if reply.frame_type() != FrameType::KeepAlive {
+            if reply.frame_type() != FrameType::KeepAlive
+                && let Some(reply) = control.take_mirror_report(reply)?
+            {
                 break reply;
             }
             adaptive.mark_control_peer_activity();
@@ -10371,6 +10549,7 @@ async fn send_path_inner(
                     u32::try_from(logical_digests.len()).unwrap_or(u32::MAX),
                 )?;
                 control.close_after_proof().await;
+                *mirrored = control.mirror_summary.take();
                 rqtrace!(
                     "sender: udp_send_acceleration flushes={} datagrams={} payload_bytes={} native_flushes={} native_datagrams={} gso_flushes={} gso_datagrams={} fallback_flushes={} fallback_datagrams={} partial_flushes={} error_flushes={}",
                     udp_send_acceleration.flushes,
@@ -12920,11 +13099,13 @@ where
         ));
     }
     let geometry_error = rq_peer_geometry_error(hello.symbol_size, hello.max_block_size);
+    let mirror = MirrorRequest::admit(&hello_frame, options.mirror_limit());
     let accepted = hello.protocol == ATP_RQ_PROTOCOL
         && hello.role == "sender"
         && hello.symbol_auth == symbol_auth_enabled
         && hello.total_bytes <= config.max_transfer_bytes
         && geometry_error.is_none()
+        && mirror.is_ok()
         && (!delta_offered || config.udp_fanout.max(1) <= RQ_DELTA_MAX_ADVERTISED_UDP_PORTS);
     let control_source_stream = accepted
         && hello.prefer_control_source_stream
@@ -12974,6 +13155,8 @@ where
             "RQ delta receiver fanout {} exceeds protocol maximum {RQ_DELTA_MAX_ADVERTISED_UDP_PORTS}",
             config.udp_fanout.max(1)
         ))
+    } else if let Err(reason) = mirror {
+        Some(reason.to_string())
     } else {
         Some("handshake rejected".to_string())
     };
@@ -13031,6 +13214,11 @@ where
     } else {
         false
     };
+    if accepted && let Ok(Some(request)) = mirror {
+        let grant = MirrorGrant::new(cx, request, symbol_auth.as_ref());
+        grant.announce(&mut ack_frame);
+        control.mirror = Some(grant);
+    }
     if options.authenticated_control() && delta_handshake.is_some() {
         let context = strict_delta_context.ok_or_else(|| {
             RqError::Authentication("missing authenticated RQ full-manifest key".into())
@@ -13108,6 +13296,7 @@ where
             derive_rq_delta_session(handshake, &hello.peer_id, peer_id, &envelope.manifest)?;
         validate_rq_delta_manifest_envelope(context, session, &envelope)?;
         validate_manifest_with_cdc(&envelope.manifest, &config, cdc_negotiated)?;
+        control.check_mirror(&manifest_frame, symbol_auth.as_ref(), &envelope.manifest)?;
         control.merkle_v2 = received_rq_merkle_v2(
             &manifest_frame,
             merkle_v2,
@@ -13247,6 +13436,15 @@ where
                     handshake.receiver_nonce,
                     dest_dir,
                 )?;
+                if control.mirror.is_some() {
+                    control.enable_authenticated_control(
+                        context,
+                        session,
+                        &envelope.manifest.transfer_id,
+                        ControlRole::Receiver,
+                    )?;
+                }
+                let turn = mirror_turn(cx, &mut control, dest_dir, &envelope.manifest).await?;
                 let committed_paths = crate::time::timeout(
                     cx.now(),
                     config.delta_control_timeout,
@@ -13269,6 +13467,10 @@ where
                         "timed out verifying and syncing the authenticated RQ no-op destination",
                     ))
                 })??;
+                if control.mirror.is_some() {
+                    finish_published_tree(cx, &mut control, dest_dir, &envelope.manifest).await?;
+                }
+                drop(turn);
                 let receipt = ReceiveReceipt {
                     committed: true,
                     bytes_received: 0,
@@ -13293,6 +13495,7 @@ where
                     peer,
                 };
                 let receipt_result = async {
+                    send_mirror_report(cx, &mut control).await?;
                     let proof = make_rq_delta_proof(context, session, &envelope.manifest, receipt)?;
                     let proof_frame = control.proof_frame(&proof, true)?;
                     send_delta_control_frame(
@@ -13311,6 +13514,7 @@ where
                     report,
                     receipt_error: receipt_result.err(),
                     cleanup_error: None,
+                    mirror: control.mirror_summary.take(),
                 });
             }
             DeltaWireMode::DeltaChunks => {
@@ -13340,6 +13544,7 @@ where
         }
     } else {
         let manifest = parse_and_validate_manifest_frame(&manifest_frame, &config)?;
+        control.check_mirror(&manifest_frame, symbol_auth.as_ref(), &manifest)?;
         control.merkle_v2 = received_rq_merkle_v2(&manifest_frame, merkle_v2, None)?;
         manifest
     };
@@ -13613,7 +13818,9 @@ where
 
                 if pending.is_empty() {
                     // Verify + commit + Proof.
-                    let receipt = erase_send(verify_and_commit_with_merkle(
+                    let receipt = erase_send(publish_received_files(
+                        cx,
+                        &mut control,
                         &manifest,
                         &mut decoders,
                         dest_dir,
@@ -13622,7 +13829,6 @@ where
                         &std::collections::BTreeMap::new(),
                         &completion_digests,
                         options,
-                        control.expected_merkle_v2(),
                     ))
                     .await?;
                     let committed_paths: Vec<PathBuf> =
@@ -13790,6 +13996,153 @@ where
     cleanup_receive_staging(staging_guard, receive_result).await
 }
 
+/// How often a receiver that is still mirroring tells its sender so.
+const MIRROR_KEEPALIVE_PAUSE: Duration = Duration::from_secs(1);
+
+/// Finishes `work`, which can take longer than the sender waits for a frame, and tells the
+/// sender meanwhile that this side is alive. A sender that asked for a mirror expects that.
+async fn while_mirror_sender_waits<S, F>(
+    cx: &Cx,
+    control: &mut FrameTransport<S>,
+    work: F,
+) -> F::Output
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+    F: std::future::Future,
+{
+    let mut work = std::pin::pin!(work);
+    let Ok(alive) = Frame::empty(FrameType::KeepAlive) else {
+        return work.await;
+    };
+    loop {
+        if let Some(done) = poll_for(cx, MIRROR_KEEPALIVE_PAUSE, work.as_mut()).await {
+            return done;
+        }
+        let sent = control.send(&alive);
+        // A sender that is gone does not stop work on the destination half-way. The receipt
+        // meets the same error.
+        match crate::time::timeout(cx.now(), DEFAULT_CONNECT_TIMEOUT, sent).await {
+            Ok(Ok(())) => {}
+            _ => return work.await,
+        }
+    }
+}
+
+/// Waits until no mirrored transfer, and none over TCP or QUIC, publishes into the tree that is
+/// going to be mirrored. A plain RQ transfer takes no turn: this mirror can delete what it is
+/// putting there. `None` without a mirror.
+async fn mirror_turn<S>(
+    cx: &Cx,
+    control: &mut FrameTransport<S>,
+    dest_dir: &Path,
+    manifest: &TransferManifest,
+) -> Result<Option<OwnedSemaphorePermit>, RqError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    if control.mirror.is_none() {
+        return Ok(None);
+    }
+    let turn = publication::begin(cx, dest_dir, &manifest.root_name);
+    match while_mirror_sender_waits(cx, control, turn).await {
+        Ok(turn) => Ok(Some(turn)),
+        Err(_) => Err(RqError::Cancelled),
+    }
+}
+
+/// Every path of the sender's tree, however its files were packed or split for the wire.
+fn mirror_source_paths(manifest: &TransferManifest) -> BTreeSet<String> {
+    let files = tree_noop::logical_files(manifest);
+    let mut paths = files
+        .into_iter()
+        .map(|(rel_path, _, _)| rel_path.to_string())
+        .collect::<BTreeSet<_>>();
+    if let Some(directories) = manifest_directories(manifest) {
+        let directories = directories.entries.iter();
+        paths.extend(directories.map(|directory| directory.rel_path.clone()));
+    }
+    paths
+}
+
+/// Mirrors the published tree, if the sender asked for that, and then gives its directories
+/// the modes and times of the source. A read-only directory would keep what is to be deleted.
+async fn finish_published_tree<S>(
+    cx: &Cx,
+    control: &mut FrameTransport<S>,
+    dest_dir: &Path,
+    manifest: &TransferManifest,
+) -> Result<(), RqError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
+    if let Some(grant) = control.mirror {
+        let keep = mirror_source_paths(manifest);
+        let work = mirror_for_sender(cx, &base, &keep, grant.request());
+        let summary = while_mirror_sender_waits(cx, control, work).await;
+        control.mirror_summary = Some(summary.map_err(|_| RqError::Cancelled)?);
+    }
+    match manifest_directories(manifest) {
+        Some(directories) => apply_rq_directory_metadata(&base, directories).await,
+        None => Ok(()),
+    }
+}
+
+/// Verifies and publishes the received files, and mirrors them if the sender asked for that.
+#[allow(clippy::too_many_arguments)]
+async fn publish_received_files<S>(
+    cx: &Cx,
+    control: &mut FrameTransport<S>,
+    manifest: &TransferManifest,
+    decoders: &mut [EntryDecoder],
+    dest_dir: &Path,
+    symbols_accepted: u64,
+    feedback_rounds: u32,
+    logical_precomputed: &BTreeMap<String, (u64, crate::atp::object::ObjectId, [u8; 32])>,
+    completion_digests: &CompletionDigestIndex,
+    options: RqReceiveOptions,
+) -> Result<ReceiveReceipt, RqError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let _turn = mirror_turn(cx, control, dest_dir, manifest).await?;
+    let receipt = erase_send(verify_and_commit_files(
+        manifest,
+        decoders,
+        dest_dir,
+        symbols_accepted,
+        feedback_rounds,
+        logical_precomputed,
+        completion_digests,
+        options,
+        control.expected_merkle_v2(),
+    ))
+    .await?;
+    if receipt.committed {
+        finish_published_tree(cx, control, dest_dir, manifest).await?;
+    }
+    Ok(receipt)
+}
+
+/// Tells the sender what came of its mirror request. The receipt follows.
+async fn send_mirror_report<S>(cx: &Cx, control: &mut FrameTransport<S>) -> Result<(), RqError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let Some(summary) = &control.mirror_summary else {
+        return Ok(());
+    };
+    let frame = summary.to_frame().map_err(RqError::Frame)?;
+    send_delta_control_frame(
+        cx,
+        control,
+        &frame,
+        DEFAULT_CONNECT_TIMEOUT,
+        "send mirror report",
+    )
+    .await
+}
+
 /// Preserve complete publication before attempting any terminal Proof work.
 /// Rejected receipts keep the original write-error-before-integrity precedence.
 async fn finish_receive_with_outcome<S>(
@@ -13803,6 +14156,7 @@ where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
     let receipt_result = async {
+        send_mirror_report(cx, control).await?;
         let proof = control.proof_frame(&receipt, receipt.committed)?;
         control.send(&proof).await?;
         drain_sender_close_after_proof(cx, control, phase).await;
@@ -13819,6 +14173,7 @@ where
         report,
         receipt_error: receipt_result.err(),
         cleanup_error: None,
+        mirror: control.mirror_summary.take(),
     })
 }
 
@@ -13998,7 +14353,9 @@ where
                     });
                 }
 
-                let receipt = verify_and_commit_with_merkle(
+                let receipt = publish_received_files(
+                    cx,
+                    control,
                     manifest,
                     decoders,
                     dest_dir,
@@ -14007,7 +14364,6 @@ where
                     &logical_done,
                     &completion_digests,
                     options,
-                    control.expected_merkle_v2(),
                 )
                 .await?;
                 let committed_paths: Vec<PathBuf> =
@@ -16522,6 +16878,47 @@ async fn verify_and_commit_with_merkle(
     options: RqReceiveOptions,
     expected_merkle_v2: Option<&str>,
 ) -> Result<ReceiveReceipt, RqError> {
+    let receipt = verify_and_commit_files(
+        manifest,
+        decoders,
+        dest_dir,
+        symbols_accepted,
+        feedback_rounds,
+        logical_precomputed,
+        completion_digests,
+        options,
+        expected_merkle_v2,
+    )
+    .await?;
+    if receipt.committed
+        && let Some(directories) = manifest_directories(manifest)
+    {
+        let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
+        apply_rq_directory_metadata(&base, directories).await?;
+    }
+    Ok(receipt)
+}
+
+/// The directories that the source has besides its files, with their modes and times.
+fn manifest_directories(manifest: &TransferManifest) -> Option<&DirectoryMetadataManifest> {
+    let metadata = manifest.metadata.as_ref()?;
+    let directories = metadata.directories.as_ref()?;
+    (!directories.is_empty()).then_some(directories)
+}
+
+/// Verifies and publishes the files. The caller applies the directory metadata afterwards.
+#[allow(clippy::too_many_arguments)]
+async fn verify_and_commit_files(
+    manifest: &TransferManifest,
+    decoders: &mut [EntryDecoder],
+    dest_dir: &Path,
+    symbols_accepted: u64,
+    feedback_rounds: u32,
+    logical_precomputed: &BTreeMap<String, (u64, crate::atp::object::ObjectId, [u8; 32])>,
+    completion_digests: &CompletionDigestIndex,
+    options: RqReceiveOptions,
+    expected_merkle_v2: Option<&str>,
+) -> Result<ReceiveReceipt, RqError> {
     let trace_commit = std::env::var_os("ATP_RQ_TRACE").is_some();
     let total_started = trace_commit.then(Instant::now);
     let mut close_flush_micros = 0u64;
@@ -17211,14 +17608,6 @@ async fn verify_and_commit_with_merkle(
             .sync()
             .await
             .map_err(|error| RqError::Source(error.into_message()))?;
-        if let Some(directories) = manifest
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.directories.as_ref())
-            && !directories.is_empty()
-        {
-            apply_rq_directory_metadata(&base, directories).await?;
-        }
         commit_write_micros =
             commit_write_micros.saturating_add(elapsed_micros_since(write_started));
     }

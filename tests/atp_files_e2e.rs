@@ -162,6 +162,38 @@ fn documented_atp() -> &'static Path {
     ATP.get_or_init(build_as_documented)
 }
 
+/// What rows with a program of release 0.7.0 wait for if [`released_atp`] fails.
+const RELEASE_BUILD: &str = "a worker that can fetch and build the tag v0.7.0";
+
+fn build_release() -> Result<PathBuf, String> {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("atp-0.7.0");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let build = Command::new(cargo)
+        .args(["-Zgit=shallow-deps", "install", "asupersync", "--locked"])
+        .args(["--git", "https://github.com/Dicklesworthstone/asupersync"])
+        .args(["--tag", "v0.7.0", "--features", "atp-cli", "--bin", "atp"])
+        .arg("--root")
+        .arg(&root)
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    if !build.status.success() {
+        let log = String::from_utf8_lossy(&build.stderr);
+        let end: Vec<&str> = log.lines().rev().take(3).collect();
+        return Err(format!("{}: {end:?}", build.status));
+    }
+    Ok(root.join("bin/atp"))
+}
+
+/// `atp` of release 0.7.0, built once in a directory of its own. Neither the package on
+/// crates.io nor the archives of the release have this program, so it comes from the tag.
+fn released_atp() -> Result<&'static Path, &'static str> {
+    static ATP: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    let built = ATP.get_or_init(build_release);
+    built.as_deref().map_err(String::as_str)
+}
+
 /// One `atp` process. Both output streams arrive as lines, and no wait for a
 /// line or for the exit lasts longer than `STEP_LIMIT`.
 struct Peer {
@@ -239,18 +271,28 @@ impl Peer {
         self.child.try_wait().unwrap().is_none()
     }
 
-    fn finish(mut self) {
+    fn finish(self) {
+        self.end(0);
+    }
+
+    /// Waits for a program that reports a failure, and returns all that it said.
+    fn fail(self) -> String {
+        self.end(1)
+    }
+
+    fn end(mut self, code: i32) -> String {
         let deadline = Instant::now() + STEP_LIMIT;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 self.seen.extend(self.lines.iter());
-                assert!(
-                    status.success(),
+                assert_eq!(
+                    status.code(),
+                    Some(code),
                     "{}: {status}; output: {:#?}",
                     self.name,
                     self.seen
                 );
-                return;
+                return self.seen.join("\n");
             }
             assert!(
                 Instant::now() < deadline,
@@ -1216,41 +1258,21 @@ mod changed_chunks_and_donors {
         bead: "asupersync-bi2462.296",
     };
 
-    /// `atp` of release 0.7.0 as crates.io has it, built once in a directory of its own.
-    fn released_atp() -> Result<PathBuf, String> {
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("atp-0.7.0");
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-        let build = Command::new(cargo)
-            .args(["install", "asupersync", "--version", "=0.7.0", "--locked"])
-            .args(["--features", "atp-cli", "--bin", "atp", "--root"])
-            .arg(&root)
-            .env("CARGO_TARGET_DIR", root.join("target"))
-            .current_dir(repo())
-            .output()
-            .unwrap();
-        if !build.status.success() {
-            let log = String::from_utf8_lossy(&build.stderr);
-            let end: Vec<&str> = log.lines().rev().take(3).collect();
-            return Err(format!("{}: {end:?}", build.status));
-        }
-        Ok(root.join("bin/atp"))
-    }
-
     /// How long the recorder keeps every datagram of the receiver.
     const DELAY: Duration = Duration::from_millis(100);
 
     /// Takes the datagrams of one sender to a receiver at once, and the answers back after
     /// `DELAY`. Whatever the sender sends within `DELAY`, it sends without a word about it from
     /// the receiver, so the recorded times show the credit that it takes for granted.
-    struct Recorder {
-        entrance: SocketAddr,
+    pub(super) struct Recorder {
+        pub(super) entrance: SocketAddr,
         arrivals: Arc<Mutex<Vec<(Instant, usize)>>>,
         stopped: Arc<AtomicBool>,
         threads: Vec<thread::JoinHandle<()>>,
     }
 
     impl Recorder {
-        fn start(receiver: SocketAddr) -> Self {
+        pub(super) fn start(receiver: SocketAddr) -> Self {
             let [near, far] = [(), ()].map(|()| {
                 let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
                 // The system may grant less. What does not fit is lost, and the sender repeats it.
@@ -1313,7 +1335,7 @@ mod changed_chunks_and_donors {
         }
 
         /// All bytes of the sender, and the most of them that came within `DELAY`.
-        fn finish(mut self) -> (usize, usize) {
+        pub(super) fn finish(mut self) -> (usize, usize) {
             self.stopped.store(true, Ordering::Relaxed);
             for thread in self.threads.drain(..) {
                 thread.join().unwrap();
@@ -1426,21 +1448,20 @@ mod changed_chunks_and_donors {
             Ok(released) => released,
             Err(reason) => {
                 for step in [TO_THE_RELEASE, FROM_THE_RELEASE] {
-                    let waits_for = "a worker that can build asupersync 0.7.0 from crates.io";
-                    SCENARIO.not_run(step, &reason, waits_for);
+                    SCENARIO.not_run(step, reason, RELEASE_BUILD);
                 }
                 return;
             }
         };
         let started = Instant::now();
-        let observed = send_changed_chunks(this, &released, &identities, &root.join("to"));
+        let observed = send_changed_chunks(this, released, &identities, &root.join("to"));
         // Release 0.7.0 grants 256 KiB. The rest is for headers and repeated packets.
         let most = observed["most_within_100_ms"].as_u64().unwrap();
         assert!(most <= 300 << 10, "{observed}");
         SCENARIO.row(TO_THE_RELEASE, &observed, started);
 
         let started = Instant::now();
-        let observed = send_changed_chunks(&released, this, &identities, &root.join("from"));
+        let observed = send_changed_chunks(released, this, &identities, &root.join("from"));
         SCENARIO.row(FROM_THE_RELEASE, &observed, started);
     }
 
@@ -1577,5 +1598,507 @@ mod changed_chunks_and_donors {
         assert!(first < needed && later >= needed - first, "{observed}");
         let step = "three donors, one killed after a counted number of its symbols";
         SCENARIO.row(step, &observed, started);
+    }
+}
+
+/// Senders that decide what a receiver deletes (asupersync-bi2462.284).
+mod mirrors {
+    use super::changed_chunks_and_donors::Recorder;
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::io::Write;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const SCENARIO: Scenario = Scenario {
+        id: "E2E-ATPFILE-11",
+        bead: "asupersync-bi2462.284",
+    };
+    const TRANSPORTS: [&str; 3] = ["tcp", "quic", "rq"];
+    /// The one large file of the source.
+    const PAYLOAD: usize = 1 << 20;
+    /// Enough for every handshake, and far too little for that file.
+    const HANDSHAKE: usize = 32 << 10;
+    /// What the destination has and the source does not: 5 of 20 entries.
+    const EXTRAS: [&str; 5] = [
+        "link",
+        "many/old.bin",
+        "stale.txt",
+        "stray",
+        "stray/deep.bin",
+    ];
+
+    /// Every file, link and directory below `root`, with what it holds.
+    fn contents(root: &Path) -> BTreeMap<String, String> {
+        fn walk(root: &Path, directory: &Path, found: &mut BTreeMap<String, String>) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+                let content = if kind.is_symlink() {
+                    format!("-> {}", std::fs::read_link(&path).unwrap().display())
+                } else if kind.is_dir() {
+                    walk(root, &path, found);
+                    "directory".to_owned()
+                } else {
+                    sha256(&std::fs::read(&path).unwrap())
+                };
+                let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+                found.insert(name.to_owned(), content);
+            }
+        }
+        let mut found = BTreeMap::new();
+        walk(root, root, &mut found);
+        found
+    }
+
+    /// A source with 15 entries, and an inbox with an older copy of it that has `EXTRAS`.
+    fn plant(root: &Path) -> (PathBuf, PathBuf) {
+        let (source, inbox) = (root.join("source/tree"), root.join("inbox"));
+        write(&source.join("large.bin"), &pattern(PAYLOAD, 17));
+        write(&source.join("kept.txt"), b"in both");
+        std::fs::create_dir(source.join("empty")).unwrap();
+        for number in 0..11 {
+            let name = format!("many/{number}");
+            write(&source.join(&name), name.as_bytes());
+        }
+        plant_extras(&inbox);
+        (source, inbox)
+    }
+
+    fn plant_extras(inbox: &Path) {
+        let tree = inbox.join("tree");
+        write(&tree.join("large.bin"), b"an older version");
+        write(&tree.join("kept.txt"), b"in both");
+        for name in ["many/old.bin", "stale.txt", "stray/deep.bin"] {
+            write(&tree.join(name), name.as_bytes());
+        }
+        symlink("kept.txt", tree.join("link")).unwrap();
+        // Beside the directory of the sender, which reaches only below it.
+        write(&inbox.join("neighbour.txt"), b"of somebody else");
+    }
+
+    /// What `inbox` has to hold after the files of `source` have arrived.
+    fn expected(source: &Path, inbox: &Path, with_extras: bool) -> BTreeMap<String, String> {
+        let before = contents(inbox);
+        let mut expected = BTreeMap::from([
+            ("tree".to_owned(), "directory".to_owned()),
+            ("neighbour.txt".to_owned(), sha256(b"of somebody else")),
+        ]);
+        for (name, content) in contents(source) {
+            expected.insert(format!("tree/{name}"), content);
+        }
+        for name in EXTRAS.iter().filter(|_| with_extras) {
+            let name = format!("tree/{name}");
+            expected.insert(name.clone(), before[&name].clone());
+        }
+        expected
+    }
+
+    /// Passes the connection of one sender on to a receiver, and counts what the sender sends.
+    enum Relay {
+        Datagrams(Recorder),
+        Stream {
+            entrance: SocketAddr,
+            stopped: Arc<AtomicBool>,
+            thread: thread::JoinHandle<usize>,
+        },
+    }
+
+    impl Relay {
+        fn start(transport: &str, receiver: SocketAddr) -> Self {
+            if transport == "quic" {
+                return Self::Datagrams(Recorder::start(receiver));
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let entrance = listener.local_addr().unwrap();
+            let stopped = Arc::new(AtomicBool::new(false));
+            let told = Arc::clone(&stopped);
+            let thread = thread::spawn(move || {
+                let mut sender = loop {
+                    match listener.accept() {
+                        Ok((sender, _)) => break sender,
+                        Err(_) if told.load(Ordering::Relaxed) => return 0,
+                        Err(_) => thread::sleep(Duration::from_millis(5)),
+                    }
+                };
+                sender.set_nonblocking(false).unwrap();
+                let mut receiver = TcpStream::connect(receiver).unwrap();
+                let mut answers = receiver.try_clone().unwrap();
+                let mut back = sender.try_clone().unwrap();
+                let answers = thread::spawn(move || {
+                    let _ = std::io::copy(&mut answers, &mut back);
+                    let _ = back.shutdown(Shutdown::Write);
+                });
+                let (mut sent, mut buffer) = (0, [0; 16384]);
+                while let Ok(length @ 1..) = sender.read(&mut buffer) {
+                    sent += length;
+                    if receiver.write_all(&buffer[..length]).is_err() {
+                        break;
+                    }
+                }
+                let _ = receiver.shutdown(Shutdown::Write);
+                answers.join().unwrap();
+                sent
+            });
+            Self::Stream {
+                entrance,
+                stopped,
+                thread,
+            }
+        }
+
+        fn entrance(&self) -> SocketAddr {
+            match self {
+                Self::Datagrams(recorder) => recorder.entrance,
+                Self::Stream { entrance, .. } => *entrance,
+            }
+        }
+
+        fn finish(self) -> usize {
+            match self {
+                Self::Datagrams(recorder) => recorder.finish().0,
+                Self::Stream {
+                    stopped, thread, ..
+                } => {
+                    stopped.store(true, Ordering::Relaxed);
+                    thread.join().unwrap()
+                }
+            }
+        }
+    }
+
+    struct Pair<'a> {
+        transport: &'static str,
+        sender: &'a Path,
+        receiver: &'a Path,
+        identities: &'a Identities,
+    }
+
+    impl Pair<'_> {
+        fn receive(&self, inbox: &Path, options: &[&str]) -> (Peer, SocketAddr) {
+            let mut command = Command::new(self.receiver);
+            command
+                .arg("recv")
+                .arg(inbox)
+                .args(["--listen", "127.0.0.1:0", "--once"])
+                .args(["--transport", self.transport])
+                .args(options);
+            if self.transport == "quic" {
+                let identity = self.identities.root.join("server");
+                command.arg("--server-cert");
+                command.arg(identity.with_extension("pem"));
+                command.arg("--server-key");
+                command.arg(identity.with_extension("key"));
+            }
+            if self.transport != "tcp" {
+                command.args(["--rq-auth-key-hex", TRANSFER_KEY]);
+            }
+            let mut receiver = Peer::start("receiver", &mut command);
+            let address = receiver.wait("listen address", |line| {
+                let (_, rest) = line.split_once(" listening on ")?;
+                rest.split([',', ' ']).next()?.parse().ok()
+            });
+            (receiver, address)
+        }
+
+        /// `wrapper` is the command that starts the program, if the test does not do it itself.
+        fn send(&self, wrapper: &[&str], source: &Path, to: SocketAddr, options: &[&str]) -> Peer {
+            let mut words: Vec<&std::ffi::OsStr> = wrapper.iter().map(AsRef::as_ref).collect();
+            words.push(self.sender.as_os_str());
+            let mut command = Command::new(words[0]);
+            command
+                .args(&words[1..])
+                .arg("send")
+                .arg(source)
+                .arg(to.to_string())
+                .args(["--transport", self.transport])
+                .args(options);
+            if self.transport == "quic" {
+                command.args(["--server-name", "localhost", "--ca"]);
+                command.arg(self.identities.root.join("ca.pem"));
+            }
+            if self.transport != "tcp" {
+                command.args(["--rq-auth-key-hex", TRANSFER_KEY]);
+            }
+            Peer::start("sender", &mut command)
+        }
+
+        /// A transfer whose files arrive. The report of the sender, and what its command said if
+        /// it failed nevertheless.
+        fn arrives(
+            &self,
+            source: &Path,
+            inbox: &Path,
+            receive: &[&str],
+            send: &[&str],
+        ) -> (Value, Option<String>) {
+            let (mut receiver, address) = self.receive(inbox, receive);
+            let mut sender = self.send(&[], source, address, send);
+            let sent = sender.event("atp_send");
+            let failed = if sent["error"].is_string() {
+                Some(sender.fail())
+            } else {
+                sender.finish();
+                None
+            };
+            let received = receiver.event("atp_receive");
+            receiver.finish();
+            for report in [&sent, &received] {
+                assert_eq!(report["transport"], self.transport, "{report}");
+                assert_eq!(report["committed"], true, "{report}");
+            }
+            assert_eq!(sent["mirror"], received["mirror"], "told by both");
+            (sent, failed)
+        }
+
+        /// A transfer that has to fail and to leave `inbox` as it is.
+        fn fails(
+            &self,
+            wrapper: &[&str],
+            source: &Path,
+            inbox: &Path,
+            consent: &[&str],
+        ) -> (String, usize) {
+            let before = contents(inbox);
+            let (mut receiver, address) = self.receive(inbox, consent);
+            let relay = Relay::start(self.transport, address);
+            let options = ["--mirror", "--delete"];
+            let sender = self.send(wrapper, source, relay.entrance(), &options);
+            let said = sender.fail();
+            let bytes = relay.finish();
+            if bytes == 0 {
+                // Nobody has asked this receiver for anything.
+                assert!(receiver.is_running(), "{:#?}", receiver.seen);
+                drop(receiver);
+            } else {
+                receiver.fail();
+            }
+            assert_eq!(contents(inbox), before, "after: {said}");
+            (said, bytes)
+        }
+    }
+
+    fn listed(report: &Value) -> BTreeSet<&str> {
+        let listed = report["mirror"]["listed"].as_array().unwrap();
+        listed
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn e2e_atpfile_11_exactly_the_listed_files_go() {
+        let atp = documented_atp();
+        for transport in TRANSPORTS {
+            let scratch = tempfile::tempdir().unwrap();
+            let identities = Identities::write_below(scratch.path());
+            let (source, inbox) = plant(scratch.path());
+            let pair = Pair {
+                transport,
+                sender: atp,
+                receiver: atp,
+                identities: &identities,
+            };
+
+            let started = Instant::now();
+            let kept = expected(&source, &inbox, true);
+            let consent = ["--allow-mirror"];
+            let (preview, failed) = pair.arrives(&source, &inbox, &consent, &["--mirror"]);
+            assert_eq!(failed, None);
+            let mirror = &preview["mirror"];
+            assert_eq!(mirror["dry_run"], true, "{mirror}");
+            assert_eq!(mirror["dest_entries"], 20, "{mirror}");
+            assert_eq!(mirror["planned"], 5, "{mirror}");
+            assert_eq!(mirror["deleted"], 0, "{mirror}");
+            assert_eq!(listed(&preview), BTreeSet::from(EXTRAS));
+            assert_eq!(contents(&inbox), kept);
+            SCENARIO.row(&format!("{transport}: the preview"), mirror, started);
+
+            // 5 of 20 entries are more than 10 %.
+            let started = Instant::now();
+            let options = ["--mirror", "--delete"];
+            let (refused, failed) = pair.arrives(&source, &inbox, &["--allow-mirror=10"], &options);
+            let failed = failed.expect("a deletion over the limit fails the command");
+            assert!(failed.contains("limit of 10 %"), "{failed}");
+            let mirror = &refused["mirror"];
+            assert_eq!(mirror["dry_run"], false, "{mirror}");
+            assert_eq!(mirror["deleted"], 0, "{mirror}");
+            assert_eq!(contents(&inbox), kept);
+            let step = format!("{transport}: a deletion over the limit of the receiver");
+            SCENARIO.row(&step, mirror, started);
+
+            let started = Instant::now();
+            let without = expected(&source, &inbox, false);
+            let (deleted, failed) = pair.arrives(&source, &inbox, &consent, &options);
+            assert_eq!(failed, None);
+            let mirror = &deleted["mirror"];
+            assert_eq!(mirror["deleted"], 5, "{mirror}");
+            assert_eq!(mirror["listed"], preview["mirror"]["listed"]);
+            assert_eq!(contents(&inbox), without);
+            SCENARIO.row(&format!("{transport}: the deletion"), mirror, started);
+        }
+    }
+
+    #[test]
+    fn e2e_atpfile_11_without_consent_nothing_goes() {
+        let atp = documented_atp();
+        let released = released_atp();
+        for transport in TRANSPORTS {
+            let scratch = tempfile::tempdir().unwrap();
+            let identities = Identities::write_below(scratch.path());
+            let (source, inbox) = plant(scratch.path());
+            let mut pair = Pair {
+                transport,
+                sender: atp,
+                receiver: atp,
+                identities: &identities,
+            };
+
+            let started = Instant::now();
+            let (said, bytes) = pair.fails(&[], &source, &inbox, &[]);
+            assert!(said.contains("--allow-mirror"), "{said}");
+            assert!((1..HANDSHAKE).contains(&bytes), "{bytes} bytes: {said}");
+            let step = format!("{transport}: a receiver that does not agree");
+            let observed = json!({"bytes_wire": bytes, "bytes_file": PAYLOAD});
+            SCENARIO.row(&step, &observed, started);
+
+            let step = format!("{transport}: a receiver of 0.7.0");
+            match released {
+                Err(reason) => SCENARIO.not_run(&step, reason, RELEASE_BUILD),
+                Ok(released) => {
+                    let started = Instant::now();
+                    pair.receiver = released;
+                    let (said, bytes) = pair.fails(&[], &source, &inbox, &[]);
+                    assert!(said.contains("its atp is too old"), "{said}");
+                    assert!((1..HANDSHAKE).contains(&bytes), "{bytes} bytes: {said}");
+                    let observed = json!({
+                        "bytes_wire": bytes, "bytes_file": PAYLOAD, "peer_version": "0.7.0",
+                    });
+                    SCENARIO.row(&step, &observed, started);
+                }
+            }
+        }
+    }
+
+    /// The command to start a program with, so that it cannot read `directory`. Root reads whatever
+    /// the mode forbids, so there the program has to give up its capabilities first.
+    fn without_privileges(directory: &Path) -> Option<&'static [&'static str]> {
+        const NOTHING: &[&str] = &[];
+        const DROP_ALL: &[&str] = &["setpriv", "--bounding-set=-all", "--inh-caps=-all"];
+        [NOTHING, DROP_ALL].into_iter().find(|wrapper| {
+            let words = [*wrapper, &["ls"]].concat();
+            let list = |directory: &Path| {
+                let mut command = Command::new(words[0]);
+                command.args(&words[1..]).arg(directory).output()
+            };
+            // Without a `setpriv` that works, not even the directory above can be listed.
+            let readable = |directory| list(directory).is_ok_and(|output| output.status.success());
+            readable(directory.parent().unwrap()) && !readable(directory)
+        })
+    }
+
+    #[test]
+    fn e2e_atpfile_11_an_unreadable_source_deletes_nothing() {
+        let atp = documented_atp();
+        for transport in TRANSPORTS {
+            let scratch = tempfile::tempdir().unwrap();
+            let identities = Identities::write_below(scratch.path());
+            let (source, inbox) = plant(scratch.path());
+            let pair = Pair {
+                transport,
+                sender: atp,
+                receiver: atp,
+                identities: &identities,
+            };
+            let step = format!("{transport}: a source directory that cannot be read");
+            let started = Instant::now();
+            // Its files would look like files that the source has lost.
+            let closed = source.join("many");
+            let mode = |mode| std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&closed, mode(0o000)).unwrap();
+            if let Some(wrapper) = without_privileges(&closed) {
+                let (said, bytes) = pair.fails(wrapper, &source, &inbox, &["--allow-mirror"]);
+                assert_eq!(bytes, 0, "{said}");
+                let observed = json!({"bytes_wire": bytes, "wrapper": wrapper, "said": said});
+                SCENARIO.row(&step, &observed, started);
+            } else {
+                let reason = "every directory here can be read, whatever its mode";
+                SCENARIO.not_run(&step, reason, "a worker without root, or with setpriv");
+            }
+            std::fs::set_permissions(&closed, mode(0o700)).unwrap();
+        }
+    }
+
+    /// The receiver is started by the sender. `ssh` is a stand-in that runs the command here.
+    #[test]
+    fn e2e_atpfile_11_a_receiver_started_over_ssh_agrees() {
+        let atp = documented_atp();
+        let scratch = tempfile::tempdir().unwrap();
+        let (source, inbox) = plant(scratch.path());
+        let ssh = scratch.path().join("bin/ssh");
+        write(
+            &ssh,
+            b"#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nexec /bin/sh -c \"$3\"\n",
+        );
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut path = vec![ssh.parent().unwrap().to_owned()];
+        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let path = std::env::join_paths(path).unwrap();
+        let send = |remote_atp: &Path, options: &[&str]| {
+            Peer::start(
+                "sender over ssh",
+                Command::new(atp)
+                    .env("PATH", &path)
+                    .args(["send", "--remote-shell", "posix", "--remote-atp"])
+                    .arg(remote_atp)
+                    .args(options)
+                    .arg(&source)
+                    .arg(format!("user@fixture:{}", inbox.display())),
+            )
+        };
+
+        let step = "ssh: the program of the other side is 0.7.0";
+        match released_atp() {
+            Err(reason) => {
+                SCENARIO.not_run(step, reason, RELEASE_BUILD);
+            }
+            Ok(released) => {
+                let started = Instant::now();
+                let before = contents(&inbox);
+                let listen = ["--remote-listen", "127.0.0.1:0", "--data-host", "127.0.0.1"];
+                let options = [&["--mirror", "--delete"][..], &listen].concat();
+                let said = send(released, &options).fail();
+                assert!(said.contains("exited before readiness"), "{said}");
+                assert!(said.contains("--allow-mirror"), "{said}");
+                assert_eq!(contents(&inbox), before);
+                SCENARIO.row(step, &json!({"peer_version": "0.7.0"}), started);
+            }
+        }
+
+        let kept = expected(&source, &inbox, true);
+        let without = expected(&source, &inbox, false);
+        let mut lists = Vec::new();
+        for (step, options, after) in [
+            ("ssh: the preview", &["--ssh-stdio", "--mirror"][..], kept),
+            (
+                "ssh: the deletion",
+                &["--ssh-stdio", "--mirror", "--delete"],
+                without,
+            ),
+        ] {
+            let started = Instant::now();
+            let mut sender = send(atp, options);
+            let sent = sender.event("atp_send");
+            sender.finish();
+            assert_eq!(sent["path"], "ssh-stdio", "{sent}");
+            assert_eq!(listed(&sent), BTreeSet::from(EXTRAS));
+            assert_eq!(contents(&inbox), after);
+            SCENARIO.row(step, &sent["mirror"], started);
+            lists.push(sent["mirror"]["listed"].clone());
+        }
+        assert_eq!(lists[0], lists[1]);
     }
 }

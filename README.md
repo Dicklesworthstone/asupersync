@@ -1065,6 +1065,16 @@ downloading an archive and its `.minisig` file, verify it with the established
 minisign -Vm asupersync-linux-amd64.tar.gz -p release/keys/asupersync.pub
 ```
 
+The archives contain the program `asupersync`. The file-transfer programs `atp` and `atpd` are in
+no archive and not in the package on crates.io. Cargo builds them from this repository, with the
+toolchain that `rust-toolchain.toml` names:
+
+```bash
+cargo +nightly-2026-08-31 install asupersync --locked \
+  --git https://github.com/Dicklesworthstone/asupersync \
+  --features atp-cli,atpd-daemon --bin atp --bin atpd
+```
+
 ### Minimum Supported Rust Version
 
 Asupersync uses **Rust Edition 2024** and builds on **stable Rust with its
@@ -2459,6 +2469,47 @@ the dated cross-machine receipt
 ATP-over-QUIC at 6.3 MB/s where ATP-over-TCP reaches 20 MB/s on the same
 path, so the QUIC sender is window-limited at ~90 ms RTT. No unqualified
 "beats rsync" claim is made for the encrypted tier.
+
+### Repeated and Mirrored Transfers (`atp send`)
+
+What a second `atp send` of the same source sends again depends on the transport. Where the table
+names an option, a transfer without it sends the whole file or directory:
+
+| | `--transport tcp` (default) | `--transport rq` | `--transport quic` |
+|---|---|---|---|
+| Payload on the wire | plaintext, or inside SSH with `--ssh-stdio` or `--ssh-tunnel` | plaintext, authenticated with a shared key | TLS 1.3 |
+| Unchanged file | not sent again | not sent again if both sides have a shared key | not sent again if both sides have a shared key |
+| Unchanged directory | not sent again | `--rq-authenticated-control` | `--quic-tree-delta` |
+| Changed file | sends the changed chunks | `--rq-delta-chunks`, or `--rq-cdc-delta` after insertions | `--quic-delta-chunks`, or `--quic-cdc-delta` after insertions |
+| Changed directory | sends the changed chunks | sent whole | `--quic-tree-delta` sends the changed files |
+| Interrupted transfer | starts again | starts again | `--quic-resume` continues it |
+| Mirror | `--mirror` | `--mirror` | `--mirror` |
+| Together with `--compress` | works | never compresses | the four `--quic-` options above need `--compress off` |
+| Limits | a directory that contains a symbolic link, a hard link or an empty directory is sent whole | one file of at most 4 GiB, with `--rq-cdc-delta` 64 MiB | 1 GiB and 4,096 chunks or files; `--quic-resume` needs a Unix receiver |
+
+The `--rq-` and `--quic-` options need a shared key (`--rq-auth-key-stdin`) and have to be given
+to both sides. An SSH target gets the options and a key from the sender. The key is a new one each
+time, so `--quic-resume` over SSH needs one of your own. `--no-delta` sends everything again.
+
+`--mirror` lists what the destination has and the source directory does not. `--delete` also
+removes it, after the files are in place:
+
+```bash
+atp send photos user@host:/srv/inbox --ssh-stdio --mirror            # sends, and lists the rest
+atp send photos user@host:/srv/inbox --ssh-stdio --mirror --delete   # sends, and deletes the rest
+```
+
+- The receiver has to agree. One that is started over SSH does; any other needs
+  `--allow-mirror`, and refuses without it before a file is sent. With `atp` 0.7.0 or older at the
+  destination the command stops at the same point.
+- Everybody who can send to a receiver with `--allow-mirror` can delete there, below the name of
+  the directory that they send. A receiver with a shared key takes this only from a sender with
+  the same key. Over TCP there is no key.
+- Nothing is deleted if that would be more than 50 % of the entries at the destination.
+  `--max-delete-percent` of the sender and `--allow-mirror=PERCENT` of the receiver change the
+  limit, and the lower one counts. The files are in place then, and the command fails.
+- Nothing is deleted for an empty source, or for one that cannot be read completely. A single
+  file, `--include`, `--exclude` and `--dry-run` are refused together with `--mirror`.
 
 ### Multi-Donor Bonded Transfers (`atp bond-pull`)
 

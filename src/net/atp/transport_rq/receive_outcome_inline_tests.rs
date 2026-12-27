@@ -375,6 +375,7 @@ fn transfer(
                         report,
                         receipt_error: None,
                         cleanup_error: None,
+                        mirror: None,
                     })
                 } else {
                     acknowledge_receive_outcome(&child, result)

@@ -18,6 +18,19 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **`atp send --mirror` lists what only the destination has, and `--delete` removes it
+    (`asupersync-bi2462.284`)**: the library could mirror over TCP, but no program offered
+    it, and the RQ and QUIC receivers never did it. All three transports now do, also over
+    SSH. The policy stays with the receiver: without `--allow-mirror` it refuses before a
+    file is sent, and its own limit on deletions applies next to that of the sender. With
+    `atp` 0.7.0 at the destination the command stops before it sends a file.
+  - In the library, `send_path_mirrored` of the three transports asks for a mirror, and
+    `with_mirror_allowed` of their receive options agrees to it. The other functions
+    behave as before (`asupersync-bi2462.284`).
+  - The README has a table of what a repeated, changed, interrupted or mirrored transfer
+    sends over each transport. `docs/atp_cli_architecture.md` showed a command with
+    `--delete` that no parser accepts. The README also says how to install `atp` and
+    `atpd`, which no release archive contains (`asupersync-bi2462.284`).
   - **Capability tokens can be revoked (`asupersync-bi2462.241`)**: the contract of
     the token model promised revocation that cascades to descendants, and there was
     no code for it. A leaked token was good until it expired, or for ever, and the

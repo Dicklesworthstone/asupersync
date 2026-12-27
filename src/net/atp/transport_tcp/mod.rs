@@ -80,6 +80,7 @@ use crate::net::atp::transport_common::metadata::{
 use crate::net::atp::transport_common::metadata::{
     SyncedStagedFile, sync_staged_regular_file_sync,
 };
+use crate::net::atp::transport_common::mirror::{MirrorGrant, mirror_for_sender, poll_for};
 use crate::net::atp::transport_common::publication;
 use crate::net::atp::transport_common::streaming::{
     collect_entries_with_policy, collect_entries_with_policy_filtered,
@@ -87,10 +88,11 @@ use crate::net::atp::transport_common::streaming::{
 use crate::net::atp::transport_common::{
     DeltaChunkWire, DeltaManifestWire, DeltaObjectRequest, DeltaWireMode,
     DirectoryMetadataManifest, EntryDigest, EntryMetadata, FileKind, FilterSet,
-    MetadataApplyReport, MirrorError, MirrorPolicy, SourceEntry, StagedEntryReceive,
-    StreamingError, apply_entry_metadata, capture_directory_metadata_manifest,
-    capture_directory_metadata_manifest_filtered, flat_merkle_root_from_digests,
-    hash_file_streaming, hex_encode, metadata_commitment, mirror_dest, read_entry_metadata,
+    MetadataApplyReport, MirrorError, MirrorPolicy, MirrorRequest, MirrorSent, MirrorSummary,
+    SourceEntry, StagedEntryReceive, StreamingError, apply_entry_metadata,
+    capture_directory_metadata_manifest, capture_directory_metadata_manifest_filtered,
+    flat_merkle_root_from_digests, hash_file_streaming, hex_encode, metadata_commitment,
+    mirror_dest, read_entry_metadata,
 };
 // Owned-graph merkle helpers (`build_flat_graph`, `flat_merkle_root_from_slices`)
 // are now test-only differential oracles for the streaming digest path, so their
@@ -527,6 +529,8 @@ pub struct ReceiveOutcome {
     /// Failure to write the final Proof after local publication succeeded.
     /// `None` does not constitute an acknowledgement from the sender.
     pub receipt_error: Option<TransportError>,
+    /// What this receiver did for the sender's [`MirrorRequest`]. `None` without one.
+    pub mirror: Option<MirrorSummary>,
 }
 
 impl ReceiveOutcome {
@@ -571,6 +575,14 @@ struct FrameTransport<S> {
     compression_parallelism: usize,
     /// One pacing budget shared by every data frame in this transfer.
     bandwidth: BandwidthLimiter,
+    /// A frame that was read too early. The next receive returns it.
+    stashed: Option<Frame>,
+    /// Receiver: see [`ReceiveOptions::with_mirror_allowed`].
+    mirror_limit: Option<u8>,
+    /// The mirror request that both peers agreed on in the handshake.
+    mirror_request: Option<MirrorRequest>,
+    /// Receiver: what came of the request, sent just before the receipt.
+    mirror_summary: Option<MirrorSummary>,
 }
 
 impl<S> FrameTransport<S>
@@ -595,6 +607,10 @@ where
             compression: CompressionMode::Off,
             compression_parallelism: codec::DEFAULT_COMPRESSION_PARALLELISM,
             bandwidth: BandwidthLimiter::default(),
+            stashed: None,
+            mirror_limit: None,
+            mirror_request: None,
+            mirror_summary: None,
         }
     }
 
@@ -644,6 +660,9 @@ where
     }
 
     async fn recv(&mut self) -> Result<Frame, TransportError> {
+        if let Some(frame) = self.stashed.take() {
+            return Ok(frame);
+        }
         loop {
             if let Some(frame) = self
                 .codec
@@ -3220,10 +3239,25 @@ where
         merkle::attach_root_v2(&mut proof.frame, root)
             .map_err(|error| TransportError::Frame(error.to_string()))?;
     }
+    let mirrored = transport
+        .mirror_summary
+        .as_ref()
+        .map(MirrorSummary::to_frame)
+        .transpose()
+        .map_err(TransportError::Frame)?;
     let mut send = std::pin::pin!(crate::combinator::try_commit_section(
         cx,
         RECEIPT_MASKED_POLLS,
         async {
+            if let Some(mirrored) = &mirrored {
+                with_transport_timeout(
+                    cx,
+                    config.idle_timeout,
+                    "send mirror report",
+                    transport.send(mirrored),
+                )
+                .await?;
+            }
             with_transport_timeout(
                 cx,
                 config.idle_timeout,
@@ -3297,6 +3331,7 @@ where
     Ok(ReceiveOutcome {
         report,
         receipt_error,
+        mirror: transport.mirror_summary.take(),
     })
 }
 
@@ -3401,13 +3436,17 @@ async fn begin_publication(
         .map_err(|_| TransportError::Cancelled)
 }
 
-async fn commit_verified_staging(
+async fn commit_verified_staging<S>(
     cx: &Cx,
+    transport: &mut FrameTransport<S>,
     dest_dir: &Path,
     manifest: &TransferManifest,
     config: &TransferConfig,
     staging_paths: &[PathBuf],
-) -> Result<Vec<PathBuf>, TransportError> {
+) -> Result<Vec<PathBuf>, TransportError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
     let mut committed_paths = Vec::new();
     let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
     let _turn = begin_publication(cx, dest_dir, manifest).await?;
@@ -3567,21 +3606,26 @@ async fn commit_verified_staging(
     )
     .await?;
     parent_syncs.sync().await?;
-    mirror_committed_manifest(cx, dest_dir, manifest, config.mirror_policy).await?;
+    mirror_committed_manifest(cx, transport, dest_dir, manifest, config).await?;
     apply_directory_metadata_best_effort(cx, &base, manifest).await?;
     Ok(committed_paths)
 }
 
-async fn mirror_committed_manifest(
+/// Makes the committed directory a mirror of `manifest`: as the sender asked for it, or by this
+/// receiver's own [`TransferConfig::mirror_policy`]. Runs inside the turn of the publication.
+async fn mirror_committed_manifest<S>(
     cx: &Cx,
+    transport: &mut FrameTransport<S>,
     dest_dir: &Path,
     manifest: &TransferManifest,
-    policy: MirrorPolicy,
-) -> Result<(), TransportError> {
-    if !manifest.is_directory {
-        return Ok(());
-    }
-    if !policy.enabled {
+    config: &TransferConfig,
+) -> Result<(), TransportError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let request = transport.mirror_request;
+    let policy = config.mirror_policy;
+    if !manifest.is_directory || (request.is_none() && !policy.enabled) {
         return Ok(());
     }
 
@@ -3591,8 +3635,83 @@ async fn mirror_committed_manifest(
         .iter()
         .map(|entry| entry.rel_path.clone())
         .collect::<BTreeSet<_>>();
-    mirror_dest(cx, &base, &keep_rel_paths, policy).await?;
+    let Some(request) = request else {
+        mirror_dest(cx, &base, &keep_rel_paths, policy).await?;
+        return Ok(());
+    };
+    let work = mirror_for_sender(cx, &base, &keep_rel_paths, request);
+    let summary = while_sending_keep_alives(cx, transport, config, work).await?;
+    transport.mirror_summary = Some(summary);
     Ok(())
+}
+
+/// Finishes `work`, which can take longer than the peer waits for a frame, and tells the peer
+/// meanwhile that this side is alive. A peer that sent a mirror request expects that.
+async fn while_sending_keep_alives<S, T>(
+    cx: &Cx,
+    transport: &mut FrameTransport<S>,
+    config: &TransferConfig,
+    work: impl Future<Output = T>,
+) -> T
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let mut work = std::pin::pin!(work);
+    let pause = (config.idle_timeout / 4).max(Duration::from_millis(1));
+    let Ok(alive) = Frame::empty(FrameType::KeepAlive) else {
+        return work.await;
+    };
+    loop {
+        if let Some(done) = poll_for(cx, pause, work.as_mut()).await {
+            return done;
+        }
+        let sent = with_transport_timeout(
+            cx,
+            config.idle_timeout,
+            "send keep-alive",
+            transport.send(&alive),
+        )
+        .await;
+        // A peer that is gone does not stop work on the destination half-way. The receipt
+        // meets the same error.
+        if sent.is_err() {
+            return work.await;
+        }
+    }
+}
+
+/// Waits for what the receiver did with `request`, which it tells before its receipt. `None` if
+/// the receipt comes instead, as it does when the receiver did not commit the transfer.
+async fn recv_mirror_summary<S>(
+    cx: &Cx,
+    transport: &mut FrameTransport<S>,
+    config: &TransferConfig,
+    request: MirrorRequest,
+) -> Result<Option<MirrorSummary>, TransportError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    loop {
+        let frame = with_transport_timeout(
+            cx,
+            config.idle_timeout,
+            "receive mirror report",
+            transport.recv(),
+        )
+        .await?;
+        match frame.frame_type() {
+            FrameType::KeepAlive => {}
+            FrameType::Control => {
+                return MirrorSummary::from_frame(&frame, request)
+                    .map(Some)
+                    .map_err(TransportError::Frame);
+            }
+            _ => {
+                transport.stashed = Some(frame);
+                return Ok(None);
+            }
+        }
+    }
 }
 
 #[cfg(any())]
@@ -4279,7 +4398,19 @@ pub async fn send_path_with_options(
         let peer = stream.peer_addr().unwrap_or(addr);
         Ok((stream, peer))
     };
-    send_path_with_connector(cx, connect, source, config, peer_id, filter, options, on_progress).await
+    send_over(
+        cx,
+        connect,
+        source,
+        config,
+        peer_id,
+        filter,
+        options,
+        None,
+        on_progress,
+    )
+    .await
+    .map(|(report, _)| report)
 }
 
 /// Send the selected source over a caller-supplied reliable duplex stream.
@@ -4297,8 +4428,121 @@ pub async fn send_path_with_connector<S>(
     peer_id: &str,
     filter: &FilterSet,
     options: SendOptions,
-    mut on_progress: impl FnMut(u64, u64) + Send,
+    on_progress: impl FnMut(u64, u64) + Send,
 ) -> Result<SendReport, TransportError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    send_over(
+        cx,
+        connect,
+        source,
+        config,
+        peer_id,
+        filter,
+        options,
+        None,
+        on_progress,
+    )
+    .await
+    .map(|(report, _)| report)
+}
+
+/// Send a whole directory and ask the receiver to make its copy a mirror of it.
+///
+/// This is [`send_path_with_options`] without a filter, plus the `request`. Once
+/// the files are in place, the receiver deletes what `source` does not have, or
+/// only lists it for a [`MirrorRequest::preview`]. The files are transferred in
+/// both cases.
+///
+/// Nothing is sent if `source` is empty, is a single file or cannot be read
+/// completely. A receiver that does not allow mirroring (see
+/// [`ReceiveOptions::with_mirror_allowed`]), or is too old to know it, ends the
+/// transfer with [`TransportError::HandshakeRejected`] before any file is sent.
+/// A limit or an error that keeps entries at the receiver is no error here: see
+/// [`MirrorSummary::refused`].
+///
+/// ATP over TCP authenticates nobody. A receiver that allows mirroring lets
+/// everybody who can connect delete files below its destination.
+pub async fn send_path_mirrored(
+    cx: &Cx,
+    addr: SocketAddr,
+    source: &Path,
+    config: TransferConfig,
+    peer_id: &str,
+    options: SendOptions,
+    request: MirrorRequest,
+    on_progress: impl FnMut(u64, u64) + Send,
+) -> Result<MirrorSent<SendReport>, TransportError> {
+    let timeout = config.idle_timeout;
+    let connect = async move {
+        let stream =
+            with_transport_timeout(cx, timeout, "connect", TcpStream::connect(addr)).await?;
+        let peer = stream.peer_addr().unwrap_or(addr);
+        Ok((stream, peer))
+    };
+    send_path_mirrored_with_connector(
+        cx,
+        connect,
+        source,
+        config,
+        peer_id,
+        options,
+        request,
+        on_progress,
+    )
+    .await
+}
+
+/// [`send_path_mirrored`] over a caller-supplied stream, as in
+/// [`send_path_with_connector`].
+pub async fn send_path_mirrored_with_connector<S>(
+    cx: &Cx,
+    connect: impl Future<Output = Result<(S, SocketAddr), TransportError>>,
+    source: &Path,
+    config: TransferConfig,
+    peer_id: &str,
+    options: SendOptions,
+    request: MirrorRequest,
+    on_progress: impl FnMut(u64, u64) + Send,
+) -> Result<MirrorSent<SendReport>, TransportError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    // A filtered source would make the receiver delete what the filter left out.
+    let everything = FilterSet::new();
+    let (report, mirrored) = send_over(
+        cx,
+        connect,
+        source,
+        config,
+        peer_id,
+        &everything,
+        options,
+        Some(request),
+        on_progress,
+    )
+    .await?;
+    let mirrored = mirrored.ok_or_else(|| {
+        TransportError::Frame(
+            "the receiver has the files, but did not tell what it mirrored".to_string(),
+        )
+    })?;
+    Ok(MirrorSent::new(report, mirrored))
+}
+
+/// Sends `source` over the stream of `connect`. Without a `mirror` request there is no summary.
+async fn send_over<S>(
+    cx: &Cx,
+    connect: impl Future<Output = Result<(S, SocketAddr), TransportError>>,
+    source: &Path,
+    config: TransferConfig,
+    peer_id: &str,
+    filter: &FilterSet,
+    options: SendOptions,
+    mirror: Option<MirrorRequest>,
+    mut on_progress: impl FnMut(u64, u64) + Send,
+) -> Result<(SendReport, Option<MirrorSummary>), TransportError>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
@@ -4308,6 +4552,12 @@ where
 
     let (root_name, is_directory, entries) =
         collect_entries_with_policy_filtered(source, &config.metadata_policy, filter).await?;
+    if mirror.is_some() && (!is_directory || entries.is_empty()) {
+        return Err(TransportError::Source(format!(
+            "only a directory that is not empty can be mirrored: {}",
+            source.display()
+        )));
+    }
     let represented_directories =
         strict_ancestor_paths(entries.iter().map(|entry| entry.rel_path.as_str()));
     let directory_metadata = if is_directory {
@@ -4425,6 +4675,9 @@ where
     )?;
     merkle::offer_v2(&mut hello);
     control::offer(&mut hello);
+    if let Some(request) = mirror {
+        request.offer(&mut hello);
+    }
     let offer = codec::local_offer(options.compression, config.chunk_size);
     transport.compression = options.compression;
     transport.compression_parallelism = options.compression_parallelism;
@@ -4460,6 +4713,10 @@ where
             ack.reason.unwrap_or_else(|| "no reason given".to_string()),
         ));
     }
+    let mirror = mirror
+        .map(|request| request.granted(&ack_frame).map(MirrorGrant::request))
+        .transpose()
+        .map_err(|reason| TransportError::HandshakeRejected(reason.to_string()))?;
     let merkle_v2 = merkle::accepted_v2(&ack_frame)
         .map_err(|error| TransportError::Frame(error.to_string()))?;
     transport.control_segments = control::accepted(&ack_frame)?;
@@ -4568,6 +4825,10 @@ where
         transport.send(&complete),
     )
     .await?;
+    let mirrored = match mirror {
+        Some(request) => recv_mirror_summary(cx, &mut transport, &config, request).await?,
+        None => None,
+    };
     let receipt_control = with_transport_timeout(
         cx,
         config.idle_timeout,
@@ -4595,7 +4856,7 @@ where
         ));
     }
 
-    Ok(SendReport {
+    let report = SendReport {
         transfer_id,
         bytes_sent,
         files: u32::try_from(entries.len()).unwrap_or(u32::MAX),
@@ -4604,7 +4865,8 @@ where
         merkle_root_hex,
         receipt,
         peer,
-    })
+    };
+    Ok((report, mirrored))
 }
 
 mod control;
@@ -4663,6 +4925,59 @@ pub async fn receive_once_with_outcome(
     let (stream, peer) =
         with_transport_timeout(cx, config.accept_timeout, "accept", listener.accept()).await?;
     receive_connection_with_outcome(cx, stream, peer, dest_dir, config, peer_id).await
+}
+
+/// Receiver options beyond [`TransferConfig`], which is exhaustively
+/// constructible and so cannot gain fields without breaking its callers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReceiveOptions {
+    mirror_limit: Option<u8>,
+}
+
+impl ReceiveOptions {
+    /// The default options: no sender may ask for a mirror.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { mirror_limit: None }
+    }
+
+    /// Lets senders ask this receiver to delete what their source does not have,
+    /// each within the directory that it sends (see [`MirrorRequest`]). A request
+    /// never deletes more than `max_delete_percent` of that directory, whatever
+    /// limit the sender chose. 100 or more leaves the limit to the sender.
+    ///
+    /// ATP over TCP authenticates nobody, so everybody who can connect may do that.
+    #[must_use]
+    pub const fn with_mirror_allowed(mut self, max_delete_percent: u8) -> Self {
+        self.mirror_limit = Some(if max_delete_percent > 100 {
+            100
+        } else {
+            max_delete_percent
+        });
+        self
+    }
+
+    /// The limit of [`Self::with_mirror_allowed`]. `None` if no sender may mirror.
+    #[must_use]
+    pub const fn mirror_limit(self) -> Option<u8> {
+        self.mirror_limit
+    }
+}
+
+/// [`receive_once_with_outcome`] with [`ReceiveOptions`].
+pub async fn receive_once_with_options_and_outcome(
+    cx: &Cx,
+    listener: &TcpListener,
+    dest_dir: &Path,
+    config: TransferConfig,
+    peer_id: &str,
+    options: ReceiveOptions,
+) -> Result<ReceiveOutcome, TransportError> {
+    let (stream, peer) =
+        with_transport_timeout(cx, config.accept_timeout, "accept", listener.accept()).await?;
+    receive_stream_with_options_and_outcome(cx, stream, peer, dest_dir, config, peer_id, options)
+        .await
 }
 
 /// RAII backstop that reclaims a receive staging directory if the
@@ -5037,7 +5352,9 @@ where
     let mut committed_paths = Vec::new();
     let committed = sha_ok && merkle_ok && metadata_ok;
     if committed {
-        let commit = commit_verified_staging(cx, dest_dir, manifest, config, &staging_paths).await;
+        let commit =
+            commit_verified_staging(cx, transport, dest_dir, manifest, config, &staging_paths)
+                .await;
         match commit {
             Ok(paths) => committed_paths = paths,
             Err(err) => {
@@ -5164,6 +5481,24 @@ where
     .await
 }
 
+/// [`receive_stream_with_outcome`] with [`ReceiveOptions`].
+pub async fn receive_stream_with_options_and_outcome<S>(
+    cx: &Cx,
+    stream: S,
+    peer: SocketAddr,
+    dest_dir: &Path,
+    config: TransferConfig,
+    peer_id: &str,
+    options: ReceiveOptions,
+) -> Result<ReceiveOutcome, TransportError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let mut transport = FrameTransport::new(stream);
+    transport.mirror_limit = options.mirror_limit;
+    receive_on_transport_with_outcome(cx, transport, peer, dest_dir, config, peer_id).await
+}
+
 async fn receive_on_transport<S>(
     cx: &Cx,
     transport: FrameTransport<S>,
@@ -5271,8 +5606,13 @@ where
         });
     }
     let hello: Hello = parse_json(&hello_frame)?;
+    let mirror = MirrorRequest::admit(&hello_frame, transport.mirror_limit);
     let refusal = if hello.protocol == ATP_TCP_PROTOCOL {
-        terms.refusal.await.map(str::to_string)
+        let refusal = match mirror {
+            Ok(_) => terms.refusal.await,
+            Err(reason) => Some(reason),
+        };
+        refusal.map(str::to_string)
     } else {
         Some(format!(
             "unsupported protocol {} (this peer speaks {ATP_TCP_PROTOCOL})",
@@ -5290,6 +5630,10 @@ where
     )?;
     let merkle_v2 = accepted && merkle::accept_v2(&hello_frame, &mut handshake_ack);
     transport.control_segments = accepted && control::accept(&hello_frame, &mut handshake_ack);
+    if accepted && let Ok(Some(request)) = mirror {
+        MirrorGrant::new(cx, request, None).announce(&mut handshake_ack);
+        transport.mirror_request = Some(request);
+    }
     // Accept a compression offer this build can decode. Senders that predate
     // compression make no offer and get no accept, so they stay raw.
     if accepted {
@@ -5336,6 +5680,11 @@ where
     // Reject symlink-traversal escapes (writing a nested entry through a
     // manifest-declared symlink) before any filesystem mutation.
     reject_symlink_traversal(&manifest)?;
+    if transport.mirror_request.is_some() && !manifest.is_directory {
+        return Err(TransportError::Frame(
+            "a mirror request came with a single file".to_string(),
+        ));
+    }
     let delta_state = build_receiver_delta_state(
         dest_dir,
         &manifest,
@@ -5447,7 +5796,7 @@ where
             cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
             create_directory_metadata_paths(&base, &manifest, &mut parent_syncs).await?;
             parent_syncs.sync().await?;
-            mirror_committed_manifest(cx, dest_dir, &manifest, config.mirror_policy).await?;
+            mirror_committed_manifest(cx, &mut transport, dest_dir, &manifest, &config).await?;
             apply_directory_metadata_best_effort(cx, &base, &manifest).await?;
             drop(turn);
             cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
@@ -5899,7 +6248,7 @@ where
             )
             .await?;
             parent_syncs.sync().await?;
-            mirror_committed_manifest(cx, dest_dir, &manifest, config.mirror_policy).await?;
+            mirror_committed_manifest(cx, &mut transport, dest_dir, &manifest, &config).await?;
             apply_directory_metadata_best_effort(cx, &base, &manifest).await?;
             Ok(())
         }
@@ -6626,11 +6975,32 @@ pub async fn serve_with_outcome<F>(
 where
     F: FnMut(Result<ReceiveOutcome, TransportError>),
 {
+    let options = ReceiveOptions::new();
+    serve_with_options_and_outcome(cx, listener, dest_dir, config, peer_id, options, on_result)
+        .await
+}
+
+/// [`serve_with_outcome`] with [`ReceiveOptions`].
+pub async fn serve_with_options_and_outcome<F>(
+    cx: &Cx,
+    listener: TcpListener,
+    dest_dir: PathBuf,
+    config: TransferConfig,
+    peer_id: String,
+    options: ReceiveOptions,
+    on_result: F,
+) -> Result<(), TransportError>
+where
+    F: FnMut(Result<ReceiveOutcome, TransportError>),
+{
     let (accept_timeout, max) = (config.accept_timeout, config.max_active_connections.max(1));
     let start = |stream, peer| {
         let (dest_dir, config, peer_id) = (dest_dir.clone(), config.clone(), peer_id.clone());
         Ok(move |child: Cx| async move {
-            receive_connection_with_outcome(&child, stream, peer, &dest_dir, config, &peer_id).await
+            receive_stream_with_options_and_outcome(
+                &child, stream, peer, &dest_dir, config, &peer_id, options,
+            )
+            .await
         })
     };
     let is_full = |active| active >= max;

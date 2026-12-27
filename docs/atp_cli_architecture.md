@@ -224,7 +224,8 @@ authoritative: additions and changed files are proposed for the destination,
 and destination-only entries are proposed for removal into quarantine. No
 destination-only content is copied back to the source. This command operates on
 two local directories and does not use persistent synchronization history or a
-daemon. The existing peer-address `atp mirror` execution path remains unavailable.
+daemon. The existing peer-address `atp mirror` execution path remains unavailable;
+the standalone `atp send --mirror` mirrors a directory to another machine.
 
 The default invocation scans both actual trees and prints a plan without changing
 their contents. Inspect every `decisions` entry and the printed `review_id`.
@@ -416,8 +417,9 @@ asupersync atp get transfer789 /destination/ --verify --progress
 # Bidirectional sync with conflict resolution
 asupersync atp sync /local/repo/ peer123:/remote/repo/ --conflict=latest
 
-# Mirror with cleanup
-asupersync atp mirror /source/ peer123:/backup/ --delete --dry-run
+# Mirror to another machine: list what only the destination has, then delete it
+atp send /home/user/documents user@host:/srv/inbox --ssh-stdio --mirror
+atp send /home/user/documents user@host:/srv/inbox --ssh-stdio --mirror --delete
 ```
 
 ### Status and Monitoring

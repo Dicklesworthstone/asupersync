@@ -38,6 +38,7 @@ fn observer_preserves_both_kinds_of_receive_result_across_late_cancellation() {
                             },
                             receipt_error: Some(QuicTransportError::Quic("peer closed".into())),
                             cleanup_error: None,
+                            mirror: None,
                         })
                     } else {
                         Err(QuicTransportError::Integrity("digest mismatch".into()).into())

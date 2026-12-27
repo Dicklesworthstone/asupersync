@@ -947,6 +947,7 @@ where
             report,
             receipt_error: receipt_result.err(),
             cleanup_error: None,
+            mirror: None,
         })
     }
     .await;

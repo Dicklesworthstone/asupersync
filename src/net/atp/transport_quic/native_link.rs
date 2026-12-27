@@ -77,9 +77,10 @@ use crate::net::atp::protocol::quic_frames::QuicFrame;
 use crate::net::atp::quic::packet_protection::{AtpPacketProtection, AtpPacketProtectionConfig};
 use crate::net::atp::transport_common::codec::{self, CodecAccept, CodecOffer, EntryCompression};
 use crate::net::atp::transport_common::metadata::{StagedFileSync, SyncedStagedFile};
+use crate::net::atp::transport_common::mirror::{MirrorGrant, mirror_for_sender};
 use crate::net::atp::transport_common::{
-    EntryDigest, EntryMetadata, MetadataApplyReport, flat_merkle_root_from_digests,
-    hash_file_streaming, hex_encode,
+    EntryDigest, EntryMetadata, MetadataApplyReport, MirrorRequest, MirrorSummary,
+    flat_merkle_root_from_digests, hash_file_streaming, hex_encode,
 };
 use crate::net::atp::transport_rq::erase_send;
 use crate::net::quic_core::{ConnectionId, version_negotiation_answer};
@@ -1693,6 +1694,7 @@ async fn send_native_proof_until_close<T: serde::Serialize + Sync>(
     #[cfg(test)]
     link.observe_outcome_proof(cx, receipt)?;
     let proof_frame = super::json_frame(FrameType::Proof, proof)?;
+    control.send_mirror_report(cx, &mut link.conn)?;
     control.send(cx, &mut link.conn, &proof_frame)?;
     let proof_packets = link.flush(cx).await?;
     // Happy path of every transfer: trace-gated, since `wait_diagnostics`
@@ -1812,6 +1814,7 @@ async fn finish_native_receive<T: serde::Serialize + Sync>(
         report,
         receipt_error,
         cleanup_error: None,
+        mirror: control.mirror_summary.take(),
     })
 }
 
@@ -3384,6 +3387,8 @@ pub struct QuicLink {
     /// loss/retransmit counters. Observational only; read out by
     /// [`QuicLink::limiter_report`] when the send finishes.
     limiter: QuicSendLimiterReport,
+    /// What the receiver reported about a mirror, once it has confirmed the transfer.
+    mirror_summary: Option<MirrorSummary>,
     /// Sender-gated receive-window growth: the `(send limit, retransmit
     /// batches)` marker of the last STREAM_DATA_BLOCKED decision, so the
     /// admission gate asks the receiver for more window at most once per
@@ -7073,6 +7078,7 @@ fn link_from_handshake(
         stall_silent_drains: 0,
         sender_handoff: QuicSenderHandoffStats::default(),
         limiter: QuicSendLimiterReport::default(),
+        mirror_summary: None,
         source_stream_window_request: None,
         #[cfg(test)]
         outcome_proof_hook: None,
@@ -8738,6 +8744,7 @@ async fn close_after_sender_proof(
     transfer_id: &str,
     receipt: &ReceiveReceipt,
 ) {
+    link.mirror_summary = control.mirror_summary.take();
     let close = async {
         #[cfg(test)]
         link.observe_outcome_proof(cx, receipt)?;
@@ -9503,6 +9510,59 @@ fn source_stream_repair_tail_requests(
     Ok(requests)
 }
 
+/// The key that a mirrored transfer has to prove, if this side has one. Both peers choose alike.
+fn mirror_key(config: &QuicConfig) -> Result<Option<SecurityContext>, QuicTransportError> {
+    match super::quic_delta_control_auth_context(config) {
+        Some(key) => Ok(Some(key.clone())),
+        None => config.symbol_auth_context(),
+    }
+}
+
+/// Ends a mirrored transfer that the receiver accepted, but not as it was asked for. Without
+/// the Close it would wait for the manifest until its idle timeout.
+async fn give_up_mirror(
+    cx: &Cx,
+    link: &mut QuicLink,
+    control: &mut NativeQuicFrameTransport,
+    reason: &'static str,
+) -> QuicTransportError {
+    if super::send_native_close(cx, &mut link.conn, control).is_ok() {
+        let _ = link.flush(cx).await;
+    }
+    QuicTransportError::HandshakeRejected(reason.to_string())
+}
+
+/// Whether `manifest` may decide what is deleted here.
+fn check_mirror(
+    grant: MirrorGrant,
+    manifest_frame: &Frame,
+    key: Option<&SecurityContext>,
+    manifest: &TransferManifest,
+) -> Result<(), &'static str> {
+    grant.check_proof(manifest_frame, key)?;
+    if manifest.is_directory {
+        Ok(())
+    } else {
+        Err("a mirror request came with a single file")
+    }
+}
+
+/// Every path of the sender's tree, however its files were packed for the wire.
+fn mirror_source_paths(manifest: &TransferManifest) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    for entry in &manifest.entries {
+        if entry.members.is_empty() {
+            paths.insert(entry.rel_path.clone());
+        }
+        paths.extend(entry.members.iter().map(|member| member.rel_path.clone()));
+    }
+    if let Some(directories) = &manifest.directory_metadata {
+        let directories = directories.entries.iter();
+        paths.extend(directories.map(|directory| directory.rel_path.clone()));
+    }
+    paths
+}
+
 /// Drive a full ATP-over-QUIC send over an established link: Hello, manifest,
 /// initial symbol spray, then the fountain feedback loop until Proof or the
 /// feedback-round budget is exhausted.
@@ -9583,6 +9643,9 @@ async fn run_sender_session(
         })?;
         super::tree_delta::advertise(&mut hello_frame, context, &hello, nonce)?;
     }
+    if let Some(request) = options.mirror {
+        request.offer(&mut hello_frame);
+    }
     control.send(cx, &mut link.conn, &hello_frame)?;
     link.flush(cx).await?;
     let hello_frames = link.last_flushed_stream_frames();
@@ -9596,6 +9659,12 @@ async fn run_sender_session(
         )
         .await?;
     let ack = parse_hello_ack(&ack_frame)?;
+    let mirror = match options.mirror.map(|request| request.granted(&ack_frame)) {
+        Some(Ok(grant)) => Some(grant),
+        Some(Err(reason)) => return Err(give_up_mirror(cx, link, &mut control, reason).await),
+        None => None,
+    };
+    control.mirror_awaited = mirror.map(MirrorGrant::request);
     let negotiated_tree = super::tree_delta::acknowledged(
         &ack_frame,
         super::quic_delta_control_auth_context(config),
@@ -9680,7 +9749,7 @@ async fn run_sender_session(
             super::derive_quic_delta_session(handshake, peer_id, &ack.peer_id, manifest)
         })
         .transpose()?;
-    if let Some(session) = delta_session {
+    let mut manifest_frame = if let Some(session) = delta_session {
         let context = super::quic_delta_control_auth_context(config).ok_or_else(|| {
             QuicTransportError::Config(
                 "QUIC delta control requires a strict authentication context".to_string(),
@@ -9694,7 +9763,7 @@ async fn run_sender_session(
         if options.resume() && super::resume::supported(manifest) {
             super::resume::advertise(&mut frame, context, session, manifest)?;
         }
-        control.send(cx, &mut link.conn, &frame)?;
+        frame
     } else {
         let mut full_manifest;
         let manifest = if manifest.delta_manifest.is_some() {
@@ -9704,8 +9773,14 @@ async fn run_sender_session(
         } else {
             manifest
         };
-        super::send_native_manifest(cx, &mut link.conn, &mut control, manifest)?;
+        super::json_frame(FrameType::ObjectManifest, manifest)?
+    };
+    if let Some(grant) = mirror
+        && let Err(reason) = grant.prove(&mut manifest_frame, mirror_key(config)?.as_ref())
+    {
+        return Err(give_up_mirror(cx, link, &mut control, reason).await);
     }
+    control.send(cx, &mut link.conn, &manifest_frame)?;
     link.flush(cx).await?;
     let manifest_frames = link.last_flushed_stream_frames();
     let held_credit = if delta_session.is_some() && options.delta_chunks() {
@@ -11397,6 +11472,17 @@ async fn publish_staged_entries(
             parent_syncs.sync().await.map_err(QuicTransportError::from)
         })
         .await?;
+        // Before the metadata of the directories: a read-only one would keep what is to be
+        // deleted, and a deletion would change the times.
+        if let Some(request) = control.mirror_granted {
+            let keep = mirror_source_paths(manifest);
+            let summary = keep_peer_alive_while(cx, link, control, async {
+                let summary = mirror_for_sender(cx, &base, &keep, request).await;
+                summary.map_err(|_| QuicTransportError::Cancelled)
+            })
+            .await?;
+            control.mirror_summary = Some(summary);
+        }
         keep_peer_alive_while(
             cx,
             link,
@@ -12396,8 +12482,10 @@ async fn run_receiver_session_inner(
         });
     }
     let hello: QuicHello = super::parse_json(&hello_frame)?;
+    let mirror = MirrorRequest::admit(&hello_frame, options.mirror_limit());
     let reason = super::reject_hello_reason(&hello, &config, symbol_auth_enabled)
-        .or_else(|| terms.refusal.map(str::to_owned));
+        .or_else(|| terms.refusal.map(str::to_owned))
+        .or_else(|| mirror.err().map(str::to_owned));
     let accepted = reason.is_none();
     let tree_sender_nonce = if accepted && options.tree_delta() && config.enable_delta {
         match super::quic_delta_control_auth_context(&config) {
@@ -12496,6 +12584,15 @@ async fn run_receiver_session_inner(
             .header
             .extensions
             .insert(codec::CODEC_ACCEPT_EXTENSION, accept.to_bytes());
+    }
+    let mirror_key = mirror_key(&config)?;
+    let mirror = mirror
+        .ok()
+        .flatten()
+        .filter(|_| accepted)
+        .map(|request| MirrorGrant::new(cx, request, mirror_key.as_ref()));
+    if let Some(grant) = mirror {
+        grant.announce(&mut ack_frame);
     }
     control.send(cx, &mut link.conn, &ack_frame)?;
     link.flush(cx).await?;
@@ -12631,6 +12728,21 @@ async fn run_receiver_session_inner(
         }
         (manifest, None)
     };
+    if let Some(grant) = mirror {
+        let key = mirror_key.as_ref();
+        if let Err(reason) = check_mirror(grant, &manifest_frame, key, &manifest) {
+            refuse_transfer_in_band(
+                cx,
+                link,
+                &mut control,
+                reason.to_string(),
+                delta_session.map(|session| (session, &manifest)),
+            )
+            .await;
+            return Err(QuicTransportError::Integrity(reason.to_string()));
+        }
+        control.mirror_granted = Some(grant.request());
+    }
     super::quic_progress(format_args!(
         "receiver: manifest transfer={} total_bytes={} entries={} symbol_size={} max_block_size={}",
         manifest.transfer_id,
@@ -13559,7 +13671,7 @@ pub(crate) async fn send_prepared_over_udp(
     peer_id: &str,
     options: super::QuicSendOptions,
     on_progress: super::QuicSendProgressObserver<'_>,
-) -> Result<(SendReport, QuicSendLimiterReport), QuicTransportError> {
+) -> Result<(SendReport, QuicSendLimiterReport, Option<MirrorSummary>), QuicTransportError> {
     let config = prepared.effective_config(config);
     options.validate(&config)?;
     config.validate()?;
@@ -13601,7 +13713,7 @@ pub(crate) async fn send_prepared_over_udp(
     ))
     .await?;
     let limiter = link.limiter_report();
-    Ok((report, limiter))
+    Ok((report, limiter, link.mirror_summary))
 }
 
 /// Accept one transfer on the pre-bound server `endpoint`, write it under

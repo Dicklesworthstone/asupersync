@@ -29,6 +29,10 @@
 //! # rsync-like remote bootstrap over SSH; bulk bytes still use ATP
 //! # and RQ symbol auth is generated and delivered over protected SSH stdin.
 //! atp send ./my-folder user@receiver:/srv/inbox --transport rq --prefer tailscale
+//!
+//! # list what /srv/inbox/my-folder has and ./my-folder does not, then delete it
+//! atp send ./my-folder user@receiver:/srv/inbox --ssh-stdio --mirror
+//! atp send ./my-folder user@receiver:/srv/inbox --ssh-stdio --mirror --delete
 //! ```
 
 // The shared live command includes scope-owned checkpoint/recovery futures,
@@ -100,6 +104,8 @@ mod checkpoint;
 #[cfg(feature = "atp-local")]
 #[path = "atp/local.rs"]
 mod local;
+#[path = "atp/mirror.rs"]
+mod mirror;
 #[path = "atp/pull.rs"]
 mod pull;
 #[cfg(unix)]
@@ -430,6 +436,8 @@ struct SendArgs {
     max_bytes: u64,
     #[command(flatten)]
     selection: SourceSelection,
+    #[command(flatten)]
+    mirror: mirror::MirrorSendArgs,
     /// Sender bandwidth cap in bytes per second (all transports).
     #[arg(long = "bwlimit", value_name = "BPS")]
     bwlimit_bps: Option<u64>,
@@ -698,6 +706,8 @@ struct RecvArgs {
     /// Receive exactly one transfer, then exit (handy for scripted tests).
     #[arg(long)]
     once: bool,
+    #[command(flatten)]
+    mirror: mirror::MirrorReceiveArgs,
     /// This peer's advertised identity label.
     #[arg(long, default_value = "atp-receiver")]
     peer_id: String,
@@ -1323,6 +1333,13 @@ fn tcp_receive_config(
     config
 }
 
+fn tcp_receive_options(mirror: &mirror::MirrorReceiveArgs) -> transport_tcp::ReceiveOptions {
+    let options = transport_tcp::ReceiveOptions::new();
+    mirror
+        .allow_mirror
+        .map_or(options, |percent| options.with_mirror_allowed(percent))
+}
+
 fn recv_accept_timeout(seconds: u64) -> Result<Duration, String> {
     if seconds == 0 {
         return Err("--accept-timeout-secs must be greater than 0".to_string());
@@ -1375,10 +1392,13 @@ fn rq_receive_options(
 }
 
 fn rq_cli_receive_options(args: &RecvArgs) -> transport_rq::RqReceiveOptions {
-    rq_receive_options(args.allow_special_files, args.sparse_files)
+    let options = rq_receive_options(args.allow_special_files, args.sparse_files)
         .with_authenticated_control(args.rq_authenticated_control)
         .with_delta_chunks(args.rq_delta_chunks)
-        .with_cdc_delta(args.rq_cdc_delta)
+        .with_cdc_delta(args.rq_cdc_delta);
+    args.mirror
+        .allow_mirror
+        .map_or(options, |percent| options.with_mirror_allowed(percent))
 }
 
 fn rq_cli_send_options(args: &SendArgs) -> transport_rq::RqSendOptions {
@@ -1511,12 +1531,15 @@ fn quic_cli_send_options(args: &SendArgs) -> asupersync::net::atp::transport_qui
 fn quic_cli_receive_options(
     args: &RecvArgs,
 ) -> asupersync::net::atp::transport_quic::QuicReceiveOptions {
-    asupersync::net::atp::transport_quic::QuicReceiveOptions::new()
+    let options = asupersync::net::atp::transport_quic::QuicReceiveOptions::new()
         .with_sparse_files(args.sparse_files)
         .with_delta_chunks(args.quic_delta_chunks)
         .with_cdc_delta(args.quic_cdc_delta)
         .with_tree_delta(args.quic_tree_delta)
-        .with_resume(args.quic_resume)
+        .with_resume(args.quic_resume);
+    args.mirror
+        .allow_mirror
+        .map_or(options, |percent| options.with_mirror_allowed(percent))
 }
 
 #[cfg(test)]
@@ -2500,6 +2523,7 @@ fn run_send(mut args: SendArgs) -> Result<(), String> {
     )?;
     validate_requested_bwlimit_transport(args.transport, args.bwlimit_bps)?;
     validate_requested_compression(args.transport, args.compress)?;
+    mirror::validate(&args)?;
     if args.quic_tree_delta {
         let metadata = fs::symlink_metadata(&args.source)
             .map_err(|error| format!("inspect delta source {}: {error}", args.source.display()))?;
@@ -4538,7 +4562,7 @@ fn run_send_to_addrs(
         .map_err(|failure| failure.message)?
     };
     print_json(&report);
-    Ok(())
+    mirror::report_error(&report).map_or(Ok(()), Err)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4844,6 +4868,7 @@ fn send_to_addr_with_transport(
     let source = args.source.clone();
     let peer_id = args.peer_id.clone();
     let filter = send_filter(args);
+    let mirror_request = args.mirror.request();
     match transport {
         Transport::Auto => Err(SendTransportFailure::fatal(
             "internal error: auto is a selector, not a concrete transport",
@@ -4856,22 +4881,29 @@ fn send_to_addr_with_transport(
             print_compression_offer(args.compress);
             // Monotonic progress + ETA on stderr (stdout stays the JSON report).
             let start = std::time::Instant::now();
-            let report: SendReport = runtime
+            let (report, mirrored) = runtime
                 .block_on(runtime.handle().spawn(async move {
                     let cx = Cx::current().expect("sender cx");
-                    transport_tcp::send_path_with_options(
-                        &cx,
-                        addr,
-                        &source,
-                        cfg,
-                        &peer_id,
-                        &filter,
-                        options,
-                        move |done, total| print_tcp_send_progress(start, done, total),
-                    )
-                    .await
+                    let progress = move |done, total| print_tcp_send_progress(start, done, total);
+                    if let Some(request) = mirror_request {
+                        transport_tcp::send_path_mirrored(
+                            &cx, addr, &source, cfg, &peer_id, options, request, progress,
+                        )
+                        .await
+                        .map(|sent| (sent.report, Some(sent.mirror)))
+                    } else {
+                        transport_tcp::send_path_with_options(
+                            &cx, addr, &source, cfg, &peer_id, &filter, options, progress,
+                        )
+                        .await
+                        .map(|report| (report, None))
+                    }
                 }))
-                .map_err(classify_tcp_send_failure)?;
+                .map_err(|error| {
+                    let answered = matches!(error, TransportError::HandshakeRejected(_));
+                    let failure = classify_tcp_send_failure(error);
+                    mirror::after_refusal(failure, mirror_request, answered)
+                })?;
             let elapsed = start.elapsed();
             print_atp_metrics_line(
                 "send",
@@ -4884,7 +4916,9 @@ fn send_to_addr_with_transport(
                 1,
                 Some(elapsed),
             );
-            Ok(tcp_send_json(&report, Some(elapsed)))
+            let mut json = tcp_send_json(&report, Some(elapsed));
+            mirror::finish_send_report(&mut json, mirrored.as_ref());
+            Ok(json)
         }
         Transport::Rq => {
             // rq has no codec path. `--transport rq --compress` is refused up
@@ -4900,15 +4934,28 @@ fn send_to_addr_with_transport(
             let chosen_fanout = cfg.udp_fanout.max(1);
             let options = rq_cli_send_options(args).with_bandwidth_limit(bwlimit_bps);
             let start = Instant::now();
-            let report = runtime
+            let (report, mirrored) = runtime
                 .block_on(runtime.handle().spawn(async move {
                     let cx = Cx::current().expect("sender cx");
-                    transport_rq::send_path_with_options_filtered(
-                        &cx, addr, &source, cfg, &peer_id, options, &filter,
-                    )
-                    .await
+                    if let Some(request) = mirror_request {
+                        transport_rq::send_path_mirrored(
+                            &cx, addr, &source, cfg, &peer_id, options, request,
+                        )
+                        .await
+                        .map(|sent| (sent.report, Some(sent.mirror)))
+                    } else {
+                        transport_rq::send_path_with_options_filtered(
+                            &cx, addr, &source, cfg, &peer_id, options, &filter,
+                        )
+                        .await
+                        .map(|report| (report, None))
+                    }
                 }))
-                .map_err(classify_rq_send_failure)?;
+                .map_err(|error| {
+                    let answered = matches!(error, RqError::HandshakeRejected(_));
+                    let failure = classify_rq_send_failure(error);
+                    mirror::after_refusal(failure, mirror_request, answered)
+                })?;
             let elapsed = start.elapsed();
             print_atp_metrics_line(
                 "send",
@@ -4922,25 +4969,43 @@ fn send_to_addr_with_transport(
                 Some(elapsed),
             );
             print_rq_udp_send_acceleration_line(&report.udp_send_acceleration);
-            Ok(rq_send_json(&report, chosen_fanout, Some(elapsed)))
+            let mut json = rq_send_json(&report, chosen_fanout, Some(elapsed));
+            mirror::finish_send_report(&mut json, mirrored.as_ref());
+            Ok(json)
         }
         Transport::Quic => {
             #[cfg(feature = "tls")]
             {
+                use asupersync::net::atp::transport_quic::{
+                    QuicTransportError, send_path_mirrored,
+                    send_path_with_options_and_limiter_report_filtered,
+                };
+
                 let cfg = quic_config_send(args, quic_auth_override)?;
                 let chosen_fanout = cfg.datagram_fanout.max(1);
                 let options = quic_cli_send_options(args);
                 print_compression_offer(args.compress);
                 let start = Instant::now();
-                let outcome = runtime
+                let (outcome, mirrored) = runtime
                     .block_on(runtime.handle().spawn(async move {
                         let cx = Cx::current().expect("sender cx");
-                        asupersync::net::atp::transport_quic::send_path_with_options_and_limiter_report_filtered(
-                            &cx, addr, &source, cfg, &peer_id, options, &filter,
-                        )
-                        .await
+                        if let Some(request) = mirror_request {
+                            send_path_mirrored(&cx, addr, &source, cfg, &peer_id, options, request)
+                                .await
+                                .map(|sent| (sent.report, Some(sent.mirror)))
+                        } else {
+                            send_path_with_options_and_limiter_report_filtered(
+                                &cx, addr, &source, cfg, &peer_id, options, &filter,
+                            )
+                            .await
+                            .map(|outcome| (outcome, None))
+                        }
                     }))
-                    .map_err(classify_quic_send_failure)?;
+                    .map_err(|error| {
+                        let answered = matches!(error, QuicTransportError::HandshakeRejected(_));
+                        let failure = classify_quic_send_failure(error);
+                        mirror::after_refusal(failure, mirror_request, answered)
+                    })?;
                 let elapsed = start.elapsed();
                 let report = &outcome.report;
                 print_atp_metrics_line(
@@ -4955,12 +5020,10 @@ fn send_to_addr_with_transport(
                     Some(elapsed),
                 );
                 print_quic_limiter_line(&outcome.limiter, Some(elapsed));
-                Ok(quic_send_json(
-                    report,
-                    &outcome.limiter,
-                    chosen_fanout,
-                    Some(elapsed),
-                ))
+                let mut json =
+                    quic_send_json(report, &outcome.limiter, chosen_fanout, Some(elapsed));
+                mirror::finish_send_report(&mut json, mirrored.as_ref());
+                Ok(json)
             }
             #[cfg(not(feature = "tls"))]
             {
@@ -5215,7 +5278,9 @@ fn run_send_via_ssh(
     if let Some(error) = &cleanup_error {
         report["sender_cleanup_error"] = serde_json::json!(error);
     }
-    let error = receiver_error.or(cleanup_error);
+    let error = receiver_error
+        .or(cleanup_error)
+        .or_else(|| mirror::report_error(&report));
     if let Some(error) = &error {
         report["error"] = serde_json::json!(error);
     }
@@ -8644,6 +8709,7 @@ fn append_remote_receiver_options(args: &SendArgs, argv: &mut Vec<String>) {
     if args.sparse_files {
         argv.push("--sparse-files".to_string());
     }
+    argv.extend(args.mirror.receiver_option());
 }
 
 fn spawn_remote_receiver(
@@ -10595,6 +10661,7 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
             let mut cfg =
                 tcp_receive_config(args.max_bytes, !args.no_delta, one_shot, args.sparse_files);
             cfg.accept_timeout = recv_listen_timeout(&args)?;
+            let receive_options = tcp_receive_options(&args.mirror);
             runtime.block_on(runtime.handle().spawn(async move {
                 let cx = Cx::current().expect("receiver cx");
                 create_receive_destination(&dest).await?;
@@ -10605,8 +10672,13 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                 eprintln!("atp: tcp listening on {bound}, dest {}", dest.display());
                 if one_shot {
                     let start = Instant::now();
-                    let outcome = transport_tcp::receive_once_with_outcome(
-                        &cx, &listener, &dest, cfg, &peer_id,
+                    let outcome = transport_tcp::receive_once_with_options_and_outcome(
+                        &cx,
+                        &listener,
+                        &dest,
+                        cfg,
+                        &peer_id,
+                        receive_options,
                     )
                     .await
                     .map_err(|e| e.to_string())?;
@@ -10629,6 +10701,7 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                         Some(elapsed),
                     );
                     let mut json = tcp_recv_json(report, Some(elapsed));
+                    mirror::add_to_report(&mut json, outcome.mirror.as_ref());
                     let result = annotate_receive_errors(
                         &mut json,
                         outcome.receipt_error.as_ref().map(ToString::to_string),
@@ -10640,12 +10713,13 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                 } else {
                     let delta_dest = dest.clone();
                     let _serving = stop.attach(&cx);
-                    transport_tcp::serve_with_outcome(
+                    transport_tcp::serve_with_options_and_outcome(
                         &cx,
                         listener,
                         dest.clone(),
                         cfg,
                         peer_id.clone(),
+                        receive_options,
                         |o| match o {
                             Ok(outcome) => {
                                 let r = &outcome.report;
@@ -10667,6 +10741,7 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                                     None,
                                 );
                                 let mut json = tcp_recv_json(r, None);
+                                mirror::add_to_report(&mut json, outcome.mirror.as_ref());
                                 let result = annotate_receive_errors(
                                     &mut json,
                                     outcome.receipt_error.as_ref().map(ToString::to_string),
@@ -10752,6 +10827,7 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                         Some(elapsed),
                     );
                     let mut json = rq_recv_json(report, chosen_fanout, Some(elapsed));
+                    mirror::add_to_report(&mut json, outcome.mirror.as_ref());
                     let result = annotate_receive_errors(
                         &mut json,
                         outcome.receipt_error.as_ref().map(ToString::to_string),
@@ -10794,6 +10870,7 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                                     None,
                                 );
                                 let mut json = rq_recv_json(r, chosen_fanout, None);
+                                mirror::add_to_report(&mut json, outcome.mirror.as_ref());
                                 let result = annotate_receive_errors(
                                     &mut json,
                                     outcome.receipt_error.as_ref().map(ToString::to_string),
@@ -10867,6 +10944,7 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                             Some(elapsed),
                         );
                         let mut json = quic_recv_json(report, chosen_fanout, Some(elapsed));
+                        mirror::add_to_report(&mut json, outcome.mirror.as_ref());
                         let result = annotate_receive_errors(
                             &mut json,
                             outcome.receipt_error.as_ref().map(ToString::to_string),
@@ -10920,6 +10998,7 @@ fn run_recv(mut args: RecvArgs, persistent: bool) -> Result<(), String> {
                                         None,
                                     );
                                     let mut json = quic_recv_json(r, chosen_fanout, None);
+                                    mirror::add_to_report(&mut json, outcome.mirror.as_ref());
                                     let result = annotate_receive_errors(
                                         &mut json,
                                         outcome.receipt_error.as_ref().map(ToString::to_string),
