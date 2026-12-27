@@ -14277,14 +14277,19 @@ where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
     let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
+    let directories = manifest_directories(manifest);
+    if let Some(directories) = directories {
+        // No file has created the empty directories of the source, and the mirror counts them.
+        create_rq_directories(&base, directories).await?;
+    }
     if let Some(grant) = control.mirror {
         let keep = mirror_source_paths(manifest);
         let work = mirror_for_sender(cx, &base, &keep, grant.request());
         let summary = while_mirror_sender_waits(cx, control, work).await;
         control.mirror_summary = Some(summary.map_err(|_| RqError::Cancelled)?);
     }
-    match manifest_directories(manifest) {
-        Some(directories) => apply_rq_directory_metadata(&base, directories).await,
+    match directories {
+        Some(directories) => replay_rq_directory_metadata(&base, directories).await,
         None => Ok(()),
     }
 }
@@ -16602,19 +16607,18 @@ async fn apply_rq_directory_metadata(
     base: &Path,
     directories: &DirectoryMetadataManifest,
 ) -> Result<(), RqError> {
-    let mut entries: Vec<&DirectoryMetadataEntry> = directories.entries.iter().collect();
-    entries.sort_by(|left, right| {
-        right
-            .rel_path
-            .split('/')
-            .count()
-            .cmp(&left.rel_path.split('/').count())
-            .then_with(|| left.rel_path.cmp(&right.rel_path))
-    });
-    // Publish directory names durably before restrictive modes or ownership
-    // can make their handles inaccessible. Metadata remains deepest-first.
+    create_rq_directories(base, directories).await?;
+    replay_rq_directory_metadata(base, directories).await
+}
+
+/// Creates the directories of the source and makes their names durable. This comes before
+/// their metadata: restrictive modes or ownership can make their handles inaccessible.
+async fn create_rq_directories(
+    base: &Path,
+    directories: &DirectoryMetadataManifest,
+) -> Result<(), RqError> {
     let mut directory_syncs = DeferredParentSyncs::default();
-    for entry in &entries {
+    for entry in &directories.entries {
         let out_path = join_relative(base, &entry.rel_path)?;
         reject_destination_symlink_prefix(base, &out_path).await?;
         directory_syncs.create_dir_all(&out_path).await?;
@@ -16628,7 +16632,23 @@ async fn apply_rq_directory_metadata(
     directory_syncs
         .sync()
         .await
-        .map_err(|error| RqError::Source(error.into_message()))?;
+        .map_err(|error| RqError::Source(error.into_message()))
+}
+
+/// Gives the created directories the modes, owners and times of the source, deepest first.
+async fn replay_rq_directory_metadata(
+    base: &Path,
+    directories: &DirectoryMetadataManifest,
+) -> Result<(), RqError> {
+    let mut entries: Vec<&DirectoryMetadataEntry> = directories.entries.iter().collect();
+    entries.sort_by(|left, right| {
+        right
+            .rel_path
+            .split('/')
+            .count()
+            .cmp(&left.rel_path.split('/').count())
+            .then_with(|| left.rel_path.cmp(&right.rel_path))
+    });
     for entry in entries {
         let out_path = join_relative(base, &entry.rel_path)?;
         reject_destination_symlink_prefix(base, &out_path).await?;

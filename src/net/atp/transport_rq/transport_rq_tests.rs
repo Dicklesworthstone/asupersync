@@ -13141,8 +13141,8 @@ mod mirror_on_request {
         }))
     }
 
-    /// A source `site` with two files. The receiver has a `site` with one of them, another file
-    /// and an empty directory, and a file next to it.
+    /// A source `site` with two files and an empty directory. The receiver has a `site` with one
+    /// of the files, another file and another empty directory, and a file next to it.
     struct Trees {
         _scratch: CanonTempDir,
         source: PathBuf,
@@ -13169,6 +13169,7 @@ mod mirror_on_request {
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();
                 std::fs::write(&path, path.file_name().unwrap().to_str().unwrap()).unwrap();
             }
+            std::fs::create_dir(trees.source.join("empty")).unwrap();
             std::fs::create_dir(trees.received.join("site/drafts")).unwrap();
             if cfg!(unix) {
                 let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
@@ -13244,7 +13245,8 @@ mod mirror_on_request {
             let streamed = matches!(way, Way::Stream | Way::Automatic);
             assert_eq!(report.symbols_sent == 0, streamed, "{way:?}");
             assert!(preview.dry_run && preview.refused.is_none());
-            assert_eq!((preview.planned, preview.dest_entries), (2, 5));
+            // The empty directory of the source counts, although no file has created it.
+            assert_eq!((preview.planned, preview.dest_entries), (2, 6));
             let listed = preview.listed.iter();
             let listed = listed.map(|entry| (entry.path.as_str(), entry.kind));
             assert_eq!(
@@ -13268,6 +13270,7 @@ mod mirror_on_request {
             assert_eq!((real.mirror.deleted, real.mirror.refused), (2, None));
             assert!(!trees.has("site/img/old.png") && !trees.has("site/drafts"));
             assert!(trees.has("site/index.html") && trees.has("site/img/new.png"));
+            assert!(trees.has("site/empty"));
             assert!(trees.has("other.txt"), "it is not below the sent directory");
             if cfg!(unix) {
                 // The deletion comes before the times of the directories, or it would change them.
@@ -13320,13 +13323,13 @@ mod mirror_on_request {
     fn without_a_key_the_limit_of_the_receiver_still_holds() {
         let trees = Trees::new();
         let open = || config(Way::Datagrams).allow_unauthenticated_for_trusted_transport();
-        let strict = RqReceiveOptions::new().with_mirror_allowed(39);
+        let strict = RqReceiveOptions::new().with_mirror_allowed(33);
         let request = MirrorRequest::delete().with_max_delete_percent(100);
         let (sent, received) = trees.mirror((open(), open()), strict, request);
         let summary = sent.expect("the files arrive nevertheless").mirror;
         assert_eq!(
             summary.refused.as_deref(),
-            Some("2 of 5 entries are not in the source, more than the limit of 39 %")
+            Some("2 of 6 entries are not in the source, more than the limit of 33 %")
         );
         assert_eq!(received.unwrap().mirror, Some(summary));
         assert!(trees.is_untouched() && trees.has("site/img/new.png"));
