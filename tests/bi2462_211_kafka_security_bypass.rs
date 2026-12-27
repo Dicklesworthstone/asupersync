@@ -493,7 +493,9 @@ mod a_refused_broker_is_never_contacted {
                     .await;
             }
             "KafkaClient" => {
-                let mut client = KafkaClient::new(naming.producer()).await.map_err(text)?;
+                // Without a client id it creates no consumer.
+                let config = naming.producer().client_id("e2e-svc-08");
+                let mut client = KafkaClient::new(config).await.map_err(text)?;
                 client.consumer(TOPIC).await.map_err(text)?;
                 door.until_a_visit(std::future::pending::<()>()).await;
             }
