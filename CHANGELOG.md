@@ -83,6 +83,11 @@ artifacts.
     (`asupersync-aoioqd`)**: the blocking pool starts its threads on demand, but it reserved memory
     for all of them when it was built. A limit in the billions aborted the process, and the highest
     values panicked. Affected: v0.4.3 to v0.7.0.
+  - **macOS and BSD: a socket is no longer refused because of its fd number
+    (`asupersync-n89rul`)**: when an fd was closed before its registration ended, or the system did
+    not take it (macOS refuses `/dev/null` and directories), its number stayed blocked. The next
+    socket that got this number failed with `AlreadyExists`, for as long as the runtime lived.
+    Affected: v0.4.3 to v0.7.0.
   - **`#[lab_test]` works in a crate that uses `asupersync` with its default features
     (`asupersync-bi2462.324`)**: the generated test called a function that only exists with
     `test-internals`, so it did not compile there, in any release that has the macro. The same

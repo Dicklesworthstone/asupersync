@@ -4279,26 +4279,26 @@
         {
           "kind": "unsafe_block",
           "line": 283,
-          "pattern": "unsafe { self.poller.add_with_mode(&borrowed_fd, event, mode)? };"
+          "pattern": "let added = unsafe { self.poller.add_with_mode(&borrowed_fd, event, mode) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 310,
+          "line": 320,
           "pattern": "let borrowed_fd = unsafe { BorrowedFd::borrow_raw(raw_fd) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 329,
+          "line": 339,
           "pattern": "let fd_still_valid = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) } != -1;"
         },
         {
           "kind": "unsafe_block",
-          "line": 353,
+          "line": 363,
           "pattern": "let borrowed_fd = unsafe { BorrowedFd::borrow_raw(info.raw_fd) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 356,
+          "line": 366,
           "pattern": "let fd_still_valid = unsafe { libc::fcntl(info.raw_fd, libc::F_GETFD) } != -1;"
         }
       ]

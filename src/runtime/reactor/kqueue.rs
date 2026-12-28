@@ -280,7 +280,17 @@ impl Reactor for KqueueReactor {
         // Add to kqueue via the polling crate with the caller-selected mode.
         // SAFETY: the caller must uphold the invariant that `source` remains valid
         // (and thus its raw fd remains open) until `deregister()` is called.
-        unsafe { self.poller.add_with_mode(&borrowed_fd, event, mode)? };
+        let added = unsafe { self.poller.add_with_mode(&borrowed_fd, event, mode) };
+        match added {
+            // `polling` keeps a set of fds of its own. One that was closed
+            // before it was deregistered, or that the kernel refused, never
+            // leaves it. No registration of ours has this fd (checked above),
+            // so the entry is such a leftover and the number is free again.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                self.poller.modify_with_mode(borrowed_fd, event, mode)?;
+            }
+            added => added?,
+        }
 
         // Track the registration for modify/deregister
         regs.insert(token, RegistrationInfo { raw_fd, interest });

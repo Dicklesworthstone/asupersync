@@ -996,3 +996,76 @@ fn debug_impl() {
     );
     crate::test_complete!("kqueue_debug_impl");
 }
+
+/// Duplicates `source` to exactly `number`. The tests below use numbers far
+/// above the ones that the tests beside them get.
+fn dup_to(source: &impl std::os::fd::AsFd, number: RawFd) {
+    let arg = nix::fcntl::FcntlArg::F_DUPFD_CLOEXEC(number);
+    let fd = nix::fcntl::fcntl(source, arg).expect("dup failed");
+    assert_eq!(fd, number, "the number is in use");
+}
+
+/// Registers a socket under `number` and waits for a byte on it.
+fn assert_number_works(reactor: &KqueueReactor, number: RawFd) {
+    let (socket, mut peer) = UnixStream::pair().expect("failed to create unix stream pair");
+    dup_to(&socket, number);
+    let token = Token::new(91);
+    reactor
+        .register(&RawFdSource(number), token, Interest::READABLE)
+        .expect("a free number must be registrable");
+
+    peer.write_all(b"x").expect("write failed");
+    let mut events = Events::with_capacity(8);
+    reactor
+        .poll(&mut events, Some(Duration::from_secs(5)))
+        .expect("poll failed");
+    assert!(
+        events
+            .iter()
+            .any(|event| event.token == token && event.is_readable())
+    );
+
+    reactor.deregister(token).expect("deregister failed");
+    close(number).expect("close failed");
+}
+
+/// `polling` kept the number in its set, so every later socket that got it was
+/// refused with `AlreadyExists` for as long as the reactor lived.
+#[test]
+fn the_number_of_an_fd_closed_before_deregister_can_be_registered_again() {
+    init_test("kqueue_the_number_of_an_fd_closed_before_deregister_can_be_registered_again");
+    let reactor = KqueueReactor::new().expect("failed to create reactor");
+    let (socket, _peer) = UnixStream::pair().expect("failed to create unix stream pair");
+    let number = 230;
+    dup_to(&socket, number);
+    let token = Token::new(90);
+    reactor
+        .register(&RawFdSource(number), token, Interest::READABLE)
+        .expect("register failed");
+    close(number).expect("close failed");
+    reactor
+        .deregister(token)
+        .expect("deregister of a closed fd failed");
+
+    assert_number_works(&reactor, number);
+}
+
+/// The same after an fd that the kernel does not take: macOS answers `EINVAL`
+/// for `/dev/null` and for a directory.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_number_of_a_refused_fd_can_be_registered_again() {
+    init_test("kqueue_the_number_of_a_refused_fd_can_be_registered_again");
+    let reactor = KqueueReactor::new().expect("failed to create reactor");
+    let null = std::fs::File::open("/dev/null").expect("open failed");
+    let number = 240;
+    dup_to(&null, number);
+    let refused = reactor
+        .register(&RawFdSource(number), Token::new(90), Interest::READABLE)
+        .expect_err("the kernel refuses /dev/null");
+    assert_eq!(refused.raw_os_error(), Some(libc::EINVAL));
+    assert_eq!(reactor.registration_count(), 0);
+    close(number).expect("close failed");
+
+    assert_number_works(&reactor, number);
+}
