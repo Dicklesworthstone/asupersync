@@ -1121,7 +1121,8 @@ impl<'a> BorrowedRequestHead<'a> {
     }
 
     /// Number of input bytes occupied by the request line, headers, and final
-    /// empty line. The inspection API itself does not consume these bytes.
+    /// empty line, and by any empty lines that were ignored before them. The
+    /// inspection API itself does not consume these bytes.
     #[must_use]
     pub const fn consumed_len(&self) -> usize {
         self.consumed_len

@@ -47,6 +47,11 @@ artifacts.
     (`asupersync-dycth8`)**: it was announced to the peer as configured, but the decoder keeps at
     most 1 MB. A peer that used the whole table got `COMPRESSION_ERROR`, which closes the
     connection. Such a value is now announced as 1 MB. Affected: v0.4.3 to v0.7.0.
+  - **HTTP/1.1: a handler's early answer can reach a client that is still uploading
+    (`asupersync-8udzw7`)**: if a handler answers without reading a long request body, the streaming
+    server replaces its response by a `413` or `408` once it has discarded 8 frames, 512 KiB or half
+    a second of the rest. The new `Http1StreamingConfig::preserve_response_on_drain_failure(true)`
+    sends the handler's response and closes the connection. The default is unchanged.
   - **Router: `prefer_specific_mounts` survives a second mount at the same prefix
     (`asupersync-vftw38`)**: with two routers at one prefix, the setting of the second was
     dropped. A `/:page` route of the first then answered `/admin` before the second router's

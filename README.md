@@ -1636,6 +1636,13 @@ real TLS listener). Connection pooling (`src/http/pool.rs`) applies to that
 client; the HTTP/1.1 and HTTP/2 servers do not use it. Optional response
 compression lives in `src/http/compress.rs`.
 
+A handler may answer before it has read the request body, for example an upload
+with `401`. The streaming HTTP/1.1 server then discards the rest of the body, by
+default at most 8 frames, 512 KiB and half a second of it. If the rest is longer
+or slower, the client gets a `413` or `408` in place of the handler's response.
+`Http1StreamingConfig::preserve_response_on_drain_failure(true)` sends the
+handler's response instead. In both cases the connection is closed.
+
 If a proxy sends the requests of several clients to your HTTP/2 server over one
 connection, call `Http2Listener::with_malformed_header_isolation(true)`. By
 default a request with a malformed header field (an uppercase name, or a NUL,
