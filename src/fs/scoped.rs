@@ -219,9 +219,10 @@ where
 
     /// Read a whole file, waiting for the worker and file handle to retire.
     ///
-    /// Allocation follows the file's size; use [`Self::read_bounded`] for
-    /// untrusted files. This is not a point-in-time snapshot of a file being
-    /// modified concurrently.
+    /// Allocation follows the file's size; use [`Self::read_bounded`] for a
+    /// file of unknown size, and on Unix `read_regular_bounded` for a path that
+    /// may name a FIFO or a device. This is not a point-in-time snapshot of a
+    /// file being modified concurrently.
     pub async fn read(&self, path: impl Into<PathBuf>) -> Result<Vec<u8>, ScopedFsError> {
         let path = path.into();
         self.run_io(move |_| std::fs::read(path)).await

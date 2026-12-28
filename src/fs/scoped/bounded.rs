@@ -25,6 +25,10 @@ where
     /// region owns the worker, file and abandoned buffer until retirement,
     /// including when the borrowing future is dropped.
     ///
+    /// Opening a FIFO waits for a writer, and reading a device can wait
+    /// forever. Until it returns, the worker is stuck and its region cannot
+    /// close. On Unix `read_regular_bounded` refuses such paths.
+    ///
     /// Buffer allocation requests never exceed `max_bytes`, plus a fixed read
     /// scratch buffer; allocator overhead and rounding are not an RSS bound.
     /// This follows ordinary path/symlink semantics, not path confinement or a
