@@ -15,7 +15,7 @@
 //! A client that offers only `psk_ke` is not covered: rustls has no such client.
 
 #[cfg(feature = "tls")]
-mod tls_key_share_tests {
+pub mod tls_key_share_tests {
     use asupersync::tls::{
         Certificate, CertificateChain, PrivateKey, TlsAcceptorBuilder, TlsConnectorBuilder,
         ring_crypto_provider,
@@ -29,8 +29,8 @@ mod tls_key_share_tests {
     };
     use std::sync::Arc;
 
-    const CERT_PEM: &[u8] = include_bytes!("../fixtures/tls/server.crt");
-    const KEY_PEM: &[u8] = include_bytes!("../fixtures/tls/server.key");
+    pub const CERT_PEM: &[u8] = include_bytes!("../fixtures/tls/server.crt");
+    pub const KEY_PEM: &[u8] = include_bytes!("../fixtures/tls/server.key");
 
     const RECORD_ALERT: u8 = 21;
     const RECORD_HANDSHAKE: u8 = 22;
@@ -41,7 +41,7 @@ mod tls_key_share_tests {
     const KEY_SHARE: u16 = 51;
     const ALERT_FATAL: u8 = 2;
     const HANDSHAKE_FAILURE: u8 = 40;
-    const ILLEGAL_PARAMETER: u8 = 47;
+    pub const ILLEGAL_PARAMETER: u8 = 47;
 
     /// A group that no TLS library knows.
     const UNKNOWN_GROUP: u16 = 0x9999;
@@ -66,37 +66,37 @@ mod tls_key_share_tests {
         Arc::new(provider)
     }
 
-    fn acceptor() -> TlsAcceptorBuilder {
+    pub fn acceptor() -> TlsAcceptorBuilder {
         TlsAcceptorBuilder::new(
             CertificateChain::from_pem(CERT_PEM).unwrap(),
             PrivateKey::from_pem(KEY_PEM).unwrap(),
         )
     }
 
-    fn default_server() -> Arc<ServerConfig> {
+    pub fn default_server() -> Arc<ServerConfig> {
         Arc::clone(acceptor().build().unwrap().config())
     }
 
-    fn server(groups: &[NamedGroup]) -> Arc<ServerConfig> {
+    pub fn server(groups: &[NamedGroup]) -> Arc<ServerConfig> {
         let acceptor = acceptor().crypto_provider(provider(groups));
         Arc::clone(acceptor.build().unwrap().config())
     }
 
     /// A client that lists these groups and sends a key share for the first.
-    fn client(groups: &[NamedGroup]) -> Arc<ClientConfig> {
+    pub fn client(groups: &[NamedGroup]) -> Arc<ClientConfig> {
         let connector = TlsConnectorBuilder::new()
             .add_root_certificates(Certificate::from_pem(CERT_PEM).unwrap())
             .crypto_provider(provider(groups));
         Arc::clone(connector.build().unwrap().config())
     }
 
-    fn connect(config: &Arc<ClientConfig>) -> ClientConnection {
+    pub fn connect(config: &Arc<ClientConfig>) -> ClientConnection {
         let name = ServerName::try_from("localhost").unwrap();
         ClientConnection::new(Arc::clone(config), name).unwrap()
     }
 
     /// Everything that one side has to say.
-    fn flight<D>(from: &mut ConnectionCommon<D>) -> Vec<u8> {
+    pub fn flight<D>(from: &mut ConnectionCommon<D>) -> Vec<u8> {
         let mut bytes = Vec::new();
         while from.wants_write() {
             from.write_tls(&mut bytes).unwrap();
@@ -104,7 +104,7 @@ mod tls_key_share_tests {
         bytes
     }
 
-    fn receive<D>(to: &mut ConnectionCommon<D>, mut bytes: &[u8]) -> Result<(), rustls::Error> {
+    pub fn receive<D>(to: &mut ConnectionCommon<D>, mut bytes: &[u8]) -> Result<(), rustls::Error> {
         while !bytes.is_empty() {
             to.read_tls(&mut bytes).unwrap();
             to.process_new_packets()?;
@@ -140,14 +140,14 @@ mod tls_key_share_tests {
     }
 
     /// `bytes` behind their length in two bytes.
-    fn with_length(bytes: &[u8]) -> Vec<u8> {
+    pub fn with_length(bytes: &[u8]) -> Vec<u8> {
         let length = u16::try_from(bytes.len()).unwrap().to_be_bytes();
         [&length[..], bytes].concat()
     }
 
     /// Splits the ClientHello or ServerHello at the start of `record` into the
     /// bytes before its extensions, headers included, and the extensions.
-    fn split_hello(record: &[u8]) -> (&[u8], Vec<(u16, Vec<u8>)>) {
+    pub fn split_hello(record: &[u8]) -> (&[u8], Vec<(u16, Vec<u8>)>) {
         assert_eq!(record[0], RECORD_HANDSHAKE);
         let from_client = record[5] == CLIENT_HELLO;
         // The headers of the record and of the message, version and random.
@@ -174,7 +174,7 @@ mod tls_key_share_tests {
 
     /// The first ClientHello for `config` with other data in some extensions.
     /// An extension for which `edit` returns nothing is left out.
-    fn edited_hello(
+    pub fn edited_hello(
         config: &Arc<ClientConfig>,
         edit: impl Fn(u16, Vec<u8>) -> Option<Vec<u8>>,
     ) -> Vec<u8> {
@@ -195,7 +195,7 @@ mod tls_key_share_tests {
 
     /// The first thing that a server says to a ClientHello.
     #[derive(Debug, PartialEq, Eq)]
-    enum Answer {
+    pub enum Answer {
         /// A ServerHello with a key share for this group.
         Hello(u16),
         /// A HelloRetryRequest for this group.
@@ -204,7 +204,7 @@ mod tls_key_share_tests {
         Alert(u8),
     }
 
-    fn answer(server: &mut ServerConnection, hello: &[u8]) -> Answer {
+    pub fn answer(server: &mut ServerConnection, hello: &[u8]) -> Answer {
         let result = receive(server, hello);
         let reply = flight(server);
         if reply[0] == RECORD_ALERT {
@@ -224,7 +224,7 @@ mod tls_key_share_tests {
         }
     }
 
-    fn answer_of_default_server(hello: &[u8]) -> Answer {
+    pub fn answer_of_default_server(hello: &[u8]) -> Answer {
         answer(&mut ServerConnection::new(default_server()).unwrap(), hello)
     }
 
