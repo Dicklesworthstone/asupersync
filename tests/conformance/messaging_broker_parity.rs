@@ -928,8 +928,10 @@ mod nats_mod {
                 assert!(!ack.duplicate, "unique test payloads must not deduplicate");
             }
 
+            // The empty pull may be less than one admission interval ago, and
+            // `pull_with_timeout` refuses a second one then. This one waits.
             let messages = consumer
-                .pull_with_timeout(js.client(), &cx, 3, Duration::from_secs(2))
+                .pull_paced_with_timeout(js.client(), &cx, 3, Duration::from_secs(2))
                 .await
                 .expect("pull JetStream payloads");
             assert_eq!(messages.len(), 3, "durable pull must return all payloads");

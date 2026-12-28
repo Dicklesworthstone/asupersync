@@ -694,22 +694,33 @@ impl QuicRetryConformanceHarness {
             TestCategory::ProtocolOrdering,
             RequirementLevel::Must,
             || {
-                let versions = [0x0000_0001, 0xff00_001d, 0x00000000]; // Various QUIC versions
-
-                for version in versions {
+                let encode_retry = |version: u32, token: Vec<u8>| -> Result<Vec<u8>, String> {
                     let retry = RetryHeader {
                         version,
                         dst_cid: ConnectionId::new(&[0x01]).map_err(to_string)?,
                         src_cid: ConnectionId::new(&[0x02]).map_err(to_string)?,
-                        token: vec![0x42],
+                        token,
                         integrity_tag: [0x00; 16],
                     };
-
                     let mut encoded = Vec::new();
-                    PacketHeader::Retry(retry.clone())
+                    PacketHeader::Retry(retry)
                         .encode(&mut encoded)
                         .map_err(to_string)?;
+                    Ok(encoded)
+                };
 
+                // Version 0 marks a Version Negotiation packet (RFC 9000
+                // Section 17.2.1), so nothing with it is a Retry. With a token
+                // of four bytes, the rest is even a valid list of versions.
+                for token in [vec![0x42], vec![0x42; 4]] {
+                    let encoded = encode_retry(0, token)?;
+                    if let Ok((decoded, _)) = PacketHeader::decode(&encoded, 0) {
+                        return Err(format!("version 0 was decoded as {decoded:?}"));
+                    }
+                }
+
+                for version in [0x0000_0001, 0xff00_001d] {
+                    let encoded = encode_retry(version, vec![0x42])?;
                     let (decoded, _) = PacketHeader::decode(&encoded, 0).map_err(to_string)?;
                     match decoded {
                         PacketHeader::Retry(decoded_retry) => {

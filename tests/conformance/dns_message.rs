@@ -740,7 +740,9 @@ impl DnsMessageConformanceHarness {
     }
 
     /// HID002: a response whose ID differs from the query's is rejected by the
-    /// parser and by the resolver, even when it carries a usable answer.
+    /// parser. The resolver ignores it, even when it carries a usable answer,
+    /// and returns the answer of the genuine reply behind it. If it gave up
+    /// instead, one forged packet would end a lookup (RFC 5452 Section 9.1).
     fn test_id_mismatch_rejection(&self) -> Result<(), String> {
         let response = create_a_response(0x5678);
         expect_parse_ok(
@@ -750,23 +752,45 @@ impl DnsMessageConformanceHarness {
         )?;
         expect_parse_protocol_error("ID 0x5678 answering query 0x1234", &response, 0x1234)?;
 
-        let server = LoopbackNameserver::start(|query: &[u8], _transport: Transport| {
-            let mut response = create_dns_response_to_query(
-                query,
-                FLAGS_RESPONSE,
-                &[create_mx_record(QNAME_PTR, 10, "mail.example.com")],
-            );
-            let spoofed = u16::from_be_bytes([response[0], response[1]]).wrapping_add(1);
-            response[..2].copy_from_slice(&spoofed.to_be_bytes());
-            Some(response)
+        // `LoopbackNameserver` sends one reply for each query; this needs two.
+        let socket = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .map_err(|err| format!("bind loopback UDP nameserver: {err}"))?;
+        socket
+            .set_read_timeout(Some(LOOKUP_TIMEOUT))
+            .map_err(|err| format!("set loopback UDP read timeout: {err}"))?;
+        let addr = socket
+            .local_addr()
+            .map_err(|err| format!("read loopback UDP nameserver address: {err}"))?;
+        let nameserver = thread::spawn(move || -> io::Result<()> {
+            let mut buf = [0u8; 4096];
+            let (len, peer) = socket.recv_from(&mut buf)?;
+            let reply = |exchange: &str| {
+                create_dns_response_to_query(
+                    &buf[..len],
+                    FLAGS_RESPONSE,
+                    &[create_mx_record(QNAME_PTR, 10, exchange)],
+                )
+            };
+            let mut forged = reply("forged.example.com");
+            let id = u16::from_be_bytes([forged[0], forged[1]]).wrapping_add(1);
+            forged[..2].copy_from_slice(&id.to_be_bytes());
+            socket.send_to(&forged, peer)?;
+            socket.send_to(&reply("mail.example.com"), peer)?;
+            Ok(())
+        });
+        let records = lookup_mx_records(&loopback_resolver(addr), "example.com");
+        nameserver
+            .join()
+            .map_err(|_| "the loopback nameserver panicked".to_string())?
+            .map_err(|err| format!("the loopback nameserver failed: {err}"))?;
+        let records = records.map_err(|err| {
+            format!("a reply with another ID ended the lookup before the genuine reply: {err:?}")
         })?;
-        let resolver = loopback_resolver(server.addr);
-        match lookup_mx_records(&resolver, "example.com") {
-            Err(DnsError::Protocol(_)) => Ok(()),
-            other => Err(format!(
-                "resolver must reject a response whose ID does not echo its query, got {other:?}"
-            )),
-        }
+        expect_mx_records(
+            "MX after a reply with another ID",
+            &records,
+            &[(10, "mail.example.com")],
+        )
     }
 
     /// HID003: ID 0 is an ordinary 16-bit value to the parser.
@@ -1402,7 +1426,10 @@ impl DnsMessageConformanceHarness {
     }
 
     /// GLD005: the CNAME-chain golden parses, and replayed to the resolver
-    /// www.example.com resolves through the alias to 192.0.2.1.
+    /// www.example.com resolves through the alias to 192.0.2.1. The golden
+    /// carries the address of the target too, so the resolver may use it
+    /// without a second query (RFC 1034 Section 5.3.3). When a reply carries
+    /// the alias alone, the resolver has to ask for the target.
     fn test_cname_chain_golden_vector(&self) -> Result<(), String> {
         expect_parse_ok("CNAME-chain golden", GOLDEN_CNAME_CHAIN_RESPONSE, QUERY_ID)?;
         let server = start_golden_nameserver()?;
@@ -1410,6 +1437,32 @@ impl DnsMessageConformanceHarness {
         let addresses = lookup_ip_addrs(&resolver, "www.example.com")
             .map_err(|err| format!("CNAME-chain golden replay failed in production: {err:?}"))?;
         expect_addresses("CNAME-chain golden replay", &addresses, &[[192, 0, 2, 1]])?;
+
+        let www_a_query = create_expected_resolver_query(QUERY_ID, "www.example.com", TYPE_A);
+        let server = LoopbackNameserver::start(move |query: &[u8], _transport: Transport| {
+            if query == GOLDEN_A_QUERY {
+                return Some(GOLDEN_A_RESPONSE.to_vec());
+            }
+            let answers = if query == www_a_query.as_slice() {
+                vec![create_resource_record(
+                    QNAME_PTR,
+                    TYPE_CNAME,
+                    CLASS_IN,
+                    TTL,
+                    &encoded_name("example.com"),
+                )]
+            } else {
+                Vec::new()
+            };
+            Some(create_dns_response_to_query(
+                query,
+                FLAGS_RESPONSE,
+                &answers,
+            ))
+        })?;
+        let addresses = lookup_ip_addrs(&loopback_resolver(server.addr), "www.example.com")
+            .map_err(|err| format!("production did not follow a lone CNAME: {err:?}"))?;
+        expect_addresses("address behind a lone CNAME", &addresses, &[[192, 0, 2, 1]])?;
 
         if server
             .queries()
