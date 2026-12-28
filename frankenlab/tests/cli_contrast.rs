@@ -16,8 +16,9 @@ use asupersync::trace::raptorq_journal_writer::{
     DurableTraceJournal, DurableTraceJournalConfig, stripe_file_name,
 };
 use asupersync::types::Time;
-use cli_contrast::{Ask, Place, Program, Row, check, commands, known_gap, missing, row};
-use cli_contrast::{rows_of, worker_that_fails_once};
+use cli_contrast::{
+    Ask, Place, Program, Row, check, commands, missing, row, worker_that_fails_once,
+};
 
 const FRANKENLAB: Program = Program {
     name: "frankenlab",
@@ -139,8 +140,6 @@ fn deliveries(place: &Place) {
     place.write("trace.json", trace);
 }
 
-/// The bead about commands that give both subjects the same answer today.
-const GAP: &str = "asupersync-bi2462.320";
 const NEVER_RESTARTED: &str = "the worker is never restarted";
 
 const ROWS: &[Row] = &[
@@ -161,16 +160,13 @@ const ROWS: &[Row] = &[
         ["true", "false"],
     ),
     // Replaying is about the same run again, so the exit code stays 0. The verdict is a field.
-    known_gap(
-        GAP,
-        row(
-            "replay",
-            NEVER_RESTARTED,
-            Ask::Files(scenario, "scenario.yaml"),
-            [0, 0],
-            "/passed",
-            ["true", "false"],
-        ),
+    row(
+        "replay",
+        NEVER_RESTARTED,
+        Ask::Files(scenario, "scenario.yaml"),
+        [0, 0],
+        "/passed",
+        ["true", "false"],
     ),
     row(
         "explore",
@@ -180,20 +176,17 @@ const ROWS: &[Row] = &[
         "/failed",
         ["0", "3"],
     ),
-    known_gap(
-        GAP,
-        row(
-            "explore",
-            "a search without a seed",
-            Ask::Steps(|place| {
-                place.write("scenario.yaml", worker_that_fails_once(1));
-                let seeds = if place.broken { "0" } else { "3" };
-                place.ask(&format!("scenario.yaml --seeds {seeds}"))
-            }),
-            [0, 1],
-            "/passed",
-            ["3", "0"],
-        ),
+    row(
+        "explore",
+        "a search without a seed",
+        Ask::Steps(|place| {
+            place.write("scenario.yaml", worker_that_fails_once(1));
+            let seeds = if place.broken { "0" } else { "3" };
+            place.ask(&format!("scenario.yaml --seeds {seeds}"))
+        }),
+        [0, 1],
+        "/passed",
+        ["3", "0"],
     ),
     row(
         "cancel",
@@ -282,17 +275,6 @@ fn frankenlab_examines_its_subject() {
         FRANKENLAB,
         "E2E-CONTRAST-FRANKENLAB",
         "frankenlab_examines_its_subject",
-        &rows_of(&[ROWS], false),
-    );
-}
-
-#[test]
-fn known_gaps_of_frankenlab() {
-    check(
-        PROGRAMS,
-        FRANKENLAB,
-        "E2E-CONTRAST-FRANKENLAB-GAPS",
-        "known_gaps_of_frankenlab",
-        &rows_of(&[ROWS], true),
+        ROWS,
     );
 }

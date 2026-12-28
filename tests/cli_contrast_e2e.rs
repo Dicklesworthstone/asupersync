@@ -25,12 +25,7 @@ mod services;
 #[path = "cli_contrast_e2e/workspace.rs"]
 mod workspace;
 
-use cli_contrast::{
-    Ask, Program, Row, check, commands, demand, fixture, lines_for, missing, row, rows_of,
-};
-
-/// The bead about commands that cannot tell the two subjects apart. Its rows are red until then.
-const GAP: &str = "asupersync-bi2462.320";
+use cli_contrast::{Ask, Program, Row, check, commands, demand, fixture, lines_for, missing, row};
 
 const ASUPERSYNC: Program = Program {
     name: "asupersync",
@@ -65,14 +60,12 @@ const OF_ASUPERSYNC: Tables = &[
 const OF_ASUPERSYNC_ATP: Tables = &[
     atp_files::FILES,
     atp_files::LOCAL,
-    atp_files::GAPS,
     services::RELAY,
     services::MAILBOX,
     services::SERVICES,
-    services::GAPS,
 ];
 const OF_ATP: Tables = &[atp_program::PROGRAM, atp_program::LOCAL, live::LIVE];
-const OF_ATPD: Tables = &[atpd::DAEMON, atpd::GAPS];
+const OF_ATPD: Tables = &[atpd::DAEMON];
 
 /// Prints the commands of the program, for the script, and compares them with the rows.
 fn covered(program: Program, tables: &[&[Row]]) {
@@ -92,7 +85,7 @@ fn every_command_has_a_row() {
 }
 
 fn look(program: Program, scenario: &str, test: &str, tables: Tables) {
-    check(PROGRAMS, program, scenario, test, &rows_of(tables, false));
+    check(PROGRAMS, program, scenario, test, &tables.concat());
 }
 
 #[test]
@@ -132,26 +125,6 @@ fn the_examples_in_the_help_work() {
     let test = "the_examples_in_the_help_work";
     let scenario = "E2E-CONTRAST-EXAMPLES";
     look(ASUPERSYNC, scenario, test, &[examples::EXAMPLES]);
-}
-
-#[test]
-fn known_gaps_of_asupersync() {
-    let test = "known_gaps_of_asupersync";
-    let rows = rows_of(&[OF_ASUPERSYNC, OF_ASUPERSYNC_ATP].concat(), true);
-    check(
-        PROGRAMS,
-        ASUPERSYNC,
-        "E2E-CONTRAST-ASUPERSYNC-GAPS",
-        test,
-        &rows,
-    );
-}
-
-#[test]
-fn known_gaps_of_atpd() {
-    let test = "known_gaps_of_atpd";
-    let rows = rows_of(OF_ATPD, true);
-    check(PROGRAMS, ATPD, "E2E-CONTRAST-ATPD-GAPS", test, &rows);
 }
 
 /// Rows that would pass if this file looked at nothing itself. Each has to be red, and to say why.

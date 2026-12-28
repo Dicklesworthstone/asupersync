@@ -185,12 +185,15 @@ pub struct AtpVerifyArgs {
     #[arg(value_name = "BUNDLE_PATH")]
     pub bundle_path: PathBuf,
     /// Require all verification stages to pass
+    ///
+    /// A bundle file keeps only the id of its manifest commit, so the stage `manifest_commit` cannot
+    /// be checked for a file, and this option refuses every one. The answer names each failed stage.
     #[arg(long = "strict", action = ArgAction::SetTrue)]
     pub strict: bool,
     /// Minimum chunk verification coverage (0.0 to 1.0)
     #[arg(long = "min-coverage", default_value = "0.95")]
     pub min_coverage: f64,
-    /// Enable strict replay validation
+    /// Refuse replay pointers that are invalid or that point into an incomplete journal
     #[arg(long = "strict-replay", action = ArgAction::SetTrue)]
     pub strict_replay: bool,
     /// Show detailed verification report

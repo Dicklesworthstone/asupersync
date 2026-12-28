@@ -15,6 +15,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::{NamedTempFile, tempdir};
 
 fn asupersync_bin() -> PathBuf {
@@ -944,6 +945,69 @@ fn acceptance_3_bounded_seed_second_peer_retrieve_stop_withdrawal_and_terminal_a
     assert_eq!(final_rec.bytes_served_total, 48 * 1024);
     assert!(final_rec.terminal_accounting.is_some());
 
+    svc.shutdown();
+}
+
+/// The file is replaced all the time, so the command and the service read different bytes sooner or
+/// later. Then `--verify` fails, and nobody can fetch what the command has not seen.
+#[test]
+fn seed_verify_withdraws_a_seed_of_other_bytes() {
+    let tmp = tempdir().expect("tempdir");
+    let (svc, _dir_path, _secrets) =
+        start_controlled_service(&tmp.path().join("svc"), 1_700_030_000);
+    let addr = svc.addr().to_string();
+    let source = tmp.path().join("changing.bin");
+    fs::write(&source, "0").expect("write the source");
+    let token = token_file("SECRET_TOKEN_ALICE_9911");
+    let seed = || {
+        run_cli(&[
+            "--format",
+            "json",
+            "atp",
+            "seed",
+            source.to_str().unwrap(),
+            "--policy",
+            "peers-only",
+            "--verify",
+            "--service",
+            &addr,
+            "--caller",
+            "alice",
+            "--auth-token-file",
+            &token,
+        ])
+    };
+    let steady = seed();
+    assert!(steady.status.success(), "{steady:?}");
+    assert_eq!(parse_stdout_json(&steady)["sha256"], sha256_hex(b"0"));
+    assert_eq!(svc.active_seed_worker_count(), 1);
+
+    let stop = AtomicBool::new(false);
+    let (refused, accepted) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for number in 1_u64.. {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let next = tmp.path().join("next.bin");
+                fs::write(&next, number.to_string()).expect("write the next source");
+                fs::rename(&next, &source).expect("replace the source");
+            }
+        });
+        let mut accepted = 0;
+        let refused = (0..500).find_map(|_| {
+            let answer = seed();
+            accepted += usize::from(answer.status.success());
+            (!answer.status.success()).then_some(answer)
+        });
+        stop.store(true, Ordering::Relaxed);
+        (refused, accepted)
+    });
+    let refused = parse_stderr_json(&refused.expect("500 times both have read the same"));
+    assert_eq!(refused["type"], "seed_integrity_mismatch", "{refused}");
+    let detail = refused["detail"].as_str().expect("a detail");
+    assert!(detail.ends_with("The seed was withdrawn"), "{detail}");
+    assert_eq!(svc.active_seed_worker_count(), 1 + accepted);
     svc.shutdown();
 }
 

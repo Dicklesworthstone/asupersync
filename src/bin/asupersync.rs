@@ -772,7 +772,7 @@ struct AtpSeedArgs {
     #[arg(long = "tag", value_delimiter = ',')]
     tags: Vec<String>,
 
-    /// Verify seed integrity before caching
+    /// Read SOURCE here as well, and withdraw the seed if the service has read other bytes
     #[arg(long = "verify", action = clap::ArgAction::SetTrue)]
     verify_integrity: bool,
 
@@ -1758,23 +1758,7 @@ fn digest_path_tree_inner(
     } else if metadata.is_file() {
         hash_len_prefixed(hasher, b"file");
         hasher.update(metadata.len().to_be_bytes());
-        let mut file = File::open(path).map_err(|err| {
-            CliError::new("source_read_error", "Failed to read source file")
-                .detail(format!("Path: {}, Error: {}", path.display(), err))
-                .exit_code(ExitCode::USER_ERROR)
-        })?;
-        let mut buffer = vec![0u8; 64 * 1024].into_boxed_slice();
-        loop {
-            let read = file.read(&mut buffer).map_err(|err| {
-                CliError::new("source_read_error", "Failed to read source file")
-                    .detail(format!("Path: {}, Error: {}", path.display(), err))
-                    .exit_code(ExitCode::USER_ERROR)
-            })?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-        }
+        hash_file_contents(path, hasher)?;
     } else if metadata.file_type().is_symlink() {
         hash_len_prefixed(hasher, b"symlink");
         let target = fs::read_link(path).map_err(|err| {
@@ -1788,6 +1772,23 @@ fn digest_path_tree_inner(
         hasher.update(metadata.len().to_be_bytes());
     }
     Ok(())
+}
+
+fn hash_file_contents(path: &Path, hasher: &mut Sha256) -> Result<(), CliError> {
+    let failed = |err: io::Error| {
+        CliError::new("source_read_error", "Failed to read source file")
+            .detail(format!("Path: {}, Error: {}", path.display(), err))
+            .exit_code(ExitCode::USER_ERROR)
+    };
+    let mut file = File::open(path).map_err(failed)?;
+    let mut buffer = vec![0u8; 64 * 1024].into_boxed_slice();
+    loop {
+        let read = file.read(&mut buffer).map_err(failed)?;
+        if read == 0 {
+            return Ok(());
+        }
+        hasher.update(&buffer[..read]);
+    }
 }
 
 // Output structures for new ATP commands
@@ -3707,7 +3708,8 @@ impl AtpTraceEventSummary {
         };
         for row in rows {
             let kind = row.kind.to_ascii_lowercase();
-            if kind.contains("io") {
+            // "region" and "injection" contain "io" as well.
+            if kind.starts_with("io") {
                 summary.disk_events += 1;
                 if kind.contains("error") {
                     summary.error_events += 1;
@@ -6463,6 +6465,12 @@ fn atp_verify(args: &AtpVerifyArgs, output: &mut Output) -> Result<(), CliError>
     let verifier = AtpBundleVerifier::with_policy(policy);
     let result = verifier.verify_bundle(&bundle);
     let verification_failed = result.status.is_failure();
+    let failed_checks: Vec<String> = result
+        .checks
+        .iter()
+        .filter(|check| check.status.is_failure())
+        .map(|check| check.check_name.clone())
+        .collect();
 
     // Prepare output
     let payload = if args.verbose {
@@ -6494,10 +6502,19 @@ fn atp_verify(args: &AtpVerifyArgs, output: &mut Output) -> Result<(), CliError>
 
     // Exit with error code if verification failed
     if verification_failed {
+        let mut detail = format!("Failed checks: {}", failed_checks.join(", "));
+        if args.strict && bundle.commit_record.is_none() {
+            detail.push_str(
+                ". A bundle file keeps only the id of its manifest commit, so --strict cannot check \
+                 manifest_commit and refuses every file. Without --strict it is a warning",
+            );
+        }
         return Err(CliError::new(
             "verification_failed",
             "ATP proof bundle verification failed",
         )
+        .detail(detail)
+        .context("failed_checks", failed_checks)
         .exit_code(ExitCode::USER_ERROR));
     }
 
@@ -6898,7 +6915,7 @@ fn atp_pair(args: &AtpPairArgs, output: &mut Output) -> Result<(), CliError> {
 }
 
 fn atp_seed(args: &AtpSeedArgs, output: &mut Output) -> Result<(), CliError> {
-    use asupersync::atp::discovery_service::DiscoveryRequest;
+    use asupersync::atp::discovery_service::{DiscoveryRequest, DiscoveryResponse};
 
     if args.stop {
         let client = build_atp_discovery_client(&args.discovery, "seed --stop")?;
@@ -6941,9 +6958,13 @@ fn atp_seed(args: &AtpSeedArgs, output: &mut Output) -> Result<(), CliError> {
             .exit_code(ExitCode::USER_ERROR));
     }
 
-    if args.verify_integrity {
-        let _tree_digest = digest_path_tree(&args.source)?;
-    }
+    let source_sha256 = if args.verify_integrity {
+        let mut hasher = Sha256::new();
+        hash_file_contents(&args.source, &mut hasher)?;
+        Some(hex::encode(hasher.finalize()))
+    } else {
+        None
+    };
 
     // Check size limits
     if args.max_size_bytes > 0 {
@@ -6976,6 +6997,30 @@ fn atp_seed(args: &AtpSeedArgs, output: &mut Output) -> Result<(), CliError> {
             tags: args.tags.clone(),
         })
         .map_err(map_discovery_error)?;
+    if let Some(expected) = source_sha256
+        && let DiscoveryResponse::SeedStarted {
+            seed_id, sha256, ..
+        } = &resp
+        && *sha256 != expected
+    {
+        // Nobody should fetch bytes under this name that this command has not seen.
+        let seed_id = seed_id.clone();
+        let withdrawn = client.call(&DiscoveryRequest::SeedStop {
+            seed_id: seed_id.clone(),
+        });
+        return Err(CliError::new(
+            "seed_integrity_mismatch",
+            "The service has read other bytes than this command",
+        )
+        .detail(format!(
+            "SHA-256 of the source: {expected}, of the seed: {sha256}. {}",
+            match withdrawn {
+                Ok(_) => "The seed was withdrawn".to_string(),
+                Err(err) => format!("Seed {seed_id} is still active: {err}"),
+            }
+        ))
+        .exit_code(ExitCode::RUNTIME_ERROR));
+    }
     output
         .write(&JsonOutputValue::new(resp))
         .map_err(output_write_error("ATP seed start"))?;
@@ -8365,7 +8410,7 @@ fn atp_bench(args: &AtpBenchArgs, output: &mut Output) -> Result<(), CliError> {
         .sum();
     let destination_hashes_verified = samples
         .iter()
-        .filter(|s| s.succeeded && (args.verify_dir.is_none() || s.destination_hash_verified))
+        .filter(|s| s.succeeded && s.destination_hash_verified)
         .count() as u64;
 
     if succeeded_transfers == 0 {
@@ -13007,6 +13052,7 @@ fn lab_replay(args: &LabReplayArgs, output: &mut Output) -> Result<(), CliError>
         scenario: args.scenario.display().to_string(),
         scenario_id: first.scenario_id.clone(),
         deterministic,
+        passed: first.passed(),
         seed: first.seed,
         event_hash: first.certificate.event_hash,
         schedule_hash: first.certificate.schedule_hash,
@@ -13083,6 +13129,11 @@ fn lab_explore(args: &LabExploreArgs, output: &mut Output) -> Result<(), CliErro
                 result.first_failure_seed.unwrap_or(0),
             ))
             .exit_code(ExitCode::TEST_FAILURE));
+    }
+    if result.seeds_explored == 0 {
+        return Err(CliError::new("no_seed_explored", "No seed was explored")
+            .detail("--seeds must be at least 1")
+            .exit_code(ExitCode::USER_ERROR));
     }
 
     Ok(())
@@ -15895,6 +15946,8 @@ struct LabReplayOutput {
     scenario: String,
     scenario_id: String,
     deterministic: bool,
+    /// Whether the scenario passed. Two runs can agree on a failure.
+    passed: bool,
     seed: u64,
     event_hash: u64,
     schedule_hash: u64,
@@ -15919,6 +15972,10 @@ impl Outputtable for LabReplayOutput {
         let mut lines = vec![
             format!("Replay: {} [{}]", self.scenario_id, status),
             format!("Scenario: {}", self.scenario),
+            format!(
+                "Scenario result: {}",
+                if self.passed { "PASS" } else { "FAIL" }
+            ),
             format!("Seed: {}", self.seed),
             format!(
                 "Certificate: event_hash={}, schedule_hash={}, trace_fingerprint={}, steps={}{empty_run}",
@@ -15991,7 +16048,11 @@ impl LabExploreOutput {
 
 impl Outputtable for LabExploreOutput {
     fn human_format(&self) -> String {
-        let status = if self.failed == 0 { "PASS" } else { "FAIL" };
+        let status = if self.failed == 0 && self.seeds_explored > 0 {
+            "PASS"
+        } else {
+            "FAIL"
+        };
         let mut lines = vec![
             format!("Exploration: {} [{}]", self.scenario_id, status),
             format!("Seeds: {}/{} passed", self.passed, self.seeds_explored),

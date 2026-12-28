@@ -2,8 +2,7 @@
 //!
 //! The program prints text, so a field is what stands behind a few words of it.
 
-use crate::GAP;
-use crate::cli_contrast::{Answer, Ask, Place, Row, known_gap, row};
+use crate::cli_contrast::{Answer, Ask, Place, Row, row};
 use crate::services::until_stopped;
 use crate::workspace::cut;
 use serde_json::json;
@@ -207,6 +206,14 @@ pub const DAEMON: &[Row] = &[
         ["-", "*"],
     ),
     row(
+        "diagnostics",
+        ANOTHER,
+        Ask::Steps(ask_about_it),
+        [0, 0],
+        "~Status: ❌ STOPPED ",
+        ["-", "(stale PID file)"],
+    ),
+    row(
         "init",
         "the folder has an identity already",
         Ask::Files(taken, "--new-identity --data-dir data"),
@@ -247,16 +254,3 @@ pub const DAEMON: &[Row] = &[
         ["daemon identity", "-"],
     ),
 ];
-
-/// Any process with the number of the daemon counts as the daemon.
-pub const GAPS: &[Row] = &[known_gap(
-    GAP,
-    row(
-        "diagnostics",
-        ANOTHER,
-        Ask::Steps(ask_about_it),
-        [0, 0],
-        "~Status: ❌ STOPPED ",
-        ["-", "(stale PID file)"],
-    ),
-)];

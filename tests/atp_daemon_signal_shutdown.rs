@@ -1554,6 +1554,10 @@ fn atpd_stop_never_signals_a_process_that_is_not_an_atp_daemon() {
         .spawn()
         .expect("spawn a bystander process");
     write_file(&pid_file, bystander.id().to_string().as_bytes());
+    let diagnosed = atpd_command(&root)
+        .arg("diagnostics")
+        .output()
+        .expect("run atpd diagnostics on a stale PID file");
     let stale = atpd_command(&root)
         .arg("stop")
         .output()
@@ -1573,6 +1577,12 @@ fn atpd_stop_never_signals_a_process_that_is_not_an_atp_daemon() {
     let mut problems = Vec::new();
     if !bystander_alive {
         problems.push("`atpd stop` signalled a process that is not an ATP daemon".to_string());
+    }
+    let diagnosis = String::from_utf8_lossy(&diagnosed.stdout);
+    if diagnosis.contains("RUNNING") || !diagnosis.contains("STOPPED (stale PID file)") {
+        problems.push(format!(
+            "`atpd diagnostics` took another program for the daemon: {diagnosis:?}"
+        ));
     }
     if !stale.status.success()
         || !String::from_utf8_lossy(&stale.stdout).contains("stale PID file")

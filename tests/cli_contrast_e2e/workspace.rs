@@ -1,9 +1,6 @@
 //! `asupersync trace`, `lab`, `conformance`, `doctor` and `remote`.
 
-use crate::GAP;
-use crate::cli_contrast::{
-    Answer, Ask, Place, Row, fixed, fixture, known_gap, row, worker_that_fails_once,
-};
+use crate::cli_contrast::{Answer, Ask, Place, Row, fixed, fixture, row, worker_that_fails_once};
 use asupersync::cli::doctor::{
     DOCTOR_EVIDENCE_SCHEMA_VERSION, DoctorEvidenceBundle, RuntimeArtifact,
     core_diagnostics_report_bundle,
@@ -198,16 +195,13 @@ pub const LAB: &[Row] = &[
         ["true", "false"],
     ),
     // Replaying is about the same run again, so the exit code stays 0. The verdict is a field.
-    known_gap(
-        GAP,
-        row(
-            "lab replay",
-            "the worker is never restarted",
-            Ask::Files(scenario, "scenario.yaml"),
-            [0, 0],
-            "/passed",
-            ["true", "false"],
-        ),
+    row(
+        "lab replay",
+        "the worker is never restarted",
+        Ask::Files(scenario, "scenario.yaml"),
+        [0, 0],
+        "/passed",
+        ["true", "false"],
     ),
     row(
         "lab explore",

@@ -38,20 +38,11 @@ declare -A SCENARIO_OF=(
     [atpd_examines_its_subject]=E2E-CONTRAST-ATPD
     [the_guardrail_scripts_examine_their_subject]=E2E-CONTRAST-GUARDRAILS
     [the_examples_in_the_help_work]=E2E-CONTRAST-EXAMPLES
-    [known_gaps_of_asupersync]=E2E-CONTRAST-ASUPERSYNC-GAPS
-    [known_gaps_of_atpd]=E2E-CONTRAST-ATPD-GAPS
     [frankenlab_examines_its_subject]=E2E-CONTRAST-FRANKENLAB
-    [known_gaps_of_frankenlab]=E2E-CONTRAST-FRANKENLAB-GAPS
 )
 # suite_judge in scripts/e2e_suite_lib.sh says how the rows and these lists decide.
 SCENARIOS=("${SCENARIO_OF[@]}")
-# The rows of the known gaps. Without its defect such a row fails with another text.
-GAP="asupersync-bi2462.320|known gap asupersync-bi2462.320"
-EXPECTED_RED=(                    # ("SCENARIO|BEAD|TEXT of the failure")
-    "E2E-CONTRAST-ASUPERSYNC-GAPS|${GAP}"
-    "E2E-CONTRAST-ATPD-GAPS|${GAP}"
-    "E2E-CONTRAST-FRANKENLAB-GAPS|${GAP}"
-)
+EXPECTED_RED=()                   # ("SCENARIO|BEAD|TEXT of the failure")
 NOT_RUN=()                        # ("SCENARIO|REASON|WHAT IT WAITS FOR")
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -81,7 +72,6 @@ TEST_FILTER="${1:-}"
 if [[ -n "$TEST_FILTER" ]]; then
     only="${SCENARIO_OF[$TEST_FILTER]:-}"
     SCENARIOS=(${only:+"$only"})
-    [[ "$only" == *-GAPS ]] && EXPECTED_RED=("${only}|${GAP}") || EXPECTED_RED=()
 fi
 
 export TEST_LOG_LEVEL="${TEST_LOG_LEVEL:-trace}"

@@ -701,6 +701,31 @@ fn acceptance_3_live_endpoint_benchmark_and_send_explain_validation_and_fail_clo
     let tput = bench_json["throughput_mbps"].as_f64().unwrap();
     assert!(tput.is_finite() && tput > 0.0, "expected positive measured throughput, got {tput}");
 
+    // Without a folder to look into, nobody has read what arrived.
+    let unseen_out_dir = tmp.path().join("bench-unseen-out");
+    let bench_unseen = run_cli(&[
+        "--format",
+        "json",
+        "atp",
+        "bench",
+        "throughput",
+        "--target",
+        &listen_addr,
+        "--duration",
+        "20",
+        "--iterations",
+        "1",
+        "--concurrency",
+        "1",
+        "--transfer-size",
+        "32768",
+        "--output-dir",
+        unseen_out_dir.to_str().unwrap(),
+    ]);
+    let unseen_json = parse_stdout_json(&bench_unseen);
+    assert_eq!(unseen_json["succeeded_transfers"], 1);
+    assert_eq!(unseen_json["destination_hashes_verified"], 0);
+
     let samples = bench_json["samples"].as_array().expect("detailed samples");
     assert_eq!(samples.len(), 6);
     for sample in samples {

@@ -261,7 +261,8 @@ pub struct VerificationPolicy {
     pub require_all_stages: bool,
     /// Minimum chunk verification coverage required.
     pub min_chunk_coverage: f64,
-    /// Whether to strictly validate replay pointers.
+    /// Whether replay pointers that cannot be replayed fail the verification: a pointer that is
+    /// invalid in itself, or any pointer into an incomplete journal. If not, the report says so.
     pub strict_replay_validation: bool,
     /// Custom policy requirements.
     pub custom_policies: BTreeMap<String, String>,
@@ -886,10 +887,14 @@ impl AtpBundleVerifier {
             });
         }
 
+        let unusable_pointers =
+            invalid_pointer_count > 0 || (replay_supported && !bundle.journal.is_complete);
         checks.push(VerificationCheck {
             check_name: "replay_capability".to_string(),
             category: VerificationCategory::ReplayCapability,
-            status: if replay_supported {
+            status: if self.policy.strict_replay_validation && unusable_pointers {
+                VerificationStatus::Failed
+            } else if replay_supported {
                 VerificationStatus::Passed
             } else {
                 VerificationStatus::PassedWithWarnings

@@ -2,8 +2,7 @@
 //!
 //! The discovery and the transfer service have no command of their own: they run in the test.
 
-use crate::GAP;
-use crate::cli_contrast::{Answer, Ask, Place, Row, known_gap, row};
+use crate::cli_contrast::{Answer, Ask, Place, Row, row};
 use asupersync::atp::discovery_service::{
     AtpDiscoveryClient, AtpDiscoveryService, DiscoveryPeerAccount, DiscoveryRequest,
     DiscoveryResponse, DiscoveryServiceConfig,
@@ -685,6 +684,14 @@ pub const SERVICES: &[Row] = &[
         ["-", "atp_bench_endpoint_unreachable"],
     ),
     row(
+        "atp bench",
+        "nobody can look at what has arrived",
+        Ask::Steps(unseen_bench),
+        [0, 0],
+        "/destination_hashes_verified",
+        ["1", "0"],
+    ),
+    row(
         "atp pair initiate",
         "the service belongs to somebody else",
         Ask::Steps(pair_initiate),
@@ -797,16 +804,3 @@ pub const SERVICES: &[Row] = &[
         ["published", "checkpointed"],
     ),
 ];
-
-/// The command counts what it has not read as verified.
-pub const GAPS: &[Row] = &[known_gap(
-    GAP,
-    row(
-        "atp bench",
-        "nobody can look at what has arrived",
-        Ask::Steps(unseen_bench),
-        [0, 0],
-        "/destination_hashes_verified",
-        ["1", "0"],
-    ),
-)];

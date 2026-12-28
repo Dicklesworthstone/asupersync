@@ -178,6 +178,7 @@ asupersync lab replay <scenario.yaml> \
    (requested vs resolved event range) for targeted forensic slices.
 5. Replay output must include:
    - certificate identity (`event_hash`, `schedule_hash`, `trace_fingerprint`)
+   - `passed`, the verdict of the scenario, which `deterministic` does not contain
    - divergence payload when deterministic replay fails
    - exact rerun command payloads (`provenance.rerun_commands`)
 

@@ -1316,6 +1316,7 @@ fn replay_artifact_test_report() -> LabReplayOutput {
         scenario: "examples/scenarios/smoke_happy_path.yaml".to_string(),
         scenario_id: "smoke-happy-path".to_string(),
         deterministic: true,
+        passed: true,
         seed: 42,
         event_hash: 100,
         schedule_hash: 200,
@@ -1341,6 +1342,89 @@ fn replay_artifact_test_report() -> LabReplayOutput {
         },
         divergence: None,
     }
+}
+
+/// A worker that fails once. Without a restart its scenario fails, in the same way at every run.
+fn scenario_with_restarts(folder: &Path, max_restarts: u8) -> PathBuf {
+    let path = folder.join(format!("restarts-{max_restarts}.yaml"));
+    let scenario = format!(
+        "id: worker-fails-once\n\
+         participants:\n  \
+         - {{name: owner, role: supervisor, properties: {{max_restarts: {max_restarts}}}}}\n  \
+         - {{name: child, role: worker, properties: {{fail_times: 1}}}}\n"
+    );
+    fs::write(&path, scenario).expect("write scenario");
+    path
+}
+
+#[test]
+fn lab_replay_says_whether_the_scenario_passed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    for (max_restarts, passed) in [(1, true), (0, false)] {
+        let report = temp.path().join(format!("report-{max_restarts}.json"));
+        let args = LabReplayArgs {
+            scenario: scenario_with_restarts(temp.path(), max_restarts),
+            seed: None,
+            artifact_pointer: None,
+            artifact_output: Some(report.clone()),
+            window_start: 0,
+            window_events: None,
+            json: true,
+        };
+        lab_replay(&args, &mut Output::new(OutputFormat::Json)).expect("two equal runs");
+        let report = fs::read(report).expect("read the report");
+        let report: serde_json::Value = serde_json::from_slice(&report).expect("JSON");
+        assert_eq!(report["deterministic"], true);
+        assert_eq!(report["passed"], passed, "{report}");
+    }
+    let mut report = replay_artifact_test_report();
+    assert!(report.human_format().contains("\nScenario result: PASS\n"));
+    report.passed = false;
+    assert!(report.human_format().contains("\nScenario result: FAIL\n"));
+}
+
+#[test]
+fn lab_explore_without_a_seed_is_no_success() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut args = LabExploreArgs {
+        scenario: scenario_with_restarts(temp.path(), 1),
+        seeds: 2,
+        start_seed: 0,
+        json: false,
+    };
+    let mut output = Output::new(OutputFormat::Json);
+    lab_explore(&args, &mut output).expect("two seeds pass");
+    args.seeds = 0;
+    let error = lab_explore(&args, &mut output).expect_err("nothing was explored");
+    assert_eq!(error.error_type, "no_seed_explored");
+}
+
+#[test]
+fn trace_summary_counts_each_event_under_its_own_kind() {
+    let row = |kind: &str| TraceEventRow {
+        index: 0,
+        kind: kind.to_string(),
+        time_nanos: None,
+        event: ReplayEvent::RngSeed { seed: 1 },
+    };
+    let summary = |kinds: &[&str]| {
+        let rows: Vec<_> = kinds.iter().map(|kind| row(kind)).collect();
+        let summary = AtpTraceEventSummary::from_rows(&rows);
+        [
+            summary.path_events,
+            summary.repair_events,
+            summary.disk_events,
+            summary.scheduler_events,
+            summary.error_events,
+        ]
+    };
+    let regions = ["RegionCreated", "RegionClosed", "RegionCancelled"];
+    assert_eq!(summary(&regions), [3, 0, 0, 0, 0]);
+    assert_eq!(summary(&["ChaosInjection"]), [0, 1, 0, 0, 0]);
+    let disk = ["IoReady", "IoResult", "IoError"];
+    assert_eq!(summary(&disk), [0, 0, 3, 0, 1]);
+    let scheduler = ["TaskSpawned", "WakerWake", "TimerFired"];
+    assert_eq!(summary(&scheduler), [0, 0, 0, 3, 0]);
 }
 
 #[test]

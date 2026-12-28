@@ -38,8 +38,6 @@ pub struct Row {
     pub defect: &'static str,
     pub ask: Ask,
     pub look: Look,
-    /// The open bead of a command that does not look yet. The row is red until it does.
-    pub gap: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -79,15 +77,6 @@ pub const fn row(
         defect,
         ask,
         look: Look::Differs { exits, field, says },
-        gap: None,
-    }
-}
-
-/// A row that stays red until the command looks: `bead` is the open bead about it.
-pub const fn known_gap(bead: &'static str, row: Row) -> Row {
-    Row {
-        gap: Some(bead),
-        ..row
     }
 }
 
@@ -107,7 +96,6 @@ const fn without_subject(command: &'static str, words: &'static str, look: Look)
         defect: "none: the command reads no subject",
         ask: Ask::Files(|_| (), words),
         look,
-        gap: None,
     }
 }
 
@@ -659,7 +647,7 @@ fn line_for(programs: &'static [Program], program: Program, row: &Row) -> Value 
         "expected_outcome": "passed",
         "duration_ms": elapsed,
     });
-    let mut error = match result {
+    let error = match result {
         Ok(outcome) => {
             line["verdict"] = json!(format!("{:?}", outcome.verdict));
             line["healthy"] = outcome.healthy.in_a_row();
@@ -674,14 +662,6 @@ fn line_for(programs: &'static [Program], program: Program, row: &Row) -> Value 
             format!("the subject could not be prepared: {text}")
         }
     };
-    if let Some(bead) = row.gap {
-        line["known_gap"] = json!(bead);
-        error = if error.is_empty() {
-            format!("{bead} is listed as a known gap, but the command looks now")
-        } else {
-            format!("known gap {bead}: {error}")
-        };
-    }
     let outcome = if error.is_empty() { "passed" } else { "failed" };
     line["observed_outcome"] = json!(outcome);
     if !error.is_empty() {
@@ -777,12 +757,6 @@ fn subcommands(help: &str) -> Vec<String> {
         .filter(|name| *name != "help")
         .map(str::to_owned)
         .collect()
-}
-
-/// The rows of these tables: those of the known gaps, or all others.
-pub fn rows_of(tables: &[&[Row]], known_gaps: bool) -> Vec<Row> {
-    let rows = tables.iter().copied().flatten().copied();
-    rows.filter(|row| row.gap.is_some() == known_gaps).collect()
 }
 
 /// What is wrong with the table: commands without a row, and rows without a command.

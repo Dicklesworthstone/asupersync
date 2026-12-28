@@ -1,15 +1,14 @@
 //! The commands of `asupersync atp` that need only files, and those that the `atp` program shares.
 
-use crate::GAP;
-use crate::cli_contrast::{Answer, Ask, Place, Row, fixed, known_gap, row};
+use crate::cli_contrast::{Answer, Ask, Place, Row, fixed, row};
 use crate::workspace::{events, shorter_trace, trace, two_traces};
 use asupersync::atp::identity::directory::{DeviceRecord, PeerDirectory, PeerRecord};
 use asupersync::atp::manifest::{HashAlgorithm, Manifest};
 use asupersync::atp::object::{ContentId, MetadataPolicy, Object, ObjectGraph};
 use asupersync::atp::proof::serde_types::SerializableContentId;
 use asupersync::atp::proof::{
-    AtpProofBundle, AtpProofBundleBuilder, ChunkBitmap, PeerIdentityInfo, TransferJournal,
-    TransferPathSummary,
+    AtpProofBundle, AtpProofBundleBuilder, AtpReplayPointer, ChunkBitmap, PeerIdentityInfo,
+    TransferJournal, TransferPathSummary,
 };
 use asupersync::atp::verifier::{VerificationEvidence, VerificationStage};
 use asupersync::lab::crashpack::{
@@ -88,6 +87,16 @@ fn miscounted_bundle(place: &Place) {
     if place.broken {
         bundle.chunk_bitmap.bitmap_data[0] ^= 1;
     }
+    write_bundle(place, &bundle);
+}
+
+/// The pointer of the broken bundle ends before it begins.
+fn bundle_with_a_pointer(place: &Place) {
+    let mut bundle = bundle(8);
+    let [start, end] = if place.broken { [9, 3] } else { [3, 9] };
+    let checksum = SerializableContentId::from(&ContentId::from_bytes(b"events"));
+    let pointer = AtpReplayPointer::new("events", start, end, checksum);
+    bundle.replay_pointers.insert("all".to_owned(), pointer);
     write_bundle(place, &bundle);
 }
 
@@ -233,6 +242,26 @@ pub const FILES: &[Row] = &[
         "!/type",
         ["-", "verification_failed"],
     ),
+    // A file has no commit record, so --strict refuses both. The answer says what else is wrong.
+    row(
+        "atp verify",
+        "the bundle counts a chunk that it does not name, and every stage is demanded",
+        Ask::Files(miscounted_bundle, "bundle.json --strict"),
+        [1, 1],
+        "!/context/failed_checks",
+        [
+            r#"["manifest_commit"]"#,
+            r#"["manifest_commit","chunk_coverage"]"#,
+        ],
+    ),
+    row(
+        "atp verify",
+        "a replay pointer ends before it begins",
+        Ask::Files(bundle_with_a_pointer, "bundle.json --strict-replay"),
+        [0, 1],
+        "!/context/failed_checks",
+        ["-", r#"["replay_capability"]"#],
+    ),
     row(
         "atp proof",
         "a chunk did not arrive",
@@ -272,6 +301,27 @@ pub const FILES: &[Row] = &[
         ),
         [0, 0],
         "/event_summary/error_events",
+        ["0", "1"],
+    ),
+    row(
+        "atp trace analyze",
+        "a region was opened",
+        Ask::Files(
+            |place| {
+                let mut events = events();
+                if place.broken {
+                    events.push(ReplayEvent::RegionCreated {
+                        region: CompactRegionId(3),
+                        parent: None,
+                        at_tick: 4,
+                    });
+                }
+                trace(place, "run.trace", &events);
+            },
+            "run.trace",
+        ),
+        [0, 0],
+        "/event_summary/path_events",
         ["0", "1"],
     ),
     row(
@@ -345,45 +395,6 @@ pub const FILES: &[Row] = &[
         [0, 0],
         "/converged",
         ["true", "false"],
-    ),
-];
-
-/// Commands that do not look at everything that they are asked about.
-pub const GAPS: &[Row] = &[
-    known_gap(
-        GAP,
-        row(
-            "atp verify",
-            "the bundle counts a chunk that it does not name, and every stage is demanded",
-            Ask::Files(miscounted_bundle, "bundle.json --strict"),
-            [0, 1],
-            "!/type",
-            ["-", "verification_failed"],
-        ),
-    ),
-    known_gap(
-        GAP,
-        row(
-            "atp trace analyze",
-            "a region was opened",
-            Ask::Files(
-                |place| {
-                    let mut events = events();
-                    if place.broken {
-                        events.push(ReplayEvent::RegionCreated {
-                            region: CompactRegionId(3),
-                            parent: None,
-                            at_tick: 4,
-                        });
-                    }
-                    trace(place, "run.trace", &events);
-                },
-                "run.trace",
-            ),
-            [0, 0],
-            "/event_summary/path_events",
-            ["0", "1"],
-        ),
     ),
 ];
 

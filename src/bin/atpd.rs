@@ -2340,7 +2340,7 @@ fn show_diagnostics(cli: AtpdCli) -> Result<()> {
         match std::fs::read_to_string(&cli.pid_file) {
             Ok(pid_content) => {
                 if let Ok(pid) = pid_content.trim().parse::<u32>() {
-                    if process_is_running(pid) {
+                    if process_is_running(pid) && pid_is_atpd(pid) {
                         println!("  Status: ✅ RUNNING (PID: {})", pid);
                     } else {
                         println!("  Status: ❌ STOPPED (stale PID file)");

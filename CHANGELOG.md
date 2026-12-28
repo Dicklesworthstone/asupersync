@@ -26,6 +26,14 @@ artifacts.
     (`asupersync-bi2462.324`)**: the generated function carried a plain `#[test]`, which was the
     imported macro again. Only the full path `#[asupersync::test]` worked. `#[lab_test]` in a file
     with that import failed in the same way.
+  - **Commands that gave one answer for a sound and a broken subject (`asupersync-bi2462.320`)**:
+    `frankenlab replay` and `asupersync lab replay` say whether the scenario passed (JSON field
+    `passed`; the exit code is unchanged), and an exploration of zero seeds is an error.
+    `asupersync atp verify --strict-replay` refuses replay pointers that cannot be replayed, and a
+    refusal names the checks that failed. `atp seed --verify` compares what the service has read
+    with the source and withdraws a seed of other bytes. `atp bench` without `--verify-dir` counts
+    no destination as verified. `atp trace analyze` no longer files region and chaos events under
+    disk. `atpd diagnostics` calls the daemon running only if the process is an `atpd`.
   - **The crates below this one are at their current releases (`asupersync-bi2462.321`)**:
     both lock files are refreshed, and seven crates move to a new line: `rusqlite` 0.44 (with
     SQLite 3.55.0), `rdkafka` 0.40 (with librdkafka 2.16.0), `lz4_flex` 1.0, `nix` 0.32,

@@ -206,7 +206,8 @@ Replay verified: example-race-condition (seed=42, event_hash=<u64>, schedule_has
 
 If the two runs disagree, FrankenLab reports a divergence. Two runs without a
 step always agree; the line then ends with `(no workload ran)`, and the replay
-has proved nothing. A green replay is a
+has proved nothing. Two runs can also agree on a failure: a second line then says
+that the scenario fails, `--json` has it as `passed`, and the exit code stays 0. A green replay is a
 same-command, same-binary check; it is not a blanket checksum, platform, or
 future-version guarantee.
 

@@ -851,6 +851,7 @@ fn format_replay_result(scenario: &Path, result: &ScenarioRunResult, json: bool)
             "scenario": scenario.display().to_string(),
             "scenario_id": result.scenario_id,
             "deterministic": true,
+            "passed": result.passed(),
             "seed": result.seed,
             "event_hash": result.certificate.event_hash,
             "schedule_hash": result.certificate.schedule_hash,
@@ -866,8 +867,14 @@ fn format_replay_result(scenario: &Path, result: &ScenarioRunResult, json: bool)
         } else {
             ""
         };
+        // The two runs agree. What they agree on can be a failure.
+        let failed = if result.passed() {
+            ""
+        } else {
+            "\nThe scenario fails in both runs"
+        };
         format!(
-            "Replay verified: {} (seed={}, event_hash={}, schedule_hash={}){empty_run}",
+            "Replay verified: {} (seed={}, event_hash={}, schedule_hash={}){empty_run}{failed}",
             result.scenario_id,
             result.seed,
             result.certificate.event_hash,
@@ -885,7 +892,11 @@ fn format_explore_result(result: &ScenarioExplorationResult, json: bool) -> Stri
     if json {
         pretty_json_or(&result.to_json(), "{}")
     } else {
-        let status = if result.all_passed() { "PASS" } else { "FAIL" };
+        let status = if result.all_passed() && result.seeds_explored > 0 {
+            "PASS"
+        } else {
+            "FAIL"
+        };
         let mut lines = vec![
             format!("Exploration: {} [{}]", result.scenario_id, status),
             format!("Seeds: {}/{} passed", result.passed, result.seeds_explored),
@@ -911,7 +922,9 @@ fn cmd_explore(args: ExploreArgs, json: bool) -> Result<(), String> {
     let output = format_explore_result(&result, json);
     println!("{output}");
 
-    if result.all_passed() {
+    if result.seeds_explored == 0 {
+        Err("No seed was explored: --seeds must be at least 1".to_string())
+    } else if result.all_passed() {
         Ok(())
     } else {
         Err(format!(
@@ -3447,6 +3460,37 @@ cancellation:
             assert_eq!(json["fingerprint_basis"], basis);
             assert_eq!(json["steps"].as_u64().map(|steps| steps > 0), Some(ran));
         }
+    }
+
+    #[test]
+    fn a_replay_says_whether_the_scenario_passed() {
+        let path = Path::new("inline.yaml");
+        for (max_restarts, passed) in [(1, true), (0, false)] {
+            let yaml = format!(
+                "id: worker-fails-once\nparticipants:\n  - {{name: owner, role: supervisor, properties: {{max_restarts: {max_restarts}}}}}\n  - {{name: child, role: worker, properties: {{fail_times: 1}}}}\n"
+            );
+            let scenario = parse_scenario(path, &yaml).expect("parse scenario");
+            let replayed = ScenarioRunner::validate_replay(&scenario).expect("replay");
+            let text = format_replay_result(path, &replayed, false);
+            assert!(text.starts_with("Replay verified: "), "{text}");
+            assert_eq!(text.ends_with("\nThe scenario fails in both runs"), !passed);
+            let json: serde_json::Value =
+                serde_json::from_str(&format_replay_result(path, &replayed, true)).expect("JSON");
+            assert_eq!(json["deterministic"], true);
+            assert_eq!(json["passed"], passed, "{json}");
+        }
+    }
+
+    #[test]
+    fn an_exploration_without_a_seed_is_no_success() {
+        let scenario = parse_scenario(Path::new("inline.yaml"), "id: nothing\n").expect("parse");
+        let status = |seeds| {
+            let result = ScenarioRunner::explore_seeds(&scenario, 0, seeds).expect("explore");
+            let text = format_explore_result(&result, false);
+            text.lines().next().expect("a first line").to_string()
+        };
+        assert_eq!(status(1), "Exploration: nothing [PASS]");
+        assert_eq!(status(0), "Exploration: nothing [FAIL]");
     }
 
     #[test]

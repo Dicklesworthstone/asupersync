@@ -150,6 +150,49 @@ fn custom_verification_policy() {
     assert!(result.status.is_success()); // Should pass with relaxed policy
 }
 
+/// `strict_replay_validation` used to be read nowhere.
+#[test]
+fn strict_replay_validation_refuses_pointers_that_cannot_be_replayed() {
+    let pointer = |start, end| {
+        let checksum = SerializableContentId::from(&ContentId::from_bytes(b"events"));
+        crate::atp::proof::replay::AtpReplayPointer::new("events", start, end, checksum)
+    };
+    let verify = |strict, pointer, journal_is_complete| {
+        let mut bundle = create_test_bundle();
+        bundle.replay_pointers.insert("all".to_string(), pointer);
+        bundle.journal.is_complete = journal_is_complete;
+        let policy = VerificationPolicy {
+            strict_replay_validation: strict,
+            ..VerificationPolicy::default()
+        };
+        let result = AtpBundleVerifier::with_policy(policy).verify_bundle(&bundle);
+        let missing = result.report.replay_capability.missing_replay_data;
+        let failed: Vec<_> = result
+            .checks
+            .into_iter()
+            .filter(|check| check.status.is_failure())
+            .map(|check| check.check_name)
+            .collect();
+        (result.status, failed, missing)
+    };
+    for (start, end, complete, missing) in [
+        (9, 3, true, "invalid_replay_pointer"),
+        (3, 9, false, "incomplete_journal"),
+    ] {
+        let refused = verify(true, pointer(start, end), complete);
+        assert_eq!(refused.0, VerificationStatus::Failed, "{missing}");
+        assert_eq!(refused.1, ["replay_capability"], "{missing}");
+        assert_eq!(refused.2, [missing]);
+        // Without the option the verdict is the one of v0.4.3, and the report names the gap.
+        let accepted = verify(false, pointer(start, end), complete);
+        assert_eq!(accepted.0, VerificationStatus::Passed, "{missing}");
+        assert_eq!(accepted.1, [""; 0], "{missing}");
+        assert_eq!(accepted.2, [missing]);
+    }
+    let sound = verify(true, pointer(3, 9), true);
+    assert_eq!((sound.1, sound.2), (Vec::new(), Vec::new()));
+}
+
 #[test]
 fn incomplete_transfer_is_rejected_under_default_policy() {
     // Headline asupersync-u5owrm fix: a transfer missing chunks must NOT pass
