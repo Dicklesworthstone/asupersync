@@ -3,7 +3,7 @@ mod tests {
     use crate::bytes::BytesMut;
     use crate::codec::Decoder;
     use crate::net::atp::protocol::codec::AtpFrameCodec;
-    use crate::net::atp::transport_common::{codec, merkle};
+    use crate::net::atp::transport_common::{codec, merkle, mirror};
     use std::future::Future;
     use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
@@ -120,8 +120,41 @@ mod tests {
             CONTROL_OFFER_EXTENSION,
             CONTROL_ACCEPT_EXTENSION,
             CONTROL_FRAGMENT_EXTENSION,
+            KEEP_ALIVE_OFFER_EXTENSION,
+            mirror::MIRROR_REQUEST_EXTENSION,
+            mirror::MIRROR_ACCEPT_EXTENSION,
+            mirror::MIRROR_PROOF_EXTENSION,
         ]) {
             assert!(seen.insert(id), "duplicate ATP extension {id}");
+        }
+    }
+
+    #[test]
+    fn keep_alives_follow_the_shorter_of_both_limits_and_need_a_known_offer() {
+        let pause = |offered: Duration, own: Duration| {
+            let mut hello = empty(FrameType::Handshake);
+            offer_keep_alive(&mut hello, offered);
+            keep_alive_pause(&hello, own)
+        };
+        let (short, long) = (Duration::from_secs(8), Duration::from_secs(360));
+        assert_eq!(pause(short, long), Some(Duration::from_secs(2)));
+        assert_eq!(pause(long, short), Some(Duration::from_secs(2)));
+        assert_eq!(pause(Duration::MAX, long), Some(Duration::from_secs(90)));
+        assert_eq!(pause(Duration::ZERO, long), Some(Duration::from_millis(10)));
+
+        let mut hello = empty(FrameType::Handshake);
+        assert_eq!(keep_alive_pause(&hello, long), None);
+        for record in [
+            vec![],
+            vec![1, 0, 0, 200],
+            vec![2, 0, 0, 200, 0],
+            vec![1, 0, 0, 200, 0, 0],
+        ] {
+            hello
+                .header
+                .extensions
+                .insert(KEEP_ALIVE_OFFER_EXTENSION, record.clone());
+            assert_eq!(keep_alive_pause(&hello, long), None, "{record:?}");
         }
     }
 

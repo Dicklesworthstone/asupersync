@@ -80,7 +80,7 @@ use crate::net::atp::transport_common::metadata::{
 use crate::net::atp::transport_common::metadata::{
     SyncedStagedFile, sync_staged_regular_file_sync,
 };
-use crate::net::atp::transport_common::mirror::{MirrorGrant, mirror_for_sender, poll_for};
+use crate::net::atp::transport_common::mirror::{MirrorGrant, mirror_for_sender};
 use crate::net::atp::transport_common::publication;
 use crate::net::atp::transport_common::streaming::{
     collect_entries_with_policy, collect_entries_with_policy_filtered,
@@ -583,6 +583,34 @@ struct FrameTransport<S> {
     mirror_request: Option<MirrorRequest>,
     /// Receiver: what came of the request, sent just before the receipt.
     mirror_summary: Option<MirrorSummary>,
+    /// Receiver: for a sender that accepts keep-alives while it waits.
+    keep_alive: Option<KeepAlive>,
+}
+
+/// What a receiver needs to tell a waiting sender that it still works on its disk.
+struct KeepAlive {
+    /// The sender hears from this side this often.
+    pause: Duration,
+    /// Runs from one keep-alive to the next, and only while the sender waits.
+    timer: Option<crate::time::Sleep>,
+    /// The bytes of one keep-alive.
+    frame: Vec<u8>,
+    /// What the network has not taken yet of the last one. Empty if only the flush is left.
+    unsent: Option<Vec<u8>>,
+}
+
+impl KeepAlive {
+    fn new(pause: Duration) -> Result<Self, TransportError> {
+        let frame = Frame::empty(FrameType::KeepAlive)
+            .and_then(|frame| frame.to_wire_bytes())
+            .map_err(|error| TransportError::Frame(error.to_string()))?;
+        Ok(Self {
+            pause,
+            timer: None,
+            frame,
+            unsent: None,
+        })
+    }
 }
 
 impl<S> FrameTransport<S>
@@ -611,6 +639,7 @@ where
             mirror_limit: None,
             mirror_request: None,
             mirror_summary: None,
+            keep_alive: None,
         }
     }
 
@@ -618,9 +647,38 @@ where
         let bytes = frame
             .to_wire_bytes()
             .map_err(|e| TransportError::Frame(e.to_string()))?;
+        // This frame ends the peer's wait, but it must not cut a keep-alive in two.
+        std::future::poll_fn(|task| self.poll_keep_alive(task)).await?;
+        if let Some(keep_alive) = &mut self.keep_alive {
+            keep_alive.timer = None;
+        }
         self.stream.write_all(&bytes).await?;
         self.stream.flush().await?;
         Ok(())
+    }
+
+    /// Writes as much of the last keep-alive as the network takes now.
+    fn poll_keep_alive(
+        &mut self,
+        task: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let Some(keep_alive) = &mut self.keep_alive else {
+            return std::task::Poll::Ready(Ok(()));
+        };
+        let Some(unsent) = &mut keep_alive.unsent else {
+            return std::task::Poll::Ready(Ok(()));
+        };
+        let mut stream = std::pin::Pin::new(&mut self.stream);
+        while !unsent.is_empty() {
+            let written = std::task::ready!(stream.as_mut().poll_write(task, unsent))?;
+            if written == 0 {
+                return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+            }
+            unsent.drain(..written);
+        }
+        std::task::ready!(stream.poll_flush(task))?;
+        keep_alive.unsent = None;
+        std::task::Poll::Ready(Ok(()))
     }
 
     /// Pace the encoded bytes, after compression and delta selection. The
@@ -3436,18 +3494,19 @@ async fn begin_publication(
         .map_err(|_| TransportError::Cancelled)
 }
 
-async fn commit_verified_staging<S>(
+/// Moves the staged entries into the destination, makes that durable, and does what the sender's
+/// mirror request asks for. Returns the committed paths and the report on the request.
+async fn commit_verified_staging(
     cx: &Cx,
-    transport: &mut FrameTransport<S>,
+    mirror: Option<MirrorRequest>,
     dest_dir: &Path,
     manifest: &TransferManifest,
     config: &TransferConfig,
     staging_paths: &[PathBuf],
-) -> Result<Vec<PathBuf>, TransportError>
-where
-    S: AsyncReadExt + AsyncWriteExt + Unpin,
-{
+) -> Result<(Vec<PathBuf>, Option<MirrorSummary>), TransportError> {
     let mut committed_paths = Vec::new();
+    // Commit by atomic rename from staging into the destination. The base path is sanitized so a
+    // hostile `root_name` cannot escape `dest_dir`.
     let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
     let _turn = begin_publication(cx, dest_dir, manifest).await?;
     reject_manifest_destination_link_prefixes(dest_dir, &base, manifest).await?;
@@ -3514,6 +3573,9 @@ where
         )
         .await?;
 
+        // Special files (FIFO/socket/device). A FIFO is recreated via `mkfifo` only when
+        // `allow_special_files` is set; everything else (sockets, device nodes, or FIFOs without
+        // the opt-in) is skipped and logged with no path committed, before any parent is made.
         if let Some(meta) = &entry.metadata {
             if meta.file_kind.is_special() {
                 #[cfg(unix)]
@@ -3559,6 +3621,8 @@ where
         )
         .await?;
 
+        // An empty directory commits by creating the directory (with its recorded mode) rather than
+        // renaming the (empty) staged file.
         if let Some(meta) = &entry.metadata {
             if matches!(meta.file_kind, FileKind::Directory) {
                 parent_syncs.create_dir_all(&out_path).await?;
@@ -3567,6 +3631,8 @@ where
             }
         }
 
+        // A symlink commits by creating the link from its recorded target rather than renaming the
+        // (empty) staged file into place.
         if let Some(metadata) = entry
             .metadata
             .as_ref()
@@ -3577,6 +3643,9 @@ where
             continue;
         }
 
+        // A hardlink commits by linking to its primary, which sorts earlier in the manifest and is
+        // therefore already on disk, rather than writing a duplicate copy. The primary path is
+        // sanitized through `join_relative` (kept under the destination).
         let hardlink_target = entry
             .metadata
             .as_ref()
@@ -3591,6 +3660,8 @@ where
         parent_syncs
             .commit_staged_regular_file(staging_path, &out_path)
             .await?;
+        // Apply captured metadata (mode/mtime/owner) best-effort; skips (e.g. chown without
+        // privilege) are traced, never fatal.
         if let Some(meta) = &entry.metadata {
             apply_entry_metadata_best_effort(cx, &out_path, meta).await;
         }
@@ -3606,27 +3677,84 @@ where
     )
     .await?;
     parent_syncs.sync().await?;
-    mirror_committed_manifest(cx, transport, dest_dir, manifest, config).await?;
+    let mirrored = mirror_committed_manifest(cx, mirror, dest_dir, manifest, config).await?;
     apply_directory_metadata_best_effort(cx, &base, manifest).await?;
-    Ok(committed_paths)
+    Ok((committed_paths, mirrored))
+}
+
+/// Checks that the destination still holds everything that `manifest` offers, and makes it durable,
+/// for a transfer that sent no data. Returns the report on the sender's mirror request.
+async fn confirm_reused_destination(
+    cx: &Cx,
+    mirror: Option<MirrorRequest>,
+    dest_dir: &Path,
+    manifest: &TransferManifest,
+    config: &TransferConfig,
+    merkle_v2: Option<&str>,
+) -> Result<Option<MirrorSummary>, TransportError> {
+    let turn = begin_publication(cx, dest_dir, manifest).await?;
+    let revalidated = build_receiver_delta_state(dest_dir, manifest, config, merkle_v2).await?;
+    cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
+    if revalidated.request.mode != DeltaWireMode::AlreadyInSync {
+        return Err(TransportError::Integrity(
+            "destination changed before TCP delta no-op proof".to_string(),
+        ));
+    }
+    // Its chunk maps are potentially large.
+    drop(revalidated);
+    let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
+    reject_manifest_destination_link_prefixes(dest_dir, &base, manifest).await?;
+    let mut parent_syncs = DeferredParentSyncs::default();
+    // Reused bytes were not written by this receive. Sync and hash each actual destination before
+    // asserting durable commitment, retaining at most one native descriptor and bounded scratch.
+    for entry in &manifest.entries {
+        cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
+        let path = if manifest.is_directory {
+            join_relative(&base, &entry.rel_path)?
+        } else {
+            base.clone()
+        };
+        let expected_sha = decode_hex_32(&entry.sha256_hex, "reused file SHA-256")?;
+        crate::net::atp::transport_common::metadata::verify_reused_regular_file(
+            &path,
+            entry.size,
+            expected_sha,
+        )
+        .await?;
+        let observed = read_entry_metadata(&path, &config.metadata_policy).await?;
+        let expected = entry.metadata.clone().unwrap_or_default();
+        if !receiver_materializable_metadata_matches(&expected, &observed) {
+            return Err(TransportError::Integrity(
+                "destination metadata changed before TCP delta no-op proof".to_string(),
+            ));
+        }
+        if let Some(parent) = path.parent() {
+            parent_syncs.create_dir_all(parent).await?;
+        }
+    }
+    cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
+    create_directory_metadata_paths(&base, manifest, &mut parent_syncs).await?;
+    parent_syncs.sync().await?;
+    let mirrored = mirror_committed_manifest(cx, mirror, dest_dir, manifest, config).await?;
+    apply_directory_metadata_best_effort(cx, &base, manifest).await?;
+    drop(turn);
+    cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
+    Ok(mirrored)
 }
 
 /// Makes the committed directory a mirror of `manifest`: as the sender asked for it, or by this
 /// receiver's own [`TransferConfig::mirror_policy`]. Runs inside the turn of the publication.
-async fn mirror_committed_manifest<S>(
+/// Returns the report for the sender, if it asked.
+async fn mirror_committed_manifest(
     cx: &Cx,
-    transport: &mut FrameTransport<S>,
+    request: Option<MirrorRequest>,
     dest_dir: &Path,
     manifest: &TransferManifest,
     config: &TransferConfig,
-) -> Result<(), TransportError>
-where
-    S: AsyncReadExt + AsyncWriteExt + Unpin,
-{
-    let request = transport.mirror_request;
+) -> Result<Option<MirrorSummary>, TransportError> {
     let policy = config.mirror_policy;
     if !manifest.is_directory || (request.is_none() && !policy.enabled) {
-        return Ok(());
+        return Ok(None);
     }
 
     let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
@@ -3637,51 +3765,79 @@ where
         .collect::<BTreeSet<_>>();
     let Some(request) = request else {
         mirror_dest(cx, &base, &keep_rel_paths, policy).await?;
-        return Ok(());
+        return Ok(None);
     };
-    let work = mirror_for_sender(cx, &base, &keep_rel_paths, request);
-    let summary = while_sending_keep_alives(cx, transport, config, work).await?;
-    transport.mirror_summary = Some(summary);
-    Ok(())
+    Ok(Some(
+        mirror_for_sender(cx, &base, &keep_rel_paths, request).await?,
+    ))
 }
 
-/// Finishes `work`, which can take longer than the peer waits for a frame, and tells the peer
-/// meanwhile that this side is alive. A peer that sent a mirror request expects that.
-async fn while_sending_keep_alives<S, T>(
+/// Finishes `work`, during which the sender waits for a frame, and tells the sender meanwhile that
+/// this side is alive, if it accepts that. Several such works in a row count as one wait.
+///
+/// A keep-alive is written on the side: a network that does not take it holds up neither the work
+/// nor a stop, and an error is left for the frame that ends the wait.
+async fn while_sender_waits<S, T>(
     cx: &Cx,
     transport: &mut FrameTransport<S>,
-    config: &TransferConfig,
     work: impl Future<Output = T>,
 ) -> T
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
     let mut work = std::pin::pin!(work);
-    let pause = (config.idle_timeout / 4).max(Duration::from_millis(1));
-    let Ok(alive) = Frame::empty(FrameType::KeepAlive) else {
-        return work.await;
-    };
+    std::future::poll_fn(|task| {
+        if let std::task::Poll::Ready(done) = work.as_mut().poll(task) {
+            return std::task::Poll::Ready(done);
+        }
+        if let Some(keep_alive) = &mut transport.keep_alive {
+            let timer = keep_alive
+                .timer
+                .get_or_insert_with(|| crate::time::sleep(cx.now(), keep_alive.pause));
+            if std::pin::Pin::new(&mut *timer)
+                .poll_deadline(task)
+                .is_ready()
+            {
+                timer.reset_after(cx.now(), keep_alive.pause);
+                // A sender that has not read the last one gets no second one.
+                keep_alive
+                    .unsent
+                    .get_or_insert_with(|| keep_alive.frame.clone());
+                // The next poll starts the timer again.
+                task.waker().wake_by_ref();
+            }
+            // Masked, because a write acknowledges a stop. That is up to the work.
+            let _ = cx.masked(|| transport.poll_keep_alive(task));
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+/// Waits until the receiver answers. While it still works on its disk it may send keep-alives, so
+/// [`TransferConfig::idle_timeout`] limits its silence and not its work.
+async fn wait_for_answer<S>(
+    cx: &Cx,
+    transport: &mut FrameTransport<S>,
+    config: &TransferConfig,
+    operation: &'static str,
+) -> Result<(), TransportError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
     loop {
-        if let Some(done) = poll_for(cx, pause, work.as_mut()).await {
-            return done;
+        let frame =
+            with_transport_timeout(cx, config.idle_timeout, operation, transport.recv()).await?;
+        if frame.frame_type() != FrameType::KeepAlive {
+            transport.stashed = Some(frame);
+            return Ok(());
         }
-        let sent = with_transport_timeout(
-            cx,
-            config.idle_timeout,
-            "send keep-alive",
-            transport.send(&alive),
-        )
-        .await;
-        // A peer that is gone does not stop work on the destination half-way. The receipt
-        // meets the same error.
-        if sent.is_err() {
-            return work.await;
-        }
+        cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
     }
 }
 
-/// Waits for what the receiver did with `request`, which it tells before its receipt. `None` if
-/// the receipt comes instead, as it does when the receiver did not commit the transfer.
+/// Takes what the receiver did with `request`, which it tells before its receipt. `None` if the
+/// receipt comes instead, as it does when the receiver did not commit the transfer.
 async fn recv_mirror_summary<S>(
     cx: &Cx,
     transport: &mut FrameTransport<S>,
@@ -3691,27 +3847,15 @@ async fn recv_mirror_summary<S>(
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
-    loop {
-        let frame = with_transport_timeout(
-            cx,
-            config.idle_timeout,
-            "receive mirror report",
-            transport.recv(),
-        )
-        .await?;
-        match frame.frame_type() {
-            FrameType::KeepAlive => {}
-            FrameType::Control => {
-                return MirrorSummary::from_frame(&frame, request)
-                    .map(Some)
-                    .map_err(TransportError::Frame);
-            }
-            _ => {
-                transport.stashed = Some(frame);
-                return Ok(None);
-            }
-        }
+    wait_for_answer(cx, transport, config, "receive mirror report").await?;
+    let frame = transport.recv().await?;
+    if frame.frame_type() == FrameType::Control {
+        return MirrorSummary::from_frame(&frame, request)
+            .map(Some)
+            .map_err(TransportError::Frame);
     }
+    transport.stashed = Some(frame);
+    Ok(None)
 }
 
 #[cfg(any())]
@@ -4675,6 +4819,7 @@ where
     )?;
     merkle::offer_v2(&mut hello);
     control::offer(&mut hello);
+    control::offer_keep_alive(&mut hello, config.idle_timeout);
     if let Some(request) = mirror {
         request.offer(&mut hello);
     }
@@ -4764,6 +4909,8 @@ where
     )
     .await?;
     drop(manifest_control);
+    // The receiver reads and hashes what the destination already has.
+    wait_for_answer(cx, &mut transport, &config, "receive object request").await?;
     let request_control = with_transport_timeout(
         cx,
         config.idle_timeout,
@@ -4829,6 +4976,8 @@ where
         Some(request) => recv_mirror_summary(cx, &mut transport, &config, request).await?,
         None => None,
     };
+    // The receiver puts the files in place and syncs them.
+    wait_for_answer(cx, &mut transport, &config, "receive proof").await?;
     let receipt_control = with_transport_timeout(
         cx,
         config.idle_timeout,
@@ -5136,14 +5285,13 @@ where
 
     // Own staging before accepting payload bytes. The spool is declared
     // after its directory guard so it closes first on a hard future drop.
-    let mut staging_guard = create_owned_staging_dir(dest_dir, &manifest.transfer_id).await?;
+    // The network can hold all chunks already, and then the sender waits.
+    let staging = create_owned_staging_dir(dest_dir, &manifest.transfer_id);
+    let mut staging_guard = while_sender_waits(cx, transport, staging).await?;
     let staging_dir = staging_guard.path().to_owned();
-    let mut received_chunks = delta_storage::DeltaChunkSpool::create(
-        cx,
-        &staging_dir.join("delta-chunks"),
-        config.max_transfer_bytes,
-    )
-    .await?;
+    let spool_path = staging_dir.join("delta-chunks");
+    let spool = delta_storage::DeltaChunkSpool::create(cx, &spool_path, config.max_transfer_bytes);
+    let mut received_chunks = while_sender_waits(cx, transport, spool).await?;
     let mut received_keys = BTreeSet::<DeltaChunkKey>::new();
     let mut received = 0u64;
     #[cfg(feature = "zstd")]
@@ -5237,7 +5385,7 @@ where
                 "delta sender did not provide every requested chunk".to_string(),
             ));
         }
-        received_chunks.seal(cx).await?;
+        while_sender_waits(cx, transport, received_chunks.seal(cx)).await?;
         Ok(())
     }
     .await;
@@ -5261,7 +5409,7 @@ where
     let mut digests = Vec::with_capacity(manifest.entries.len());
     let mut staging_paths = Vec::with_capacity(manifest.entries.len());
     let mut chunk_scratch = Vec::new();
-    let reassemble_result: Result<(), TransportError> = async {
+    let reassemble = async {
         for entry in &manifest.entries {
             let idx = entry.index;
             let staging_path = staging_dir.join(idx.to_string());
@@ -5307,9 +5455,14 @@ where
                         file.write_all(bytes).await?;
                     }
                     state.update_with_chunk(bytes);
-                    expected_offset = expected_offset.checked_add(chunk.size_bytes).ok_or_else(|| {
-                        TransportError::Frame("delta reassembly offset overflow".to_string())
-                    })?;
+                    expected_offset =
+                        expected_offset
+                            .checked_add(chunk.size_bytes)
+                            .ok_or_else(|| {
+                                TransportError::Frame(
+                                    "delta reassembly offset overflow".to_string(),
+                                )
+                            })?;
                 }
                 active_file = Some(file);
             }
@@ -5329,9 +5482,9 @@ where
             digests.push(digest);
             staging_paths.push(staging_path);
         }
-        Ok(())
-    }
-    .await;
+        Ok::<(), TransportError>(())
+    };
+    let reassemble_result = while_sender_waits(cx, transport, Box::pin(reassemble)).await;
 
     drop(received_chunks);
     if let Err(err) = reassemble_result {
@@ -5352,18 +5505,22 @@ where
     let mut committed_paths = Vec::new();
     let committed = sha_ok && merkle_ok && metadata_ok;
     if committed {
+        let mirror = transport.mirror_request;
         let commit =
-            commit_verified_staging(cx, transport, dest_dir, manifest, config, &staging_paths)
-                .await;
-        match commit {
-            Ok(paths) => committed_paths = paths,
+            commit_verified_staging(cx, mirror, dest_dir, manifest, config, &staging_paths);
+        match while_sender_waits(cx, transport, Box::pin(commit)).await {
+            Ok((paths, mirrored)) => {
+                committed_paths = paths;
+                transport.mirror_summary = mirrored;
+            }
             Err(err) => {
                 let _ = crate::fs::remove_dir_all(&staging_dir).await;
                 return Err(err);
             }
         }
     }
-    match crate::fs::remove_dir_all(&staging_dir).await {
+    let removal = crate::fs::remove_dir_all(&staging_dir);
+    match while_sender_waits(cx, transport, removal).await {
         Ok(()) => staging_guard.disarm(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => staging_guard.disarm(),
         Err(error) => return Err(TransportError::Io(error)),
@@ -5650,6 +5807,10 @@ where
                 .insert(codec::CODEC_ACCEPT_EXTENSION, accept.to_bytes());
             transport.chunk_codec = Some(accept);
         }
+        // Senders up to 0.7.0 accept no keep-alive and get none.
+        transport.keep_alive = control::keep_alive_pause(&hello_frame, config.idle_timeout)
+            .map(KeepAlive::new)
+            .transpose()?;
     }
     with_transport_timeout(
         cx,
@@ -5685,13 +5846,9 @@ where
             "a mirror request came with a single file".to_string(),
         ));
     }
-    let delta_state = build_receiver_delta_state(
-        dest_dir,
-        &manifest,
-        &config,
-        transport.expected_merkle_v2.as_deref(),
-    )
-    .await?;
+    let root_v2 = transport.expected_merkle_v2.clone();
+    let baseline = build_receiver_delta_state(dest_dir, &manifest, &config, root_v2.as_deref());
+    let delta_state = while_sender_waits(cx, &mut transport, Box::pin(baseline)).await?;
     if delta_state.request.mode != DeltaWireMode::AlreadyInSync {
         preflight_receive_receipt(
             dest_dir,
@@ -5731,75 +5888,12 @@ where
             // Drop its potentially large chunk maps before rebuilding them.
             drop(delta_state);
             cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
-            let turn = begin_publication(cx, dest_dir, &manifest).await?;
-            let revalidated_mode = with_transport_timeout(
-                cx,
-                config.idle_timeout,
-                "revalidate delta noop destination",
-                build_receiver_delta_state(
-                    dest_dir,
-                    &manifest,
-                    &config,
-                    transport.expected_merkle_v2.as_deref(),
-                ),
-            )
-            .await?
-            .request
-            .mode;
-            cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
-            if revalidated_mode != DeltaWireMode::AlreadyInSync {
-                return Err(TransportError::Integrity(
-                    "destination changed before TCP delta no-op proof".to_string(),
-                ));
-            }
-            let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
-            reject_manifest_destination_link_prefixes(dest_dir, &base, &manifest).await?;
-            let mut parent_syncs = DeferredParentSyncs::default();
-            // Reused bytes were not written by this receive. Sync and hash
-            // each actual destination before asserting durable commitment,
-            // retaining at most one native descriptor and bounded scratch.
-            for entry in &manifest.entries {
-                cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
-                let path = if manifest.is_directory {
-                    join_relative(&base, &entry.rel_path)?
-                } else {
-                    base.clone()
-                };
-                let expected_sha = decode_hex_32(&entry.sha256_hex, "reused file SHA-256")?;
-                with_transport_timeout(
-                    cx,
-                    config.idle_timeout,
-                    "sync and verify delta noop destination",
-                    async {
-                        crate::net::atp::transport_common::metadata::verify_reused_regular_file(
-                            &path,
-                            entry.size,
-                            expected_sha,
-                        )
-                        .await?;
-                        let observed = read_entry_metadata(&path, &config.metadata_policy).await?;
-                        let expected = entry.metadata.clone().unwrap_or_default();
-                        if !receiver_materializable_metadata_matches(&expected, &observed) {
-                            return Err(TransportError::Integrity(
-                                "destination metadata changed before TCP delta no-op proof"
-                                    .to_string(),
-                            ));
-                        }
-                        Ok(())
-                    },
-                )
-                .await?;
-                if let Some(parent) = path.parent() {
-                    parent_syncs.create_dir_all(parent).await?;
-                }
-            }
-            cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
-            create_directory_metadata_paths(&base, &manifest, &mut parent_syncs).await?;
-            parent_syncs.sync().await?;
-            mirror_committed_manifest(cx, &mut transport, dest_dir, &manifest, &config).await?;
-            apply_directory_metadata_best_effort(cx, &base, &manifest).await?;
-            drop(turn);
-            cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
+            let mirror = transport.mirror_request;
+            let root_v2 = root_v2.as_deref();
+            let confirm =
+                confirm_reused_destination(cx, mirror, dest_dir, &manifest, &config, root_v2);
+            transport.mirror_summary =
+                while_sender_waits(cx, &mut transport, Box::pin(confirm)).await?;
             let receipt = ReceiveReceipt {
                 committed: true,
                 bytes_received: 0,
@@ -5856,7 +5950,9 @@ where
     // hashing. At most one staging file handle is open at a time, and nothing
     // ever holds a whole entry (or the whole transfer) in memory — peak RSS is
     // O(chunk_size) regardless of transfer size.
-    let mut staging_guard = create_owned_staging_dir(dest_dir, &manifest.transfer_id).await?;
+    // The network can hold a small transfer already, and then the sender waits.
+    let staging = create_owned_staging_dir(dest_dir, &manifest.transfer_id);
+    let mut staging_guard = while_sender_waits(cx, &mut transport, staging).await?;
     let staging_dir = staging_guard.path().to_owned();
     // Reclaim the staging dir even if this future is hard-dropped before
     // reaching a cooperative cleanup path. `TaskHandle::abort` ordinarily
@@ -6043,7 +6139,8 @@ where
     for (entry, st) in manifest.entries.iter().zip(states) {
         let (digest, staging_path, created) = st.finalize(entry.rel_path.clone());
         if !created {
-            if let Err(e) = create_owned_staging_file(&staging_path).await {
+            let create = create_owned_staging_file(&staging_path);
+            if let Err(e) = while_sender_waits(cx, &mut transport, create).await {
                 let _ = crate::fs::remove_dir_all(&staging_dir).await;
                 return Err(e);
             }
@@ -6068,200 +6165,25 @@ where
     let mut committed_paths: Vec<PathBuf> = Vec::new();
     let committed = sha_ok && merkle_ok && metadata_ok;
     if committed {
-        // Commit by atomic rename from staging into the destination. The base
-        // path is sanitized so a hostile `root_name` cannot escape `dest_dir`.
-        let commit: Result<(), TransportError> = async {
-            let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
-            let _turn = begin_publication(cx, dest_dir, &manifest).await?;
-            reject_manifest_destination_link_prefixes(dest_dir, &base, &manifest).await?;
-            let mut parent_syncs = DeferredParentSyncs::default();
-            create_directory_metadata_paths(&base, &manifest, &mut parent_syncs).await?;
-            if manifest.is_directory && manifest.entries.is_empty() {
-                reject_entry_destination_link_prefixes(&base, &base, None, false).await?;
-                parent_syncs.create_dir_all(&base).await?;
-                reject_entry_destination_link_prefixes(&base, &base, None, false).await?;
-                committed_paths.push(base.clone());
+        let mirror = transport.mirror_request;
+        let commit =
+            commit_verified_staging(cx, mirror, dest_dir, &manifest, &config, &staging_paths);
+        match while_sender_waits(cx, &mut transport, Box::pin(commit)).await {
+            Ok((paths, mirrored)) => {
+                committed_paths = paths;
+                transport.mirror_summary = mirrored;
             }
-            // Each committed file's directory is fsynced once, after the loop
-            // and before the receipt, instead of after every rename (r02ssd).
-            // Plain regular files commit in batches, one blocking call each
-            // (dfdwyt).
-            #[cfg(not(windows))]
-            let mut regular_batch = Vec::new();
-            for (entry, staging_path) in manifest.entries.iter().zip(staging_paths.iter()) {
-                let out_path = if manifest.is_directory {
-                    join_relative(&base, &entry.rel_path)?
-                } else {
-                    base.clone()
-                };
-                #[cfg(not(windows))]
-                if is_plain_regular_entry(entry.metadata.as_ref()) {
-                    regular_batch.push(RegularCommit {
-                        out_path,
-                        staging_path: staging_path.clone(),
-                        metadata: entry.metadata.clone(),
-                    });
-                    if regular_batch.len() == REGULAR_COMMIT_BATCH {
-                        commit_regular_entries(
-                            cx,
-                            &base,
-                            std::mem::take(&mut regular_batch),
-                            &mut parent_syncs,
-                            &mut committed_paths,
-                        )
-                        .await?;
-                    }
-                    continue;
-                }
-                // Any other entry may depend on an earlier one (a hardlink's
-                // primary), so the files batched before it commit first.
-                #[cfg(not(windows))]
-                commit_regular_entries(
-                    cx,
-                    &base,
-                    std::mem::take(&mut regular_batch),
-                    &mut parent_syncs,
-                    &mut committed_paths,
-                )
-                .await?;
-                reject_entry_destination_link_prefixes(
-                    &base,
-                    &out_path,
-                    entry
-                        .metadata
-                        .as_ref()
-                        .and_then(|metadata| metadata.hardlink_target.as_deref()),
-                    entry
-                        .metadata
-                        .as_ref()
-                        .is_some_and(|metadata| matches!(metadata.file_kind, FileKind::Symlink)),
-                )
-                .await?;
-
-                // Special files (FIFO/socket/device). A FIFO is recreated via
-                // `mkfifo` only when `allow_special_files` is set; everything else
-                // (sockets, device nodes, or FIFOs without the opt-in) is skipped
-                // and logged with no path committed, before any parent is made.
-                if let Some(meta) = &entry.metadata {
-                    if meta.file_kind.is_special() {
-                        #[cfg(unix)]
-                        if matches!(meta.file_kind, FileKind::Fifo) && config.allow_special_files {
-                            if let Some(parent) = out_path.parent() {
-                                parent_syncs.create_dir_all(parent).await?;
-                            }
-                            reject_entry_destination_link_prefixes(&base, &out_path, None, false)
-                                .await?;
-                            let mode = meta.unix_mode.unwrap_or(0o644);
-                            let _ = crate::fs::remove_file(&out_path).await;
-                            crate::net::atp::transport_common::metadata::recreate_fifo(
-                                &out_path, mode,
-                            )
-                            .await?;
-                            apply_entry_metadata_best_effort(cx, &out_path, meta).await;
-                            committed_paths.push(out_path);
-                            continue;
-                        }
-                        if cx.trace_buffer().is_some() {
-                            let path_str = out_path.display().to_string();
-                            let kind = format!("{:?}", meta.file_kind);
-                            cx.trace_with_fields(
-                                "atp_tcp_special_file_skipped",
-                                &[("path", path_str.as_str()), ("kind", kind.as_str())],
-                            );
-                        }
-                        continue;
-                    }
-                }
-
-                if let Some(parent) = out_path.parent() {
-                    parent_syncs.create_dir_all(parent).await?;
-                }
-                reject_entry_destination_link_prefixes(
-                    &base,
-                    &out_path,
-                    entry
-                        .metadata
-                        .as_ref()
-                        .and_then(|metadata| metadata.hardlink_target.as_deref()),
-                    entry
-                        .metadata
-                        .as_ref()
-                        .is_some_and(|metadata| matches!(metadata.file_kind, FileKind::Symlink)),
-                )
-                .await?;
-
-                // An empty directory commits by creating the directory (with its
-                // recorded mode) rather than renaming the (empty) staged file.
-                if let Some(meta) = &entry.metadata {
-                    if matches!(meta.file_kind, FileKind::Directory) {
-                        parent_syncs.create_dir_all(&out_path).await?;
-                        committed_paths.push(out_path);
-                        continue;
-                    }
-                }
-
-                // A symlink commits by creating the link from its recorded target
-                // rather than renaming the (empty) staged file into place.
-                if let Some(metadata) = entry
-                    .metadata
-                    .as_ref()
-                    .filter(|metadata| matches!(metadata.file_kind, FileKind::Symlink))
-                {
-                    commit_symlink_transactionally(&entry.rel_path, &out_path, metadata).await?;
-                    committed_paths.push(out_path);
-                    continue;
-                }
-
-                // A hardlink commits by linking to its primary — which sorts
-                // earlier in the manifest and is therefore already on disk —
-                // rather than writing a duplicate copy. The primary path is
-                // sanitized through `join_relative` (kept under the destination).
-                let hardlink_target = entry
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| m.hardlink_target.clone());
-                if let Some(primary_rel) = hardlink_target {
-                    let primary_path = join_relative(&base, &primary_rel)?;
-                    commit_hardlink_transactionally(&primary_path, &out_path).await?;
-                    committed_paths.push(out_path);
-                    continue;
-                }
-
-                parent_syncs
-                    .commit_staged_regular_file(staging_path, &out_path)
-                    .await?;
-
-                // Apply captured metadata (mode/mtime/owner) best-effort; skips
-                // (e.g. chown without privilege) are traced, never fatal.
-                if let Some(meta) = &entry.metadata {
-                    apply_entry_metadata_best_effort(cx, &out_path, meta).await;
-                }
-                committed_paths.push(out_path);
+            Err(e) => {
+                let _ = crate::fs::remove_dir_all(&staging_dir).await;
+                return Err(e);
             }
-            #[cfg(not(windows))]
-            commit_regular_entries(
-                cx,
-                &base,
-                regular_batch,
-                &mut parent_syncs,
-                &mut committed_paths,
-            )
-            .await?;
-            parent_syncs.sync().await?;
-            mirror_committed_manifest(cx, &mut transport, dest_dir, &manifest, &config).await?;
-            apply_directory_metadata_best_effort(cx, &base, &manifest).await?;
-            Ok(())
-        }
-        .await;
-        if let Err(e) = commit {
-            let _ = crate::fs::remove_dir_all(&staging_dir).await;
-            return Err(e);
         }
     }
 
     // Remove the staging directory: empty after a committed rename pass, or
     // still holding the rejected data after a verification failure.
-    match crate::fs::remove_dir_all(&staging_dir).await {
+    let removal = crate::fs::remove_dir_all(&staging_dir);
+    match while_sender_waits(cx, &mut transport, removal).await {
         Ok(()) => staging_guard.disarm(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => staging_guard.disarm(),
         Err(error) => return Err(TransportError::Io(error)),

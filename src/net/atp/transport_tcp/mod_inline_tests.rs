@@ -27,11 +27,6 @@ fn filtered_single_file_refuses_before_connecting() {
     );
 }
 
-/// A connection for a commit that has no peer to talk to.
-fn no_peer() -> FrameTransport<std::io::Cursor<Vec<u8>>> {
-    FrameTransport::new(std::io::Cursor::new(Vec::new()))
-}
-
 /// Test scratch dir whose path has no symlinked ancestors.
 ///
 /// macOS `$TMPDIR` lives under `/var`, and `/var -> /private/var` is an
@@ -568,17 +563,18 @@ fn receive_task_join_error_preserves_cancellation() {
 }
 
 /// Passes a receive's reads and writes through to its TCP stream. Once
-/// `committed` exists in the destination, the receiver's next write is its
-/// receipt. Before passing that write through, the stream aborts the
-/// receive task the way `serve`'s stop path does. With `park_receipt`, the
-/// receipt write then never completes and registers no wakeup, like a
-/// socket whose peer has stopped reading.
+/// `committed` exists in the destination, the receiver's next write that is
+/// no keep-alive is its receipt. Before passing that write through, the
+/// stream aborts the receive task the way `serve`'s stop path does. With
+/// `park_receipt`, the receipt write then never completes and registers no
+/// wakeup, like a socket whose peer has stopped reading.
 struct AbortAtReceipt {
     stream: TcpStream,
     committed: PathBuf,
     receive: std::sync::Arc<parking_lot::Mutex<Option<ReceiveTaskHandle>>>,
     receive_cx: Cx,
-    aborted_before_receipt: std::sync::Arc<crate::sync::atomic::AtomicBool>,
+    /// When the receive task had been asked to stop.
+    stopped: std::sync::Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
     park_receipt: bool,
 }
 
@@ -599,7 +595,10 @@ impl crate::io::AsyncWrite for AbortAtReceipt {
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        if !this.aborted_before_receipt.load(Ordering::Acquire) && this.committed.exists() {
+        if buf == KeepAlive::new(Duration::ZERO).expect("a frame").frame {
+            return std::pin::Pin::new(&mut this.stream).poll_write(task, buf);
+        }
+        if this.stopped.lock().is_none() && this.committed.exists() {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             loop {
                 if let Some(receive) = this.receive.lock().as_ref() {
@@ -612,10 +611,11 @@ impl crate::io::AsyncWrite for AbortAtReceipt {
                 );
                 std::thread::sleep(Duration::from_millis(1));
             }
-            this.aborted_before_receipt
-                .store(this.receive_cx.is_cancel_requested(), Ordering::Release);
+            if this.receive_cx.is_cancel_requested() {
+                *this.stopped.lock() = Some(std::time::Instant::now());
+            }
         }
-        if this.park_receipt && this.aborted_before_receipt.load(Ordering::Acquire) {
+        if this.park_receipt && this.stopped.lock().is_some() {
             return std::task::Poll::Pending;
         }
         std::pin::Pin::new(&mut this.stream).poll_write(task, buf)
@@ -639,8 +639,10 @@ impl crate::io::AsyncWrite for AbortAtReceipt {
 /// What [`stop_at_receipt`] observed.
 struct StoppedAtReceipt {
     joined: Result<Result<ReceiveReport, TransportError>, crate::runtime::JoinError>,
-    aborted_before_receipt: bool,
-    receive_time: Duration,
+    /// How long the receive went on after the stop. `None` if no stop came
+    /// between its commit and its receipt. What the disk needed for the
+    /// commit is not in it.
+    ended_after: Option<Duration>,
     sent: Result<SendReport, TransportError>,
     committed: PathBuf,
     payload: Vec<u8>,
@@ -683,68 +685,61 @@ fn stop_at_receipt(label: &str, park_receipt: bool) -> StoppedAtReceipt {
         .build()
         .expect("receiver runtime");
     let committed_path = committed.clone();
-    let (joined, aborted_before_receipt, receive_time) =
-        runtime.block_on(runtime.handle().spawn(async move {
-            let cx = Cx::current().expect("receiver cx");
-            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-            addr_tx
-                .send(listener.local_addr().expect("listener address"))
-                .expect("publish the listener address");
-            let (stream, peer) = with_transport_timeout(&cx, DEADLINE, "accept", listener.accept())
+    let (joined, ended_after) = runtime.block_on(runtime.handle().spawn(async move {
+        let cx = Cx::current().expect("receiver cx");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        addr_tx
+            .send(listener.local_addr().expect("listener address"))
+            .expect("publish the listener address");
+        let (stream, peer) = with_transport_timeout(&cx, DEADLINE, "accept", listener.accept())
+            .await
+            .expect("accept the sender");
+        let receive = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let stopped = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let receive_slot = std::sync::Arc::clone(&receive);
+        let stop_witness = std::sync::Arc::clone(&stopped);
+        let handle = cx
+            .spawn(move |child| async move {
+                let stream = AbortAtReceipt {
+                    stream,
+                    committed: committed_path,
+                    receive: receive_slot,
+                    receive_cx: child.clone(),
+                    stopped: stop_witness,
+                    park_receipt,
+                };
+                receive_on_transport(
+                    &child,
+                    FrameTransport::new(stream),
+                    peer,
+                    &dest,
+                    TransferConfig::default(),
+                    "receiver",
+                )
                 .await
-                .expect("accept the sender");
-            let receive = std::sync::Arc::new(parking_lot::Mutex::new(None));
-            let aborted = std::sync::Arc::new(crate::sync::atomic::AtomicBool::new(false));
-            let receive_slot = std::sync::Arc::clone(&receive);
-            let aborted_witness = std::sync::Arc::clone(&aborted);
-            let handle = cx
-                .spawn(move |child| async move {
-                    let stream = AbortAtReceipt {
-                        stream,
-                        committed: committed_path,
-                        receive: receive_slot,
-                        receive_cx: child.clone(),
-                        aborted_before_receipt: aborted_witness,
-                        park_receipt,
-                    };
-                    receive_on_transport(
-                        &child,
-                        FrameTransport::new(stream),
-                        peer,
-                        &dest,
-                        TransferConfig::default(),
-                        "receiver",
-                    )
-                    .await
-                })
-                .expect("spawn the receive task");
-            let started = std::time::Instant::now();
-            *receive.lock() = Some(handle);
-            let deadline = started + DEADLINE;
-            while !receive
-                .lock()
-                .as_ref()
-                .is_some_and(crate::runtime::TaskHandle::is_finished)
-            {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the receive task did not finish within {DEADLINE:?}"
-                );
-                crate::time::sleep(cx.now(), Duration::from_millis(5)).await;
-            }
-            let receive_time = started.elapsed();
-            let mut handle = receive.lock().take().expect("the receive task's handle");
-            (
-                handle.join(&cx).await,
-                aborted.load(Ordering::Acquire),
-                receive_time,
-            )
-        }));
+            })
+            .expect("spawn the receive task");
+        *receive.lock() = Some(handle);
+        let deadline = std::time::Instant::now() + DEADLINE;
+        while !receive
+            .lock()
+            .as_ref()
+            .is_some_and(crate::runtime::TaskHandle::is_finished)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the receive task did not finish within {DEADLINE:?}"
+            );
+            crate::time::sleep(cx.now(), Duration::from_millis(5)).await;
+        }
+        let ended_after = stopped.lock().map(|stop| stop.elapsed());
+        let mut handle = receive.lock().take().expect("the receive task's handle");
+        (handle.join(&cx).await, ended_after)
+    }));
     let sent = sender.join().expect("sender thread");
     StoppedAtReceipt {
         joined,
-        aborted_before_receipt,
-        receive_time,
+        ended_after,
         sent,
         committed,
         payload,
@@ -759,7 +754,7 @@ fn stop_at_receipt(label: &str, park_receipt: bool) -> StoppedAtReceipt {
 fn a_stop_after_the_commit_still_sends_the_receipt_and_reports_the_transfer() {
     let run = stop_at_receipt("atp-tcp-stop-at-receipt", false);
     assert!(
-        run.aborted_before_receipt,
+        run.ended_after.is_some(),
         "the receive task must be aborted after its commit and before its receipt"
     );
     let report = match run.joined {
@@ -783,14 +778,12 @@ fn a_stop_after_the_commit_still_sends_the_receipt_and_reports_the_transfer() {
 #[test]
 fn a_stop_ends_a_receipt_the_peer_does_not_read_after_the_grace() {
     let run = stop_at_receipt("atp-tcp-stop-at-unread-receipt", true);
+    let ended_after = run
+        .ended_after
+        .expect("the receive task must be aborted after its commit and before its receipt");
     assert!(
-        run.aborted_before_receipt,
-        "the receive task must be aborted after its commit and before its receipt"
-    );
-    assert!(
-        run.receive_time < RECEIPT_STOP_GRACE + Duration::from_secs(8),
-        "a stop waited {:?} for an unread receipt",
-        run.receive_time
+        ended_after < RECEIPT_STOP_GRACE + Duration::from_secs(8),
+        "a stop waited {ended_after:?} for an unread receipt"
     );
     assert!(
         matches!(
@@ -2958,9 +2951,9 @@ fn batched_regular_commits_cross_batch_boundaries_and_flush_before_a_hardlink() 
     staging_paths.push(staging.join("unused-alias-staging"));
     let manifest = manifest_with(entries, 0);
 
-    let committed = futures_lite::future::block_on(commit_verified_staging(
+    let (committed, _) = futures_lite::future::block_on(commit_verified_staging(
         &Cx::for_testing(),
-        &mut no_peer(),
+        None,
         &dest_dir,
         &manifest,
         &TransferConfig::default(),
@@ -3106,9 +3099,9 @@ fn empty_root_and_topology_only_trees_sync_before_restrictive_directory_metadata
         } else {
             Vec::new()
         };
-        let committed = futures_lite::future::block_on(commit_verified_staging(
+        let (committed, _) = futures_lite::future::block_on(commit_verified_staging(
             &Cx::for_testing(),
-            &mut no_peer(),
+            None,
             &destination,
             &manifest,
             &TransferConfig::default(),
@@ -3173,7 +3166,7 @@ fn empty_directory_commit_paths_refuse_success_when_directory_sync_fails() {
         // are changed; its unsupported fsync must prevent success first.
         let error = futures_lite::future::block_on(commit_verified_staging(
             &Cx::for_testing(),
-            &mut no_peer(),
+            None,
             Path::new("/proc"),
             &manifest,
             &TransferConfig::default(),
@@ -3660,9 +3653,9 @@ fn empty_directory_metadata_is_deferred_until_after_update_mirror_cleanup() {
     };
     validate_manifest(&manifest, &config).expect("initial empty-directory manifest");
 
-    let first_committed = futures_lite::future::block_on(commit_verified_staging(
+    let (first_committed, _) = futures_lite::future::block_on(commit_verified_staging(
         &Cx::for_testing(),
-        &mut no_peer(),
+        None,
         &dest_dir,
         &manifest,
         &config,
@@ -3681,9 +3674,9 @@ fn empty_directory_metadata_is_deferred_until_after_update_mirror_cleanup() {
     refresh_manifest_metadata_commitment(&mut manifest);
     validate_manifest(&manifest, &config).expect("updated empty-directory manifest");
 
-    let second_committed = futures_lite::future::block_on(commit_verified_staging(
+    let (second_committed, _) = futures_lite::future::block_on(commit_verified_staging(
         &Cx::for_testing(),
-        &mut no_peer(),
+        None,
         &dest_dir,
         &manifest,
         &config,
@@ -3889,9 +3882,9 @@ fn directory_metadata_preserves_root_and_nested_windows_attributes_and_mtime_on_
 
     let first_staging = base.join("first-staging");
     std::fs::write(&first_staging, first_bytes).expect("write first staging file");
-    let first_committed = futures_lite::future::block_on(commit_verified_staging(
+    let (first_committed, _) = futures_lite::future::block_on(commit_verified_staging(
         &Cx::for_testing(),
-        &mut no_peer(),
+        None,
         &dest_dir,
         &manifest,
         &config,
@@ -3945,9 +3938,9 @@ fn directory_metadata_preserves_root_and_nested_windows_attributes_and_mtime_on_
 
     let second_staging = base.join("second-staging");
     std::fs::write(&second_staging, second_bytes).expect("write second staging file");
-    let second_committed = futures_lite::future::block_on(commit_verified_staging(
+    let (second_committed, _) = futures_lite::future::block_on(commit_verified_staging(
         &Cx::for_testing(),
-        &mut no_peer(),
+        None,
         &dest_dir,
         &manifest,
         &config,
@@ -4010,9 +4003,9 @@ fn fifo_opt_in_does_not_replace_existing_file_on_windows() {
     let staging_paths = vec![base.join("unused-staging")];
     let cx = Cx::for_testing();
 
-    let committed = futures_lite::future::block_on(commit_verified_staging(
+    let (committed, _) = futures_lite::future::block_on(commit_verified_staging(
         &cx,
-        &mut no_peer(),
+        None,
         &dest_dir,
         &manifest,
         &config,
@@ -5351,7 +5344,7 @@ mod mirror_on_request {
         "127.0.0.1:9000".parse().unwrap()
     }
 
-    fn on_runtime<F, Fut, T>(scenario: F) -> T
+    pub(super) fn on_runtime<F, Fut, T>(scenario: F) -> T
     where
         F: FnOnce(Cx) -> Fut + Send + 'static,
         Fut: Future<Output = T> + Send + 'static,
@@ -5622,14 +5615,12 @@ mod mirror_on_request {
         on_runtime(|cx| async move {
             let (near, far) = crate::io::duplex(4096);
             let (mut sender, mut receiver) = (FrameTransport::new(near), FrameTransport::new(far));
-            let config = TransferConfig {
-                idle_timeout: Duration::from_millis(400),
-                ..TransferConfig::default()
-            };
+            receiver.keep_alive = Some(KeepAlive::new(Duration::from_millis(100)).unwrap());
+            let config = TransferConfig::default();
             // Work that ends once the sender has heard from the receiver.
             let patience = Duration::from_secs(30);
             let work = with_transport_timeout(&cx, patience, "keep-alive", sender.recv());
-            let first = while_sending_keep_alives(&cx, &mut receiver, &config, work).await;
+            let first = while_sender_waits(&cx, &mut receiver, work).await;
             assert_eq!(first.unwrap().frame_type(), FrameType::KeepAlive);
 
             let request = MirrorRequest::preview();
@@ -5653,5 +5644,396 @@ mod mirror_on_request {
             let next = sender.recv().await.unwrap();
             assert_eq!(next.frame_type(), FrameType::Close);
         });
+    }
+}
+
+/// A receiver that works on its disk tells its waiting sender that it is alive
+/// (br-asupersync-bi2462.326).
+mod slow_receiver {
+    use super::mirror_on_request::on_runtime;
+    use super::*;
+    use crate::io::DuplexStream;
+    use crate::runtime::{Runtime, RuntimeBuilder};
+    use std::thread::JoinHandle;
+    use std::time::Instant;
+
+    /// The sender gives up when it hears nothing for this long.
+    const PATIENCE: Duration = Duration::from_secs(4);
+    /// How long the tests hold up the receiver's work.
+    const STALL: Duration = Duration::from_millis(4500);
+    const DEADLINE: Duration = Duration::from_secs(60);
+
+    type Sent = Result<SendReport, TransportError>;
+
+    fn config(idle_timeout: Duration) -> TransferConfig {
+        TransferConfig {
+            idle_timeout,
+            accept_timeout: DEADLINE,
+            ..merkle_transfer_config()
+        }
+    }
+
+    fn peer() -> SocketAddr {
+        "127.0.0.1:9000".parse().unwrap()
+    }
+
+    /// Waits for a state that the test has to see before it goes on.
+    fn until(state: &str, reached: impl Fn() -> bool) {
+        let deadline = Instant::now() + DEADLINE;
+        while !reached() {
+            assert!(Instant::now() < deadline, "never seen: {state}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    struct Files {
+        _scratch: tempfile::TempDir,
+        source: PathBuf,
+        dest: PathBuf,
+        payload: Vec<u8>,
+    }
+
+    impl Files {
+        fn new() -> Self {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = scratch.path().canonicalize().unwrap();
+            let files = Self {
+                source: root.join("payload.bin"),
+                dest: root.join("received"),
+                // No two chunks are alike, so a new file crosses the network as it is.
+                payload: (0..150_000u32).flat_map(u32::to_le_bytes).collect(),
+                _scratch: scratch,
+            };
+            std::fs::create_dir(&files.dest).unwrap();
+            std::fs::write(&files.source, &files.payload).unwrap();
+            files
+        }
+
+        /// Holds up every transfer that wants to publish into the destination.
+        fn hold_turn(&self) -> crate::sync::OwnedSemaphorePermit {
+            let cx = Cx::for_testing();
+            let begin = publication::begin(&cx, &self.dest, "payload.bin");
+            futures_lite::future::block_on(begin).unwrap()
+        }
+
+        /// Waits until the receiver has every byte and wants to publish, and then for longer than
+        /// the sender does.
+        fn stall_the_commit(&self) {
+            until("the receiver wants to publish", || {
+                publication::turns_wanted(&self.dest, "payload.bin") == 2
+            });
+            std::thread::sleep(STALL);
+        }
+
+        fn assert_received(&self, sent: Sent, step: &str) {
+            let received = std::fs::read(self.dest.join("payload.bin")).unwrap();
+            assert!(received == self.payload, "{step}: the file is not in place");
+            match sent {
+                Ok(report) => assert!(report.receipt.committed, "{step}"),
+                Err(error) => panic!("{step}: the file is in place, and the sender says {error}"),
+            }
+        }
+    }
+
+    fn listen(runtime: &Runtime) -> TcpListener {
+        runtime.block_on(
+            runtime
+                .handle()
+                .spawn(async { TcpListener::bind("127.0.0.1:0").await.unwrap() }),
+        )
+    }
+
+    /// Sends the file over loopback TCP to a receiver in `runtime`.
+    fn transfer(
+        runtime: Runtime,
+        listener: TcpListener,
+        files: &Files,
+    ) -> (
+        JoinHandle<Sent>,
+        JoinHandle<Result<ReceiveReport, TransportError>>,
+    ) {
+        let address = listener.local_addr().unwrap();
+        let (source, dest) = (files.source.clone(), files.dest.clone());
+        let receiver = std::thread::spawn(move || {
+            runtime.block_on(runtime.handle().spawn(async move {
+                let cx = Cx::current().unwrap();
+                receive_once(&cx, &listener, &dest, config(DEADLINE), "receiver").await
+            }))
+        });
+        let sender = std::thread::spawn(move || {
+            on_runtime(move |cx| async move {
+                send_path(&cx, address, &source, config(PATIENCE), "sender").await
+            })
+        });
+        (sender, receiver)
+    }
+
+    #[test]
+    fn a_sender_waits_while_its_receiver_commits() {
+        let mut files = Files::new();
+        let everything = files.payload.len() as u64;
+        for (step, sizes) in [
+            ("a new file", everything..=everything),
+            ("a changed file", 1..=everything - 1),
+            ("an unchanged file", 0..=0),
+        ] {
+            if step == "a changed file" {
+                files.payload[400_000] ^= 1;
+                std::fs::write(&files.source, &files.payload).unwrap();
+            }
+            let turn = files.hold_turn();
+            let runtime = RuntimeBuilder::multi_thread().build().unwrap();
+            let listener = listen(&runtime);
+            let (sender, receiver) = transfer(runtime, listener, &files);
+            files.stall_the_commit();
+            drop(turn);
+            let (sent, received) = (sender.join().unwrap(), receiver.join().unwrap());
+            files.assert_received(sent, step);
+            let received = received.unwrap();
+            assert!(received.committed, "{step}");
+            assert!(
+                sizes.contains(&received.bytes_received),
+                "{step}: {} bytes came",
+                received.bytes_received
+            );
+        }
+    }
+
+    #[test]
+    fn a_sender_waits_while_its_receiver_reads_the_destination() {
+        let files = Files::new();
+        std::fs::write(files.dest.join("payload.bin"), b"an older version").unwrap();
+        // The only thread for file access is busy, so every access of the receiver has to wait.
+        let runtime = RuntimeBuilder::multi_thread()
+            .blocking_threads(1, 1)
+            .build()
+            .unwrap();
+        let listener = listen(&runtime);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let busy = runtime.spawn_blocking(move || {
+            let _ = held.recv();
+        });
+        let pool = runtime.blocking_handle().unwrap();
+        until("the thread is busy", || {
+            pool.busy_threads() == 1 && pool.pending_count() == 0
+        });
+
+        let (sender, receiver) = transfer(runtime, listener, &files);
+        until("the receiver wants to read", || pool.pending_count() > 0);
+        std::thread::sleep(STALL);
+        drop(release);
+        let (sent, received) = (sender.join().unwrap(), receiver.join().unwrap());
+        files.assert_received(sent, "a slow disk");
+        assert!(received.unwrap().committed);
+        drop(busy);
+    }
+
+    fn send_over_stream(stream: DuplexStream, source: PathBuf, idle_timeout: Duration) -> Sent {
+        on_runtime(move |cx| async move {
+            send_path_with_connector(
+                &cx,
+                async move { Ok((stream, peer())) },
+                &source,
+                config(idle_timeout),
+                "sender",
+                &FilterSet::new(),
+                SendOptions::new(),
+                |_, _| {},
+            )
+            .await
+        })
+    }
+
+    /// Passes frames on, up to and with the first one of type `last`, and counts the keep-alives.
+    async fn pass_on(
+        from: &mut FrameTransport<DuplexStream>,
+        to: &mut FrameTransport<DuplexStream>,
+        last: FrameType,
+    ) -> usize {
+        let mut keep_alives = 0;
+        loop {
+            let frame = from.recv().await.unwrap();
+            to.send(&frame).await.unwrap();
+            if frame.frame_type() == last {
+                return keep_alives;
+            }
+            keep_alives += usize::from(frame.frame_type() == FrameType::KeepAlive);
+        }
+    }
+
+    #[test]
+    fn only_a_sender_that_accepts_keep_alives_gets_them() {
+        for accepts in [true, false] {
+            let files = Files::new();
+            let turn = files.hold_turn();
+            let (sender_end, near) = crate::io::duplex(1 << 16);
+            let (far, receiver_end) = crate::io::duplex(1 << 16);
+            let source = files.source.clone();
+            let sender = std::thread::spawn(move || send_over_stream(sender_end, source, DEADLINE));
+            let dest = files.dest.clone();
+            let receiver = std::thread::spawn(move || {
+                on_runtime(move |cx| async move {
+                    let config = config(PATIENCE);
+                    receive_stream_with_outcome(
+                        &cx,
+                        receiver_end,
+                        peer(),
+                        &dest,
+                        config,
+                        "receiver",
+                    )
+                    .await
+                })
+            });
+            let between = std::thread::spawn(move || {
+                on_runtime(move |_| async move {
+                    let mut near = FrameTransport::new(near);
+                    let mut far = FrameTransport::new(far);
+                    let mut hello = near.recv().await.unwrap();
+                    let offers = &mut hello.header.extensions;
+                    assert!(offers.contains_key(&control::KEEP_ALIVE_OFFER_EXTENSION));
+                    if !accepts {
+                        // What is left is the hello of a sender up to 0.7.0.
+                        offers.remove(&control::KEEP_ALIVE_OFFER_EXTENSION);
+                    }
+                    far.send(&hello).await.unwrap();
+                    pass_on(&mut far, &mut near, FrameType::HandshakeAck).await;
+                    pass_on(&mut near, &mut far, FrameType::ObjectManifest).await;
+                    let early = pass_on(&mut far, &mut near, FrameType::ObjectRequest).await;
+                    pass_on(&mut near, &mut far, FrameType::ObjectComplete).await;
+                    early + pass_on(&mut far, &mut near, FrameType::Proof).await
+                })
+            });
+            files.stall_the_commit();
+            drop(turn);
+            files.assert_received(sender.join().unwrap(), "through the middle");
+            assert!(receiver.join().unwrap().unwrap().report.committed);
+            let keep_alives = between.join().unwrap();
+            assert_eq!(keep_alives > 0, accepts, "{keep_alives} keep-alives");
+        }
+    }
+
+    #[test]
+    fn a_receiver_that_falls_silent_ends_the_wait() {
+        let files = Files::new();
+        let (near, far) = crate::io::duplex(1 << 16);
+        let receiver = std::thread::spawn(move || {
+            on_runtime(move |_| async move {
+                let mut transport = FrameTransport::new(far);
+                transport.recv().await.unwrap();
+                let ack = HelloAck {
+                    accepted: true,
+                    peer_id: "receiver".to_string(),
+                    reason: None,
+                };
+                let ack = json_frame(FrameType::HandshakeAck, &ack).unwrap();
+                transport.send(&ack).await.unwrap();
+                let manifest = transport.recv().await.unwrap();
+                assert_eq!(manifest.frame_type(), FrameType::ObjectManifest);
+                let alive = Frame::empty(FrameType::KeepAlive).unwrap();
+                transport.send(&alive).await.unwrap();
+                // The connection stays open until the sender ends it.
+                transport.recv().await.expect_err("nothing more to say");
+            })
+        });
+        let sent = send_over_stream(near, files.source.clone(), PATIENCE);
+        assert!(
+            matches!(
+                sent,
+                Err(TransportError::Timeout {
+                    operation: "receive object request",
+                    timeout: PATIENCE,
+                })
+            ),
+            "{sent:?}"
+        );
+        receiver.join().unwrap();
+    }
+
+    #[test]
+    fn a_keep_alive_that_nobody_reads_holds_up_no_work_and_is_not_cut() {
+        on_runtime(|cx| async move {
+            let (near, far) = crate::io::duplex(3);
+            let mut receiver = FrameTransport::new(far);
+            receiver.keep_alive = Some(KeepAlive::new(Duration::from_millis(10)).unwrap());
+            // Several steps, so that the first keep-alive is due before the last one also on a
+            // machine that wakes everything late.
+            let work = async {
+                for _ in 0..5 {
+                    crate::time::sleep(cx.now(), Duration::from_millis(40)).await;
+                }
+            };
+            while_sender_waits(&cx, &mut receiver, Box::pin(work)).await;
+            let keep_alive = receiver.keep_alive.as_ref().unwrap();
+            let unsent = keep_alive.unsent.as_ref().expect("room for 3 bytes only");
+            assert_eq!(unsent.as_slice(), &keep_alive.frame[3..]);
+
+            let mut sender = FrameTransport::new(near);
+            let close = Frame::empty(FrameType::Close).unwrap();
+            let heard = async {
+                let first = sender.recv().await.unwrap().frame_type();
+                (first, sender.recv().await.unwrap().frame_type())
+            };
+            let (sent, heard) = futures_lite::future::zip(receiver.send(&close), heard).await;
+            sent.unwrap();
+            assert_eq!(heard, (FrameType::KeepAlive, FrameType::Close));
+        });
+    }
+
+    /// Writing to a TCP stream acknowledges a stop. A receiver in the middle of its commit must
+    /// neither do that nor fall silent, because the files may still come into place.
+    #[test]
+    fn a_stop_is_left_to_the_work_and_ends_no_keep_alives() {
+        let runtime = RuntimeBuilder::multi_thread().build().unwrap();
+        let listener = listen(&runtime);
+        runtime.block_on(runtime.handle().spawn(async move {
+            let cx = Cx::current().unwrap();
+            let address = listener.local_addr().unwrap();
+            let sender = TcpStream::connect(address).await.unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let finish = std::sync::Arc::new(crate::sync::atomic::AtomicBool::new(false));
+            let seen = std::sync::Arc::new(parking_lot::Mutex::new(None));
+            let (finished, report) = (finish.clone(), seen.clone());
+            let mut receive = cx
+                .spawn(move |child| async move {
+                    let mut transport = FrameTransport::new(stream);
+                    let pause = Duration::from_millis(20);
+                    transport.keep_alive = Some(KeepAlive::new(pause).unwrap());
+                    // A disk access that no stop interrupts. Only the keep-alives poll it again.
+                    let work = std::future::poll_fn(|_| {
+                        if finished.load(Ordering::Acquire) {
+                            std::task::Poll::Ready(())
+                        } else {
+                            std::task::Poll::Pending
+                        }
+                    });
+                    let mut wait = Box::pin(while_sender_waits(&child, &mut transport, work));
+                    let mut acknowledged = false;
+                    std::future::poll_fn(|task| {
+                        let polled = wait.as_mut().poll(task);
+                        // The scheduler takes an acknowledgement back after every poll.
+                        acknowledged |= child.inner.read().cancel_acknowledged;
+                        polled
+                    })
+                    .await;
+                    *report.lock() = Some((child.is_cancel_requested(), acknowledged));
+                })
+                .unwrap();
+            let mut sender = FrameTransport::new(sender);
+            for heard in 0..25 {
+                if heard == 5 {
+                    receive.abort();
+                }
+                let frame =
+                    with_transport_timeout(&cx, DEADLINE, "receive keep-alive", sender.recv())
+                        .await
+                        .unwrap();
+                assert_eq!(frame.frame_type(), FrameType::KeepAlive);
+            }
+            finish.store(true, Ordering::Release);
+            let _ = receive.join(&cx).await;
+            let (requested, acknowledged) = seen.lock().expect("the work came to its end");
+            assert!(requested && !acknowledged, "{requested} {acknowledged}");
+        }));
     }
 }

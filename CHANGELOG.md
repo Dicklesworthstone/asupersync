@@ -18,6 +18,14 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A TCP sender no longer gives up on a receiver whose disk is slow
+    (`asupersync-bi2462.326`)**: a receiver said nothing while it hashed the destination, and
+    while it assembled, synced and published the files. If that took longer than the idle timeout
+    (60 seconds by default), the sender reported a timeout although the files were in place
+    afterwards. The receiver now sends keep-alives during that time. Both sides need this version;
+    with an older one on either side everything stays as it was. Two consequences: a sender waits
+    for a disk that never answers until its own `Cx` is cancelled, and the check of an unchanged
+    destination is no longer cut off after the idle timeout.
   - **`#[lab_test]` works in a crate that uses `asupersync` with its default features
     (`asupersync-bi2462.324`)**: the generated test called a function that only exists with
     `test-internals`, so it did not compile there, in any release that has the macro. The same

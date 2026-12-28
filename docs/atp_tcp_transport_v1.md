@@ -45,6 +45,7 @@ sender                                   receiver
 - `ObjectData` (0x0102): payload = `index:u32 BE` ++ `offset:u64 BE` ++ chunk bytes
 - `ObjectComplete` (0x0103): empty (end of stream marker)
 - `Proof` (0x0402): `ReceiveReceipt { committed, bytes_received, files, sha_ok, merkle_ok, reason?, committed_paths[] }`
+- `KeepAlive` (0x0203): empty; the receiver still works on its disk (see below)
 - `Close` (0x0302) / `Error` (0x0301): orderly / error teardown
 
 ### Negotiated control segmentation
@@ -135,6 +136,34 @@ An `atp recv` from such a build accepts without a flag. `atp send` refuses
 `--compress` on `--transport rq` and in a build without the codec, rather
 than sending raw without saying so (br-asupersync-t1fblr.18).
 
+### Keep-alives of a receiver that works on its disk
+
+A sender waits for the receiver twice: for `ObjectRequest`, before which the
+receiver reads and hashes what the destination already has, and for `Proof`,
+before which it creates its staging directory, assembles, syncs and publishes
+the files and mirrors if asked. Both can take longer than the sender's idle
+timeout (br-asupersync-bi2462.326).
+
+- The sender adds extension `0x010D` to `Handshake`. It holds five bytes:
+  `version:u8 = 1`, `idle_timeout_ms:u32 BE`, the time after which this sender
+  gives up on a silent receiver.
+- While such a sender waits, the receiver sends an empty `KeepAlive` frame four
+  times in the shorter of the two sides' idle timeouts, at most every 10 ms.
+  Each one starts the sender's timeout anew.
+- A sender without the offer, or with a version that the receiver does not know,
+  gets no keep-alive. A receiver that does not know the extension ignores it and
+  sends none. In both cases the sender gives up after its idle timeout, as
+  before, although the files may still be published.
+- A keep-alive never delays the receiver's work or a stop of the receiver. If the
+  network does not take one, no further one is queued, and the frame that ends
+  the wait follows after its last byte.
+
+A receiver whose disk never answers therefore keeps such a sender waiting until
+the sender's own `Cx` is cancelled. A receiver that is gone, or that hangs as a
+whole, still ends the wait after the idle timeout. So does a disk that takes
+longer than that for a single data chunk: the receiver sends no keep-alive while
+it stages arriving data.
+
 ## Integrity (fail-closed)
 
 The receiver streams entries into private staging files with bounded data
@@ -202,7 +231,9 @@ The TCP transport independently bounds data streaming and control messages:
   ceiling; it does not preallocate a peer's claimed total.
 - One-shot `receive_once` applies an accept timeout. Connected peers must make
   progress within the idle timeout for handshake, manifest, data, proof, and
-  close operations. Each logical segmented control shares one deadline.
+  close operations. Each logical segmented control shares one deadline. A
+  negotiated keep-alive counts as progress; the receiver's work on its own disk
+  has no time limit.
 - Persistent `serve` accepts concurrently up to the configured active-connection
   limit, aborts and drains children on cancellation, and does not let one idle
   peer monopolize the listener.
