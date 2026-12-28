@@ -2433,8 +2433,14 @@ impl MySqlConnectOptions {
     /// Format: `mysql://user:password@host:port/database?param=value`
     ///
     /// Supported query parameters:
-    /// - `ssl-mode` or `sslmode`: `disabled`, `preferred`, `required`
+    /// - `ssl-mode` or `sslmode`: `disabled` (the default), `preferred`, `required`
     /// - `connect_timeout`: seconds (integer)
+    /// - `charset`: connecting fails if the server uses another character set
+    /// - `socket`: absolute path of the server's Unix-domain socket, used
+    ///   instead of the host
+    ///
+    /// Other parameters are ignored. `ssl=true` and `useSSL=true` do not turn
+    /// TLS on: without `ssl-mode` the connection is not encrypted.
     pub fn parse(url: &str) -> Result<Self, MySqlError> {
         let url = url
             .strip_prefix("mysql://")

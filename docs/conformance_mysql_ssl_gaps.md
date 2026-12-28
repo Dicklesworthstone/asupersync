@@ -1,121 +1,62 @@
-# MySQL SSL/TLS Conformance Analysis
+# MySQL and TLS
 
-## Overview
+This page used to list missing parts of TLS in the MySQL client. They have been
+implemented since. It now says what the client does; the source is
+`src/database/mysql.rs`.
 
-The MySQL client implementation in `src/database/mysql.rs` has several critical conformance gaps regarding SSL/TLS negotiation according to the MySQL protocol specification. This analysis documents the gaps and provides a roadmap for resolution.
+## Turning TLS on
 
-## Identified Conformance Gaps
+TLS needs the crate feature `tls` and an `ssl-mode` in the URL, or `ssl_mode` in
+`MySqlConnectOptions`.
 
-### 1. Missing CLIENT_SSL Capability Flag
-**Location**: `src/database/mysql.rs:1255-1264` (`send_handshake_response`)
-**Issue**: Client never includes `CLIENT_SSL` capability flag even when `ssl_mode` is `Required` or `Preferred`
-**Impact**: Server has no way to know client wants SSL, protocol violation
-**Current behavior**: Client sends handshake response with capabilities but omits SSL flag
-**Expected behavior**: Include `CLIENT_SSL` (0x0800) when `ssl_mode != Disabled`
+| `ssl-mode` | What happens |
+| --- | --- |
+| `disabled` (the default) | The connection is not encrypted. |
+| `preferred` | Verified TLS. The connection fails if the server does not offer it. |
+| `required` | The same as `preferred`. |
 
-### 2. Missing Server SSL Capability Validation  
-**Location**: `src/database/mysql.rs:1174` (`read_handshake`)
-**Issue**: No validation that server supports SSL when client requires it
-**Impact**: Connection may proceed over cleartext despite `ssl_mode=Required`
-**Current behavior**: Server capabilities parsed but not validated
-**Expected behavior**: Check `(server_capabilities & CLIENT_SSL) != 0`, return `MySqlError::TlsRequired` if missing
+- `preferred` does not fall back to plaintext, unlike the mode of that name in
+  MySQL's own clients. The server's greeting is not authenticated, so a missing
+  TLS offer can come from an attacker.
+- The key can also be written `ssl_mode`, `sslmode` or `sslMode`. Other keys are
+  ignored: `ssl=true` or `useSSL=true` leaves the connection unencrypted.
+- Without the feature `tls`, both TLS modes fail with `MySqlError::TlsRequired`.
+- TLS is not used over a Unix-domain socket. A socket host with a TLS mode fails.
+- `MySqlConnection::is_tls` says whether the connection uses TLS.
 
-### 3. Missing TLS Handshake Implementation
-**Location**: Entire MySQL client connection flow
-**Issue**: No implementation of MySQL SSL Request packet or TLS upgrade
-**Impact**: Cannot establish secure connections, `caching_sha2_password` fails
-**Missing components**:
-- SSL Request packet generation (CLIENT_SSL only, no auth data)
-- TLS handshake using `asupersync::tls` module  
-- Stream wrapper for encrypted communication
-- Graceful fallback for `Preferred` mode
+## Which certificates are trusted
 
-### 4. caching_sha2_password Security Gap
-**Location**: `src/database/mysql.rs:1405-1459` (`handle_caching_sha2_*`)
-**Issue**: Full auth correctly detected but cannot establish required secure connection
-**Impact**: Modern MySQL servers using `caching_sha2_password` fail to authenticate
-**Current behavior**: Returns appropriate error messages but cannot satisfy requirement
-**Expected behavior**: Establish TLS connection before attempting full authentication
+The server's certificate must be valid for the host in the URL. The trusted roots
+come from:
 
-## Security Impact
+- the Mozilla roots, with the crate feature `tls-webpki-roots`;
+- the PEM file named by the environment variable `SSL_CERT_FILE`;
+- your own `TlsConnector`, passed to `MySqlConnection::connect_with_tls_connector`.
+  It can also hold a client certificate. The two sources above are then not used.
 
-- **HIGH**: `ssl_mode=Required` may not actually enforce SSL/TLS encryption
-- **HIGH**: Credentials transmitted in cleartext despite explicit SSL requirement  
-- **MEDIUM**: `caching_sha2_password` authentication fails in secure environments
-- **MEDIUM**: No protection against MITM attacks when SSL is requested but not validated
+With none of the three, no certificate is accepted.
 
-## Conformance Test Coverage
+## Passwords
 
-Created comprehensive test suite in `tests/conformance_mysql_ssl_negotiation.rs`:
-- ✅ URL parsing with SSL modes (all variants)
-- ✅ `SslMode` enum semantics and defaults
-- ✅ Documentation of CLIENT_SSL capability gap
-- ✅ Documentation of server capability validation gap
-- ✅ Documentation of TLS handshake implementation gap
-- ✅ `caching_sha2_password` secure connection requirements
-- ✅ Integration impact analysis
+No password or password hash is sent before TLS is established in a TLS mode.
 
-All tests pass and document the gaps without breaking existing functionality.
+| Account plugin | Without TLS | With TLS |
+| --- | --- | --- |
+| `caching_sha2_password` | Works while the server has the password in its cache. Otherwise it fails and the password is not sent. | Works |
+| `sha256_password` | Fails. The RSA exchange is not implemented. | Works |
+| `mysql_native_password` | Refused unless `insecure_legacy_mysql_native_password` is set. | The same |
 
-## Required Fixes
+A server on a Unix-domain socket can receive the password for
+`caching_sha2_password`, as with MySQL's own client library.
 
-### Phase 1: Capability Negotiation
-1. **Update `send_handshake_response()`**: Include `CLIENT_SSL` when `ssl_mode != Disabled`
-2. **Update `read_handshake()`**: Validate server SSL support when `ssl_mode == Required`
-3. **Add error handling**: Return `MySqlError::TlsRequired` for SSL requirement violations
+## Tests
 
-### Phase 2: SSL Request Protocol
-4. **Implement SSL Request packet**: Send CLIENT_SSL-only packet before full handshake  
-5. **Add protocol state machine**: Track handshake phases (initial → ssl_request → encrypted)
-6. **Handle server acknowledgment**: Wait for server OK before starting TLS
+`tests/conformance_mysql_ssl_negotiation.rs` and the `tls` tests in
+`src/database/mysql_tests.rs` run these cases against a scripted server on a local
+socket: the TLS handshake with both SHA-2 plugins, an untrusted certificate, and a
+server that does not offer TLS. They do not use a real MySQL server.
 
-### Phase 3: TLS Integration
-7. **TLS handshake implementation**: Use `asupersync::tls::TlsConnector` for upgrade
-8. **Stream wrapper**: Replace `TcpStream` with `TlsStream` after handshake
-9. **Certificate validation**: Honor TLS connector settings for certificate validation
+## Protocol reference
 
-### Phase 4: Graceful Handling  
-10. **Preferred mode fallback**: Continue without SSL when server doesn't support it
-11. **Connection retry logic**: Handle SSL negotiation failures gracefully
-12. **Comprehensive testing**: Real MySQL server integration tests
-
-## MySQL Protocol Reference
-
-- [SSL Request Packet](https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_connection_phase_packets_protocol_ssl_request.html)
-- [Client Capability Flags](https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_basic_capabilities.html)
-- [Connection Phase Overview](https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_connection_phase.html)
-
-## Testing Recommendations
-
-### Unit Tests
-- SSL capability flag inclusion logic
-- Server capability validation  
-- Error message accuracy and codes
-- SSL mode parsing and defaults
-
-### Integration Tests  
-- Real MySQL 8.0+ server with SSL enabled
-- `caching_sha2_password` authentication flow
-- Certificate validation scenarios
-- Connection failure and retry behavior
-
-### Security Tests
-- MITM attack resistance
-- Cleartext credential protection  
-- SSL downgrade prevention
-- Certificate validation bypass attempts
-
-## Priority Assessment
-
-**P0 (Security Critical)**:
-- CLIENT_SSL capability gap (#1)
-- Server capability validation gap (#2)
-- `ssl_mode=Required` enforcement (#4)
-
-**P1 (Functionality Critical)**:
-- TLS handshake implementation (#3)
-- `caching_sha2_password` support (#4)
-
-**P2 (Robustness)**:
-- Graceful fallback for Preferred mode
-- Comprehensive error handling and retry logic
+- [SSL request packet](https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_connection_phase_packets_protocol_ssl_request.html)
+- [Connection phase](https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_connection_phase.html)
