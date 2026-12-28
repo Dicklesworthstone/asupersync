@@ -206,7 +206,7 @@ impl Signal {
 }
 
 /// Thread-pool callback for a completed operation's event.
-unsafe extern "system" fn completed(context: *mut c_void, _timed_out: bool) {
+unsafe extern "system" fn completed(context: *mut c_void, _timed_out: u8) {
     // SAFETY: `context` is the boxed `Signal` of a live `Operation`, which
     // unregisters this wait (waiting for a running callback to return)
     // before that box is released.

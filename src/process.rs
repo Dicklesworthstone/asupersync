@@ -6310,12 +6310,12 @@ impl ExactImagePlatformChild {
     }
 }
 
-#[cfg(not(any(
-    all(
-        feature = "full-platform",
-        any(target_os = "linux", target_os = "macos")
-    ),
-    windows
+// Everywhere else, on Windows too, no process number has to stay reserved until
+// the tree is killed: Windows kills it through the job object. So the status
+// may be taken at once (br-asupersync-bi2462.337).
+#[cfg(not(all(
+    feature = "full-platform",
+    any(target_os = "linux", target_os = "macos")
 )))]
 impl ExactImagePlatformChild {
     fn wait_for_exit(&mut self) -> io::Result<ExitStatus> {
