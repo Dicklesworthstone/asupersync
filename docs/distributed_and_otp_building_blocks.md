@@ -160,7 +160,8 @@ What it does not do:
 - A lost connection does not say whether the computation ran. Use
   [durable idempotency](remote_durable_idempotency.md) for a computation that must
   not run twice.
-- One peer can fill a node with calls. Set limits:
+- One peer can fill a node with calls, and a slow node can fill its caller with
+  open ones. Set limits on both sides:
   [inbound_remote_admission.md](inbound_remote_admission.md).
 
 The example starts itself a second time, so the call goes from one process to

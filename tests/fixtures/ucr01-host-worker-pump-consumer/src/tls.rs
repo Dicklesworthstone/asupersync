@@ -24,6 +24,9 @@ pub struct AtpSharedReceiverJournal;
 #[doc = include_str!("../../../../docs/atpd_sender_journal.md")]
 pub struct AtpdSenderJournal;
 
+#[doc = include_str!("../../../../docs/inbound_remote_admission.md")]
+pub struct InboundRemoteAdmission;
+
 #[doc = include_str!("../../../../docs/remote_durable_idempotency.md")]
 pub struct RemoteDurableIdempotency;
 

@@ -1027,6 +1027,224 @@ fn native_admitted_handles_retain_their_domain_and_close_waits_for_final_credit(
     }
 }
 
+/// Fills the old transport and the admitted one in turn, with calls to the same server and to
+/// another one. While no place is free, a call outlives the lease that it started with.
+fn exercise_full_domains(workers: usize) {
+    const LEASE: Duration = Duration::from_secs(2);
+    let runtime = if workers == 1 {
+        RuntimeBuilder::current_thread().build().unwrap()
+    } else {
+        RuntimeBuilder::multi_thread()
+            .worker_threads(workers)
+            .build()
+            .unwrap()
+    };
+    let runtime_handle = runtime.handle();
+    runtime.block_on(async {
+        let cx = Cx::current().unwrap();
+        let on_a = Arc::new(Witness::default());
+        let on_b = Arc::new(Witness::default());
+        let mut a = start_service(
+            &cx,
+            "a",
+            include_bytes!("fixtures/tls/server.crt"),
+            include_bytes!("fixtures/tls/server.key"),
+            Arc::clone(&on_a),
+        )
+        .await;
+        let mut b = start_service(
+            &cx,
+            "b",
+            include_bytes!("fixtures/tls/admission_peer.crt"),
+            include_bytes!("fixtures/tls/admission_peer.key"),
+            Arc::clone(&on_b),
+        )
+        .await;
+        let origin = NodeId::new("origin");
+        let node_a = NodeId::new("a");
+        let node_b = NodeId::new("b");
+        let config = NativeRemoteRuntimeConfig::new()
+            .with_max_in_flight(2)
+            .with_drain_timeout(Duration::from_secs(3));
+        let charge = 16 * (4096 + 4) + 256 * 1024;
+        let domain = |config| {
+            let peer = NativeRemotePeerAdmissionLimits {
+                max_in_flight: 1,
+                max_buffer_bytes: charge,
+                max_input_bytes: 16,
+            };
+            AdmittedNativeRemoteRuntime::new(
+                runtime_handle.clone(),
+                origin.clone(),
+                [(a.route.clone(), peer), (b.route.clone(), peer)],
+                NativeRemoteAdmissionLimits {
+                    max_routes: 2,
+                    max_in_flight: 2,
+                    max_buffer_bytes: 2 * charge,
+                    max_waiters: 1,
+                    max_waiters_per_peer: 1,
+                },
+                config,
+            )
+            .unwrap()
+        };
+        let admitted = domain(config);
+        let without_renewal = domain(config.with_automatic_lease_renewal(false));
+        let old = Arc::new(
+            NativeRemoteRuntime::with_config(
+                runtime_handle.clone(),
+                origin.clone(),
+                [a.route.clone(), b.route.clone()],
+                config,
+            )
+            .unwrap(),
+        );
+        let _cleanup_a = PriorityCleanup {
+            service: a.operator.clone(),
+            domains: vec![without_renewal.clone()],
+            witness: Arc::clone(&on_a),
+        };
+        let _cleanup_b = Cleanup {
+            services: vec![b.operator.clone()],
+            admitted: admitted.clone(),
+            legacy: Arc::clone(&old),
+            witness: Arc::clone(&on_b),
+        };
+        let wait = Duration::from_secs(20);
+        let echo = ComputationName::new("echo");
+        let release = ComputationName::new("release");
+        let old_cx = cx.clone().with_remote_cap(
+            RemoteCap::new()
+                .with_local_node(origin.clone())
+                .with_runtime(old.clone()),
+        );
+        let old_call = |node: &NodeId, name: &ComputationName, byte: u8| {
+            spawn_remote(
+                &old_cx,
+                node.clone(),
+                name.clone(),
+                RemoteInput::new(vec![byte]),
+            )
+        };
+
+        // Without renewal the server stops a call when its lease ends.
+        let started = std::time::Instant::now();
+        let mut expiring = without_renewal
+            .try_reserve(&cx, &node_a, 1)
+            .unwrap()
+            .commit(&cx, &release, &[10], LEASE)
+            .unwrap();
+        eventually(&cx, || on_a.parked.load(Ordering::Acquire)).await;
+        eventually(&cx, || on_a.cancelled.load(Ordering::Acquire)).await;
+        let life_without_renewal = started.elapsed();
+        assert!(!matches!(
+            expiring.join(&cx).await,
+            Outcome::Ok(RemoteOutcome::Success(_))
+        ));
+        eventually(&cx, || on_a.retired.load(Ordering::Acquire)).await;
+        on_a.reset();
+
+        // The old transport is full, and says so. The admitted one still reaches both servers.
+        let mut held_old = [1, 2].map(|byte| old_call(&node_b, &release, byte).unwrap());
+        eventually(&cx, || {
+            on_b.parked.load(Ordering::Acquire)
+                && held_old
+                    .iter()
+                    .all(|call| call.state() == RemoteTaskState::Running)
+        })
+        .await;
+        assert!(matches!(
+            old_call(&node_a, &echo, 3),
+            Err(asupersync::remote::RemoteError::SpawnRejected(
+                asupersync::remote::SpawnRejectReason::CapacityExceeded
+            ))
+        ));
+        for (node, byte) in [(&node_b, 4), (&node_a, 5)] {
+            let place = admitted.try_reserve(&cx, node, 1).unwrap();
+            priority_echo(&cx, &admitted, place, byte).await;
+        }
+        assert!(
+            held_old
+                .iter()
+                .all(|call| call.state() == RemoteTaskState::Running)
+        );
+        on_b.release();
+        for (call, byte) in held_old.iter_mut().zip([1_u8, 2]) {
+            assert!(matches!(
+                call.join(&old_cx).await,
+                Outcome::Ok(RemoteOutcome::Success(value)) if value == [byte]
+            ));
+        }
+
+        // Now the admitted transport is full: both places, all bytes and the only waiting line.
+        let mut held = admitted
+            .try_reserve(&cx, &node_a, 1)
+            .unwrap()
+            .commit(&cx, &release, &[6], LEASE)
+            .unwrap();
+        eventually(&cx, || {
+            on_a.parked.load(Ordering::Acquire) && held.state() == RemoteTaskState::Running
+        })
+        .await;
+        let place_on_b = admitted.try_reserve(&cx, &node_b, 1).unwrap();
+        let mut waiting = std::pin::pin!(admitted.reserve(&cx, &node_a, 1, wait));
+        assert_admission_pending(waiting.as_mut()).await;
+        let full = NativeRemoteAdmissionUsage {
+            in_flight: 2,
+            buffer_bytes: 2 * charge,
+            waiters: 1,
+        };
+        assert_eq!(admitted.usage(), full);
+        for (node, byte) in [(&node_a, 7), (&node_b, 8)] {
+            eventually(&cx, || old.active_operations() == 0).await;
+            let mut call = old_call(node, &echo, byte).unwrap();
+            assert!(matches!(
+                call.join(&old_cx).await,
+                Outcome::Ok(RemoteOutcome::Success(value)) if value == [byte]
+            ));
+        }
+
+        // Renewing a lease needs no place: the call lives longer than the one without renewal.
+        asupersync::time::sleep(cx.now(), life_without_renewal + LEASE / 2).await;
+        assert_eq!(held.state(), RemoteTaskState::Running);
+        assert!(!on_a.cancelled.load(Ordering::Acquire));
+        assert_eq!(admitted.usage(), full);
+        on_a.release();
+        assert!(matches!(
+            held.join(&cx).await,
+            Outcome::Ok(RemoteOutcome::Success(value)) if value == [6]
+        ));
+        drop(place_on_b);
+        let place = waiting.await.unwrap();
+        priority_echo(&cx, &admitted, place, 9).await;
+
+        for domain in [&admitted, &without_renewal] {
+            assert!(domain.close(&cx).await.unwrap());
+            assert_eq!(domain.usage(), NativeRemoteAdmissionUsage::default());
+        }
+        assert!(old.close(&cx).await);
+        for serving in [&mut a, &mut b] {
+            let _ = serving.operator.begin_drain();
+            assert!(serving.task.join(&cx).await.unwrap().is_ok());
+        }
+    });
+}
+
+#[test]
+fn full_transports_do_not_block_each_other_or_a_lease_renewal() {
+    for workers in [1, 2] {
+        let (done, result) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            exercise_full_domains(workers);
+            done.send(()).unwrap();
+        });
+        result
+            .recv_timeout(Duration::from_secs(45))
+            .expect("full transports must finish without a wall-clock hang");
+        thread.join().unwrap();
+    }
+}
+
 #[path = "remote_native_admission/owned.rs"]
 mod owned;
 

@@ -143,10 +143,13 @@ Unknown or duplicate peers refuse instead of adding or replacing policy.
 existing remote capability and the same `RemoteRunReport`. Creating its future
 does not reserve anything. On first poll, all counters are checked together,
 without wrapping, before child-region admission or remote dispatch. Saturation
-returns a typed `RemoteAdmissionError`; there is no request queue, auto-retry,
-priority scheduling, or hidden wait. `usage()` and `peer_usage()` expose current
-logical charges, and `close_admission()` permanently prevents new admissions
-across every clone without cancelling existing calls or closing their transport.
+returns a typed `RemoteAdmissionError`; an executor from `RemoteExecutor::new` has
+no request queue, auto-retry, priority scheduling, or hidden wait. `new_queued` and
+`new_prioritized` add bounded waiting and priorities; both are described in
+[inbound_remote_admission.md](inbound_remote_admission.md). `usage()` and
+`peer_usage()` expose current logical charges, and `close_admission()` permanently
+prevents new admissions across every clone without cancelling existing calls or
+closing their transport.
 
 An admitted call owns one reference-counted charge shared by the calling scope
 and the actual region-owned proxy. The scope retains its share through the
@@ -165,8 +168,9 @@ own independent limits. Different labels for the same physical host have separat
 quotas. Operators must provision meaningful labels. Separately constructed
 executors have separate budgets, and direct `run_remote` / `spawn_remote` calls
 bypass this opt-in layer. No new address, certificate, membership or route authority
-is acquired. The generic per-peer transport/priority/async-admission work remains
-broader than this outbound implementation.
+is acquired. To limit the transport itself, with the buffers that it holds for each
+server, use `AdmittedNativeRemoteRuntime`:
+[The calling side](inbound_remote_admission.md#the-calling-side-a-transport-with-its-own-limits).
 
 Additional focused tests cover exact/zero/overflow limits, fixed configuration,
 thread contention, reentrant callbacks, scope/proxy drop ordering, setup refusal,

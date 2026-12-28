@@ -2,7 +2,9 @@
 
 The listener can cap all authenticated exchanges from each configured logical
 peer. Handlers can additionally share execution, input-byte, queue and priority
-limits through `distributed::remote_owned::RemoteServiceAdmission`.
+limits through `distributed::remote_owned::RemoteServiceAdmission`. A caller can
+limit its own open calls: see
+[The calling side](#the-calling-side-a-transport-with-its-own-limits).
 
 ## Listener-wide authenticated-peer limits
 
@@ -187,6 +189,112 @@ Ordinary reserve/run_waiting select Normal on a priority-enabled executor.
 Reservation delivery rechecks cancellation and deadline after notifying other
 waiters: even a safe wake callback cannot turn an expired/cancelled claim into a
 delivered reservation. The existing issued-reservation and drain rules still apply.
+
+## The calling side: a transport with its own limits
+
+Everything above limits the node that runs the work. A caller can also fill its
+own memory: a slow worker keeps every call open, and each open call holds copies
+of its input and its reply. `remote::AdmittedNativeRemoteRuntime` is the native
+TLS transport with fixed limits on that side. It bounds, in total and for each
+server, the calls in flight, the bytes they may hold and the callers that wait.
+
+The sample below needs the `tls` feature of `asupersync`.
+
+```rust
+use asupersync::Cx;
+use asupersync::cx::ChildRegionSpec;
+use asupersync::distributed::remote_owned::{RemoteRunConfig, RemoteRunReport};
+use asupersync::remote::{
+    AdmittedNativeRemoteRuntime, ComputationName, NativeRemoteAdmissionError,
+    NativeRemoteAdmissionLimits, NativeRemotePeerAdmissionLimits, NativeRemoteRoute,
+    NativeRemoteRuntimeConfig, NodeId,
+};
+use asupersync::runtime::RuntimeHandle;
+use std::time::Duration;
+
+/// At most eight open calls to `worker`, and 32 callers that wait for a place.
+fn bounded_transport(
+    runtime: RuntimeHandle,
+    this_node: NodeId,
+    worker: NativeRemoteRoute,
+) -> Result<AdmittedNativeRemoteRuntime, NativeRemoteAdmissionError> {
+    // Every call is charged the same amount, whatever its size: room for all
+    // copies of the largest frame that the route allows.
+    let largest_frame = worker.client().config().wire_limits().max_frame_bytes();
+    let one_call = 16 * (largest_frame + 4) + 256 * 1024;
+    let for_worker = NativeRemotePeerAdmissionLimits {
+        max_in_flight: 8,
+        max_buffer_bytes: 8 * one_call,
+        max_input_bytes: 16 * 1024,
+    };
+    AdmittedNativeRemoteRuntime::new(
+        runtime,
+        this_node,
+        [(worker, for_worker)],
+        NativeRemoteAdmissionLimits {
+            max_routes: 1,
+            max_in_flight: 8,
+            max_buffer_bytes: 8 * one_call,
+            max_waiters: 32,
+            max_waiters_per_peer: 32,
+        },
+        NativeRemoteRuntimeConfig::new(),
+    )
+}
+
+async fn encode_block(
+    cx: &Cx,
+    transport: &AdmittedNativeRemoteRuntime,
+    worker: &NodeId,
+    block: &[u8],
+) -> Result<RemoteRunReport, Box<dyn std::error::Error>> {
+    // Waits at most two seconds for a place. A waiting caller holds no copy of
+    // the block.
+    let place = transport
+        .reserve(cx, worker, block.len(), Duration::from_secs(2))
+        .await?;
+    let report = place
+        .run_owned(
+            cx,
+            &ComputationName::new("encode-block"),
+            block,
+            Duration::from_secs(10),
+            RemoteRunConfig {
+                timeout: Duration::from_secs(30),
+                child: ChildRegionSpec::inherit(),
+            },
+        )
+        .await?;
+    if !report.is_success() {
+        return Err(format!("the remote run did not succeed: {report:?}").into());
+    }
+    Ok(report)
+}
+```
+
+- **Refusals come before the network.** `reserve` fails when the queue is full,
+  when the wait is over or when the input is larger than the limit. `try_reserve`
+  never waits. Neither opens a connection.
+- **A place stays taken until the call is really over.** Cancelling a call or
+  dropping its handle asks the worker to stop. The place is free again once the
+  transport has let go of the buffers. A result that nobody has read keeps its
+  place too.
+- **Cancellation and lease renewal need no place,** so a full transport can still
+  stop its calls.
+- **A limit belongs to a certificate, not to a name.** Every route needs exactly
+  one pinned server key. Two names for the same key share one limit and must state
+  the same numbers. To change a key, build a new transport and `close` the old one.
+- **The context needs no `RemoteCap`,** because the transport knows its routes. A
+  context whose right to remote effects was taken away is still refused.
+- **It is separate from `NativeRemoteRuntime`.** Calls through that type neither
+  count here nor are they limited.
+- **The byte limit is not a limit on the memory of the process.** It leaves out
+  the buffers of the TLS library and the sockets, the allocator, and results that
+  the caller has taken.
+
+`new_prioritized` adds the priority classes described above. `spawn_owned` starts
+a call and returns a handle. `commit` publishes a call that the caller joins and
+closes itself. `usage` and `peer_usage` show what is taken.
 
 ## Limits and validation
 
