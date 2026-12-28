@@ -479,8 +479,10 @@ fn revocation_during_real_blocking_descendant_drain_prevents_late_commit() {
                         move |child| async move {
                             let entered_worker = Arc::clone(&entered);
                             let signal = Arc::clone(&changed);
+                            // The region's close waits for the closure itself,
+                            // not only for the task that wraps it.
                             let _worker = child
-                                .spawn_blocking(move |worker| {
+                                .spawn_blocking_drained(move |worker| {
                                     let _retire = DropFlag(body_retired);
                                     entered_worker.store(true, Ordering::Release);
                                     signal.notify_waiters();

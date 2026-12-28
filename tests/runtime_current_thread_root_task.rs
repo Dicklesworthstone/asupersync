@@ -829,15 +829,21 @@ fn spawned_task_leak_panic_still_retires_the_holder() {
         ran_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the task ran");
+        // `is_quiescent` counts live tasks; the inspector also lists a task
+        // that has ended until its record is recycled a moment later. Wait for
+        // both, so that only a record that stays is a failure.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !runtime.is_quiescent() && Instant::now() < deadline {
+        let (quiescent, tasks_left) = loop {
+            let quiescent = runtime.is_quiescent();
+            let tasks_left = runtime
+                .task_inspector(TaskInspectorConfig::default())
+                .list_tasks()
+                .len();
+            if (quiescent && tasks_left == 0) || Instant::now() >= deadline {
+                break (quiescent, tasks_left);
+            }
             thread::sleep(Duration::from_millis(10));
-        }
-        let quiescent = runtime.is_quiescent();
-        let tasks_left = runtime
-            .task_inspector(TaskInspectorConfig::default())
-            .list_tasks()
-            .len();
+        };
         let drain = quiescent.then(|| runtime.drain_root_region(Duration::from_secs(5)));
         let retired = quiescent && tasks_left == 0 && drain == Some(RootDrainOutcome::Quiescent);
         drop(join);

@@ -32,7 +32,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 fn socket_path(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("asup-h2-{name}-{}.sock", std::process::id()));
+    // Not in `temp_dir()`: a build worker's is too deep for the 108 bytes of a socket address.
+    let path = PathBuf::from("/tmp").join(format!("asup-h2-{name}-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
     path
 }

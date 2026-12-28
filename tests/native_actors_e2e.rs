@@ -1903,7 +1903,17 @@ mod managed_gen_server {
                         entered.send_blocking(()).unwrap();
                         assert_eq!(receive.await, Err(mpsc::RecvError::Cancelled));
                         assert!(cx.checkpoint().is_err());
-                        assert_eq!(cx.cancel_reason().unwrap().kind, CancelKind::User);
+                        // The server runs in a region below the cancelled
+                        // parent: its own reason names that relation, and the
+                        // request itself is the root cause.
+                        let reason = cx.cancel_reason().unwrap();
+                        let expected = if cancel_parent {
+                            CancelKind::ParentCancelled
+                        } else {
+                            CancelKind::User
+                        };
+                        assert_eq!(reason.kind, expected);
+                        assert_eq!(reason.root_cause().kind, CancelKind::User);
                         pending_gate(gate, cleaning).await;
                         init_retired.store(true, Ordering::Release);
                     })

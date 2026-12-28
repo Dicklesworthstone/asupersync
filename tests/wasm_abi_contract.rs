@@ -294,8 +294,8 @@ fn wasm_boundary_event_log_fields_are_deterministic() {
     assert_eq!(fields["compatibility_compatible"], "true");
     assert_eq!(fields["compatibility_producer_major"], "1");
     assert_eq!(fields["compatibility_consumer_major"], "1");
-    assert_eq!(fields["compatibility_producer_minor"], "0");
-    assert_eq!(fields["compatibility_consumer_minor"], "0");
+    assert_eq!(fields["compatibility_producer_minor"], "1");
+    assert_eq!(fields["compatibility_consumer_minor"], "1");
 }
 
 #[test]

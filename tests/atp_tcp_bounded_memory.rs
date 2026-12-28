@@ -68,6 +68,9 @@ fn peak_rss_bytes() -> Option<u64> {
 
 /// Write `len` deterministic bytes to `path` in 1 MiB chunks, never holding more
 /// than one chunk in memory (so this setup does not pre-inflate `VmHWM`).
+///
+/// No two of the transport's 256 KiB chunks are equal: it sends equal ones once,
+/// and the test counts the bytes sent.
 fn write_payload_streaming(path: &Path, len: usize) {
     let mut file = std::fs::File::create(path).expect("create source payload");
     let mut buf = vec![0u8; 1024 * 1024];
@@ -75,7 +78,8 @@ fn write_payload_streaming(path: &Path, len: usize) {
     while written < len {
         let take = buf.len().min(len - written);
         for (j, byte) in buf.iter_mut().enumerate().take(take) {
-            *byte = ((written + j) % 251) as u8;
+            let at = written + j;
+            *byte = (at % 251) as u8 ^ (at / (256 * 1024)) as u8;
         }
         file.write_all(&buf[..take]).expect("write source chunk");
         written += take;

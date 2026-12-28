@@ -175,6 +175,10 @@ polling the runner to receive its actual close result. A stuck synchronous poll
 or blocking worker can delay drain. Closing a local TCP owner does not roll back
 bytes or guarantee arbitrary remote-process quiescence or compensation.
 
+Start blocking work in the child with `Cx::spawn_blocking_drained`, so that the
+drain waits for the closure. `Cx::spawn_blocking` ties only the task around it to
+the region: such a closure can still be running when the report arrives.
+
 The `membership_scoped_native` tests register an actual protected computation
 alongside the existing membership control handler. After a real TCP read parks
 and the native runtime projects the checked Lease, a separately authenticated
