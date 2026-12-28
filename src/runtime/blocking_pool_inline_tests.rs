@@ -266,6 +266,21 @@ fn set_max_threads_never_strands_work_at_zero() {
     assert_eq!(counter.load(Ordering::Relaxed), 1);
 }
 
+/// The pool reserved room for every thread it might ever start. This limit
+/// then panicked with "capacity overflow", and 1e9 aborted the process.
+#[test]
+fn a_huge_thread_limit_reserves_no_memory() {
+    let pool = BlockingPool::new(0, usize::MAX);
+    let ran = Arc::new(AtomicI32::new(0));
+    let counter = Arc::clone(&ran);
+    let handle = pool.spawn(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    });
+    handle.wait();
+    assert_eq!(ran.load(Ordering::Relaxed), 1);
+    assert_eq!(pool.current_max_threads(), usize::MAX);
+}
+
 #[test]
 fn huge_timeouts_wait_without_a_deadline_instead_of_panicking() {
     // br-asupersync-2u7bpm: `Instant + Duration::MAX` overflowed and

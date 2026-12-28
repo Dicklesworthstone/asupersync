@@ -856,7 +856,9 @@ impl BlockingPool {
             thread_stack_size: thread_stack_size.filter(|bytes| *bytes > 0),
             on_thread_start: options.on_thread_start,
             on_thread_stop: options.on_thread_stop,
-            thread_handles: Mutex::new(Vec::with_capacity(max_threads)),
+            // Grows with the threads that start. `max_threads` is a limit, not
+            // a size to reserve memory for.
+            thread_handles: Mutex::new(Vec::new()),
         });
 
         let pool = Self { inner };
