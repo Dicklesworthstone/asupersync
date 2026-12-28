@@ -1,6 +1,6 @@
 //! Response-envelope validation shared by the demand-driven native client.
 
-use super::{Bytes, Code, GrpcError, Header, Metadata, Status};
+use super::{Bytes, Code, Header, Metadata, Status};
 use base64::Engine as _;
 
 pub(crate) struct ResponseHead {
@@ -100,10 +100,9 @@ impl ResponseHead {
                     if message.is_some() {
                         return Err(Status::internal("duplicate grpc-message"));
                     }
-                    message = Some(
-                        crate::grpc::status::percent_decode_grpc_message(&value)
-                            .map_err(GrpcError::into_status)?,
-                    );
+                    message = Some(crate::grpc::status::percent_decode_grpc_message_lossy(
+                        &value,
+                    ));
                 }
                 "grpc-status-details-bin" => {
                     if details.replace(decode_binary(&value)?).is_some() {

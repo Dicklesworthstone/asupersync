@@ -1053,3 +1053,28 @@ fn from_h2_rst_stream_code_matches_grpc_http2_spec() {
         );
     }
 }
+
+/// br-asupersync-grpc-client-server-audit-jq0c7j item 5. The gRPC-Web decoder
+/// keeps refusing what the HTTP/2 clients have to accept.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn lossy_grpc_message_keeps_broken_escapes_and_never_fails() {
+    for (wire, message) in [
+        ("50% off", "50% off"),
+        ("%", "%"),
+        ("cut%2", "cut%2"),
+        ("%GG%2G%G2", "%GG%2G%G2"),
+        ("%%41", "%A"),
+        ("%25%zz%20", "%%zz "),
+        ("%FF", "\u{FFFD}"),
+        ("caf\u{e9} %C3%A9", "caf\u{e9} \u{e9}"),
+    ] {
+        assert_eq!(percent_decode_grpc_message_lossy(wire), message, "{wire}");
+        assert!(percent_decode_grpc_message(wire).is_err(), "{wire}");
+    }
+    for message in ["", "plain text", " 100% \u{e9}\r\n"] {
+        let wire = percent_encode_grpc_message(message);
+        assert_eq!(percent_decode_grpc_message_lossy(&wire), message);
+        assert_eq!(percent_decode_grpc_message(&wire).unwrap(), message);
+    }
+}

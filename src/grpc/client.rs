@@ -3295,10 +3295,7 @@ impl NativeUnaryAccumulator {
                         "gRPC response contains duplicate grpc-message",
                     ));
                 }
-                self.grpc_message = Some(
-                    super::status::percent_decode_grpc_message(&value)
-                        .map_err(GrpcError::into_status)?,
-                );
+                self.grpc_message = Some(super::status::percent_decode_grpc_message_lossy(&value));
                 continue;
             }
             if name.eq_ignore_ascii_case("grpc-status-details-bin") {

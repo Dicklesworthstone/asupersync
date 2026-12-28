@@ -1552,3 +1552,19 @@ fn a_cancellation_racing_the_deadline_timer_is_not_an_elapsed_deadline() {
         Code::DeadlineExceeded
     );
 }
+
+/// br-asupersync-grpc-client-server-audit-jq0c7j item 5.
+#[test]
+fn native_client_badly_encoded_message_keeps_the_status_of_the_server() {
+    let mut bytes = start();
+    bytes.extend(headers(
+        &[("grpc-status", "5"), ("grpc-message", "50% off")],
+        true,
+    ));
+    let (io, _probe) = fixture(bytes, 4096, false);
+    let mut call = call(io);
+    assert!(run(call.headers()).is_ok());
+    let error = run(call.message()).unwrap_err();
+    assert_eq!(error.code(), Code::NotFound);
+    assert_eq!(error.message(), "50% off");
+}

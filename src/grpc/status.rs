@@ -544,7 +544,42 @@ fn decode_hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-/// Decode one percent-encoded `grpc-message` trailer value.
+/// Decode one `grpc-message` header of an HTTP/2 response.
+///
+/// A badly encoded message must not fail the call, or the caller would lose the
+/// status code next to it: the gRPC HTTP/2 protocol says that implementations
+/// "MUST NOT error or throw away the message". Valid escapes are decoded, broken
+/// ones stay as they are, and bytes that are not UTF-8 become U+FFFD.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn percent_decode_grpc_message_lossy(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+
+    while let Some(&byte) = bytes.get(index) {
+        let escape = if byte == b'%' {
+            let high = bytes.get(index + 1).copied();
+            let low = bytes.get(index + 2).copied();
+            high.and_then(decode_hex_nibble)
+                .zip(low.and_then(decode_hex_nibble))
+        } else {
+            None
+        };
+        if let Some((high, low)) = escape {
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(byte);
+            index += 1;
+        }
+    }
+
+    String::from_utf8(decoded)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+}
+
+/// Decode the `grpc-message` of a gRPC-Web trailer block, and refuse a badly
+/// encoded one.
 pub(crate) fn percent_decode_grpc_message(value: &str) -> Result<String, GrpcError> {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());

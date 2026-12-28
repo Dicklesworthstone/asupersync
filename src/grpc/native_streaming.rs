@@ -908,9 +908,7 @@ impl ResponseState {
                 .map(Code::from_i32)
                 .ok_or_else(|| Status::internal("unknown grpc-status"))?;
             let message = message
-                .map(super::status::percent_decode_grpc_message)
-                .transpose()
-                .map_err(GrpcError::into_status)?
+                .map(super::status::percent_decode_grpc_message_lossy)
                 .unwrap_or_default();
             self.status = Some(match details {
                 Some(details) => Status::with_details(code, message, decode_binary(details)?),

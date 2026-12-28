@@ -52,6 +52,11 @@ artifacts.
     server replaces its response by a `413` or `408` once it has discarded 8 frames, 512 KiB or half
     a second of the rest. The new `Http1StreamingConfig::preserve_response_on_drain_failure(true)`
     sends the handler's response and closes the connection. The default is unchanged.
+  - **gRPC clients: a badly encoded `grpc-message` keeps the server's status
+    (`asupersync-grpc-client-server-audit-jq0c7j`)**: an answer like `grpc-status: 5` with
+    `grpc-message: 50% off` came back as `INTERNAL`, and a call that had succeeded failed. The
+    three native HTTP/2 clients now keep the status and leave broken escapes as they are. The
+    gRPC-Web decoder still refuses such a message.
   - **Leases of a live node can be given back (`asupersync-remote-service-audit-pjrlqa`)**:
     `MembershipLeaseManager` kept every granted lease until its node died, and then reported the
     finished ones as revoked too. The new `take_lease` removes one.

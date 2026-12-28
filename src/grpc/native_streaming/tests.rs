@@ -1842,3 +1842,18 @@ fn supplied_stream_failed_output_still_observes_peer_keepalive_backoff() {
     assert_eq!(wire.failed_output.load(Ordering::SeqCst), 1);
     assert_eq!(wire.drops.load(Ordering::SeqCst), 1);
 }
+
+/// br-asupersync-grpc-client-server-audit-jq0c7j item 5.
+#[test]
+fn native_pull_badly_encoded_message_keeps_the_status_of_the_server() {
+    let wire = Wire::new(initial());
+    let cx = context(&Arc::new(VirtualClock::new()));
+    let mut client = open(&wire, &cx);
+    wire.append(&header_block(
+        &[("grpc-status", "5"), ("grpc-message", "50% off")],
+        true,
+    ));
+    let status = complete(client.message()).unwrap_err();
+    assert_eq!(status.code(), Code::NotFound);
+    assert_eq!(status.message(), "50% off");
+}

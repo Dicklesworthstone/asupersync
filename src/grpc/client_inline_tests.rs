@@ -3631,3 +3631,48 @@ fn a_channel_connection_sends_without_nagle() {
         }
     });
 }
+
+/// br-asupersync-grpc-client-server-audit-jq0c7j item 5: a badly encoded
+/// `grpc-message` replaced the status of the server with INTERNAL, and failed a
+/// call that had succeeded.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_unary_badly_encoded_message_keeps_the_status_of_the_server() {
+    for (code, end) in [("5", Err(Code::NotFound)), ("0", Ok(()))] {
+        let mut accumulator = NativeUnaryAccumulator::new(1024);
+        accumulator
+            .observe(
+                1,
+                unary_headers(
+                    &[(":status", "200"), ("content-type", "application/grpc")],
+                    false,
+                ),
+            )
+            .unwrap();
+        accumulator
+            .observe(
+                1,
+                ReceivedFrame::Data {
+                    stream_id: 1,
+                    data: Bytes::from_static(&[0, 0, 0, 0, 0]),
+                    end_stream: false,
+                },
+            )
+            .unwrap();
+        accumulator
+            .observe(
+                1,
+                unary_headers(&[("grpc-status", code), ("grpc-message", "50% off")], true),
+            )
+            .expect("the message must not fail the call");
+        match (accumulator.finish(), end) {
+            (Ok(response), Ok(())) => assert_eq!(response.body.as_ref(), &[0, 0, 0, 0, 0]),
+            (Err(status), Err(code)) => {
+                assert_eq!(status.code(), code);
+                assert_eq!(status.message(), "50% off");
+            }
+            (Ok(_), Err(code)) => panic!("the call succeeded instead of {code:?}"),
+            (Err(status), Ok(())) => panic!("the call failed: {status:?}"),
+        }
+    }
+}
