@@ -155,3 +155,32 @@ fn prefer_specific_mounts_gives_the_bare_prefix_to_a_mount_that_routes_no_root()
         StatusCode::OK
     );
 }
+
+/// br-asupersync-vftw38 C-M1: routers mounted at one prefix merge, and the
+/// merge dropped the option of the second one. `/:page` of the other router
+/// then answered for the mount that the option protects.
+#[test]
+fn prefer_specific_mounts_survives_a_second_mount_at_the_same_prefix() {
+    let pages = || Router::new().route("/:page", get(FnHandler::new(ok_handler)));
+    let admin = |specific| {
+        Router::new()
+            .nest(
+                "/admin",
+                Router::new().fallback(FnHandler::new(unauthorized_handler)),
+            )
+            .prefer_specific_mounts(specific)
+    };
+    let status = |app: &Router, path: &str| app.handle(Request::new("GET", path)).status;
+
+    for app in [
+        Router::new().nest("/v1", pages()).nest("/v1", admin(true)),
+        Router::new().nest("/v1", admin(true)).nest("/v1", pages()),
+    ] {
+        assert_eq!(status(&app, "/v1/admin"), StatusCode::UNAUTHORIZED);
+        assert_eq!(status(&app, "/v1/about"), StatusCode::OK);
+    }
+
+    // If neither router has the option, the default order stays.
+    let app = Router::new().nest("/v1", pages()).nest("/v1", admin(false));
+    assert_eq!(status(&app, "/v1/admin"), StatusCode::OK);
+}

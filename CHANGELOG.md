@@ -47,6 +47,14 @@ artifacts.
     (`asupersync-dycth8`)**: it was announced to the peer as configured, but the decoder keeps at
     most 1 MB. A peer that used the whole table got `COMPRESSION_ERROR`, which closes the
     connection. Such a value is now announced as 1 MB. Affected: v0.4.3 to v0.7.0.
+  - **Router: `prefer_specific_mounts` survives a second mount at the same prefix
+    (`asupersync-vftw38`)**: with two routers at one prefix, the setting of the second was
+    dropped. A `/:page` route of the first then answered `/admin` before the second router's
+    `nest("/admin", ..)` and the layers on it. Affected: v0.6.0 to v0.7.0.
+  - **Written down late: three changes to the router in v0.6.0 (`asupersync-vftw38`)**: routers
+    mounted at the same prefix merge; before, only the first one was reachable. `nest("api", ..)`
+    works like `nest("/api", ..)`; before, it never matched. A request target that does not start
+    with `/`, such as the one of `OPTIONS *`, no longer reaches a route. No behaviour changes now.
   - **`#[lab_test]` works in a crate that uses `asupersync` with its default features
     (`asupersync-bi2462.324`)**: the generated test called a function that only exists with
     `test-internals`, so it did not compile there, in any release that has the macro. The same

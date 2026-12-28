@@ -3321,6 +3321,9 @@ impl Router {
         if self.implicit_not_found.is_none() {
             self.implicit_not_found = other.implicit_not_found;
         }
+        // br-asupersync-vftw38 C-M1: one router's `/:page` must not take a path
+        // from a mount that the other router asked to protect.
+        self.prefer_specific_mounts |= other.prefer_specific_mounts;
         self.extensions.extend_from(&other.extensions);
         self.body_policy = meet_optional_with(
             self.body_policy,
@@ -3387,7 +3390,8 @@ impl Router {
     ///
     /// The setting applies to this router's own choice between its routes and
     /// mounts; enable it on nested routers that have mounts of their own
-    /// (br-asupersync-vftw38 item 4).
+    /// (br-asupersync-vftw38 item 4). Routers mounted at the same prefix merge
+    /// (see [`Self::nest`]); the merged router has it if one of them enabled it.
     #[must_use]
     pub fn prefer_specific_mounts(mut self, enabled: bool) -> Self {
         self.prefer_specific_mounts = enabled;
