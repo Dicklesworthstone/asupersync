@@ -408,7 +408,7 @@ fn zstd_flushes_live_partial_frames_and_resumes_before_final_source_eof() {
                 wire.extend_from_slice(bytes.chunk());
             }
             Poll::Pending => break,
-            other => panic!("unexpected live zstd result: {other:?}"),
+            other @ Poll::Ready(_) => panic!("unexpected live zstd result: {other:?}"),
         }
     }
     assert_eq!(decode(wire.clone(), ContentCoding::Zstd, 5), b"first");
