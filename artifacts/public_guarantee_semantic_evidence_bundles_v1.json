@@ -256,8 +256,8 @@
       ],
       "fixtures": [
         {
-          "path": "tests/cancel_obligation_invariants.rs",
-          "evidence_role": "obligation leak oracle"
+          "path": "tests/channel_permit_runtime_obligations_e2e.rs",
+          "evidence_role": "channel and semaphore permits as runtime obligations, lab and native"
         },
         {
           "path": "tests/obligation_lifecycle_e2e.rs",
@@ -265,14 +265,10 @@
         },
         {
           "path": "tests/conformance/obligation_invariants/no_leak_tests/obligation_lifecycle.rs",
-          "evidence_role": "no-leak invariant conformance"
+          "evidence_role": "permits, leases and acks settled when a region close returns, native"
         }
       ],
       "conformance_rows": [
-        {
-          "path": "tests/conformance/no_leak_invariant/COVERAGE.md",
-          "row_id": "no_leak_invariant"
-        },
         {
           "path": "tests/conformance/obligation_invariants/mod.rs",
           "row_id": "obligation_invariants"

@@ -1,5 +1,3 @@
-#![allow(warnings)]
-#![allow(clippy::all)]
-//! No-leak invariant tests module.
+//! Nothing that a closing region holds is lost.
 
 pub mod obligation_lifecycle;

@@ -1,5 +1,3 @@
-#![allow(warnings)]
-#![allow(clippy::all)]
-//! Region quiescence invariant tests module.
+//! The close of a region waits for what the region holds.
 
 pub mod basic_quiescence;

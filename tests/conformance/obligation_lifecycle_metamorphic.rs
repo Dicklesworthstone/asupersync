@@ -16,10 +16,14 @@
 #[cfg(feature = "deterministic-mode")]
 mod obligation_lifecycle_metamorphic_tests {
     use asupersync::lab::config::LabConfig;
+    use asupersync::obligation::crdt::CrdtObligationLedger;
     use asupersync::obligation::ledger::{LeakedObligation, LedgerStats, ObligationLedger};
+    use asupersync::obligation::recovery::{RecoveryConfig, RecoveryGovernor};
     use asupersync::record::{
         ObligationAbortReason, ObligationKind, ObligationState, SourceLocation,
     };
+    use asupersync::remote::NodeId;
+    use asupersync::trace::distributed::{LatticeState, Merge};
     use asupersync::types::{ObligationId, RegionId, TaskId, Time};
     use asupersync::util::ArenaIndex;
     use proptest::prelude::*;
@@ -970,6 +974,11 @@ mod obligation_lifecycle_metamorphic_tests {
         }
 
         /// MR11: recovery protocol convergence
+        ///
+        /// Two replicas record any history while they cannot reach each other. Then they
+        /// exchange their ledgers before every tick, and the governor of each may repair one
+        /// obligation a tick. Both come to rest in the same state. An abort that either of them
+        /// recorded wins, and one clean commit is left alone.
         #[allow(dead_code)]
         fn test_recovery_protocol_convergence_relation(
             &self,
@@ -978,45 +987,86 @@ mod obligation_lifecycle_metamorphic_tests {
             let iterations = Cell::new(0u32);
 
             let result = self.run_metamorphic_test("recovery_protocol_convergence", |_| {
+                const ACQUIRE: u8 = 0;
+                const COMMIT: u8 = 1;
+                const ABORT: u8 = 2;
                 proptest_result!(ProptestConfig::with_cases(100), |(
-                    task_id in any::<u32>().prop_map(|x| TaskId::from_arena(ArenaIndex::new(0, x % 20))),
-                    region_id in any::<u32>().prop_map(|x| RegionId::from_arena(ArenaIndex::new(0, x % 5))),
+                    // One history per obligation: which replica records what.
+                    histories in prop::collection::vec(
+                        prop::collection::vec((0usize..2, ACQUIRE..=ABORT), 1..6),
+                        1..6,
+                    ),
                 )| {
                     iterations.set(iterations.get() + 1);
 
-                    let mut ledger = ObligationLedger::new();
+                    let config = RecoveryConfig {
+                        stale_timeout_ns: 10,
+                        max_resolutions_per_tick: 1,
+                        auto_resolve_conflicts: true,
+                        auto_abort_violations: true,
+                    };
+                    let mut replicas =
+                        ["a", "b"].map(|name| CrdtObligationLedger::new(NodeId::new(name)));
+                    let mut governors = [
+                        RecoveryGovernor::new(config.clone()),
+                        RecoveryGovernor::new(config.clone()),
+                    ];
+                    let ids: Vec<ObligationId> = (0u32..)
+                        .take(histories.len())
+                        .map(|index| ObligationId::new_for_test(index, 0))
+                        .collect();
+                    for (id, history) in ids.iter().zip(&histories) {
+                        for &(replica, operation) in history {
+                            let ledger = &mut replicas[replica];
+                            match operation {
+                                ACQUIRE => ledger.record_acquire(*id, ObligationKind::Ack),
+                                COMMIT => ledger.record_commit(*id),
+                                _ => ledger.record_abort(*id),
+                            };
+                        }
+                    }
 
-                    // Create obligation
-                    let token = ledger.acquire_with_context(
-                        ObligationKind::Ack,
-                        task_id,
-                        region_id,
-                        Time::from_nanos(100),
-                        source_location(),
-                        None,
-                        None,
-                    );
+                    // The first tick only notes when a reservation was seen. After that one
+                    // obligation takes at most three repairs: stale, conflict, linearity.
+                    let limit = 1 + 3 * histories.len() as u64;
+                    let mut round = 0;
+                    loop {
+                        let [left, right] = &mut replicas;
+                        left.merge(right);
+                        right.merge(left);
+                        let mut at_rest = true;
+                        for (ledger, governor) in replicas.iter_mut().zip(&mut governors) {
+                            let tick = governor.tick(ledger, round * config.stale_timeout_ns);
+                            at_rest &= tick.is_quiescent && tick.actions.is_empty();
+                        }
+                        if at_rest {
+                            break;
+                        }
+                        round += 1;
+                        prop_assert!(round <= limit, "no rest after {round} rounds: {replicas:?}");
+                    }
 
-                    // Immediately resolve - simulates normal path
-                    ledger.commit(token, Time::from_nanos(200));
-
-                    let stats = ledger.stats();
-
-                    // Verify proper resolution
-                    prop_assert_eq!(stats.pending, 0);
-                    prop_assert_eq!(stats.total_committed, 1);
-                    prop_assert!(stats.is_clean());
-
-                    // In a real test, we would simulate recovery protocol steps,
-                    // but for this metamorphic test we verify the basic convergence property
+                    for (id, history) in ids.iter().zip(&histories) {
+                        let state = replicas[0].get(id);
+                        prop_assert_eq!(state, replicas[1].get(id));
+                        if history.iter().any(|(_, operation)| *operation == ABORT) {
+                            prop_assert_eq!(state, LatticeState::Aborted, "{:?}", history);
+                        } else if matches!(
+                            history.as_slice(),
+                            [(first, ACQUIRE), (second, COMMIT)] if first == second
+                        ) {
+                            prop_assert_eq!(state, LatticeState::Committed, "{:?}", history);
+                        }
+                    }
                     Ok(())
                 })
             });
 
             ObligationLifecycleMetamorphicResult {
                 test_id: "obligation_recovery_protocol_convergence".to_string(),
-                description: "recovery protocol convergence: system reaches clean state"
-                    .to_string(),
+                description:
+                    "recovery protocol convergence: two replicas come to rest in one state"
+                        .to_string(),
                 category: TestCategory::RecoveryProtocol,
                 requirement_level: RequirementLevel::Should,
                 verdict: if result.is_ok() {
@@ -1150,6 +1200,13 @@ mod obligation_lifecycle_metamorphic_tests {
                 assert!(
                     result.iterations_tested > 0,
                     "Should have tested some iterations"
+                );
+                assert_eq!(
+                    result.verdict,
+                    TestVerdict::Pass,
+                    "{}: {:?}",
+                    result.test_id,
+                    result.error_message
                 );
             }
 
