@@ -6,7 +6,7 @@ available to a surviving/replacement worker. Existing channel APIs are unchanged
 
 ## One capacity bound across the full lifecycle
 
-```
+```text
 free credit -> SendPermit -> ready item -> Delivery -> ack -> free credit
                                 ^             |
                                 +--- nack/Drop+
@@ -14,7 +14,7 @@ free credit -> SendPermit -> ready item -> Delivery -> ack -> free credit
 
 At every queue transition:
 
-```
+```text
 ready items + send reservations + unacknowledged deliveries <= capacity
 ```
 
@@ -32,12 +32,12 @@ and returns the acknowledged value to the worker. `nack()` or Drop requeues it
 while its delivery allowance remains. Mutations to T remain present on retries;
 arbitrary external side effects are not rolled back.
 
-```rust,ignore
-use asupersync::{Cx, main};
+```rust
 use asupersync::channel::ack;
+use asupersync::main;
 
 #[main]
-async fn main(cx: &Cx) {
+async fn main(cx: &asupersync::Cx) {
     let (producer, worker) = ack::channel(8);
     producer.send(cx, String::from("job")).await.unwrap();
     let mut delivery = worker.recv_with_ack(cx).await.unwrap();
@@ -99,35 +99,44 @@ counts survive task-to-task handoff. The policy is checked only on nack/Drop:
 acknowledging the final allowed delivery succeeds, and a live delivery is never
 expired, stolen or timed out.
 
-```rust,ignore
+```rust
 use asupersync::channel::ack::{self, QueueError, RetryPolicy, SettlementOutcome};
+use asupersync::main;
 use std::num::NonZeroU64;
 
-// Inside an existing runtime-owned async task holding &Cx:
-let (producer, worker) = ack::channel(8);
-let mut receipt = producer.send_tracked_with_policy(
-    cx,
-    String::from("retryable job"),
-    RetryPolicy::limited(NonZeroU64::new(2).unwrap()),
-).await.unwrap();
+#[main]
+async fn main(cx: &asupersync::Cx) {
+    let (producer, worker) = ack::channel(8);
+    let mut receipt = producer
+        .send_tracked_with_policy(
+            cx,
+            String::from("retryable job"),
+            RetryPolicy::limited(NonZeroU64::new(2).unwrap()),
+        )
+        .await
+        .unwrap();
 
-for _ in 0..2 {
-    let mut delivery = worker.recv_with_ack(cx).await.unwrap();
-    delivery.push_str(" / attempted");
-    delivery.nack();
-}
-let settled = receipt.wait(cx).await.unwrap();
-assert_eq!(settled.deliveries, 2);
-match settled.outcome {
-    SettlementOutcome::RetryExhausted(value) => {
-        assert_eq!(value, "retryable job / attempted / attempted");
-        // Persist, inspect, repair or explicitly resubmit this owned value.
-        // A resubmission is a new queue identity, never an implicit retry.
+    for _ in 0..2 {
+        let mut delivery = worker.recv_with_ack(cx).await.unwrap();
+        delivery.push_str(" / attempted");
+        delivery.nack();
     }
-    other => panic!("unexpected disposition: {other:?}"),
+    let settled = receipt.wait(cx).await.unwrap();
+    assert_eq!(settled.deliveries, 2);
+    match settled.outcome {
+        SettlementOutcome::RetryExhausted(value) => {
+            assert_eq!(value, "retryable job / attempted / attempted");
+            // Persist, inspect, repair or explicitly resubmit this owned value.
+            // A resubmission is a new queue identity, never an implicit retry.
+        }
+        other => panic!("unexpected disposition: {other:?}"),
+    }
+    assert_eq!(producer.stats().unfinished(), 0);
+    assert_eq!(
+        producer.close_and_drain(cx).await,
+        Err(QueueError::Rejected)
+    );
 }
-assert_eq!(producer.stats().unfinished(), 0);
-assert_eq!(producer.close_and_drain(cx).await, Err(QueueError::Rejected));
 ```
 
 Returning an exhausted job frees its item credit without requiring a second

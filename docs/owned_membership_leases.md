@@ -97,21 +97,43 @@ ownership. Its report types are in `distributed::membership::owned::work`.
 Pass the admitting task's `&Cx`, node and exact incarnation, a finite lease
 duration, `ChildRegionSpec`, and a `Send + 'static` factory receiving a child Cx:
 
-```rust,ignore
-let report = controller.run_scoped(
-    &cx, &node, incarnation, std::time::Duration::from_secs(30),
-    asupersync::cx::ChildRegionSpec::inherit(),
-    move |child_cx| async move {
-        // Perform the actual work; spawn descendants through child_cx.
-        perform_work(child_cx).await
-    },
-).await?;
-if report.is_success() {
-    let application_result = report.task?;
-    // Also check application_result when it represents an application error.
-} else {
-    // Inspect trigger, task, close, and lease independently. In particular,
-    // a returned cleanup value after revocation is NOT authorized work success.
+```rust
+use asupersync::Cx;
+use asupersync::cx::ChildRegionSpec;
+use asupersync::distributed::membership::owned::OwnedMembershipController;
+use asupersync::remote::NodeId;
+use std::time::Duration;
+
+async fn count_under_lease(
+    cx: &Cx,
+    controller: &OwnedMembershipController,
+    node: &NodeId,
+    incarnation: u64,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let report = controller
+        .run_scoped(
+            cx,
+            node,
+            incarnation,
+            Duration::from_secs(30),
+            ChildRegionSpec::inherit(),
+            move |child_cx| async move {
+                // Perform the actual work; spawn descendants through child_cx.
+                let mut counted = 0_u64;
+                while counted < 1000 && child_cx.checkpoint().is_ok() {
+                    counted += 1;
+                }
+                counted
+            },
+        )
+        .await?;
+    if !report.is_success() {
+        // Inspect trigger, task, close, and lease independently. In particular,
+        // a returned cleanup value after revocation is NOT authorized work success.
+        return Err(format!("the leased work did not succeed: {report:?}").into());
+    }
+    // Also check the value itself when it can represent an application error.
+    Ok(report.task?)
 }
 ```
 

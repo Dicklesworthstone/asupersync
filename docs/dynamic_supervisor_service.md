@@ -12,38 +12,42 @@ naming its type; `cx::DynamicSupervisorClient` continues to name the existing AP
 
 ## Submit, observe admission, and join
 
-```rust,ignore
+```rust
 use asupersync::cx::{DynamicSupervisorConfig, DynamicWorkerConfig};
-use asupersync::supervision::{ManagedRestartMode, SupervisionConfig};
-use asupersync::types::Outcome;
+use asupersync::supervision::{ManagedGeneration, ManagedRestartMode, SupervisionConfig};
+use asupersync::{Cx, Outcome, main};
 use std::time::Duration;
 
-// `cx` is the owning task's existing runtime-wired context.
-let (client, mut service) = cx.spawn_dynamic_supervisor_mailbox::<String>(
-    DynamicSupervisorConfig::new(64), // admitted + quarantined names
-    16,                              // queued admission requests
-)?;
-let policy = DynamicWorkerConfig::new(
-    ManagedRestartMode::Temporary,
-    SupervisionConfig::new(0, Duration::from_secs(60)),
-);
-let mut admission = client.submit_worker(
-    &cx,
-    "index-refresh",
-    policy,
-    |worker_cx, generation| async move {
-        // Use worker_cx and generation for the real operation.
-        worker_cx.trace("index-refresh");
-        let _ = generation;
-        Outcome::Ok(())
-    },
-)?;
-let mut child = admission.admitted(&cx).await?;
-let completion = child.join().await?;
-// Inspect completion.supervisor and completion.close, not just join success.
-service.begin_drain();
-let report = service.join().await?;
-// Inspect report.task_outcome, report.supervision and its root close result.
+#[main]
+async fn main(cx: &Cx) -> Result<(), Box<dyn std::error::Error>> {
+    let (client, mut service) = cx.spawn_dynamic_supervisor_mailbox::<String>(
+        DynamicSupervisorConfig::new(64), // admitted + quarantined names
+        16,                               // queued admission requests
+    )?;
+    let policy = DynamicWorkerConfig::new(
+        ManagedRestartMode::Temporary,
+        SupervisionConfig::new(0, Duration::from_secs(60)),
+    );
+    let mut admission = client.submit_worker(
+        cx,
+        "index-refresh",
+        policy,
+        |worker_cx: Cx, generation: ManagedGeneration| async move {
+            // Use worker_cx and generation for the real operation.
+            worker_cx.trace(&format!("index-refresh, generation {}", generation.number));
+            Outcome::Ok(())
+        },
+    )?;
+    let mut child = admission.admitted(cx).await?;
+    let completion = child.join().await?;
+    // Inspect completion.supervisor and completion.close, not just join success.
+    assert!(completion.close.is_ok());
+    service.begin_drain();
+    let report = service.join().await?;
+    // Inspect report.task_outcome, report.supervision and its root close result.
+    assert!(report.task_outcome.is_ok() && report.supervision?.close.is_ok());
+    Ok(())
+}
 ```
 
 `submit_child` accepts a complete, already-bound `ManagedSupervisor` tree.

@@ -10,9 +10,13 @@
 
 ## 1. Prerequisites
 
+The Rust samples below are compiled as written, by a crate that takes
+`asupersync` with its default features. The Tokio samples are shown for
+comparison and are not compiled.
+
 Before migrating, ensure:
 
-1. `asupersync` is added to `Cargo.toml` (minimum version: `0.2.8`)
+1. `asupersync` is added to `Cargo.toml`
 2. Remove `tokio` from `[dependencies]` once migration is complete
 3. If using the compatibility crate for incremental migration, add `asupersync-tokio-compat` with relevant features
 
@@ -20,9 +24,8 @@ Before migrating, ensure:
 
 | Feature | Purpose |
 |---------|---------|
-| `fs` | Async filesystem operations (default: enabled) |
-| `process` | Child process spawning and lifecycle |
-| `signal` | Unix signal handling and graceful shutdown |
+| (default) | `asupersync::fs` and `asupersync::signal` have no feature of their own; they come with the default features |
+| `process` | Child process spawning and lifecycle (default: enabled) |
 | `io-uring` | Linux io_uring acceleration for file I/O |
 
 ---
@@ -32,7 +35,7 @@ Before migrating, ensure:
 ### 2.1 Import Changes
 
 **Before (Tokio)**:
-```rust
+```text
 use tokio::fs;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
@@ -40,10 +43,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 
 **After (Asupersync)**:
 ```rust
-use asupersync::fs;
-use asupersync::fs::File;
+use asupersync::fs::{self, BufReader, BufWriter, File};
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
-use asupersync::fs::{BufReader, BufWriter};
 ```
 
 ### 2.2 File Operations — Direct Equivalents
@@ -52,13 +53,13 @@ use asupersync::fs::{BufReader, BufWriter};
 |-------|------------|-------|
 | `File::open(path)` | `File::open(path)` | Identical signature |
 | `File::create(path)` | `File::create(path)` | Identical signature |
-| `OpenOptions::new()` | `OpenOptions::new()` | Same builder pattern |
+| `OpenOptions::new()` | `OpenOptions::new()` | Same method names; each call returns the builder by value, so chain the calls |
 | `file.read(&mut buf)` | `file.read(&mut buf)` | Via `AsyncReadExt` |
 | `file.write_all(data)` | `file.write_all(data)` | Via `AsyncWriteExt` |
 | `file.sync_all()` | `file.sync_all()` | Identical |
 | `file.sync_data()` | `file.sync_data()` | Identical |
 | `file.metadata()` | `file.metadata()` | Identical |
-| `file.seek(pos)` | `file.seek(pos)` | Identical |
+| `file.seek(pos)` | `file.seek(pos)` | A method of `File`; needs no `AsyncSeekExt` import |
 
 ### 2.3 Convenience Functions — Direct Equivalents
 
@@ -66,10 +67,10 @@ use asupersync::fs::{BufReader, BufWriter};
 |-------|------------|-------|
 | `fs::read(path)` | `fs::read(path)` | Both use `spawn_blocking` internally |
 | `fs::read_to_string(path)` | `fs::read_to_string(path)` | Identical |
-| `fs::write(path, data)` | `fs::write(path, data)` | Identical |
-| `fs::copy(src, dst)` | `fs::copy(src, dst)` | Identical |
-| `fs::rename(src, dst)` | `fs::rename(src, dst)` | Identical |
-| `fs::remove_file(path)` | `fs::remove_file(path)` | Identical |
+| `fs::write(path, data)` | `fs::write(path, data)` | Refuses a path that contains `..` |
+| `fs::copy(src, dst)` | `fs::copy(src, dst)` | Refuses a path that contains `..` |
+| `fs::rename(src, dst)` | `fs::rename(src, dst)` | Refuses a path that contains `..` |
+| `fs::remove_file(path)` | `fs::remove_file(path)` | Refuses a path that contains `..` |
 | `fs::create_dir(path)` | `fs::create_dir(path)` | Identical |
 | `fs::create_dir_all(path)` | `fs::create_dir_all(path)` | Identical |
 | `fs::remove_dir(path)` | `fs::remove_dir(path)` | Identical |
@@ -92,7 +93,7 @@ use asupersync::fs::{BufReader, BufWriter};
 
 ### 2.5 Caveats and Edge Cases
 
-1. **Runtime context required**: `fs::read`, `fs::write`, and other convenience functions use `spawn_blocking_io`, which requires an active Asupersync runtime. Use `File` API (open/create + read/write) for contexts without a runtime (e.g., `futures_lite::future::block_on`).
+1. **Where the work runs**: `fs::read`, `fs::write`, and other convenience functions use `spawn_blocking_io`. Inside a runtime the work runs on its blocking pool. Outside any runtime (for example under `futures_lite::future::block_on`) it runs on a dedicated thread. A task whose `Cx` has no I/O capability gets `PermissionDenied` with the code `ASUP-E009`.
 
 2. **Symlink behavior**: `fs::symlink_metadata` returns metadata without following symlinks. Behavior matches `std::fs::symlink_metadata`.
 
@@ -100,7 +101,7 @@ use asupersync::fs::{BufReader, BufWriter};
 
 4. **Cancellation contract**: Blocking file operations use soft cancellation. Dropping a started future discards its result, not necessarily its effects. Owned cursor operations (`seek`, `rewind`, `stream_position`, and `read_into_vec`) serialize completion through a per-file gate, so immediate reuse cannot overtake the started syscall; they are ordered but not rollback-safe. `read_into_vec` may consume bytes and lose its owned buffer. Create, truncate, direct write, sync, directory, remove, rename, and link operations may still commit after future drop. The `Vfs` traits make no generic rollback guarantee; `UnixVfs` and `UnixVfsFile` inherit the matching concrete `crate::fs` boundary. Use `write_atomic` when cancellation must leave the target unchanged during staging, or `stage_write_atomic` plus synchronous `StagedAtomicWrite::commit()` when the commit point must be explicit. A parent-directory sync error from `commit()` can be reported after the rename has committed.
 
-5. **No `fs::hard_link`**: Use `std::fs::hard_link` via `spawn_blocking` if needed.
+5. **Hard links**: `fs::hard_link(original, link)` exists and has Tokio's signature.
 
 ---
 
@@ -109,14 +110,14 @@ use asupersync::fs::{BufReader, BufWriter};
 ### 3.1 Import Changes
 
 **Before (Tokio)**:
-```rust
+```text
 use tokio::process::Command;
 use tokio::process::Child;
 ```
 
 **After (Asupersync)**:
 ```rust
-use asupersync::process::{Command, Child, Stdio};
+use asupersync::process::{Child, Command, Stdio};
 ```
 
 ### 3.2 Command Builder — Direct Equivalents
@@ -135,35 +136,44 @@ use asupersync::process::{Command, Child, Stdio};
 | `.stdout(cfg)` | `.stdout(cfg)` | Identical |
 | `.stderr(cfg)` | `.stderr(cfg)` | Identical |
 | `.kill_on_drop(b)` | `.kill_on_drop(b)` | Identical |
-| `.spawn()` | `.spawn()` | Identical |
+| `.spawn()` | `.spawn()` | Returns `ProcessError` instead of `io::Error` (see 3.6) |
 
 ### 3.3 Child Handle — Key Differences
 
 | Tokio | Asupersync | Migration Action |
 |-------|------------|-----------------|
 | `child.id()` returns `Option<u32>` | `child.id()` returns `Option<u32>` | No change |
-| `child.wait().await` (async) | `child.wait()` (blocking) | **Remove `.await`** or use `wait_async().await` |
-| `child.wait_with_output().await` | `child.wait_with_output()` (blocking) | **Remove `.await`** or use `wait_with_output_async().await` |
-| `child.kill().await` | `child.kill()` (sync) | **Remove `.await`** |
+| `child.wait().await` (async) | `child.wait()` (blocking) | **Remove `.await`** or use `wait_async(cx).await` |
+| `child.wait_with_output().await` | `child.wait_with_output()` (blocking) | **Remove `.await`** or use `wait_with_output_async(cx).await` |
+| `child.kill().await` | `child.kill()` (sync) | **Remove `.await`**. Tokio also waits for the end of the child; here `wait_async(cx).await` does that |
 | `child.try_wait()` | `child.try_wait()` | Identical |
-| `Command::output().await` | `Command::output()` (blocking) | **Remove `.await`** or use `output_async().await` |
-| `Command::status().await` | `Command::status()` (blocking) | **Remove `.await`** or use `status_async().await` |
+| `Command::output().await` | `Command::output()` (blocking) | **Remove `.await`** or use `output_async(cx).await` |
+| `Command::status().await` | `Command::status()` (blocking) | **Remove `.await`** or use `status_async(cx).await` |
 
 ### 3.4 Recommended Migration Pattern for Wait Methods
 
+**Before (Tokio)**:
+```text
+let status = child.wait().await?;
+```
+
 **Option A — Use blocking methods** (simplest, suitable for non-async contexts):
 ```rust
-// Before (Tokio)
-let status = child.wait().await?;
+use asupersync::process::{Child, ExitStatus, ProcessError};
 
-// After (Asupersync) — blocking variant
-let status = child.wait()?;
+fn finish(child: &mut Child) -> Result<ExitStatus, ProcessError> {
+    child.wait()
+}
 ```
 
 **Option B — Use async methods** (preserves async semantics):
 ```rust
-// After (Asupersync) — async variant
-let status = child.wait_async().await?;
+use asupersync::Cx;
+use asupersync::process::{Child, ExitStatus, ProcessError};
+
+async fn finish(cx: &Cx, child: &mut Child) -> Result<ExitStatus, ProcessError> {
+    child.wait_async(cx).await
+}
 ```
 
 Option B is preferred when the calling context is async and you want to avoid blocking the executor.
@@ -183,16 +193,23 @@ Option B is preferred when the calling context is async and you want to avoid bl
 
 | Tokio | Asupersync |
 |-------|------------|
-| `std::io::Error` | `ProcessError` enum: `Io`, `NotFound`, `PermissionDenied`, `Signaled` |
+| `std::io::Error` | `ProcessError` enum: `Io`, `NotFound`, `PermissionDenied`, `Signaled`, `Unsupported`, `InvalidConfiguration` |
 
-Migration: Replace `io::Error` handling with `ProcessError` match arms:
+Migration: `?` converts a `ProcessError` into an `io::Error` and back, so a function that returns `io::Result` needs no change. To tell the cases apart, match on the variants:
 ```rust
-match command.spawn() {
-    Ok(child) => { /* ... */ }
-    Err(ProcessError::NotFound(prog)) => eprintln!("Program not found: {prog}"),
-    Err(ProcessError::PermissionDenied(prog)) => eprintln!("Permission denied: {prog}"),
-    Err(ProcessError::Io(e)) => eprintln!("I/O error: {e}"),
-    Err(ProcessError::Signaled(sig)) => eprintln!("Killed by signal: {sig}"),
+use asupersync::process::{Child, Command, ProcessError};
+
+fn start(command: &mut Command) -> Option<Child> {
+    match command.spawn() {
+        Ok(child) => return Some(child),
+        Err(ProcessError::NotFound(program)) => eprintln!("Program not found: {program}"),
+        Err(ProcessError::PermissionDenied(program)) => eprintln!("Permission denied: {program}"),
+        Err(ProcessError::Io(error)) => eprintln!("I/O error: {error}"),
+        Err(ProcessError::Signaled(signal)) => eprintln!("Killed by signal: {signal}"),
+        Err(ProcessError::Unsupported(what)) => eprintln!("Not supported here: {what}"),
+        Err(ProcessError::InvalidConfiguration(why)) => eprintln!("Contradictory options: {why}"),
+    }
+    None
 }
 ```
 
@@ -204,7 +221,7 @@ match command.spawn() {
 
 3. **Unix-first**: Process APIs are Unix-native. Windows support is not yet at full parity (see gap G12 in the risk register).
 
-4. **Cancellation**: Spawning is synchronous (fork+exec). Cancelling a `wait_async()` future does not kill the child. Combine with `kill_on_drop(true)` for automatic cleanup.
+4. **Cancellation**: Spawning is synchronous (fork+exec). When the `Cx` given to `wait_async(cx)` is cancelled, the call ends the child before it returns: `SIGTERM`, up to two seconds of patience, then `SIGKILL`, then the child is reaped. Only dropping the future leaves the child running. Combine with `kill_on_drop(true)` to cover that case as well.
 
 ---
 
@@ -213,7 +230,7 @@ match command.spawn() {
 ### 4.1 Import Changes
 
 **Before (Tokio)**:
-```rust
+```text
 use tokio::signal;
 use tokio::signal::unix::{signal as unix_signal, SignalKind};
 ```
@@ -221,14 +238,14 @@ use tokio::signal::unix::{signal as unix_signal, SignalKind};
 **After (Asupersync)**:
 ```rust
 use asupersync::signal::{self, Signal, SignalKind};
+use asupersync::signal::{GracefulOutcome, with_graceful_shutdown};
 use asupersync::signal::{ShutdownController, ShutdownReceiver};
-use asupersync::signal::{with_graceful_shutdown, GracefulOutcome};
 ```
 
 ### 4.2 Signal Listening
 
 **Before (Tokio)**:
-```rust
+```text
 let mut sigterm = tokio::signal::unix::signal(SignalKind::terminate())?;
 sigterm.recv().await;
 println!("Got SIGTERM");
@@ -236,26 +253,43 @@ println!("Got SIGTERM");
 
 **After (Asupersync)**:
 ```rust
-let mut sigterm = asupersync::signal::signal(SignalKind::Terminate)?;
-sigterm.recv().await;
-println!("Got SIGTERM");
+use asupersync::signal::{self, SignalKind};
+
+async fn wait_for_sigterm() -> std::io::Result<()> {
+    let mut sigterm = signal::signal(SignalKind::Terminate)?;
+    sigterm.recv().await;
+    println!("Got SIGTERM");
+    Ok(())
+}
 ```
 
-Key difference: `SignalKind` uses enum variants (`SignalKind::Terminate`) instead of constructor functions (`SignalKind::terminate()`).
+Key difference: `SignalKind` is an enum. `SignalKind::Terminate` and `SignalKind::terminate()` are the same value, so Tokio's constructor calls compile unchanged.
 
 ### 4.3 Ctrl+C Handling
 
 **Before (Tokio)**:
-```rust
+```text
 tokio::signal::ctrl_c().await?;
 ```
 
 **After (Asupersync)**:
 ```rust
-asupersync::signal::ctrl_c()?;
-// Or use the signal stream:
-let mut sigint = asupersync::signal::sigint()?;
-sigint.recv().await;
+use asupersync::signal;
+
+async fn wait_for_ctrl_c() -> std::io::Result<()> {
+    signal::ctrl_c().await
+}
+
+/// The same signal as a stream, for a program that hears it more than once.
+async fn count_ctrl_c() -> std::io::Result<()> {
+    let mut sigint = signal::sigint()?;
+    let mut count = 0;
+    while sigint.recv().await.is_some() {
+        count += 1;
+        println!("Ctrl+C number {count}");
+    }
+    Ok(())
+}
 ```
 
 ### 4.4 Graceful Shutdown — Asupersync Pattern
@@ -263,25 +297,29 @@ sigint.recv().await;
 Asupersync provides a structured shutdown primitive that has no direct Tokio equivalent:
 
 ```rust
-use asupersync::signal::{ShutdownController, with_graceful_shutdown, GracefulOutcome};
+use asupersync::signal::{GracefulOutcome, ShutdownController, with_graceful_shutdown};
+use std::sync::Arc;
 
-let controller = ShutdownController::new();
-let receiver = controller.subscribe();
+async fn do_work() -> u32 {
+    // Your main work here
+    7
+}
 
-// Run a task with graceful shutdown awareness
-let outcome = with_graceful_shutdown(
-    std::pin::pin!(async {
-        // Your main work here
-        do_work().await
-    }),
-    receiver,
-).await;
+#[asupersync::main]
+async fn main() {
+    let controller = Arc::new(ShutdownController::new());
+    // From here on the first SIGINT or SIGTERM starts the shutdown.
+    controller.listen_for_signals();
 
-match outcome {
-    GracefulOutcome::Completed(result) => println!("Task finished: {result:?}"),
-    GracefulOutcome::ShutdownSignaled => println!("Shutdown requested, task interrupted"),
+    let work = std::pin::pin!(do_work());
+    match with_graceful_shutdown(work, controller.subscribe()).await {
+        GracefulOutcome::Completed(result) => println!("Task finished: {result}"),
+        GracefulOutcome::ShutdownSignaled => println!("Shutdown requested, task interrupted"),
+    }
 }
 ```
+
+A controller hears no signal before `listen_for_signals()`; without it only a call of `controller.shutdown()` starts the shutdown. When the shutdown wins, the work is dropped where it stands. Clean up in the `ShutdownSignaled` arm.
 
 ### 4.5 SignalKind Mapping
 
@@ -316,13 +354,13 @@ match outcome {
 
 ### 4.7 Caveats
 
-1. **Unix-only**: Signal APIs return `Err` on non-Unix platforms. Gate with `#[cfg(unix)]`.
+1. **Windows**: `ctrl_c()`, `sigint()`, `sigterm()` and `sigquit()` (Ctrl+Break) work. The other helpers exist only on Unix, and `signal(kind)` returns `Err` for their kinds. Gate them with `#[cfg(unix)]`.
 
 2. **Cancel safety**: `Signal::recv()` and `ShutdownReceiver::wait()` are cancel-safe.
 
 3. **Signal coalescing**: Multiple signals delivered before `recv()` is polled are coalesced into a single notification (same as Tokio).
 
-4. **No `from_raw`**: Asupersync does not support `SignalKind::from_raw(i32)`. Use the named variants.
+4. **No `from_raw`**: Asupersync does not support `SignalKind::from_raw(i32)`. Use the ten named variants.
 
 ---
 
@@ -331,34 +369,23 @@ match outcome {
 ### 5.1 Process + Signal: Graceful Child Shutdown
 
 ```rust
-use asupersync::process::{Command, Stdio};
-use asupersync::signal::{ShutdownController, with_graceful_shutdown, GracefulOutcome};
+use asupersync::Cx;
+use asupersync::process::{Command, ProcessError};
+use asupersync::signal::{GracefulOutcome, ShutdownReceiver, with_graceful_shutdown};
 
-async fn run_server_with_shutdown() {
-    let controller = ShutdownController::new();
-    let receiver = controller.subscribe();
+async fn run_server(cx: &Cx, shutdown: ShutdownReceiver) -> Result<(), ProcessError> {
+    let mut server = Command::new("my-server").kill_on_drop(true).spawn()?;
 
-    let mut child = Command::new("my-server")
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn");
-
-    let outcome = with_graceful_shutdown(
-        std::pin::pin!(async {
-            child.wait_async().await
-        }),
-        receiver,
-    ).await;
-
+    let outcome = with_graceful_shutdown(std::pin::pin!(server.wait_async(cx)), shutdown).await;
     match outcome {
-        GracefulOutcome::Completed(status) => {
-            println!("Server exited: {status:?}");
-        }
+        GracefulOutcome::Completed(status) => println!("Server exited: {}", status?),
         GracefulOutcome::ShutdownSignaled => {
-            let _ = child.kill();
+            server.kill()?;
+            server.wait_async(cx).await?;
             println!("Server terminated by shutdown signal");
         }
     }
+    Ok(())
 }
 ```
 
@@ -366,47 +393,195 @@ async fn run_server_with_shutdown() {
 
 ```rust
 use asupersync::fs;
-use asupersync::io::AsyncWriteExt;
-use asupersync::signal::{ShutdownController, with_graceful_shutdown, GracefulOutcome};
+use asupersync::signal::{GracefulOutcome, ShutdownReceiver, with_graceful_shutdown};
+use std::path::Path;
 
-async fn write_with_shutdown(path: &std::path::Path) {
-    let controller = ShutdownController::new();
-    let receiver = controller.subscribe();
-
-    let outcome = with_graceful_shutdown(
-        std::pin::pin!(async {
-            let mut file = fs::File::create(path).await.expect("create");
-            file.write_all(b"important data").await.expect("write");
-            file.sync_all().await.expect("sync");
-            true
-        }),
-        receiver,
-    ).await;
-
-    match outcome {
-        GracefulOutcome::Completed(true) => println!("Data safely persisted"),
+async fn write_with_shutdown(path: &Path, shutdown: ShutdownReceiver) -> std::io::Result<()> {
+    // The new contents take the place of the old ones in one step at the end,
+    // so an interrupted write leaves the old file as it was.
+    let write = std::pin::pin!(fs::write_atomic(path, b"important data"));
+    match with_graceful_shutdown(write, shutdown).await {
+        GracefulOutcome::Completed(written) => {
+            written?;
+            println!("Data safely persisted");
+        }
         GracefulOutcome::ShutdownSignaled => println!("Shutdown before write completed"),
-        _ => unreachable!(),
     }
+    Ok(())
 }
 ```
 
 ### 5.3 FS + Process: Capture Output to File
 
 ```rust
-use asupersync::process::{Command, Stdio};
+use asupersync::Cx;
 use asupersync::fs;
+use asupersync::process::Command;
+use std::path::Path;
 
-async fn capture_to_file(cmd: &str, output_path: &std::path::Path) {
-    let output = Command::new(cmd)
-        .stdout(Stdio::piped())
-        .output()
-        .expect("run command");
+async fn capture_to_file(cx: &Cx, program: &str, output_path: &Path) -> std::io::Result<()> {
+    let output = Command::new(program).output_async(cx).await?;
 
     // Write captured stdout to file atomically
-    fs::write_atomic(output_path, &output.stdout)
-        .await
-        .expect("write output");
+    fs::write_atomic(output_path, &output.stdout).await
+}
+```
+
+### 5.4 Every Replacement in One Program
+
+This program uses each name of the right-hand columns above once. It runs on
+Unix as part of the documentation tests. `fs::IoUringFile` is missing in it,
+because it needs the feature `io-uring`.
+
+```rust
+use asupersync::Cx;
+use asupersync::fs::{self, BufReader, BufWriter, File, OpenOptions, SeekFrom, UnixVfs, Vfs};
+use asupersync::io::{AsyncReadExt, AsyncWriteExt};
+use asupersync::process::{Command, ProcessError, Stdio};
+use asupersync::signal::{self, SignalKind};
+use std::io;
+use std::path::Path;
+
+async fn files(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir).await?;
+    let path = dir.join("first.txt");
+
+    let mut file = File::create(&path).await?;
+    file.write_all(b"one two").await?;
+    file.sync_data().await?;
+    file.sync_all().await?;
+
+    let mut file = OpenOptions::new().read(true).open(&path).await?;
+    assert_eq!(file.metadata().await?.len(), 7);
+    file.seek(SeekFrom::Start(4)).await?;
+    let mut word = [0; 3];
+    let count = file.read(&mut word).await?;
+    assert_eq!(&word[..count], b"two");
+
+    let second = dir.join("second.txt");
+    fs::write(&path, b"text").await?;
+    assert_eq!(fs::copy(&path, &second).await?, 4);
+    assert_eq!(fs::read(&second).await?, b"text");
+    assert_eq!(fs::read_to_string(&second).await?, "text");
+    let third = dir.join("third.txt");
+    fs::rename(&second, &third).await?;
+    assert!(!fs::try_exists(&second).await?);
+    let permissions = fs::metadata(&third).await?.permissions();
+    fs::set_permissions(&third, permissions).await?;
+    fs::hard_link(&third, &second).await?;
+    fs::remove_file(&second).await?;
+
+    fs::create_dir(dir.join("empty")).await?;
+    fs::remove_dir(dir.join("empty")).await?;
+    let mut names = Vec::new();
+    let mut entries = fs::read_dir(dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        names.push(entry.file_name());
+    }
+    names.sort();
+    assert_eq!(names, ["first.txt", "third.txt"]);
+
+    fs::write_atomic(&path, b"new").await?;
+    fs::stage_write_atomic(&path, b"newer").await?.commit()?;
+    assert_eq!(UnixVfs::new().metadata(&path).await?.len(), 5);
+    let mut writer = BufWriter::new(File::create(&path).await?);
+    writer.write_all(b"buffered").await?;
+    writer.flush().await?;
+    let mut text = String::new();
+    let mut reader = BufReader::new(File::open(&path).await?);
+    reader.read_to_string(&mut text).await?;
+    assert_eq!(text, "buffered");
+
+    fs::remove_dir_all(dir).await
+}
+
+async fn processes(cx: &Cx) -> Result<(), ProcessError> {
+    let mut child = Command::new("/bin/sh")
+        .arg("-c")
+        .args(["cat; echo \"$A$B\" >&2"])
+        .env_clear()
+        .env("A", "hello")
+        .envs([("B", "gone"), ("C", "unused")])
+        .env_remove("B")
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    assert!(child.id().is_some());
+    let mut stdin = child.stdin().expect("stdin is a pipe");
+    stdin.write_all(b"text").await?;
+    drop(stdin);
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    let mut pipe = child.stdout().expect("stdout is a pipe");
+    pipe.read_to_string(&mut stdout).await?;
+    let mut pipe = child.stderr().expect("stderr is a pipe");
+    pipe.read_to_string(&mut stderr).await?;
+    assert!(child.wait_async(cx).await?.success());
+    assert_eq!((stdout.as_str(), stderr.as_str()), ("text", "hello\n"));
+
+    let mut child = Command::new("true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .spawn()?;
+    let _still_running = child.try_wait()?;
+    assert!(child.wait()?.success());
+
+    let mut child = Command::new("sleep").arg("60").spawn()?;
+    child.kill()?;
+    assert!(!child.wait_async(cx).await?.success());
+
+    let mut echo = Command::new("echo");
+    echo.arg("hello").stdout(Stdio::piped());
+    assert_eq!(echo.output()?.stdout, b"hello\n");
+    assert_eq!(echo.output_async(cx).await?.stdout, b"hello\n");
+    assert_eq!(echo.spawn()?.wait_with_output()?.stdout, b"hello\n");
+    let output = echo.spawn()?.wait_with_output_async(cx).await?;
+    assert_eq!(output.stdout, b"hello\n");
+
+    assert!(Command::new("true").status()?.success());
+    assert!(Command::new("true").status_async(cx).await?.success());
+    Ok(())
+}
+
+fn signals() -> io::Result<()> {
+    for kind in [
+        SignalKind::Terminate,
+        SignalKind::Interrupt,
+        SignalKind::Hangup,
+        SignalKind::Quit,
+        SignalKind::User1,
+        SignalKind::User2,
+        SignalKind::Child,
+        SignalKind::WindowChange,
+        SignalKind::Pipe,
+        SignalKind::Alarm,
+    ] {
+        let _stream = signal::signal(kind)?;
+    }
+    let _streams = [
+        signal::sigint()?,
+        signal::sigterm()?,
+        signal::sighup()?,
+        signal::sigusr1()?,
+        signal::sigusr2()?,
+        signal::sigquit()?,
+        signal::sigchld()?,
+        signal::sigpipe()?,
+        signal::sigalrm()?,
+        signal::sigwinch()?,
+    ];
+    Ok(())
+}
+
+#[asupersync::main]
+async fn main(cx: &Cx) -> Result<(), ProcessError> {
+    let dir = std::env::temp_dir().join(format!("asupersync-playbook-{}", std::process::id()));
+    files(&dir).await?;
+    processes(cx).await?;
+    signals()?;
+    Ok(())
 }
 ```
 
@@ -418,12 +593,12 @@ async fn capture_to_file(cmd: &str, output_path: &std::path::Path) {
 
 | Error | Cause | Fix |
 |-------|-------|-----|
-| `method wait is not async` | Asupersync `wait()` is blocking | Use `wait_async().await` or remove `.await` |
+| `Result<ExitStatus, ProcessError>` is not a future | Asupersync `wait()` is blocking | Use `wait_async(cx).await` or remove `.await` |
 | `no method named take` on Child | Stdio accessors are methods, not fields | Change `child.stdin.take()` to `child.stdin()` |
-| `expected ProcessError, found io::Error` | Error type changed | Match on `ProcessError` variants |
-| `SignalKind::terminate() not found` | Enum variant, not function | Use `SignalKind::Terminate` |
-| `fs::read failed with NotFound` | No runtime context for `spawn_blocking_io` | Use `File` API directly, or ensure runtime is active |
-| `ctrl_c is not async` | Signature difference | Call `ctrl_c()?` without `.await` |
+| `expected ProcessError, found io::Error` | Error type changed | Use `?`, which converts both ways, or match on `ProcessError` variants |
+| `no function or associated item named from_raw` | `SignalKind` has only named kinds | Use the variant, for example `SignalKind::Terminate` |
+| `fs::read` fails with `PermissionDenied` and `ASUP-E009` | The task's `Cx` lacks the I/O capability | Do the I/O in a task whose context has it |
+| `write`, `copy`, `rename` or `remove_file` in `fs` fails with `InvalidInput` | The path contains `..` | Join and normalize the path before the call |
 
 ### 6.2 Rollback Strategy
 
@@ -460,7 +635,7 @@ Full support for FS and process. Signal support is complete for all listed `Sign
 
 - **FS**: Full support
 - **Process**: Core spawn/wait/kill supported. Some Unix-specific features (signal delivery, process groups) unavailable
-- **Signal**: Limited to `ctrl_c()`. Other signal types return `Err` with `ErrorKind::Unsupported`
+- **Signal**: `ctrl_c()`, `sigint()`, `sigterm()` and `sigquit()` (Ctrl+Break) are supported. Other signal types return `Err` with `ErrorKind::Unsupported`
 
 ---
 

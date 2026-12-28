@@ -502,6 +502,66 @@ surfaces with no compatibility shims.
 | `T27-MIG-REACTOR-READINESS` | backend-specific assumptions hidden behind Tokio runtime internals | explicit backend parity contract in `epoll/kqueue/IOCP/io_uring` readiness paths | `tests/io_cancellation.rs::io_cancel_registration_count_tracking` + `tests/io_uring_reactor.rs::deregister_cancels_in_flight_poll` | Stale token and already-gone cleanup must remain deterministic/non-panicking |
 | `T27-MIG-STREAM-BRIDGE` | `tokio_util::io::{ReaderStream, StreamReader}` bridge patterns | `asupersync::io::{ReaderStream, StreamReader}` (direct usage) | `tests/tokio_io_utility_operators_parity.rs::{adapt_invariant_2_stream_reader_round_trip, adapt_invariant_3_stream_reader_defers_error}` | Keep bridge boundaries explicit; no ambient runtime coupling |
 
+Every replacement of the table in one program:
+
+```rust
+use std::future::poll_fn;
+
+use asupersync::bytes::BytesMut;
+use asupersync::codec::{Framed, FramedRead, FramedWrite, LengthDelimitedCodec};
+use asupersync::io::{self, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter, Lines};
+use asupersync::io::{ReaderStream, StreamReader};
+use asupersync::stream::StreamExt;
+
+#[asupersync::main]
+async fn main() -> std::io::Result<()> {
+    // Copy one way, and both ways between a client and a server.
+    let mut copied = Vec::new();
+    assert_eq!(io::copy(&mut &b"abc"[..], &mut copied).await?, 3);
+    let (mut client, mut near) = io::duplex(64);
+    let (mut far, mut server) = io::duplex(64);
+    client.write_all(b"ping").await?;
+    client.shutdown().await?;
+    server.write_all(b"hello").await?;
+    server.shutdown().await?;
+    let moved = io::copy_bidirectional(&mut near, &mut far).await?;
+    assert_eq!(moved, (4, 5));
+
+    // Buffered lines. A `BufWriter` holds its bytes until the flush.
+    let mut writer = BufWriter::new(Vec::new());
+    writer.write_all(b"one\r\ntwo\n").await?;
+    writer.flush().await?;
+    let mut lines = Lines::new(BufReader::new(&writer.get_ref()[..]));
+    assert_eq!(lines.next().await.transpose()?.as_deref(), Some("one"));
+    assert_eq!(lines.next().await.transpose()?.as_deref(), Some("two"));
+    assert!(lines.next().await.is_none());
+
+    // Frames. `send` is not async: it encodes into a buffer, and the flush writes.
+    let (left, right) = io::duplex(64);
+    let mut sink = FramedWrite::new(left, LengthDelimitedCodec::new());
+    sink.send(BytesMut::from("first"))?;
+    poll_fn(|task| sink.poll_flush(task)).await?;
+    let mut frames = FramedRead::new(right, LengthDelimitedCodec::new());
+    let frame = frames.next().await.transpose()?;
+    assert_eq!(frame.as_deref(), Some(&b"first"[..]));
+
+    let (left, right) = io::duplex(64);
+    let mut asking = Framed::new(left, LengthDelimitedCodec::new());
+    let mut answering = Framed::new(right, LengthDelimitedCodec::new());
+    asking.send(BytesMut::from("question"))?;
+    poll_fn(|task| asking.poll_flush(task)).await?;
+    let frame = answering.next().await.transpose()?;
+    assert_eq!(frame.as_deref(), Some(&b"question"[..]));
+
+    // A reader as a stream of chunks, and such a stream as a reader.
+    let mut bytes = Vec::new();
+    let mut reader = StreamReader::new(ReaderStream::new(&b"chunks"[..]));
+    reader.read_to_end(&mut bytes).await?;
+    assert_eq!(bytes, b"chunks");
+    Ok(())
+}
+```
+
 ### 14.2 Anti-Patterns (Forbidden for T2.7)
 
 - **No compatibility shims**: do not wrap Tokio APIs with adapter layers to

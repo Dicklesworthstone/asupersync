@@ -19,27 +19,35 @@ Run the future inside a native runtime context with an I/O driver. The supplied
 logical SWIM time and maintenance deadlines; a missing timer or active I/O context
 is a typed refusal rather than a fallback OS thread.
 
-```rust,ignore
-use std::sync::Arc;
+```rust
+use asupersync::Cx;
+use asupersync::distributed::membership::driver::{SwimDriverReport, UdpSwimDriver};
 use asupersync::sync::Notify;
+use std::sync::Arc;
 
 // `driver` is configured with caller-owned topology and a bound transport.
 // `cx` is the current native runtime task's context.
-let observer = driver.observer();
-let stop = Arc::new(Notify::new());
-let signal = Arc::clone(&stop);
-let mut handle = cx.spawn(move |child| async move {
-    driver.run_until(&child, signal.notified()).await
-})?;
+async fn observe_and_leave(
+    cx: &Cx,
+    driver: UdpSwimDriver,
+) -> Result<SwimDriverReport, Box<dyn std::error::Error>> {
+    let observer = driver.observer();
+    let stop = Arc::new(Notify::new());
+    let signal = Arc::clone(&stop);
+    let mut handle =
+        cx.spawn(move |child| async move { driver.run_until(&child, signal.notified()).await })?;
 
-let initial = observer.snapshot();
-let next = observer.changed(initial.revision).await;
-// Inspect next.status, next.stats and next.membership. Seeded Alive is not
-// evidence that a peer answered a probe: received traffic is counted separately.
+    let initial = observer.snapshot();
+    let next = observer.changed(initial.revision).await;
+    // Inspect next.status, next.stats and next.membership. Seeded Alive is not
+    // evidence that a peer answered a probe: received traffic is counted separately.
+    cx.trace(&format!("{} maintenance ticks", next.stats.ticks));
 
-stop.notify_one();
-let report = handle.join(cx).await?;
-// Inspect report.outcome. Ok means local Leave datagram acceptance, not delivery.
+    stop.notify_one();
+    // Inspect report.outcome. Ok means local Leave datagram acceptance, not delivery.
+    let report = handle.join(cx).await?;
+    Ok(report)
+}
 ```
 
 `run(cx)` runs until cancellation or a typed failure. `run_until(cx, stop)` starts

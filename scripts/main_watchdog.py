@@ -2350,6 +2350,36 @@ def touches_rustdoc(paths: list[str]) -> bool:
     return any(path == "README.md" or (path.startswith("src/") and path.endswith(".rs")) for path in paths)
 
 
+# A program outside this workspace, whose doctests are the Rust samples of the guides for users (bi2462.256). The guides
+# that need a feature are in groups: src/GROUP.rs, the Cargo feature GROUP, and how many samples pass at least.
+GUIDE_CONSUMER = "tests/fixtures/ucr01-host-worker-pump-consumer"
+GUIDE_GROUPS = {"databases": 50, "metrics": 3, "supervision": 6, "tls": 15}
+# The files whose doctests are the Rust samples of guides, and the weekly row that compiles them.
+GUIDE_LANES = {
+    "src/lib.rs": "guide-doctests",
+    f"{GUIDE_CONSUMER}/src/lib.rs": "user-guides",
+    **{f"{GUIDE_CONSUMER}/src/{group}.rs": f"guides[{group}]" for group in GUIDE_GROUPS},
+    "asupersync-tokio-compat/src/lib.rs": "tokio-bridge",
+}
+GUIDE_RE = re.compile(r'include_str!\("([^"]+\.md)"\)')
+
+
+def guide_lanes(paths: list[str], source_of: Callable[[str], str]) -> list[str]:
+    """The weekly rows that compile a touched guide: a sample that a commit breaks is red with that
+    commit, not a week later. The `include_str!` lines are the list of guides, so none can be missing."""
+    rows = []
+    if not any(path.endswith(".md") for path in paths):
+        return rows
+    for crate, row in GUIDE_LANES.items():
+        folder = posixpath.dirname(crate)
+        guides = {posixpath.normpath(posixpath.join(folder, guide)) for guide in GUIDE_RE.findall(source_of(crate))}
+        if crate == "src/lib.rs":
+            guides.discard("README.md")  # The `doctests` lane has it.
+        if guides.intersection(paths):
+            rows.append(row)
+    return rows
+
+
 def nothing_to_run(source: str) -> str | None:
     """Why a test file has no test for a plain `cargo test`, or None when it may have one."""
     if all(COMMENT_LINE_RE.match(line) for line in source.splitlines()):
@@ -2699,6 +2729,11 @@ def build_lanes(head: str, paths: list[str], jobs: int, with_all_features: bool)
                 "expected_targets": ["doc"],
             }
         )
+    weekly = {row.id: row for row in PERIODIC_LANES}
+    for name in guide_lanes(paths, lambda path: git("show", f"{head}:{path}", check=False)):
+        # The same id and command as in the calendar, so that both runs share their known reds.
+        row = weekly[name]
+        lanes.append({"id": name, "kind": row.kind, "argv": list(row.argv), "expected_targets": list(row.expected_targets)})
     for crate in mapped["crates"]:
         lanes.append(
             {
@@ -2889,8 +2924,49 @@ PERIODIC_LANES = (
         expected_targets=NATS_SUITES,
         min_passed=11,
     ),
+    # The Rust samples of this repository's own testing guides, which use `test-internals` (bi2462.256).
+    Periodic(
+        "guide-doctests",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "-p", "asupersync", "--features", "test-internals", "--doc",
+            "--", "Doctests", "_doctests::",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=("doc",),
+        min_passed=50,
+    ),
+    # The Rust samples of the guides for users, and the test attributes, in a program outside this workspace that takes
+    # the crate with its default features. In this package a feature that a user has to add would not be missed: its own
+    # dev-dependencies turn `test-internals` on (bi2462.256, bi2462.324).
+    Periodic(
+        "user-guides",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "--locked", "--no-fail-fast", "--manifest-path",
+            f"{GUIDE_CONSUMER}/Cargo.toml",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=("lib", "doc"),
+        min_passed=110,
+    ),
+    # The same for the guides that need a feature, each group with the features that its guides name and no others.
+    *(
+        Periodic(
+            f"guides[{group}]",
+            (
+                *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "--locked", "--manifest-path", f"{GUIDE_CONSUMER}/Cargo.toml",
+                "--features", group, "--doc", "--", f"{group}::",
+            ),
+            dt.timedelta(days=7),
+            "test",
+            expected_targets=("doc",),
+            min_passed=floor,
+        )
+        for group, floor in GUIDE_GROUPS.items()
+    ),
     # The bridge to hyper, tower and Tokio's I/O traits with all its features, among others against hyper on both ends
-    # of a socket (bi2462.223). No other lane runs its tests with a feature on.
+    # of a socket (bi2462.223), and the samples of the migration cookbooks. No other lane runs its tests with a feature on.
     Periodic(
         "tokio-bridge",
         (
@@ -2899,7 +2975,7 @@ PERIODIC_LANES = (
         ),
         dt.timedelta(days=7),
         "test",
-        expected_targets=("bi2462_223_compat_safety",),
+        expected_targets=("bi2462_223_compat_safety", "doc"),
         min_passed=90,
     ),
     # The runtime without `full-runtime`: locks, queues and an epoch collector of its own, which no other test reaches,
@@ -4811,6 +4887,10 @@ def main(argv: list[str]) -> int:
                 touches_test_registration(paths) for paths in probes.get("touches_test_registration", [])
             ],
             "touches_rustdoc": [touches_rustdoc(paths) for paths in probes.get("touches_rustdoc", [])],
+            "guide_lanes": [
+                guide_lanes(case["paths"], lambda path, sources=case["sources"]: sources.get(path, ""))
+                for case in probes.get("guide_lanes", [])
+            ],
             "rch_transport_retryable": [
                 rch_transport_retryable(case["text"], case["code"], case["elapsed"])
                 for case in probes.get("rch_transport_retryable", [])

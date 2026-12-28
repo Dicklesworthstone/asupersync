@@ -22,7 +22,7 @@
       "feature_gate": "postgres",
       "categories": ["pool", "query", "derive_replacement", "compile_time_checks"],
       "api_mappings": 8,
-      "caveats": ["no_derive_from_row", "no_compile_time_query_checking", "sync_pool"],
+      "caveats": ["no_derive_from_row", "no_compile_time_query_checking", "explicit_checkout"],
       "status": "complete"
     },
     {
@@ -140,7 +140,7 @@
     "connection_pooling": {
       "tokio_pattern": "Async pools (sqlx, deadpool, bb8)",
       "asupersync_pattern": "Synchronous DbPool<M: ConnectionManager>",
-      "migration_note": "Implement ConnectionManager trait, use sync pool"
+      "migration_note": "Use AsyncDbPool with PgConnectionManager or MySqlConnectionManager"
     }
   },
   "operational_caveats": [
@@ -148,8 +148,8 @@
       "id": "CAV-01",
       "title": "Synchronous pool blocking",
       "severity": "medium",
-      "description": "DbPool::get() blocks the calling thread. `try_get()` gives immediate capacity feedback but may still validate or create connections synchronously.",
-      "workaround": "Use try_get() when you need an immediate capacity signal, or get_with_retry() for fault-tolerant acquisition"
+      "description": "DbPool opens and validates connections on the calling thread. With all connections in use, get() returns DbPoolError::Full at once and get_with_retry() sleeps on the calling thread between its attempts.",
+      "workaround": "Use AsyncDbPool in async code; it waits for a free connection and has managers for PostgreSQL and MySQL"
     },
     {
       "id": "CAV-02",
@@ -162,8 +162,8 @@
       "id": "CAV-03",
       "title": "NATS subscription driver",
       "severity": "medium",
-      "description": "NatsClient::subscribe() is implemented, but the owning client must continue calling process(&cx) to parse and dispatch messages.",
-      "workaround": "Drive process(&cx) in the owner task, or put the client behind a Mutex when sharing ownership"
+      "description": "Inside a runtime a task of the client reads the connection and dispatches messages. With a Cx that cannot start tasks, messages are dispatched only while the owner calls process(&cx).",
+      "workaround": "Connect the client inside the runtime, or drive process(&cx) in the owner task"
     },
     {
       "id": "CAV-04",

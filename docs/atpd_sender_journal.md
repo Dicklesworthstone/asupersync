@@ -12,6 +12,8 @@ retirement policy ends that session. The durable receiver ledger alone cannot
 restore partial sink state after a receiver crash. Starting a fresh receiver or
 changing the client identity is not a supported replacement for continuation.
 
+The samples below need the `tls` feature of `asupersync`.
+
 ## Create and resume
 
 Use the existing strict sender JSON configuration and an existing private Unix
@@ -82,18 +84,39 @@ The SDK store is
 `native_auth::live::commit::resume::journal::file::SenderJournalFile`.
 
 ```rust
-// Before runtime startup; parent exists and is private. Never overwrites.
-let mut journal = SenderJournalFile::create_new(path, 65536)?;
-// Inside the owning task, use this same journal for every attempt.
-let report = sender.send_journaled(&cx, &mut journal).await;
+use asupersync::Cx;
+use asupersync::io::AsyncRead;
+use asupersync::net::atp::sdk::native_auth::live::LiveStreamSender;
+use asupersync::net::atp::sdk::native_auth::live::commit::resume::journal::file::SenderJournalFile;
+use asupersync::net::atp::sdk::native_auth::live::commit::resume::{ResumableSender, ResumeReport};
+use std::net::SocketAddr;
 
-// In a later process, before runtime startup:
-let mut journal = SenderJournalFile::open_existing(path)?;
-let saved = journal.checkpoint()?;
-// Inside the owning task, source is positioned at byte zero:
-let mut sender = authority
-    .restore_journaled_reader(&cx, remote, source, saved).await?;
-let report = sender.send_journaled(&cx, &mut journal).await;
+// Before runtime startup, `SenderJournalFile::create_new(path, 65536)` creates the journal. The
+// parent exists and is private; it never overwrites. Inside the owning task, use this same
+// journal for every attempt.
+async fn send<R: AsyncRead + Unpin>(
+    cx: &Cx,
+    sender: &mut ResumableSender<R>,
+    journal: &mut SenderJournalFile,
+) -> ResumeReport {
+    sender.send_journaled(cx, journal).await
+}
+
+// In a later process, `SenderJournalFile::open_existing(path)` reopens it before runtime
+// startup. Inside the owning task, `source` is positioned at byte zero.
+async fn send_the_rest<R: AsyncRead + Unpin>(
+    cx: &Cx,
+    authority: &LiveStreamSender,
+    journal: &mut SenderJournalFile,
+    remote: SocketAddr,
+    source: R,
+) -> Result<ResumeReport, Box<dyn std::error::Error>> {
+    let saved = journal.checkpoint()?;
+    let mut sender = authority
+        .restore_journaled_reader(cx, remote, source, saved)
+        .await?;
+    Ok(sender.send_journaled(cx, journal).await)
+}
 ```
 
 The fixed header is 48 bytes. Each append is a 720-byte record containing the

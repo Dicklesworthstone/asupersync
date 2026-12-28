@@ -2004,6 +2004,32 @@ mod managed {
         InvalidStormThreshold,
     }
 
+    impl std::fmt::Display for ManagedSupervisorBindError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Topology(error) => write!(f, "managed supervisor topology: {error}"),
+                Self::StartOrder => f.write_str("the start order is not the compiled one"),
+                Self::Duplicate(child) => write!(f, "child {child} has two managed bindings"),
+                Self::Unknown(child) => write!(f, "binding {child} names no compiled child"),
+                Self::Missing(child) => write!(f, "child {child} has no managed binding"),
+                Self::RestartPolicyMismatch => {
+                    f.write_str("the compiled and the configured restart policy differ")
+                }
+                Self::UnsupportedRegistration(child) => {
+                    write!(
+                        f,
+                        "child {child} asks for a registration without a registry"
+                    )
+                }
+                Self::InvalidStormThreshold => {
+                    f.write_str("the restart storm threshold is invalid")
+                }
+            }
+        }
+    }
+
+    impl std::error::Error for ManagedSupervisorBindError {}
+
     /// Infrastructure or policy reason for stopping the managed controller.
     #[derive(Debug)]
     #[non_exhaustive]

@@ -18,22 +18,38 @@ a blocking pool. Construction and every disk operation use the existing
 Create the writer with `ScopedSparseWriter::new`, then construct a lazy receive
 session. Public types are exported from `asupersync::atp::journal`:
 
-```rust,ignore
-use asupersync::atp::journal::{ScopedReceiveOptions, ScopedReceiveError};
+```rust
+use asupersync::atp::journal::ScopedReceiveOptions;
+use asupersync::atp::journal::sparse_writer::ScopedSparseWriter;
+use asupersync::atp::manifest::Manifest;
+use asupersync::io::AsyncRead;
+use asupersync::{Cx, Outcome};
+use std::path::PathBuf;
+use std::sync::Arc;
 
-let mut receive = writer.receive_exact(
-    &cx,
-    source,                   // Owned AsyncRead + Unpin + Send + 'static.
-    manifest,                 // Arc<Manifest>, authenticated independently.
-    ScopedReceiveOptions {
+async fn receive_file<R>(
+    cx: &Cx,
+    writer: &ScopedSparseWriter,
+    source: R,
+    manifest: Arc<Manifest>, // Authenticated independently.
+) -> Result<PathBuf, Box<dyn std::error::Error>>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let options = ScopedReceiveOptions {
         max_bytes: 64 * 1024 * 1024,
         max_chunks: 1024,
         chunk_size: 64 * 1024,
-    },
-)?;
-let terminal = receive.wait().await;
-// Handle both the outer read/gateway error and the inner writer Outcome.
-// A successful Outcome contains the published destination PathBuf.
+    };
+    let mut receive = writer.receive_exact(cx, source, manifest, options)?;
+    // The outer error is a read or gateway error, the Outcome inside is the writer's.
+    match receive.wait().await? {
+        Outcome::Ok(published) => Ok(published),
+        Outcome::Err(error) => Err(error.into()),
+        Outcome::Cancelled(reason) => Err(format!("cancelled: {reason:?}").into()),
+        Outcome::Panicked(panic) => Err(format!("panicked: {panic:?}").into()),
+    }
+}
 ```
 
 A manifest-addressed file authenticated only by chunk hashes requires

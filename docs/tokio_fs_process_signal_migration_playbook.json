@@ -74,7 +74,7 @@
       "domain": "process",
       "title": "Child wait methods",
       "tokio_api": "child.wait().await, child.wait_with_output().await",
-      "asupersync_api": "child.wait() [blocking] or child.wait_async().await",
+      "asupersync_api": "child.wait() [blocking] or child.wait_async(cx).await, child.wait_with_output_async(cx).await",
       "change_type": "signature_change",
       "breaking": true,
       "note": "Blocking by default; use _async variants for async semantics"
@@ -84,7 +84,7 @@
       "domain": "process",
       "title": "Command output/status",
       "tokio_api": "command.output().await, command.status().await",
-      "asupersync_api": "command.output() [blocking] or command.output_async().await",
+      "asupersync_api": "command.output() [blocking] or command.output_async(cx).await, command.status_async(cx).await",
       "change_type": "signature_change",
       "breaking": true,
       "note": "Blocking by default; use _async variants for async semantics"
@@ -104,30 +104,39 @@
       "domain": "process",
       "title": "Error type",
       "tokio_api": "std::io::Error",
-      "asupersync_api": "ProcessError {Io, NotFound, PermissionDenied, Signaled}",
+      "asupersync_api": "ProcessError {Io, NotFound, PermissionDenied, Signaled, Unsupported, InvalidConfiguration}",
       "change_type": "type_change",
       "breaking": true,
-      "note": "Structured error enum replaces io::Error"
+      "note": "Structured error enum replaces io::Error; io::Error::from converts it back"
+    },
+    {
+      "id": "MR-PR-06",
+      "domain": "process",
+      "title": "Ending a child",
+      "tokio_api": "child.kill().await",
+      "asupersync_api": "child.kill()?; child.wait_async(cx).await",
+      "change_type": "signature_change",
+      "breaking": true,
+      "note": "kill() is synchronous and only sends the signal; Tokio also waits for the end of the child"
     },
     {
       "id": "MR-SG-01",
       "domain": "signal",
       "title": "Signal listener creation",
       "tokio_api": "tokio::signal::unix::signal(SignalKind::terminate()) or tokio::signal::windows::{ctrl_c, ctrl_break}",
-      "asupersync_api": "asupersync::signal::signal(SignalKind::Terminate)",
-      "change_type": "api_change",
-      "breaking": true,
-      "note": "Enum variants instead of constructor functions; Windows supports SIGINT, SIGTERM, and SIGBREAK via SignalKind::quit()"
+      "asupersync_api": "asupersync::signal::signal(SignalKind::terminate()) or asupersync::signal::{sigint, sigquit}",
+      "change_type": "module_move",
+      "breaking": false,
+      "note": "The constructor functions keep their names and equal the enum variants; Windows supports SIGINT, SIGTERM, and SIGBREAK via SignalKind::quit()"
     },
     {
       "id": "MR-SG-02",
       "domain": "signal",
       "title": "Ctrl+C",
       "tokio_api": "tokio::signal::ctrl_c().await",
-      "asupersync_api": "asupersync::signal::ctrl_c()",
-      "change_type": "signature_change",
-      "breaking": true,
-      "note": "Not async; remove .await"
+      "asupersync_api": "asupersync::signal::ctrl_c().await",
+      "change_type": "direct_rename",
+      "breaking": false
     },
     {
       "id": "MR-SG-03",
@@ -165,16 +174,16 @@
     {
       "id": "BC-04",
       "domain": "signal",
-      "title": "SignalKind uses enum variants, not constructor functions",
-      "severity": "medium",
+      "title": "SignalKind::from_raw does not exist, only ten named kinds",
+      "severity": "low",
       "recipes": ["MR-SG-01"]
     },
     {
-      "id": "BC-05",
-      "domain": "signal",
-      "title": "ctrl_c is synchronous",
-      "severity": "low",
-      "recipes": ["MR-SG-02"]
+      "id": "BC-06",
+      "domain": "process",
+      "title": "kill only sends the signal and does not wait",
+      "severity": "medium",
+      "recipes": ["MR-PR-06"]
     }
   ],
   "platform_support": {
@@ -262,9 +271,9 @@
     { "id": "DRIFT-MP5", "trigger": "Error type change", "action": "Update rollback guidance" }
   ],
   "summary": {
-    "total_recipes": 13,
+    "total_recipes": 14,
     "breaking_recipes": 5,
-    "non_breaking_recipes": 8,
+    "non_breaking_recipes": 9,
     "total_breaking_changes": 5,
     "domains_covered": 4,
     "rollback_strategies": 3,

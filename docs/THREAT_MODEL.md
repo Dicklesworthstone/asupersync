@@ -87,8 +87,8 @@ This document describes the security architecture, threat model, and mitigations
 // Certificate validation via rustls
 TlsConnector::builder()
     .with_webpki_roots()  // Mozilla CA bundle
-    .alpn_http2()         // Protocol negotiation
-    .with_handshake_timeout(Duration::from_secs(10))
+    .alpn_http()          // Protocol negotiation
+    .handshake_timeout(Duration::from_secs(10))
 ```
 
 **Mitigations:**
@@ -112,7 +112,7 @@ pub const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 256;
 pub const DEFAULT_MAX_HEADER_LIST_SIZE: u32 = 65536;
 pub const DEFAULT_CONTINUATION_TIMEOUT_MS: u64 = 5000;
 
-// Absolute caps (stream.rs:13-19)
+// Absolute caps (src/http/h2/stream.rs)
 const MAX_HEADER_FRAGMENT_SIZE: usize = 256 * 1024;
 ```
 

@@ -40,15 +40,36 @@ resolver or contact an ambient destination.
 
 Before discarding the source symbols, retain the exact key:
 
-```rust,ignore
-let signed: Vec<_> = encoded.symbols.iter()
-    .map(|symbol| security.sign_symbol(symbol)).collect();
-let key = encode_symbol_batch(&signed, batch_limits)?.key();
-let result = distributor.distribute(
-    &cx, &encoded, &replicas, &transport, &security,
-).await;
-assert!(result.quorum_achieved);
-let symbols = transport.fetch_symbols("replica-a", key).await?;
+```rust
+use asupersync::Cx;
+use asupersync::distributed::symbol_service::{
+    RemoteSymbolTransport, SymbolBatchLimits, encode_symbol_batch,
+};
+use asupersync::distributed::{EncodedState, SymbolDistributor};
+use asupersync::record::distributed_region::ReplicaInfo;
+use asupersync::security::{AuthenticatedSymbol, SecurityContext};
+
+async fn replicate_and_read_back(
+    cx: &Cx,
+    encoded: &EncodedState,
+    replicas: &[ReplicaInfo],
+    distributor: &mut SymbolDistributor,
+    transport: &RemoteSymbolTransport,
+    security: &SecurityContext,
+    batch_limits: SymbolBatchLimits,
+) -> Result<Vec<AuthenticatedSymbol>, Box<dyn std::error::Error>> {
+    let signed: Vec<_> = encoded
+        .symbols
+        .iter()
+        .map(|symbol| security.sign_symbol(symbol))
+        .collect();
+    let key = encode_symbol_batch(&signed, batch_limits)?.key();
+    let result = distributor
+        .distribute(cx, encoded, replicas, transport, security)
+        .await;
+    assert!(result.quorum_achieved);
+    Ok(transport.fetch_symbols("replica-a", key).await?)
+}
 ```
 
 Fetches name an exact object **and digest**, are restricted to the same admitted

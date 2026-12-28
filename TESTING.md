@@ -857,14 +857,14 @@ channel, supervision and HTTP/2 work added since this inventory.
 
 | Subsystem | Invariants (examples) | Unit tests (src/) | Integration tests (tests/) | E2E tests (tests/e2e/) | Logging/trace expectations | Gaps / notes |
 | --- | --- | --- | --- | --- | --- | --- |
-| Runtime + scheduler | Lane priority, fairness, no orphan tasks, region close = quiescence | `src/runtime/scheduler/three_lane.rs::test_cancel_priority_over_ready`, `src/runtime/scheduler/three_lane.rs::test_stealing_only_from_ready_lane`, `src/runtime/scheduler/mod.rs::test_worker_shutdown` | `tests/scheduler_lane_fairness.rs::test_ready_not_starved_by_cancel_flood`, `tests/scheduler_backoff.rs::test_scheduler_shutdown_with_backoff`, `tests/scheduler_regression.rs::regression_throughput_10k_schedule_pop`, `tests/phase0_verification.rs::e2e_nested_region_quiescence_oracles` | `tests/runtime_e2e.rs::e2e_task_spawn_and_quiescence` | Scoped logging from `run_test` / `run_test_with_cx`, plus `test_phase!` in scheduler and runtime tests | Unit gap task tracked in `bd-2tlx` |
+| Runtime + scheduler | Lane priority, fairness, no orphan tasks, region close = quiescence | `src/runtime/scheduler/three_lane.rs::test_cancel_priority_over_ready`, `src/runtime/scheduler/three_lane.rs::test_stealing_only_from_ready_lane`, `src/runtime/scheduler/mod.rs::test_worker_shutdown` | `tests/scheduler_lane_fairness.rs::test_ready_not_starved_by_cancel_flood`, `tests/scheduler_backoff.rs::scheduler_shutdown_with_backoff_exits_idle_worker`, `tests/scheduler_regression.rs::regression_throughput_10k_schedule_pop`, `tests/phase0_verification.rs::e2e_nested_region_quiescence_oracles` | `tests/runtime_e2e.rs::e2e_task_spawn_and_quiescence` | Scoped logging from `run_test` / `run_test_with_cx`, plus `test_phase!` in scheduler and runtime tests | Unit gap task tracked in `bd-2tlx` |
 | Cancellation + obligations | Request -> drain -> finalize, no obligation leaks, losers drained | `src/cancel/symbol_cancel.rs::test_token_cancel_once`, `src/cancel/symbol_cancel.rs::test_token_child_inherits_cancellation`, `src/obligation/leak_check.rs::clean_reserve_commit`, `src/obligation/graded.rs::obligation_commit_clean` | `tests/cancellation_conformance.rs::cancel_request_on_running_task`, `tests/cancellation_conformance.rs::cancel_finalize_phase_entered`, `tests/cancel_attribution.rs::cancel_reason_basic_construction`, `tests/io_cancellation.rs::io_cancel_001_cancel_during_read` | `tests/e2e/combinator/cancel_correctness/obligation_cleanup.rs::test_loser_permit_resolved` | Cancellation tests should emit phase markers for checkpoints and drain | Unit gap task tracked in `bd-38kk` |
-| Channels + sync primitives | No permit/ack leaks, bounded drain, correct wakeups | `src/channel/mpsc.rs::basic_send_recv`, `src/channel/mpsc.rs::fifo_ordering_single_sender`, `src/sync/semaphore.rs::new_semaphore_has_correct_permits` | `tests/channel_conformance.rs::run_conformance_tests`, `tests/sync_conformance.rs::sync_001_mutex_basic_lock_unlock`, `tests/stream_e2e.rs::test_basic_stream_iteration` | `tests/e2e_messaging.rs::e2e_mpsc_queue_delivery` | Trace markers around reserve/commit and drain | Unit gap task tracked in `bd-139b` |
+| Channels + sync primitives | No permit/ack leaks, bounded drain, correct wakeups | `src/channel/mpsc.rs::basic_send_recv`, `src/channel/mpsc.rs::fifo_ordering_single_sender`, `src/sync/semaphore.rs::new_semaphore_has_correct_permits` | `tests/channel_conformance.rs::run_conformance_tests`, `tests/sync_conformance.rs::mutex_two_phase_semantics`, `tests/stream_e2e.rs::test_basic_stream_iteration` | `tests/e2e_messaging.rs::e2e_mpsc_queue_delivery` | Trace markers around reserve/commit and drain | Unit gap task tracked in `bd-139b` |
 | IO + reactor + time | Readiness registration, cancellation behavior, deadline/timeout correctness | `src/time/sleep.rs::new_creates_sleep_with_deadline`, `src/time/sleep.rs::after_computes_deadline`, `src/runtime/reactor/registration.rs::drop_deregisters` | `tests/io_cancellation.rs::io_cancel_001_cancel_during_read`, `tests/io_uring_reactor.rs::reactor_creates_successfully`, `tests/time_e2e.rs::test_sleep_new_creates_with_deadline` | `tests/e2e_fs.rs::e2e_file_create_write_read_roundtrip` | Must log timer wheel steps and cancellation injection points | Unit gap task tracked in `bd-rpsc` |
 | Net + HTTP + H2 + WebSocket + gRPC | Protocol correctness, error coverage, security hardening | `src/http/h1/codec.rs::decode_simple_get`, `src/net/websocket/handshake.rs::test_compute_accept_key` | `tests/http_verification.rs::body_full_lifecycle`, `tests/h2_security.rs::hpack_integer_overflow_rejected`, `tests/grpc_verification.rs::grpc_verify_001_code_i32_roundtrip`, `tests/net_tcp.rs::net_tcp_001_basic_connect_accept` | `tests/e2e_websocket.rs::ws_url_parse_basic_ws`, `tests/e2e_web.rs::e2e_route_resolution_and_method_dispatch` | Expect per-protocol `test_phase!` markers and deterministic traces | Unit gap task tracked in `bd-2hvn` |
 | RaptorQ codec + pipelines | Encode/decode correctness, matrix constraints, determinism and perf bounds | `src/raptorq/decoder.rs::decode_all_source_symbols`, `src/raptorq/systematic.rs::params_small`, `src/encoding.rs::test_encode_small_data` | `tests/raptorq_conformance.rs::roundtrip_no_loss`, `tests/codec_e2e.rs::e2e_codec_001_lines_multi_decode` | `tests/raptorq_conformance.rs::roundtrip_no_loss` | Deterministic seeds and block params logged for encode/decode | Unit gap task tracked in `bd-lefk` |
 | Distributed + remote | Idempotency, leases, sagas, region consistency | `src/remote.rs::node_id_basics`, `src/record/distributed_region.rs::initializing_predicates` | `tests/e2e_distributed.rs::e2e_full_encode_distribute_recover_pipeline`, `tests/service_verification.rs::svc_verify_001_service_poll_ready_call` | `tests/e2e_distributed.rs::e2e_full_encode_distribute_recover_pipeline` | Trace should include remote task ids and lease lifecycle | Some stubs remain (Kafka, QUIC); verify coverage for real transports |
-| Trace + record + replay + DPOR | Trace integrity, determinism, DPOR coverage | `src/trace/file.rs::write_and_read_roundtrip`, `src/trace/replay.rs::metadata_creation`, `src/record/region.rs::region_state_predicates` | `tests/replay_debugging.rs::trace_file_roundtrip_matches_recorded_events`, `tests/dpor_exploration.rs::independence_on_synthetic_trace`, `tests/e2e_geodesic_normalization.rs::e2e_normalization_deterministic_report` | `tests/e2e_geodesic_normalization.rs::e2e_normalization_deterministic_report`, `tests/golden_outputs.rs::golden_outcome_severity_lattice` | Require stable seed + trace file artifacts | Good coverage; ensure trace file verification in CI |
+| Trace + record + replay + DPOR | Trace integrity, determinism, DPOR coverage | `src/trace/file.rs::write_and_read_roundtrip`, `src/trace/replay.rs::metadata_creation`, `src/record/region.rs::region_state_transitions` | `tests/replay_debugging.rs::trace_file_roundtrip_matches_recorded_events`, `tests/dpor_exploration.rs::independence_on_synthetic_trace`, `tests/e2e_geodesic_normalization.rs::e2e_normalization_deterministic_report` | `tests/e2e_geodesic_normalization.rs::e2e_normalization_deterministic_report`, `tests/golden_outputs.rs::golden_outcome_severity_lattice` | Require stable seed + trace file artifacts | Good coverage; ensure trace file verification in CI |
 | Security + capabilities | Capability boundaries, auth modes, tag validation | `src/security/authenticated.rs::test_new_verified`, `src/security/key.rs::test_from_seed_deterministic` | `tests/security_invariants.rs::invariant_max_concurrent_streams_bounded`, `tests/security.rs::security_sign_marks_verified_and_tag_nonzero`, `tests/h2_security.rs::hpack_integer_overflow_rejected` | `tests/e2e_web.rs::e2e_route_resolution_and_method_dispatch` | Log security decisions and auth mode | Expand security matrix in `docs/security_threat_model.md` if gaps found |
 | Lab runtime + testing infra | Deterministic scheduling, replay, oracles | `src/lab/runtime.rs::empty_runtime_is_quiescent`, `src/lab/oracle/*` unit tests | `tests/lab_determinism.rs::test_lab_deterministic_scheduling_same_seed`, `tests/property_region_ops.rs::property_invariant_coverage`, `tests/algebraic_laws.rs::algebraic_law_coverage` | `tests/runtime_e2e.rs::e2e_task_spawn_and_quiescence` | Determinism oracles must log seed and schedule | Some tests still use mocks for pool/transport (see gap list) |
 | Config + CLI + observability | Config validation, CLI tooling, metrics | `src/config.rs::default_config_valid`, `src/observability/metrics.rs::test_counter_increment` | `tests/builder_verification.rs::builder_verify_001_default_build`, `tests/otel_metrics.rs::test_provider_receives_task_events`, `tests/tracing_integration.rs::trace_with_fields_emits_structured_entry` | `tests/e2e_console.rs::console_plain_text_never_mode_no_ansi` | CLI outputs should be deterministic | gRPC CLI paths still have stubbed behavior |
@@ -1056,8 +1056,8 @@ graph TD
 
 **Cx construction + capability scoping (example):**
 ```rust
-use asupersync::cx::{Cx, PureCaps};
 use asupersync::cx::wrappers::narrow;
+use asupersync::cx::{Cx, PureCaps};
 use asupersync::test_utils::run_test_with_cx;
 
 run_test_with_cx(|cx| async move {
@@ -1073,18 +1073,22 @@ run_test_with_cx(|cx| async move {
 use asupersync::lab::{LabConfig, LabRuntime};
 use asupersync::types::Budget;
 
-let mut runtime = LabRuntime::new(LabConfig::new(42).trace_capacity(4096));
+let config = LabConfig::new(42).with_default_replay_recording();
+let mut runtime = LabRuntime::new(config);
 let region = runtime.state.create_root_region(Budget::INFINITE);
 let (task_id, _handle) = runtime
     .state
     .create_task(region, Budget::INFINITE, async { 42 })
     .expect("create task");
-runtime.scheduler.lock().unwrap().schedule(task_id, 0);
+runtime.scheduler.lock().schedule(task_id, 0);
 runtime.run_until_quiescent();
 
-let trace = runtime.finish_replay_trace().expect("replay trace");
-// Replay should be deterministic with same seed + trace
+// Without the recording in the configuration there is no trace.
+let trace = runtime.finish_replay_trace().expect("the run was recorded");
+assert!(!trace.is_empty());
 ```
+
+`docs/replay-debugging.md` shows how to check a second run against the trace.
 
 **Logging schema (required fields):**
 - `seed` (u64), `scenario` (string), `params` (structured), `trace_fingerprint` (string or hash)
@@ -1122,7 +1126,7 @@ they install a thread-scoped subscriber for the duration of the helper:
 - the prior dispatcher is restored during normal return and panic unwinding;
 - no process-global tracing subscriber or `log` logger is installed.
 
-```rust
+```rust,test_harness
 use asupersync::test_utils::run_test;
 
 #[test]
@@ -1135,13 +1139,13 @@ fn my_async_test() {
 
 Synchronous tests that need tracing can use the explicit scoped API:
 
-```rust
+```rust,test_harness
 use asupersync::test_utils::{TestLogConfig, with_test_logging};
 
 #[test]
 fn my_sync_test() {
-    let config = TestLogConfig::try_new("warn,my_crate=debug")
-        .expect("static filter must be valid");
+    let config =
+        TestLogConfig::try_new("warn,my_crate=debug").expect("static filter must be valid");
     with_test_logging(&config, || {
         tracing::debug!(target: "my_crate", "captured in this scope");
     });
@@ -1243,6 +1247,7 @@ asupersync::test_section!("spawn tasks");
 Use `assert_with_log!` to capture expected vs actual values:
 
 ```rust
+let value = 40 + 2;
 asupersync::assert_with_log!(
     value == 42,
     "value should be the answer",
@@ -1348,40 +1353,44 @@ manage services, ports, and metadata deterministically.
 
 **Typical pattern:**
 
-```rust
-use asupersync::test_logging::*;
+```rust,no_run
+use asupersync::test_logging::{
+    DockerFixtureService, TempDirFixture, TestContext, TestEnvironment,
+};
+use std::time::Duration;
 
-let ctx = TestContext::new("my_e2e", 0xDEAD_BEEF);
-let mut env = TestEnvironment::new(ctx);
+// It needs Docker and a real image digest, so it is compiled here but not run.
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let context = TestContext::new("my_e2e", 0xDEAD_BEEF);
+    let mut env = TestEnvironment::new(context);
 
-// Allocate isolated ports
-let http_port = env.allocate_port("http")?;
-let ws_port = env.allocate_port("websocket")?;
+    // Isolated ports, each under a label of its own.
+    let redis_port = env.allocate_port("redis")?;
+    let http_port = env.allocate_port("http")?;
 
-// Register services
-env.register_service(Box::new(
-    DockerFixtureService::new(
-        "redis",
-        "redis@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-    )
-        .with_port_map(env.port_for("redis").unwrap(), 6379)
+    env.register_service(Box::new(
+        DockerFixtureService::new(
+            "redis",
+            "redis@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .with_port_map(redis_port, 6379)
         .with_health_cmd(vec!["redis-cli", "ping"]),
-));
-env.register_service(Box::new(TempDirFixture::new("workdir")));
+    ));
+    env.register_service(Box::new(TempDirFixture::new("workdir")));
 
-// Start all and wait for readiness
-env.start_all_services()?;
-for (name, _) in env.health_check() {
-    // Or use wait_until_healthy per-service before start_all
+    // `start_all_services` alone starts them and does not wait until they are ready.
+    env.start_all_services_until_healthy(Duration::from_secs(30))?;
+
+    // Metadata for the log and, if a directory for artifacts is set, for a file there.
+    env.emit_metadata();
+    env.write_metadata_artifact().transpose()?;
+
+    // The body of the test.
+    println!("the server under test listens on port {http_port}");
+
+    // Dropping `env` stops the services; `env.teardown()` does it earlier.
+    Ok(())
 }
-
-// Emit metadata to logs + artifact dir
-env.emit_metadata();
-env.write_metadata_artifact();
-
-// ... test body ...
-
-// Teardown is automatic on drop (or call env.teardown() explicitly)
 ```
 
 **Key invariants:**
@@ -1457,14 +1466,14 @@ failure triage, and cross-test aggregation. Each test event is one JSON line.
 
 **Trace file naming conventions:**
 
-```
+```text
 {subsystem}_{scenario}_{seed:016x}.trace   — binary replay trace
 {subsystem}_{scenario}_{seed:016x}.ndjson  — structured event log
 ```
 
 **Artifact bundle layout** (under `$ASUPERSYNC_TEST_ARTIFACTS_DIR/{test_id}/{seed:016x}/`):
 
-```
+```text
 manifest.json        — ReproManifest with seed, phases, env snapshot
 events.ndjson        — Structured event log (NDJSON schema v1)
 summary.json         — TestSummary from harness
@@ -1476,13 +1485,16 @@ failed_assertions.json — Assertion details (on failure)
 **Usage:**
 
 ```rust
+use asupersync::test_logging::{ReproManifest, TestContext, TestEvent, TestLogLevel};
 use asupersync::test_ndjson::{NdjsonLogger, write_artifact_bundle};
-use asupersync::test_logging::{TestLogLevel, TestEvent, TestContext, ReproManifest};
 
 let ctx = TestContext::new("my_test", 0xDEAD_BEEF).with_subsystem("scheduler");
 let logger = NdjsonLogger::enabled(TestLogLevel::Info, Some(ctx.clone()));
 
-logger.log(TestEvent::TaskSpawn { task_id: 1, name: Some("worker".into()) });
+logger.log(TestEvent::TaskSpawn {
+    task_id: 1,
+    name: Some("worker".into()),
+});
 
 // On completion, write artifact bundle
 let manifest = ReproManifest::from_context(&ctx, true).with_env_snapshot();

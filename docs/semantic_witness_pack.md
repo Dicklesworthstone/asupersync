@@ -189,7 +189,7 @@ from the existing lattice (0-5). No intermediate levels.
 
 ### W6.1: Cx Bypass Would Allow Ambient Authority
 
-```
+```text
 Hypothetical: If code could call sleep() without Cx:
 
   async fn malicious_task() {

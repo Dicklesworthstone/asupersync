@@ -9,6 +9,8 @@ new receiver-side publication operation.
 Types live under
 `asupersync::net::atp::sdk::native_auth::live::commit::resume::finalization`.
 
+The samples below need the `tls` feature of `asupersync`.
+
 ## Capture before the first possible remote final commit
 
 Provision an authenticated `LiveStreamSender`, source, explicit endpoint, and
@@ -16,15 +18,30 @@ private checkpoint path as usual. On Unix, create the file store before entering
 the runtime. It refuses existing files rather than overwriting another operation.
 
 ```rust
+use asupersync::Cx;
+use asupersync::io::AsyncRead;
+use asupersync::net::atp::sdk::native_auth::live::LiveStreamSender;
 use asupersync::net::atp::sdk::native_auth::live::commit::resume::finalization::file::FinalProofFile;
+use asupersync::net::atp::sdk::native_auth::live::commit::resume::{ResumeError, ResumeReport};
+use std::net::SocketAddr;
 
-// Before runtime startup; the parent must already exist and be private.
-let mut journal = FinalProofFile::create_new(checkpoint_path)?;
-
-// Inside the owning task. Drive sender attempts with this same journal.
-let mut transfer = authority.resumable_reader(&cx, remote, source, 4)?;
-let report = transfer.send_checkpointed(&cx, &mut journal).await;
-// Inspect report.outcome. File existence and source EOF are NOT success.
+// Before runtime startup, `FinalProofFile::create_new(checkpoint_path)` creates the journal;
+// the parent must already exist and be private. Drive sender attempts with this same journal.
+async fn send<R>(
+    cx: &Cx,
+    authority: &LiveStreamSender,
+    remote: SocketAddr,
+    source: R,
+    journal: &mut FinalProofFile,
+) -> Result<ResumeReport, ResumeError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut transfer = authority.resumable_reader(cx, remote, source, 4)?;
+    let report = transfer.send_checkpointed(cx, journal).await;
+    // Inspect report.outcome. File existence and source EOF are NOT success.
+    Ok(report)
+}
 ```
 
 All data epochs must be acknowledged and the real source must return EOF before
@@ -55,14 +72,26 @@ roots/name. Reopen and validate the protected checkpoint before runtime startup.
 Do not treat a changed source, new nonce, or different identity as continuation.
 
 ```rust
-// Before runtime startup. Keep the exclusive file owner alive during recovery.
-let journal = FinalProofFile::open_existing(checkpoint_path)?;
-let saved = journal.checkpoint()?;
+use asupersync::Cx;
+use asupersync::net::atp::sdk::native_auth::live::LiveStreamSender;
+use asupersync::net::atp::sdk::native_auth::live::commit::resume::ResumeReport;
+use asupersync::net::atp::sdk::native_auth::live::commit::resume::finalization::file::FinalProofFile;
+use std::net::SocketAddr;
 
-// Inside the owning task. The caller must explicitly agree to saved.remote().
-let mut recovery = authority.restore_final_proof(&cx, remote, saved, 4)?;
-let report = recovery.send(&cx).await;
-// Only an exact verified Proof makes report.outcome successful.
+// Before runtime startup, `FinalProofFile::open_existing(checkpoint_path)` reopens the journal.
+// Keep this exclusive file owner alive during recovery.
+async fn recover(
+    cx: &Cx,
+    authority: &LiveStreamSender,
+    journal: &FinalProofFile,
+    remote: SocketAddr, // The caller must explicitly agree to the saved endpoint.
+) -> Result<ResumeReport, Box<dyn std::error::Error>> {
+    let saved = journal.checkpoint()?;
+    let mut recovery = authority.restore_final_proof(cx, remote, saved, 4)?;
+    let report = recovery.send(cx).await;
+    // Only an exact verified Proof makes report.outcome successful.
+    Ok(report)
+}
 ```
 
 The recovered owner has no source field and cannot emit `ObjectData`. Each attempt

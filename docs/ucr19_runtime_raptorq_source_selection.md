@@ -70,9 +70,42 @@ Consumers and admission gates MUST identify every resolved package by its **cano
 | `raptorq::ObjectTransmissionInformation` | `asupersync::raptorq::systematic::SystematicParams::for_source_block(k, symbol_size)` + `asupersync::types::ObjectId` |
 | `raptorq::Encoder::new` / `Encoder::with_defaults` | `asupersync::raptorq::systematic::SystematicEncoder::new(&source_symbols, symbol_size, seed)` |
 | `encoder.get_encoded_packets(repair_count)` | Source ESIs `0..k` (`&source[esi]`) + repair ESIs `k..` (`encoder.repair_symbol(esi)`) |
-| `raptorq::Decoder::new(oti)` + `decode(packet)` | `asupersync::raptorq::decoder::InactivationDecoder::new(k, symbol_size, seed)` + `decoder.constraint_symbols()` + `ReceivedSymbol::source(...)` / `ReceivedSymbol::repair(...)` -> `decoder.decode(&received)` or `decoder.decode_with_proof(&received, object_id, sbn)` |
-| `raptorq::extended_source_block_symbols(k)` | `SystematicParams::for_source_block(k, symbol_size).k_prime` / `asupersync::raptorq::rfc6330` |
+| `raptorq::Decoder::new(oti)` + `decode(packet)` | `asupersync::raptorq::decoder::InactivationDecoder::new(k, symbol_size, seed)` + `decoder.constraint_symbols()` + `ReceivedSymbol::source(...)` / `ReceivedSymbol::repair(...)` with the equation from `decoder.repair_equation(esi)` -> `decoder.decode(&received)` or `decoder.decode_with_proof(&received, object_id, sbn)` |
+| `raptorq::extended_source_block_symbols(k)` | `SystematicParams::for_source_block(k, symbol_size).k_prime` |
 | Higher-level authenticated stream/pipeline | `asupersync::raptorq::{RaptorQSenderBuilder, RaptorQReceiverBuilder, RaptorQSender, RaptorQReceiver}` |
+
+A source block that loses one symbol, with every call of the first five rows:
+
+```rust
+use asupersync::raptorq::decoder::{InactivationDecoder, ReceivedSymbol};
+use asupersync::raptorq::systematic::{SystematicEncoder, SystematicParams};
+use asupersync::types::ObjectId;
+
+fn main() {
+    let (k, symbol_size, seed) = (8, 64, 42);
+    assert!(SystematicParams::for_source_block(k, symbol_size).k_prime >= k);
+    let source: Vec<Vec<u8>> = (0..8).map(|byte| vec![byte; symbol_size]).collect();
+    let encoder = SystematicEncoder::new(&source, symbol_size, seed).expect("a solvable block");
+
+    // Source symbol 0 is lost, and eight repair symbols arrive.
+    let decoder = InactivationDecoder::new(k, symbol_size, seed);
+    let mut received = decoder.constraint_symbols();
+    for (esi, data) in (0..).zip(&source).skip(1) {
+        received.push(ReceivedSymbol::source(esi, data.clone()));
+    }
+    for esi in 8..16 {
+        let (columns, coefficients) = decoder.repair_equation(esi).expect("a small ESI");
+        let data = encoder.repair_symbol(esi);
+        received.push(ReceivedSymbol::repair(esi, columns, coefficients, data));
+    }
+
+    let decoded = decoder.decode(&received).expect("enough symbols");
+    assert_eq!(decoded.source, source);
+    let object_id = ObjectId::new(0, 1);
+    let proven = decoder.decode_with_proof(&received, object_id, 0);
+    assert_eq!(proven.expect("enough symbols").result.source, source);
+}
+```
 
 ### Consumer-Specific Guidance
 

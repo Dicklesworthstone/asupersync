@@ -8,9 +8,7 @@ visible to region accounting and holder-completion leak detection. A stateless
 ```rust
 use asupersync::cx::{TrackedNameError, TrackedNameRegistry};
 
-async fn serve(cx: &asupersync::Cx, names: &TrackedNameRegistry)
-    -> Result<(), TrackedNameError>
-{
+async fn serve(cx: &asupersync::Cx, names: &TrackedNameRegistry) -> Result<(), TrackedNameError> {
     let permit = names.reserve(cx, "search-index")?;
     assert_eq!(names.whereis("search-index"), None);
 
@@ -51,15 +49,19 @@ commits that permit before returning a lease. `reserve_wait_until` adds an
 absolute wait deadline:
 
 ```rust
-# async fn acquire(cx: &asupersync::Cx, names: &asupersync::cx::TrackedNameRegistry)
-#     -> Result<(), asupersync::cx::TrackedNameError> {
-let deadline = cx.now().saturating_add_nanos(5_000_000_000);
-let permit = names.reserve_wait_until(cx, "search-index", deadline).await?;
-// Initialization can now run while the name remains invisible.
-let lease = permit.commit()?;
-lease.release()?;
-# Ok(())
-# }
+use asupersync::Cx;
+use asupersync::cx::{TrackedNameError, TrackedNameRegistry};
+
+async fn take_over(cx: &Cx, names: &TrackedNameRegistry) -> Result<(), TrackedNameError> {
+    let deadline = cx.now().saturating_add_nanos(5_000_000_000);
+    let permit = names
+        .reserve_wait_until(cx, "search-index", deadline)
+        .await?;
+    // Initialization can now run while the name remains invisible.
+    let lease = permit.commit()?;
+    lease.release()?;
+    Ok(())
+}
 ```
 
 A sleeping contender holds no runtime quota and no name reservation. In

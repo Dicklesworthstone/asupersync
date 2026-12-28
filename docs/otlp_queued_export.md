@@ -20,21 +20,30 @@ instruments are sampled independently. Summaries and explicit histogram buckets
 cannot be represented by this legacy snapshot. Use `OwnedOtlpMetrics` when those
 richer runtime metrics and an explicit accumulation epoch are required.
 
-```rust,ignore
+```rust
+use asupersync::Cx;
+use asupersync::observability::Metrics;
 use asupersync::observability::otel::{
     MetricsExporter, MultiExporter, OtlpHttpExporter, StdoutExporter,
 };
 
-let otlp = OtlpHttpExporter::try_new("http://127.0.0.1:4318/v1/metrics")?;
-let exporters = MultiExporter::new(vec![
-    Box::new(StdoutExporter::new()),
-    Box::new(otlp.clone()),
-]);
-let snapshot = registry.export_snapshot();
-exporters.export(&snapshot)?;
-// Supply the Unix-nanosecond timestamp from the application's clock authority.
-otlp.flush_queued(&cx, collection_time_unix_nano).await?;
-exporters.flush()?;
+// `collected_at` is a Unix time in nanoseconds from the application's clock authority.
+async fn export(
+    cx: &Cx,
+    registry: &Metrics,
+    collected_at: u64,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let otlp = OtlpHttpExporter::try_new("http://127.0.0.1:4318/v1/metrics")?;
+    let exporters = MultiExporter::new(vec![
+        Box::new(StdoutExporter::new()),
+        Box::new(otlp.clone()),
+    ]);
+    let snapshot = registry.export_snapshot();
+    exporters.export(&snapshot)?;
+    let sent = otlp.flush_queued(cx, collected_at).await?;
+    exporters.flush()?;
+    Ok(sent)
+}
 ```
 
 `flush_queued` owns one consumer and delivers only the finite prefix present

@@ -6,44 +6,56 @@ running while the single owner admits or terminates another name. This is an
 additive execution surface for the dynamic-supervision goal; it does not mutate
 the existing fixed-topology APIs or declare full OTP dynamic-topology parity.
 
+The first sample needs only the default features of `asupersync`. The one about
+worker readiness needs `test-internals`.
+
 ## Admit real worker factories
 
 A worker factory receives its actual registered `Cx` and `ManagedGeneration`.
 The existing managed controller invokes it again after a restartable termination,
 using a new task and region, only after the old generation has drained.
 
-```rust,ignore
-use asupersync::cx::{DynamicSupervisorConfig, DynamicWorkerConfig};
+```rust
+use asupersync::cx::{DynamicSupervisorConfig, DynamicSupervisorError, DynamicWorkerConfig};
 use asupersync::supervision::{
     BackoffStrategy, ManagedGeneration, ManagedRestartMode, SupervisionConfig,
 };
-use asupersync::{Cx, Outcome};
+use asupersync::{Cx, Outcome, main};
 use std::time::Duration;
 
-// Inside a runtime-owned task supplied with its real `cx`:
-let mut workers = cx
-    .open_dynamic_supervisor::<String>(DynamicSupervisorConfig::new(32))
-    .await?;
-let policy = DynamicWorkerConfig::new(
-    ManagedRestartMode::Transient,
-    SupervisionConfig::new(3, Duration::from_secs(60))
-        .with_backoff(BackoffStrategy::Fixed(Duration::from_millis(100))),
-);
-let job = workers.start_worker("indexer", policy, |cx: Cx, generation: ManagedGeneration| {
-    async move {
-        // Perform real work with this generation's capability context.
-        match cx.checkpoint() {
-            Ok(()) => Outcome::Ok(()),
-            Err(_) => Outcome::Cancelled(cx.cancel_reason().unwrap()),
-        }
-    }
-}).await?;
+#[main]
+async fn main(cx: &Cx) -> Result<(), DynamicSupervisorError> {
+    let mut workers = cx
+        .open_dynamic_supervisor::<String>(DynamicSupervisorConfig::new(32))
+        .await?;
+    let policy = DynamicWorkerConfig::new(
+        ManagedRestartMode::Transient,
+        SupervisionConfig::new(3, Duration::from_secs(60))
+            .with_backoff(BackoffStrategy::Fixed(Duration::from_millis(100))),
+    );
+    let job = workers
+        .start_worker(
+            "indexer",
+            policy,
+            |cx: Cx, _generation: ManagedGeneration| async move {
+                // Perform real work with this generation's capability context.
+                match cx.checkpoint() {
+                    Ok(()) => Outcome::Ok(()),
+                    Err(_) => Outcome::Cancelled(cx.cancel_reason().unwrap()),
+                }
+            },
+        )
+        .await?;
 
-let completion = workers.wait_child(&job).await?;
-// Inspect completion.supervisor AND completion.close: task, domain and cleanup
-// outcomes are separate, and a successful wait is not application success.
-let shutdown = workers.shutdown().await;
-// Inspect shutdown.close and each retained child's outcome before promotion.
+    let completion = workers.wait_child(&job).await?;
+    // Inspect completion.supervisor AND completion.close: task, domain and cleanup
+    // outcomes are separate, and a successful wait is not application success.
+    assert!(completion.close.is_ok());
+    let shutdown = workers.shutdown().await;
+    // Inspect shutdown.close and each retained child's outcome before promotion.
+    assert!(shutdown.close.is_ok());
+    Ok(())
+}
 ```
 
 For a multi-worker topology, compile/bind a normal `ManagedSupervisor` and pass
@@ -72,29 +84,53 @@ and managed generation controller as `start_worker`. It returns the exact child
 ID plus a `WorkerReadiness` view from `asupersync::cx::worker_readiness`. Keep the
 child ID for stop/reap and await the view separately for startup ordering:
 
-```rust,ignore
-let (child, readiness) = workers.start_initialized_worker(
-    "indexer", policy,
-    |cx, generation| async move {
-        // Application-owned initialization: load the index, bind the listener,
-        // complete the upstream handshake, etc. Return its owned state.
-        initialize_indexer(cx, generation).await
-    },
-    |cx, generation, indexer| async move {
-        // Receives the exact non-Clone state produced by this generation.
-        run_indexer(cx, generation, indexer).await
-    },
-).await?;
+```rust
+use asupersync::cx::{DynamicSupervisor, DynamicWorkerConfig};
+use asupersync::supervision::ManagedGeneration;
+use asupersync::{Cx, Outcome};
 
-let first = readiness.wait_ready(&cx).await?;
-// Only now submit work that depends on completed indexer initialization.
-// This observation is not a lease: calls still need normal failure handling.
+struct Index {
+    documents: Vec<String>,
+}
 
-// To observe a later replacement rather than rediscover generation one:
-let replacement = readiness.wait_ready_after(&cx, &first).await?;
-assert!(replacement.generation().number > first.generation().number);
-let completion = workers.terminate_child(&child).await?;
-// Inspect completion.supervisor AND completion.close as usual.
+async fn serve(
+    cx: &Cx,
+    workers: &mut DynamicSupervisor<String>,
+    policy: DynamicWorkerConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (child, readiness) = workers
+        .start_initialized_worker(
+            "indexer",
+            policy,
+            |_cx: Cx, _generation: ManagedGeneration| async {
+                // Application-owned initialization: load the index, bind the listener,
+                // complete the upstream handshake, etc. Return its owned state.
+                Outcome::Ok(Index { documents: vec![] })
+            },
+            |cx: Cx, _generation: ManagedGeneration, index: Index| async move {
+                // Receives the exact non-Clone state produced by this generation.
+                cx.trace(&format!("serving {} documents", index.documents.len()));
+                cx.cancelled().await;
+                let _ = cx.checkpoint(); // Acknowledge before asynchronous cleanup.
+                Outcome::Ok(())
+            },
+        )
+        .await?;
+
+    let first = readiness.wait_ready(cx).await?;
+    // Only now submit work that depends on completed indexer initialization.
+    // This observation is not a lease: calls still need normal failure handling.
+
+    // To observe a later replacement rather than rediscover generation one. This waits until
+    // the worker has failed and its replacement is ready:
+    let replacement = readiness.wait_ready_after(cx, &first).await?;
+    assert!(replacement.generation().number > first.generation().number);
+
+    let completion = workers.terminate_child(&child).await?;
+    // Inspect completion.supervisor AND completion.close as usual.
+    assert!(completion.close.is_ok());
+    Ok(())
+}
 ```
 
 The example's initializer/run functions are application code. The generic

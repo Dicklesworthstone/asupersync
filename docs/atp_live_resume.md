@@ -6,6 +6,8 @@ recovery while both session objects remain alive**, not process-crash recovery.
 It is an opt-in `atp-live-resume/1` profile. The existing `atp-live/1`, QUIC
 bulk-transfer, and `atpd-live` command paths are unchanged.
 
+The samples below need the `tls` feature of `asupersync`.
+
 ## Public entry points
 
 Types live under
@@ -16,16 +18,45 @@ The following sketch assumes those authorities, the expected client certificate,
 source and committing sink have already been provisioned:
 
 ```rust
-let mut receiving = receiver.bind_resumable_committing(
-    &cx, bind_address, expected_client_certificate, sink, 4,
-).await?;
-let address = receiving.local_addr()?;
-let mut sending = sender.resumable_reader(&cx, address, source, 4)?;
+use asupersync::Cx;
+use asupersync::io::AsyncRead;
+use asupersync::net::atp::sdk::NativeClientCertificateId;
+use asupersync::net::atp::sdk::native_auth::live::commit::LiveStreamCommitSink;
+use asupersync::net::atp::sdk::native_auth::live::commit::resume::{ResumeError, ResumeReport};
+use asupersync::net::atp::sdk::native_auth::live::{LiveStreamReceiver, LiveStreamSender};
+use std::net::SocketAddr;
 
-// Drive these on their respective peers. For a same-runtime example:
-let (sent, received) = futures_lite::future::zip(
-    sending.send(&cx), receiving.receive(&cx),
-).await;
+// On the receiving peer:
+async fn receive<W>(
+    cx: &Cx,
+    receiver: &LiveStreamReceiver,
+    bind_address: SocketAddr,
+    expected_client_certificate: NativeClientCertificateId,
+    sink: W,
+) -> Result<ResumeReport, ResumeError>
+where
+    W: LiveStreamCommitSink + Unpin,
+{
+    let mut receiving = receiver
+        .bind_resumable_committing(cx, bind_address, expected_client_certificate, sink, 4)
+        .await?;
+    // With port 0 in `bind_address`, `receiving.local_addr()` tells which one the sender needs.
+    Ok(receiving.receive(cx).await)
+}
+
+// On the sending peer:
+async fn send<R>(
+    cx: &Cx,
+    sender: &LiveStreamSender,
+    address: SocketAddr,
+    source: R,
+) -> Result<ResumeReport, ResumeError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut sending = sender.resumable_reader(cx, address, source, 4)?;
+    Ok(sending.send(cx).await)
+}
 ```
 
 Each `send` or `receive` call performs at most one connection attempt. To recover
@@ -52,7 +83,7 @@ configure that domain large enough before binding. For example:
 ```rust
 use asupersync::net::atp::sdk::native_auth::live::commit::resume::service::ResumeServiceConfig;
 
-let limits = ResumeServiceConfig {
+const LIMITS: ResumeServiceConfig = ResumeServiceConfig {
     max_connections: 4,
     max_sessions: 16,
     max_sessions_per_client: 4,

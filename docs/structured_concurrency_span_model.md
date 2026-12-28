@@ -1,5 +1,11 @@
 # Structured Concurrency Span Model Design
 
+> **Status (2026-12-26):** a design that was not built. The span methods that
+> the code blocks below give to `Cx` do not exist, and the region and task tables
+> make no spans.
+> [`otel_structured_concurrency_design.md`](./otel_structured_concurrency_design.md)
+> describes what the `metrics` feature provides.
+
 ## Overview
 
 This document defines the span model for OpenTelemetry integration with asupersync's structured concurrency primitives. The model ensures that every structured concurrency operation creates appropriate spans with perfect hierarchical relationships.

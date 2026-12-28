@@ -5,26 +5,50 @@
 `Arc<parking_lot::Mutex<NameRegistry>>`. The existing `bind_managed` API keeps
 rejecting registry-bearing specs when no registry has been supplied.
 
-```rust,ignore
+```rust
 use asupersync::cx::registry::NameRegistry;
-use asupersync::supervision::{NameCollisionPolicy, NameRegistrationPolicy};
+use asupersync::supervision::{
+    ChildSpec, ManagedChildBinding, NameCollisionPolicy, NameRegistrationPolicy, SupervisionConfig,
+    SupervisorBuilder,
+};
+use asupersync::{Cx, TaskId};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-let registry = Arc::new(Mutex::new(NameRegistry::new()));
-// Add this registration policy to the existing ChildSpec before compiling:
-let child = child.with_registration(NameRegistrationPolicy::Register {
-    name: "search-index".into(),
-    collision: NameCollisionPolicy::Fail,
-});
-// Compile the topology with `child`, then bind its managed factories:
-let managed = compiled.bind_managed_with_registry(bindings, config, registry.clone())?;
-let mut controller = managed.spawn(&cx)?;
-// Lookups return the actual task identity, including its arena generation.
-let current_worker = registry.lock().whereis("search-index");
-controller.abort();
-let report = controller.join().await?;
+// `child` is the existing spec, `binding` its managed factory.
+async fn serve(
+    cx: &Cx,
+    child: ChildSpec,
+    binding: ManagedChildBinding<String>,
+    config: SupervisionConfig,
+) -> Option<TaskId> {
+    let registry = Arc::new(Mutex::new(NameRegistry::new()));
+    // Add this registration policy to the existing ChildSpec before compiling:
+    let child = child.with_registration(NameRegistrationPolicy::Register {
+        name: "search-index".into(),
+        collision: NameCollisionPolicy::Fail,
+    });
+    let managed = SupervisorBuilder::new("search")
+        .child(child)
+        .compile()
+        .expect("a valid topology")
+        // Bind the managed factories of the compiled topology:
+        .bind_managed_with_registry(vec![binding], config, Arc::clone(&registry))
+        .expect("every child has its binding");
+    let mut controller = managed.spawn(cx).expect("the region admits the controller");
+    // Lookups return the actual task identity, including its arena generation. There is none
+    // until the child has been admitted.
+    let current_worker = registry.lock().whereis("search-index");
+    controller.abort();
+    // Inspect report.outcome and each child's outcome.
+    let report = controller.join().await.expect("the controller reports");
+    assert_eq!(report.started, report.joined);
+    current_worker
+}
 ```
+
+The registry's mutex is `parking_lot::Mutex`, so this needs `parking_lot = "0.12"` in the
+application's own `Cargo.toml`.
 
 Each admitted child task acquires its name before the managed factory is
 invoked or its start is reported. The factory's explicit `Cx` carries the

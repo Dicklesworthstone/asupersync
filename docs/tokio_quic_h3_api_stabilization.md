@@ -25,12 +25,19 @@ The QUIC/H3 implementation is split across two module trees with a total of 7 pu
 ### 1.1 Flat Re-exports (`net::quic_native`)
 
 ```rust
-pub use connection::{NativeQuicConnection, NativeQuicConnectionConfig, NativeQuicConnectionError};
-pub use streams::{FlowControlError, FlowCredit, QuicStream, QuicStreamError,
-                  StreamDirection, StreamId, StreamRole, StreamTable, StreamTableError};
-pub use tls::{CryptoLevel, KeyUpdateEvent, QuicTlsError, QuicTlsMachine};
-pub use transport::{AckEvent, AckRange, PacketNumberSpace, QuicConnectionState,
-                    QuicTransportMachine, RttEstimator, SentPacketMeta, TransportError};
+// From `connection`, `streams`, `tls` and `transport`, in this order.
+use asupersync::net::quic_native::{
+    NativeQuicConnection, NativeQuicConnectionConfig, NativeQuicConnectionError,
+};
+use asupersync::net::quic_native::{
+    FlowControlError, FlowCredit, QuicStream, QuicStreamError, StreamDirection, StreamId,
+    StreamRole, StreamTable, StreamTableError,
+};
+use asupersync::net::quic_native::{CryptoLevel, KeyUpdateEvent, QuicTlsError, QuicTlsMachine};
+use asupersync::net::quic_native::{
+    AckEvent, AckRange, PacketNumberSpace, QuicConnectionState, QuicTransportMachine, RttEstimator,
+    SentPacketMeta, TransportError,
+};
 ```
 
 Forensic log types are not re-exported at module root; import via `quic_native::forensic_log::*`.
@@ -67,18 +74,31 @@ Every mutating method on `NativeQuicConnection` takes `cx: &Cx` and calls an int
 
 This is the structured-concurrency equivalent of tokio's `CancellationToken` + `select!` pattern:
 
-```rust
+```text
 // tokio pattern (BEFORE)
 tokio::select! {
     result = conn.send(data) => handle(result),
     _ = cancel_token.cancelled() => return,
 }
+```
 
+```rust
 // asupersync pattern (AFTER)
-match conn.write_stream(&cx, stream_id, data.len() as u64) {
-    Ok(()) => { /* proceed */ }
-    Err(NativeQuicConnectionError::Cancelled) => return,
-    Err(e) => handle_error(e),
+use asupersync::Cx;
+use asupersync::net::quic_native::{NativeQuicConnection, NativeQuicConnectionError, StreamId};
+
+/// Returns `false` if the caller was cancelled before anything was written.
+fn announce(
+    cx: &Cx,
+    conn: &mut NativeQuicConnection,
+    stream_id: StreamId,
+    data: &[u8],
+) -> Result<bool, NativeQuicConnectionError> {
+    match conn.write_stream(cx, stream_id, data.len() as u64) {
+        Ok(()) => Ok(true),
+        Err(NativeQuicConnectionError::Cancelled) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 ```
 
@@ -97,99 +117,153 @@ Each is independently testable via its public API. The connection type provides 
 
 ### 3.1 From quinn/s2n-quic: Connection Setup
 
-```rust
+```text
 // BEFORE (quinn)
 let endpoint = quinn::Endpoint::server(config, addr)?;
 let conn = endpoint.accept().await?.await?;
-
-// AFTER (asupersync)
-let config = NativeQuicConnectionConfig {
-    role: StreamRole::Server,
-    max_local_bidi: 128,
-    max_local_uni: 128,
-    send_window: 1_048_576,
-    recv_window: 1_048_576,
-    ..Default::default()
-};
-let mut conn = NativeQuicConnection::new(config);
-
-// Drive handshake (caller manages I/O)
-conn.begin_handshake(&cx)?;
-conn.on_handshake_keys_available(&cx)?;
-conn.on_1rtt_keys_available(&cx)?;
-conn.on_handshake_confirmed(&cx)?;
-// conn.state() == QuicConnectionState::Established
 ```
+
+```rust
+// AFTER (asupersync)
+use asupersync::net::quic_native::{
+    NativeQuicConnection, NativeQuicConnectionConfig, NativeQuicConnectionError,
+    QuicConnectionState, StreamRole,
+};
+
+#[asupersync::main]
+async fn main(cx: &asupersync::Cx) -> Result<(), NativeQuicConnectionError> {
+    let config = NativeQuicConnectionConfig {
+        role: StreamRole::Server,
+        max_local_bidi: 128,
+        max_local_uni: 128,
+        send_window: 1_048_576,
+        recv_window: 1_048_576,
+        ..Default::default()
+    };
+    let mut conn = NativeQuicConnection::new(config);
+
+    // Drive the handshake. The caller does the I/O and the TLS.
+    conn.begin_handshake(cx)?;
+    conn.on_handshake_keys_available(cx)?;
+    conn.on_1rtt_keys_available(cx)?;
+    conn.on_handshake_confirmed(cx)?;
+    assert_eq!(conn.state(), QuicConnectionState::Established);
+    Ok(())
+}
+```
+
+A client connection refuses to confirm the handshake before the server's
+certificate has been verified. With the `tls` feature,
+`verify_server_identity_and_confirm_handshake` does both.
 
 ### 3.2 From quinn: Stream Operations
 
-```rust
+```text
 // BEFORE (quinn)
 let (mut send, mut recv) = conn.open_bi().await?;
 send.write_all(b"hello").await?;
 let data = recv.read_to_end(1024).await?;
+```
 
+```rust
 // AFTER (asupersync)
-let stream_id = conn.open_local_bidi(&cx)?;
-conn.write_stream(&cx, stream_id, 5)?;  // 5 bytes
-conn.receive_stream(&cx, stream_id, data_len)?;
+use asupersync::Cx;
+use asupersync::net::quic_native::{NativeQuicConnection, NativeQuicConnectionError, StreamId};
+
+/// The connection accounts for the bytes; the caller moves them.
+fn exchange(
+    cx: &Cx,
+    conn: &mut NativeQuicConnection,
+    reply_len: u64,
+) -> Result<StreamId, NativeQuicConnectionError> {
+    let stream_id = conn.open_local_bidi(cx)?;
+    conn.write_stream(cx, stream_id, 5)?; // 5 bytes
+    conn.receive_stream(cx, stream_id, reply_len)?;
+    Ok(stream_id)
+}
 ```
 
 Note: asupersync's stream API tracks byte counts and flow control but does not buffer actual data. The caller is responsible for the data plane (UDP socket reads/writes). This is by design — the state machine validates protocol correctness while the I/O integration remains pluggable.
 
 ### 3.3 From quinn: Graceful Shutdown
 
-```rust
+```text
 // BEFORE (quinn)
 conn.close(0u32.into(), b"done");
 endpoint.wait_idle().await;
+```
 
+```rust
 // AFTER (asupersync)
-conn.begin_close(&cx, now_micros, 0)?;
-assert_eq!(conn.state(), QuicConnectionState::Draining);
-// Drive poll() until state transitions to Closed
-conn.poll(&cx, now_micros + drain_timeout)?;
+use asupersync::Cx;
+use asupersync::net::quic_native::{
+    NativeQuicConnection, NativeQuicConnectionError, QuicConnectionState,
+};
+
+fn shut_down(
+    cx: &Cx,
+    conn: &mut NativeQuicConnection,
+    now_micros: u64,
+    drain_timeout_micros: u64,
+) -> Result<(), NativeQuicConnectionError> {
+    conn.begin_close(cx, now_micros, 0)?;
+    assert_eq!(conn.state(), QuicConnectionState::Draining);
+    // Poll until the drain timeout of the connection's configuration has passed.
+    conn.poll(cx, now_micros + drain_timeout_micros + 1)?;
+    assert_eq!(conn.state(), QuicConnectionState::Closed);
+    Ok(())
+}
 ```
 
 ### 3.4 From hyper/h3: HTTP/3 Request Lifecycle
 
-```rust
+```text
 // BEFORE (h3 crate)
 let mut conn = h3::server::Connection::new(quic_conn).await?;
 while let Some((req, stream)) = conn.accept().await? {
     let resp = http::Response::builder().status(200).body(())?;
     stream.send_response(resp).await?;
 }
+```
 
+```rust
 // AFTER (asupersync)
-let mut h3_state = H3ConnectionState::new();
-
-// Build and validate request head
-let pseudo = H3PseudoHeaders {
-    method: Some("GET".into()),
-    scheme: Some("https".into()),
-    path: Some("/api/v1/data".into()),
-    ..Default::default()
+use asupersync::http::h3_native::{
+    H3ConnectionState, H3Frame, H3NativeError, H3PseudoHeaders, H3RequestHead, H3ResponseHead,
+    qpack_encode_request_field_section, qpack_encode_response_field_section,
 };
-let req = H3RequestHead::new(pseudo, vec![])?;
 
-// Encode via QPACK
-let field_bytes = qpack_encode_request_field_section(&req)?;
-let headers_frame = H3Frame::Headers(field_bytes);
+fn main() -> Result<(), H3NativeError> {
+    let mut h3_state = H3ConnectionState::new();
+    let stream_id = 0;
 
-// Feed into connection state machine
-h3_state.on_request_stream_frame(stream_id, &headers_frame)?;
+    // Build and validate the request head.
+    let pseudo = H3PseudoHeaders {
+        method: Some("GET".into()),
+        scheme: Some("https".into()),
+        path: Some("/api/v1/data".into()),
+        ..Default::default()
+    };
+    let request = H3RequestHead::new(pseudo, vec![])?;
 
-// Build response
-let resp = H3ResponseHead::new(200, vec![
-    ("content-type".into(), "application/json".into()),
-])?;
-let resp_bytes = qpack_encode_response_field_section(&resp)?;
+    // Encode it with QPACK, and feed it into the state machine of the connection.
+    let headers = H3Frame::Headers(qpack_encode_request_field_section(&request)?);
+    h3_state.on_request_stream_frame(stream_id, &headers)?;
+
+    // Build the response.
+    let response = H3ResponseHead::new(
+        200,
+        vec![("content-type".into(), "application/json".into())],
+    )?;
+    let response_bytes = qpack_encode_response_field_section(&response)?;
+    assert!(!response_bytes.is_empty());
+    Ok(())
+}
 ```
 
 ### 3.5 From tokio CancellationToken: Region-Based Cancel
 
-```rust
+```text
 // BEFORE (tokio)
 let token = CancellationToken::new();
 let child = token.child_token();
@@ -200,35 +274,66 @@ tokio::spawn(async move {
     }
 });
 token.cancel();
+```
 
+```rust
 // AFTER (asupersync)
-// Cx is provided by the region hierarchy
-// Every QUIC method checks cx.is_cancelled() automatically
-let result = conn.write_stream(&cx, stream_id, len);
-match result {
-    Err(NativeQuicConnectionError::Cancelled) => { /* cleanup */ }
-    Ok(()) => { /* continue */ }
-    Err(e) => { /* error handling */ }
+use asupersync::Cx;
+use asupersync::net::quic_native::{NativeQuicConnection, NativeQuicConnectionError, StreamId};
+use asupersync::runtime::{SpawnError, TaskHandle};
+
+/// The region of `cx` owns the task and hands the cancellation down to it. No token is
+/// needed: every method of the connection checks the `Cx` that it gets.
+fn send_in_a_task(
+    cx: &Cx,
+    mut conn: NativeQuicConnection,
+    stream_id: StreamId,
+    len: u64,
+) -> Result<TaskHandle<Result<(), NativeQuicConnectionError>>, SpawnError> {
+    cx.spawn(move |task| async move {
+        match conn.write_stream(&task, stream_id, len) {
+            Err(NativeQuicConnectionError::Cancelled) => {
+                // Clean up here.
+                Err(NativeQuicConnectionError::Cancelled)
+            }
+            other => other,
+        }
+    })
 }
 ```
 
 ### 3.6 Key Update and 0-RTT
 
 ```rust
-// Enable 0-RTT resumption (must be called during handshake, before confirmation)
-conn.begin_handshake(&cx)?;
-conn.on_handshake_keys_available(&cx)?;
-conn.enable_resumption_0rtt(&cx)?;
-assert!(conn.can_send_0rtt()); // Available before confirmation only
+use asupersync::Cx;
+use asupersync::net::quic_native::{
+    KeyUpdateEvent, NativeQuicConnection, NativeQuicConnectionError,
+};
 
-// Request key update after handshake confirmed
-let evt = conn.request_local_key_update(&cx)?;
-// evt == KeyUpdateEvent::LocalUpdateScheduled { next_phase, generation }
-conn.commit_local_key_update(&cx)?;
+/// 0-RTT resumption has to be enabled during the handshake.
+fn start(cx: &Cx, conn: &mut NativeQuicConnection) -> Result<(), NativeQuicConnectionError> {
+    conn.begin_handshake(cx)?;
+    conn.on_handshake_keys_available(cx)?;
+    conn.enable_resumption_0rtt(cx)?;
+    assert!(conn.can_send_0rtt()); // Only until the handshake is confirmed.
+    Ok(())
+}
 
-// Handle peer key phase change
-let evt = conn.on_peer_key_phase(&cx, new_phase)?;
-// evt == KeyUpdateEvent::RemoteUpdateAccepted { new_phase, generation }
+/// Keys can be updated after the handshake is confirmed.
+fn update_keys(
+    cx: &Cx,
+    conn: &mut NativeQuicConnection,
+    new_phase_of_the_peer: bool,
+) -> Result<(), NativeQuicConnectionError> {
+    let event = conn.request_local_key_update(cx)?;
+    assert!(matches!(event, KeyUpdateEvent::LocalUpdateScheduled { .. }));
+    conn.commit_local_key_update(cx)?;
+
+    // The peer changed its key phase.
+    let event = conn.on_peer_key_phase(cx, new_phase_of_the_peer)?;
+    cx.trace(&format!("{event:?}"));
+    Ok(())
+}
 ```
 
 ---
@@ -251,7 +356,7 @@ let evt = conn.on_peer_key_phase(&cx, new_phase)?;
 
 All QUIC/H3 errors follow a layered composition pattern:
 
-```
+```text
 NativeQuicConnectionError
   ├── Cancelled                    // Cx cancellation
   ├── Tls(QuicTlsError)          // TLS state violations

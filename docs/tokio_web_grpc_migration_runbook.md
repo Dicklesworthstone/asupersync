@@ -60,7 +60,7 @@ Prerequisites:
 
 ### 3.1 HTTP Server Migration
 
-```
+```text
 Phase 1: Inventory
   - Catalogue all routes, extractors, and response types
   - Map middleware chain order
@@ -84,7 +84,7 @@ Phase 4: Verification
 
 ### 3.2 gRPC Service Migration
 
-```
+```text
 Phase 1: Service Definition
   - Keep .proto files unchanged
   - Map tonic::Request/Response to asupersync equivalents
@@ -113,7 +113,7 @@ Phase 4: Verification
 **Trigger**: Migration causes service degradation (latency p99 > 2x baseline,
 error rate > 1%, health check failures).
 
-```
+```text
 1. Revert deployment to last-known-good version
 2. Restore tokio runtime configuration
 3. Collect diagnostic logs with correlation IDs
@@ -128,7 +128,7 @@ error rate > 1%, health check failures).
 
 **Frequency**: Post-migration, every deployment.
 
-```
+```text
 1. GET /health returns 200 with valid JSON body
 2. gRPC health service returns SERVING for all services
 3. Structured log output includes schema_version field
@@ -195,7 +195,7 @@ error rate > 1%, health check failures).
 
 ## 7. CI Verification Commands
 
-```
+```bash
 rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_conformance_docs cargo test --test tokio_web_grpc_migration_runbook_enforcement -- --nocapture
 rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_conformance_docs cargo test --test web_grpc_e2e_service_scripts -- --nocapture
 rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_conformance_docs cargo test --test web_grpc_exhaustive_unit -- --nocapture

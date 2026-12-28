@@ -7,17 +7,31 @@ The shared native resume service now exposes `revoke_client`,
 They apply to both ordinary sink factories and committed-receipt restoration.
 The existing protocol and receiver APIs are unchanged.
 
+The samples below need the `tls` feature of `asupersync`.
+
 ## Authority removal versus task completion
 
 A manager can revoke an explicitly selected full client-certificate fingerprint:
 
-```rust,ignore
-let change = service.revoke_client(
-    compromised_certificate,
-    CancelReason::user("operator revoked transfer authority"),
-)?;
-// change is a cancellation/admission observation, not a terminal receipt.
-// Keep driving next/next_restoring to collect actual connection results.
+```rust
+use asupersync::net::atp::sdk::NativeClientCertificateId;
+use asupersync::net::atp::sdk::native_auth::live::commit::resume::service::{
+    ResumableService, ResumeClientRevocation, ResumeRevokeError,
+};
+use asupersync::types::CancelReason;
+
+fn revoke<W>(
+    service: &mut ResumableService<W>,
+    compromised_certificate: NativeClientCertificateId,
+) -> Result<ResumeClientRevocation, ResumeRevokeError> {
+    let change = service.revoke_client(
+        compromised_certificate,
+        CancelReason::user("operator revoked transfer authority"),
+    )?;
+    // change is a cancellation/admission observation, not a terminal receipt.
+    // Keep driving next/next_restoring to collect actual connection results.
+    Ok(change)
+}
 ```
 
 The service installs a lifetime denial before signalling any routed worker for

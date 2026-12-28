@@ -27,9 +27,13 @@ An AppSpec v1 manifest declares:
 - observability sinks and the authority they need;
 - an embedded compatibility policy that keeps v1 fail-closed.
 
-The current A1 contract intentionally does not start tasks or allocate regions.
-It gives the compiler a deterministic input shape with enough authority metadata
-to reject hidden effects before runtime wiring exists.
+The manifest itself starts no tasks and allocates no regions. It gives the
+compiler a deterministic input shape with enough authority metadata to reject
+hidden effects before anything runs. To run an application from it, bind every
+work unit to a Rust implementation with `AppSpecV1::bind_managed` and call `start`
+or `run` on the `ManagedApp` that it returns. `bind_managed_groups` does this for a
+manifest with several supervision groups, and the `_with_resources` forms add typed
+resources (`tests/appspec_v1_managed.rs`, `tests/appspec_v1_resources.rs`).
 
 ## Compiler Plan
 

@@ -20,8 +20,7 @@ Only the classified supervisor error type must be common across the topology.
 
 This example preserves every unsuccessful lifecycle report as a typed error:
 
-```rust,ignore
-use asupersync::{Cx, Outcome};
+```rust
 use asupersync::cx::DynamicSupervisorConfig;
 use asupersync::cx::worker_readiness::dependencies::supervisor::{
     InitializedChildBinding, InitializedRunResult, InitializedTopologyLimits,
@@ -29,6 +28,7 @@ use asupersync::cx::worker_readiness::dependencies::supervisor::{
 use asupersync::supervision::{
     BackoffStrategy, ManagedRestartMode, SupervisionConfig, SupervisorBuilder,
 };
+use asupersync::{Outcome, main};
 use std::time::Duration;
 
 type Fault = Box<InitializedRunResult<&'static str>>;
@@ -58,23 +58,40 @@ fn service(name: &str) -> InitializedChildBinding<Fault> {
     )
 }
 
-async fn application(cx: &Cx) {
+#[main]
+async fn main(cx: &asupersync::Cx) {
     let storage = service("storage");
     let frontend = service("frontend");
     let topology = SupervisorBuilder::new("services")
         .child(frontend.spec().depends_on("storage")) // Forward reference is valid.
         .child(storage.spec())
-        .compile().expect("valid DAG");
+        .compile()
+        .expect("valid DAG");
     let policy = SupervisionConfig::new(3, Duration::from_secs(60))
         .with_backoff(BackoffStrategy::Fixed(Duration::from_millis(100)));
-    let (managed, readiness) = topology.bind_initialized(
-        vec![storage, frontend], policy,
-        InitializedTopologyLimits { max_children: 2, max_edges: 1 },
-    ).expect("valid initialized binding");
-    let mut owner = cx.open_dynamic_supervisor::<Fault>(DynamicSupervisorConfig::new(1))
-        .await.expect("dynamic owner");
-    let id = owner.start_child("application", managed).await.expect("submitted");
-    let ready = readiness.all().wait_ready(cx).await.expect("startup succeeded");
+    let (managed, readiness) = topology
+        .bind_initialized(
+            vec![storage, frontend],
+            policy,
+            InitializedTopologyLimits {
+                max_children: 2,
+                max_edges: 1,
+            },
+        )
+        .expect("valid initialized binding");
+    let mut owner = cx
+        .open_dynamic_supervisor::<Fault>(DynamicSupervisorConfig::new(1))
+        .await
+        .expect("dynamic owner");
+    let id = owner
+        .start_child("application", managed)
+        .await
+        .expect("submitted");
+    let ready = readiness
+        .all()
+        .wait_ready(cx)
+        .await
+        .expect("startup succeeded");
     assert!(ready.is_current()); // An observation, not a lease.
     let completion = owner.terminate_child(&id).await.expect("reaped");
     assert!(completion.close.is_ok());

@@ -10,11 +10,13 @@ listener, allocate another SDK transfer credit, or introduce a wire version.
 authoring environment.** Source checks and Git publication do not establish
 runtime, cancellation, performance or power-loss correctness.
 
+The samples below need the `tls` feature of `asupersync`.
+
 ## Owned factory results
 
 The new factory has this shape:
 
-```rust
+```text
 Fn(Cx, ResumeSessionKey) -> Future<Output = io::Result<JournaledSession<W>>>
 ```
 
@@ -50,10 +52,21 @@ ownership. No data file is created by this conversion.
 An application can reopen a catalog-selected pair inside its factory:
 
 ```rust
-let owner = spawn_blocking_io(move || {
-    ReceiverJournalFile::open_existing(&journal_path, &data_path)
-}).await?;
-owner.into_service_session().await
+use asupersync::net::atp::sdk::native_auth::live::commit::LiveStreamCommitSink;
+use asupersync::net::atp::sdk::native_auth::live::commit::resume::receiver_journal::file::ReceiverJournalFile;
+use asupersync::net::atp::sdk::native_auth::live::commit::resume::receiver_journal::shared::JournaledSession;
+use asupersync::runtime::spawn_blocking_io;
+use std::path::PathBuf;
+
+async fn reopen(
+    journal_path: PathBuf,
+    data_path: PathBuf,
+) -> std::io::Result<JournaledSession<impl LiveStreamCommitSink + Send + Unpin + 'static>> {
+    let owner =
+        spawn_blocking_io(move || ReceiverJournalFile::open_existing(&journal_path, &data_path))
+            .await?;
+    owner.into_service_session().await
+}
 ```
 
 For a genuinely new catalog entry, explicitly select `create_new` with finite

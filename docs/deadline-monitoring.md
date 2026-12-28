@@ -40,6 +40,8 @@ uses `"default"`.
 Recommended usage:
 
 ```rust
+use asupersync::Cx;
+
 async fn handler(cx: &Cx) {
     cx.set_task_type("http.request");
     // ... work ...

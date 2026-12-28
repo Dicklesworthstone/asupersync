@@ -5,25 +5,39 @@ architecture overview, API reference orientation, and practical tutorials. It is
 written for developers integrating the runtime or the RaptorQ stack into other
 systems (including fastapi_rust).
 
+Every Rust sample below is compiled as written, in the doctests of
+`asupersync-tokio-compat` with its feature `full`. Unless the text beside a
+sample says otherwise, it needs only the default features of `asupersync`. A
+sample that would open a socket or read a file is compiled and not run.
+
 ## Quick Start (minimal)
 
-```ignore
-use asupersync::{Cx, Outcome};
+```rust
+use asupersync::Cx;
 use asupersync::proc_macros::scope;
 use asupersync::runtime::RuntimeBuilder;
 
 fn main() -> Result<(), asupersync::Error> {
     let rt = RuntimeBuilder::current_thread().build()?;
 
-    rt.block_on(async {
-        // Structured concurrency: a scope closes to quiescence.
-        let cx = Cx::for_request();
+    let answer = rt.block_on(async {
+        // `block_on` installs the context of the root region.
+        let cx = Cx::current().expect("block_on installs a context");
+
+        // A task that is started in a scope belongs to that region, which
+        // does not close before the task has ended.
         scope!(cx, {
-            cx.trace("worker running");
-            Outcome::ok(())
-        });
+            let mut task = cx
+                .spawn_in(&scope, |task_cx| async move {
+                    task_cx.trace("worker running");
+                    42
+                })
+                .expect("start the worker");
+            task.join(&cx).await.expect("the worker ends well")
+        })
     });
 
+    assert_eq!(answer, 42);
     Ok(())
 }
 ```
@@ -31,8 +45,10 @@ fn main() -> Result<(), asupersync::Error> {
 Notes:
 - The `scope!` macro is available in default builds; if you disable default
   features, re-enable `proc-macros`.
-- `Cx::for_request()` is convenient for integration testing and request-style entry points.
-- Production code should receive `Cx` from runtime-managed tasks when available.
+- `#[asupersync::main]` and `#[asupersync::test]` build the runtime for you and
+  hand the root `&Cx` to an `async fn`.
+- Take `Cx` as a parameter and pass it on. `Cx::for_request()` and
+  `Cx::for_testing()` exist only with the feature `test-internals`.
 - Use `Cx` and `Scope` for all effects: no ambient authority.
 - A region closes to quiescence: all children complete and all finalizers run.
 - Cancellation is a protocol (request -> drain -> finalize), not a silent drop.
@@ -127,22 +143,40 @@ Rules of thumb:
 When a client or server stack expects hyper runtime traits, wire three pieces:
 an executor, a timer, and a compatible I/O wrapper.
 
-```ignore
+```rust,no_run
+use asupersync::Cx;
+use asupersync::net::TcpStream;
 use asupersync_tokio_compat::hyper_bridge::{AsupersyncExecutor, AsupersyncTimer};
 use asupersync_tokio_compat::io::TokioIo;
+use hyper::body::Incoming;
+use hyper::server::conn::http2;
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use std::convert::Infallible;
 
-let executor = AsupersyncExecutor::with_spawn_fn(|future| {
-    // Route adapter-spawned work into the owning region.
-    let _ = future;
-});
-let timer = AsupersyncTimer::new();
+async fn answer(request: Request<Incoming>) -> Result<Response<String>, Infallible> {
+    let path = request.uri().path();
+    Ok(Response::new(format!("you asked for {path}")))
+}
 
-let asupersync_stream = /* asupersync::net::TcpStream or TLS stream */;
-let io = TokioIo::new(asupersync_stream);
+async fn serve_connection(cx: &Cx, stream: TcpStream) -> hyper::Result<()> {
+    // Hyper starts tasks of its own. Started through `cx` they belong to the
+    // caller's region, which waits for them and cancels them.
+    let owner = cx.clone();
+    let executor = AsupersyncExecutor::with_spawn_fn(move |task| {
+        // A region that is closing refuses the task, and hyper sees it dropped.
+        drop(owner.spawn(move |_cx| task));
+    });
 
-let builder = hyper::server::conn::http1::Builder::new().timer(timer);
-let _ = (executor, io, builder);
+    http2::Builder::new(executor)
+        .timer(AsupersyncTimer::new())
+        .serve_connection(TokioIo::new(stream), service_fn(answer))
+        .await
+}
 ```
+
+This needs the feature `hyper-bridge`, and `hyper` with its features `http2` and
+`server`.
 
 This is component wiring, not a complete client or server. It can support
 audited lower-level hyper code whose needs are limited to these traits. It does
@@ -154,15 +188,41 @@ Use `FromTower<S>` when you want to keep a tower middleware/service stack but
 call it from Asupersync code with an explicit `&Cx`. Use `IntoTower<S>` when an
 Asupersync service must be presented as a `tower::Service`.
 
-```ignore
+```rust
 use asupersync_tokio_compat::tower_bridge::FromTower;
+use std::convert::Infallible;
+use std::future::{Ready, ready};
+use std::task::{Context, Poll};
 
-let tower_service = tower::ServiceBuilder::new()
-    .service(my_tower_service);
+/// Stands for your own stack: whatever `tower::ServiceBuilder` returns.
+struct Length;
 
-let bridge = FromTower::new(tower_service);
-let response = bridge.call(&cx, request).await?;
+impl tower::Service<String> for Length {
+    type Response = usize;
+    type Error = Infallible;
+    type Future = Ready<Result<usize, Infallible>>;
+
+    fn poll_ready(&mut self, _context: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: String) -> Self::Future {
+        ready(Ok(request.len()))
+    }
+}
+
+#[asupersync::main]
+async fn main(cx: &asupersync::Cx) {
+    let bridge = FromTower::new(Length);
+    let length = bridge
+        .call(cx, "hello".to_owned())
+        .await
+        .expect("the service answers");
+    assert_eq!(length, 5);
+}
 ```
+
+This needs the feature `tower-bridge`.
 
 This is the right bridge for a Tower service whose future is independently
 runnable on the Asupersync executor. Audit middleware individually: the bridge
@@ -176,12 +236,20 @@ surface.
 Some compatibility futures need Asupersync's current `Cx` while they are polled,
 and some libraries need only Tokio I/O traits. Those are separate needs.
 
-```ignore
+```rust
 use asupersync_tokio_compat::runtime::with_tokio_context;
+use tokio::sync::oneshot;
 
-let result = with_tokio_context(&cx, || async {
-    runtime_independent_compat_future.await
-}).await;
+#[asupersync::main]
+async fn main(cx: &asupersync::Cx) {
+    // Tokio's channels need no Tokio runtime.
+    let (sender, receiver) = oneshot::channel();
+    sender.send(7).expect("the receiver is still there");
+
+    // `None` means that `cx` was cancelled before the value came.
+    let received = with_tokio_context(cx, move || async move { receiver.await.ok() }).await;
+    assert_eq!(received.flatten(), Some(7));
+}
 ```
 
 `with_tokio_context` and `AsupersyncRuntime::new(&cx).enter(...)` keep `Cx`
@@ -286,29 +354,34 @@ Framework integrations should wrap `Cx` to provide least-privilege access.
 
 ### HTTP (RequestRegion)
 
-```ignore
+```rust
 use asupersync::cx::cap::CapSet;
 use asupersync::web::request_region::RequestContext;
-use asupersync::web::Response;
+use asupersync::web::{Response, StatusCode};
 
+// In this order: spawn, time, randomness, I/O, remote work.
 type RequestCaps = CapSet<true, true, false, false, false>;
 
-async fn handler(ctx: &RequestContext<'_>) -> Response {
+fn handler(ctx: &RequestContext<'_>) -> Response {
     let cx = ctx.cx_narrow::<RequestCaps>();
-    cx.checkpoint()?;
-    // spawn/time allowed; IO/remote not exposed
+    if cx.checkpoint().is_err() {
+        return Response::empty(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    // Tasks and timers are allowed; I/O and remote work are not exposed.
     cx.trace("request handled");
-    Response::default()
+    Response::empty(StatusCode::OK)
 }
 ```
+
+`RequestRegion::run(handler)` calls it and catches a panic of the handler.
 
 For fully read-only handlers, use `ctx.cx_readonly()` to remove all gated APIs.
 
 ### gRPC (CallContextWithCx)
 
-```ignore
+```rust
 use asupersync::cx::cap::CapSet;
-use asupersync::grpc::{CallContext, CallContextWithCx};
+use asupersync::grpc::CallContext;
 
 type GrpcCaps = CapSet<true, true, false, false, false>;
 
@@ -330,7 +403,7 @@ behavior, but they remove access to gated APIs at compile time.
 
 ### Conceptual flow
 
-```
+```text
 User Future
     -> Scope / Region
         -> Scheduler
@@ -394,28 +467,36 @@ Override via `RuntimeBuilder::obligation_leak_response(...)` or
   - Runtime/e2e tests: `tests/e2e_websocket.rs` and `tests/e2e/websocket/`
   - Production HTTP/1 router/listener bridge:
 
-    ```rust,ignore
-    let router = Router::new().route(
-        "/ws",
-        get(FnHandler1::<_, WebSocketUpgrade>::new(
-            |upgrade: WebSocketUpgrade| {
-                upgrade
-                    .allow_origins(["https://app.example.com"])
-                    .on_upgrade(|cx, mut websocket| async move {
-                        while let Ok(Some(message)) = websocket.recv(&cx).await {
-                            if websocket.send(&cx, message).await.is_err() {
-                                break;
+    ```rust,no_run
+    use asupersync::http::h1::Http1Listener;
+    use asupersync::runtime::Runtime;
+    use asupersync::web::websocket::WebSocketUpgrade;
+    use asupersync::web::{FnHandler1, Router, get};
+
+    #[asupersync::main]
+    async fn main() -> std::io::Result<()> {
+        let router = Router::new().route(
+            "/ws",
+            get(FnHandler1::<_, WebSocketUpgrade>::new(
+                |upgrade: WebSocketUpgrade| {
+                    upgrade
+                        .allow_origins(["https://app.example.com"])
+                        .on_upgrade(|cx, mut websocket| async move {
+                            while let Ok(Some(message)) = websocket.recv(&cx).await {
+                                if websocket.send(&cx, message).await.is_err() {
+                                    break;
+                                }
                             }
-                        }
-                    })
-            },
-        )),
-    );
-    let listener = Http1Listener::bind_upgradeable(
-        "127.0.0.1:8080",
-        router.into_http1_handler(),
-    ).await?;
-    let stats = listener.run(&runtime_handle).await?;
+                        })
+                },
+            )),
+        );
+        let listener =
+            Http1Listener::bind_upgradeable("127.0.0.1:8080", router.into_http1_handler()).await?;
+        let runtime = Runtime::current_handle().expect("the entry macro built a runtime");
+        let _stats = listener.run(&runtime).await?;
+        Ok(())
+    }
     ```
 
     `on_upgrade` is a request-scoped, one-shot ownership transfer. The listener
@@ -452,13 +533,16 @@ Override via `RuntimeBuilder::obligation_leak_response(...)` or
     extraction, middleware short-circuiting, panic recovery plus security
     headers, bounded SSE batch response formatting, and request-region panic
     isolation.
-  - `Sse` currently serializes a finite list of events into one bounded
-    `text/event-stream` body. It is useful for small finite event responses, but
-    it is not long-lived streaming SSE and does not yet model client disconnect
-    or producer backpressure through a request-region-owned stream.
-  - True streaming SSE is tracked by `asupersync-o74l7u.1`. Until that bead is
-    implemented and proven, docs and support matrices must distinguish finite
-    bounded SSE batch responses from request-region-owned streaming SSE.
+  - `Sse` serializes a finite list of events into one bounded
+    `text/event-stream` body. Use it for small finite event responses.
+  - `StreamingSse` is the long-lived form. It takes one event at a time from a
+    `StreamingSseSource` and checks the request's `Cx` between events. A route
+    returns it through `Http1StreamResponder::sse` (HTTP/2 and HTTP/3 have
+    responders of their own); a server without a router uses
+    `Http1StreamingServer::serve_sse`. The server owns the producer: it bounds
+    the queued events, and a client that goes away cancels the source.
+  - Docs and support matrices must keep finite bounded SSE batch responses apart
+    from request-region-owned streaming SSE.
 
 ### Testing reference
 
@@ -918,7 +1002,7 @@ Examples live in `examples/` and cover:
 
 ### Module dependency sketch (high level)
 
-```
+```text
 Cx/Scope
   -> runtime (scheduler, tasks)
   -> cancel + obligation (protocol + linear tokens)
@@ -937,7 +1021,7 @@ raptorq
 
 ### Runtime data flow (high level)
 
-```
+```text
 Cx::scope or scope! macro
     -> Cx::spawn / Cx::spawn_in (runtime-wired) or Scope::spawn_registered (boot path)
         -> Runtime scheduler
@@ -950,7 +1034,7 @@ Cx::scope or scope! macro
 
 ### Cancellation state machine
 
-```
+```text
 Running
   -> CancelRequested
      -> Cancelling (drain)
@@ -960,7 +1044,7 @@ Running
 
 ### Region lifecycle (conceptual)
 
-```
+```text
 Open
   -> Closing (cancel requested or scope exit)
      -> Draining (children finish)
@@ -970,7 +1054,7 @@ Open
 
 ### RaptorQ pipeline data flow
 
-```
+```text
 RaptorQSender / RaptorQReceiver
     -> EncodingPipeline / DecodingPipeline
         -> SecurityContext (sign/verify)
@@ -1016,23 +1100,33 @@ and uses defaults for the remaining decode knobs (`min_overhead`,
 
 ### RaptorQ builder example
 
-```ignore
-use asupersync::config::{RaptorQConfig, RuntimeProfile};
-use asupersync::raptorq::{RaptorQReceiverBuilder, RaptorQSenderBuilder};
+```rust
+use asupersync::Error;
+use asupersync::config::RuntimeProfile;
+use asupersync::raptorq::{
+    RaptorQReceiver, RaptorQReceiverBuilder, RaptorQSender, RaptorQSenderBuilder,
+};
+use asupersync::transport::{SymbolSink, SymbolStream};
 
-let mut config = RuntimeProfile::Testing.to_config();
-config.encoding.symbol_size = 512;
-config.encoding.repair_overhead = 1.10;
+fn both_ends<W, R>(sink: W, stream: R) -> Result<(RaptorQSender<W>, RaptorQReceiver<R>), Error>
+where
+    W: SymbolSink + Unpin,
+    R: SymbolStream + Unpin,
+{
+    let mut config = RuntimeProfile::Testing.to_config();
+    config.encoding.symbol_size = 512;
+    config.encoding.repair_overhead = 1.10;
 
-let sender = RaptorQSenderBuilder::new()
-    .config(config.clone())
-    .transport(sink)
-    .build()?;
-
-let receiver = RaptorQReceiverBuilder::new()
-    .config(config)
-    .source(stream)
-    .build()?;
+    let sender = RaptorQSenderBuilder::new()
+        .config(config.clone())
+        .transport(sink)
+        .build()?;
+    let receiver = RaptorQReceiverBuilder::new()
+        .config(config)
+        .source(stream)
+        .build()?;
+    Ok((sender, receiver))
+}
 ```
 
 ### RaptorQ RFC-6330-grade scope + determinism contract (spec)
@@ -1075,7 +1169,7 @@ No ambient randomness and no time-based choices.
 
 All pseudo-random decisions are derived from a stable hash of:
 
-```
+```text
 seed = H(config_hash || object_id || sbn || esi || purpose_tag)
 ```
 
@@ -1159,25 +1253,52 @@ Canonical serialization (for hashing):
 
 Example usage:
 
-```ignore
+```rust
 use asupersync::raptorq::decoder::{InactivationDecoder, ReceivedSymbol};
-use asupersync::raptorq::DecodeProof;
+use asupersync::raptorq::systematic::SystematicEncoder;
 use asupersync::types::ObjectId;
 
-let decoder = InactivationDecoder::new(k, symbol_size, seed);
-let object_id = ObjectId::new(42);
-let sbn = 0u8;
+fn main() {
+    let (k, symbol_size, seed) = (8, 32, 7);
+    let source: Vec<Vec<u8>> = (1..=8).map(|byte| vec![byte; symbol_size]).collect();
+    let encoder = SystematicEncoder::new(&source, symbol_size, seed).expect("valid parameters");
+    let decoder = InactivationDecoder::new(k, symbol_size, seed);
 
-match decoder.decode_with_proof(&symbols, object_id, sbn) {
-    Ok(result) => {
-        let proof: DecodeProof = result.proof;
-        let _fingerprint = proof.content_hash();
-        proof.replay_and_verify(&symbols)?;
+    // The equations of the code itself, then what arrived: source symbol 0 is
+    // lost, and repair symbols take its place.
+    let mut received = decoder.constraint_symbols();
+    for (esi, data) in (0..).zip(&source).skip(1) {
+        let (columns, coefficients) = decoder.source_equation(esi);
+        received.push(ReceivedSymbol {
+            esi,
+            is_source: true,
+            columns,
+            coefficients,
+            data: data.clone(),
+        });
     }
-    Err((_err, proof)) => {
-        let _fingerprint = proof.content_hash();
-        proof.replay_and_verify(&symbols)?;
+    let first_repair = u32::try_from(k).expect("a small block");
+    let repairs = u32::try_from(decoder.params().l).expect("a small block");
+    for esi in first_repair..first_repair + repairs {
+        let (columns, coefficients) = decoder.repair_equation(esi).expect("a repair symbol");
+        let data = encoder.repair_symbol(esi);
+        received.push(ReceivedSymbol::repair(esi, columns, coefficients, data));
     }
+
+    let object_id = ObjectId::new(0, 42);
+    let source_block = 0;
+    let proof = match decoder.decode_with_proof(&received, object_id, source_block) {
+        Ok(decoded) => {
+            assert_eq!(decoded.result.source, source);
+            decoded.proof
+        }
+        // A failed decode has a proof as well.
+        Err((error, _proof)) => panic!("the block has enough symbols: {error:?}"),
+    };
+    let _fingerprint = proof.content_hash();
+    proof
+        .replay_and_verify(&received)
+        .expect("the proof holds for these symbols");
 }
 ```
 - Integer fields are serialized in little-endian fixed-width form.
@@ -1535,17 +1656,18 @@ Patterns:
     handle only marks that a registry is present (`Cx::registry_handle()`); it
     has no lookup or registration methods.
 
-  ```ignore
-  use asupersync::cx::{NameRegistry, RegistryCap, RegistryHandle};
-  use asupersync::spork::prelude::*;
+  ```rust
+  use asupersync::cx::{RegistryCap, RegistryHandle};
+  use asupersync::spork::prelude::{AppSpec, ChildSpec};
   use std::sync::Arc;
 
-  let registry = Arc::new(parking_lot::Mutex::new(NameRegistry::new()));
-  let handle = RegistryHandle::new(Arc::clone(&registry) as Arc<dyn RegistryCap>);
-
-  let app = AppSpec::new("my_app")
-      .with_registry(handle)
-      .child(/* a child that owns a clone of `registry` */);
+  /// `registry` is an `Arc<parking_lot::Mutex<NameRegistry>>`; `child` owns a
+  /// clone of it and registers its name there.
+  fn app(registry: Arc<dyn RegistryCap>, child: ChildSpec) -> AppSpec {
+      AppSpec::new("my_app")
+          .with_registry(RegistryHandle::new(registry))
+          .child(child)
+  }
   ```
 
   `examples/spork_minimal_supervised_app.rs` is a complete program.
@@ -1555,11 +1677,14 @@ Patterns:
     boundary.
   - Child scopes inherit the capability, so code does not reach for globals.
 
-  ```ignore
-  use asupersync::{Cx, remote::{RemoteCap, NodeId}};
+  ```rust
+  use asupersync::Cx;
+  use asupersync::remote::{NodeId, RemoteCap};
 
-  let cx = Cx::for_testing()
-      .with_remote_cap(RemoteCap::new().with_local_node(NodeId::new("origin-a")));
+  fn with_remote_authority(cx: &Cx) -> Cx {
+      cx.clone()
+          .with_remote_cap(RemoteCap::new().with_local_node(NodeId::new("origin-a")))
+  }
   ```
 
 - **Trace / evidence plumbing (observability as a capability)**:
@@ -1636,24 +1761,29 @@ children to be ready. They need the `test-internals` feature and are experimenta
 
 ### 1) Getting Started: Structured Concurrency
 
-```ignore
-use asupersync::{Cx, Outcome};
+```rust
 use asupersync::proc_macros::scope;
+use asupersync::{Cx, Outcome};
 
-async fn worker(cx: &Cx) -> Outcome<(), asupersync::Error> {
-    cx.trace("worker start");
-    cx.checkpoint()?;
-    // ... do work ...
-    Outcome::ok(())
+async fn worker(cx: &Cx) -> Outcome<u32, asupersync::Error> {
+    let mut sum = 0;
+    for number in 1..=4 {
+        // Ends the loop when the task has been cancelled.
+        cx.checkpoint()?;
+        sum += number;
+    }
+    Outcome::ok(sum)
 }
 
-async fn root(cx: Cx) -> Outcome<(), asupersync::Error> {
-    scope!(cx, {
-        let _ = worker(&cx).await;
-        Outcome::ok(())
+#[asupersync::main]
+async fn main(cx: &Cx) {
+    let outcome = scope!(cx, {
+        let mut task = cx
+            .spawn_in(&scope, |task_cx| async move { worker(&task_cx).await })
+            .expect("start the worker");
+        task.join(cx).await.expect("the worker ends well")
     });
-
-    Outcome::ok(())
+    assert!(matches!(outcome, Outcome::Ok(10)));
 }
 ```
 
@@ -1663,56 +1793,105 @@ Key points:
 
 ### 2) Reliable Transfer: RaptorQ Sender/Receiver
 
-```ignore
+```rust
 use asupersync::config::RaptorQConfig;
 use asupersync::raptorq::{RaptorQReceiverBuilder, RaptorQSenderBuilder};
-use asupersync::transport::deterministic::{sim_channel, SimTransportConfig};
-use asupersync::types::symbol::{ObjectId, ObjectParams};
-use asupersync::Cx;
+use asupersync::types::{ObjectId, ObjectParams};
+use asupersync::{Error, transport};
 
-let cx = Cx::for_request();
-let config = RaptorQConfig::default();
-let (mut sink, mut stream) = sim_channel(SimTransportConfig::reliable());
+#[asupersync::main]
+async fn main(cx: &asupersync::Cx) -> Result<(), Error> {
+    let mut config = RaptorQConfig::default();
+    config.encoding.symbol_size = 256;
 
-let mut sender = RaptorQSenderBuilder::new()
-    .config(config.clone())
-    .transport(sink)
-    .build()?;
-let mut receiver = RaptorQReceiverBuilder::new()
-    .config(config)
-    .source(stream)
-    .build()?;
+    // Two ends of one channel in memory, with room for 64 symbols.
+    let (sink, stream) = transport::channel(64);
+    let mut sender = RaptorQSenderBuilder::new()
+        .config(config.clone())
+        .transport(sink)
+        .build()?;
+    let mut receiver = RaptorQReceiverBuilder::new()
+        .config(config.clone())
+        .source(stream)
+        .build()?;
 
-let object_id = ObjectId::new_random();
-let data = b"hello raptorq";
-let _outcome = sender.send_object(&cx, object_id, data)?;
+    let object_id = ObjectId::new(0, 1);
+    let data: Vec<u8> = (0..=255).cycle().take(2_048).collect();
+    let sent = sender.send_object(cx, object_id, &data)?;
 
-// In real systems, transmit ObjectParams alongside the payload metadata.
-let params = /* ObjectParams derived from sender metadata */;
-let decoded = receiver.receive_object(&cx, &params)?;
-assert_eq!(decoded.data, data);
+    // A real system sends these five numbers along with the symbols.
+    let params = ObjectParams::new(
+        object_id,
+        data.len() as u64,
+        config.encoding.symbol_size,
+        1,
+        sent.source_symbols as u16,
+    );
+    let received = receiver.receive_object(cx, &params)?;
+    assert_eq!(received.data, data);
+    Ok(())
+}
 ```
 
 Notes:
-- `send_object` and `receive_object` use `Cx` for cancellation.
-- For production, replace `sim_channel` with a real `SymbolSink`/`SymbolStream`.
+- `send_object` and `receive_object` check `cx` before every symbol. They do not
+  wait for the transport: a sink without room and a stream without a symbol end
+  the call with an error. The sessions of `start_send_object` and
+  `start_receive_object` wait, and refuse to start without a `SecurityContext`.
+- For production, replace `transport::channel` with your own
+  `SymbolSink`/`SymbolStream`, and sign the symbols: without a
+  `SecurityContext` in both builders nothing authenticates the data.
 
 ### 3) Custom Transport: Implement SymbolSink / SymbolStream
 
 Implement the transport traits to plug in a custom network backend.
 
 ```rust
-use asupersync::transport::{SymbolSink, SymbolStream};
+use asupersync::security::AuthenticatedSymbol;
+use asupersync::transport::{SinkError, StreamError, SymbolSink, SymbolStream};
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
-struct MySink { /* ... */ }
-struct MyStream { /* ... */ }
+type Queue = Arc<Mutex<VecDeque<AuthenticatedSymbol>>>;
+
+struct MySink(Queue);
+struct MyStream(Queue);
 
 impl SymbolSink for MySink {
-    // implement poll_send, poll_flush, poll_close
+    fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), SinkError>> {
+        // A socket without room stores the waker and returns `Pending`.
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_send(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        symbol: AuthenticatedSymbol,
+    ) -> Poll<Result<(), SinkError>> {
+        self.0.lock().expect("queue").push_back(symbol);
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), SinkError>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), SinkError>> {
+        Poll::Ready(Ok(()))
+    }
 }
 
 impl SymbolStream for MyStream {
-    // implement poll_next
+    fn poll_next(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<AuthenticatedSymbol, StreamError>>> {
+        // `None` ends the stream. A socket that has nothing yet stores the
+        // waker and returns `Pending`.
+        Poll::Ready(self.0.lock().expect("queue").pop_front().map(Ok))
+    }
 }
 ```
 
@@ -1723,9 +1902,13 @@ Guidelines:
 ### 4) Observability: Structured Tracing
 
 ```rust
-cx.trace("request_start");
-// ... work ...
-cx.trace("request_done");
+use asupersync::Cx;
+
+async fn handle_request(cx: &Cx) {
+    cx.trace("request_start");
+    // ... work ...
+    cx.trace("request_done");
+}
 ```
 
 Use `Cx::trace` for deterministic lab traces and runtime logs. Avoid direct
@@ -1747,45 +1930,54 @@ Status note:
 
 Compile a deterministic supervisor topology:
 
-```no_run
-use asupersync::{Budget, TaskId};
+```rust
+use asupersync::runtime::RuntimeState;
 use asupersync::supervision::{
-    ChildSpec, RestartConfig, SupervisionStrategy, SupervisorBuilder,
+    ChildSpec, RestartConfig, SupervisionStrategy, SupervisorBuilder, SupervisorCompileError,
 };
+use asupersync::types::policy::FailFast;
+use asupersync::{Budget, Cx, Scope};
 
-let compiled = SupervisorBuilder::new("counter_root")
-    .child(
-        ChildSpec::new("counter_service", |_scope, _state, _cx| {
-            Ok(TaskId::new_ephemeral())
-        })
-        .with_restart(SupervisionStrategy::Restart(RestartConfig::default()))
-        .with_shutdown_budget(Budget::INFINITE.with_poll_quota(1_000)),
-    )
-    .compile()?;
+fn main() -> Result<(), SupervisorCompileError> {
+    let compiled = SupervisorBuilder::new("counter_root")
+        .child(
+            ChildSpec::new(
+                "counter_service",
+                |scope: &Scope<'static, FailFast>, state: &mut RuntimeState, cx: &Cx| {
+                    let task = scope.spawn_registered(state, cx, |cx| async move {
+                        cx.trace("counter service running");
+                    })?;
+                    Ok(task.task_id())
+                },
+            )
+            .with_restart(SupervisionStrategy::Restart(RestartConfig::default()))
+            .with_shutdown_budget(Budget::INFINITE.with_poll_quota(1_000)),
+        )
+        .compile()?;
 
-assert_eq!(compiled.start_order.len(), 1);
-# Ok::<(), asupersync::supervision::SupervisorCompileError>(())
+    assert_eq!(compiled.start_order.len(), 1);
+    Ok(())
+}
 ```
 
 Use lease-backed registry naming (no ambient globals, no stale-name ambiguity):
 
-```no_run
-use asupersync::cx::NameRegistry;
-use asupersync::{RegionId, TaskId, Time};
+```rust
+use asupersync::cx::{NameLeaseError, NameRegistry};
 
-let mut registry = NameRegistry::new();
-let mut lease = registry.register(
-    "counter",
-    TaskId::new_ephemeral(),
-    RegionId::new_ephemeral(),
-    Time::ZERO,
-)?;
-assert!(registry.whereis("counter").is_some());
+#[asupersync::main]
+async fn main(cx: &asupersync::Cx) -> Result<(), NameLeaseError> {
+    let mut registry = NameRegistry::new();
+    let mut lease = registry.register("counter", cx.task_id(), cx.region_id(), cx.now())?;
+    assert_eq!(registry.whereis("counter"), Some(cx.task_id()));
 
-// On graceful stop: resolve the obligation and remove discoverability.
-lease.release()?;
-registry.unregister("counter")?;
-# Ok::<(), asupersync::cx::NameLeaseError>(())
+    // On graceful stop: resolve the obligation and remove discoverability.
+    // Only the task that holds the name may unregister it.
+    lease.release()?;
+    registry.unregister("counter", cx.task_id())?;
+    assert_eq!(registry.whereis("counter"), None);
+    Ok(())
+}
 ```
 
 Runnable minimal end-to-end example:
@@ -1912,7 +2104,7 @@ This is trace-backed and safe for audit/debugging.
 
 Conceptual schema (stable, deterministic):
 
-```
+```text
 EvidenceEntry = {
   decision_id: u64,
   kind: "cancel" | "race" | "scheduler",
@@ -1993,30 +2185,36 @@ logical destination, and an `Arc` discovery source, then await `run(&cx)` in a
 caller-owned region task:
 
 ```rust,no_run
-# use std::sync::Arc;
-# use std::time::Duration;
-# use asupersync::remote::{NativeRemoteDiscoveryConfig, NativeRemoteDiscoveryDriver};
-# async fn run_driver<D>(
-#     cx: &asupersync::Cx,
-#     runtime: Arc<asupersync::remote::NativeRemoteRuntime>,
-#     destination: asupersync::remote::NodeId,
-#     discovery: Arc<D>,
-# ) -> Result<(), Box<dyn std::error::Error>>
-# where D: asupersync::service::Discover<Key = std::net::SocketAddr> + Send + Sync + 'static {
-let driver = NativeRemoteDiscoveryDriver::new(
-    runtime,
-    destination,
-    discovery,
-    NativeRemoteDiscoveryConfig::new()
+use asupersync::Cx;
+use asupersync::remote::{
+    NativeRemoteDiscoveryConfig, NativeRemoteDiscoveryDriver, NativeRemoteRuntime, NodeId,
+};
+use asupersync::service::Discover;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+async fn refresh_routes<D>(
+    cx: &Cx,
+    runtime: Arc<NativeRemoteRuntime>,
+    destination: NodeId,
+    discovery: Arc<D>,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    D: Discover<Key = SocketAddr> + Send + Sync + 'static,
+{
+    let config = NativeRemoteDiscoveryConfig::new()
         .with_poll_interval(Duration::from_secs(30))
         .with_retry_backoff(Duration::from_secs(5))
-        .with_max_consecutive_failures(8),
-)?;
-let report = driver.run(cx).await?;
-assert!(report.polls() >= 1);
-# Ok(())
-# }
+        .with_max_consecutive_failures(8);
+    let driver = NativeRemoteDiscoveryDriver::new(runtime, destination, discovery, config)?;
+    let report = driver.run(cx).await?;
+    assert!(report.polls() >= 1);
+    Ok(())
+}
 ```
+
+This needs the feature `tls`.
 
 The first poll is immediate. Each synchronous discovery poll runs on the
 supplied context's blocking pool and is awaited to completion; a context without
@@ -2125,19 +2323,39 @@ local policy errors retain their detailed certificate and pin diagnostics.
 Application binaries built with `remote-service` can apply that exact strict
 boundary to a caller-provided, statically linked registry:
 
-```rust,ignore
-let mut computations = RemoteComputationRegistry::new();
-computations.register::<Request, Response, _, _>(
-    "orders.reconcile.v1",
-    |_cx, invocation| async move { reconcile(invocation).await },
-)?;
-let bootstrap = RemoteComputationServiceBootstrap::from_toml_file(
-    "/etc/asupersync/remote.toml",
-    computations,
-)?;
-let (service, identity) = bootstrap.bind().await?;
-let operator = service.handle();
-let report = service.run(cx).await?;
+```rust,no_run
+use asupersync::Cx;
+use asupersync::remote::{
+    RemoteComputationInvocation, RemoteComputationRegistry, RemoteComputationServiceBootstrap,
+    RemoteError, RemoteOutcome,
+};
+
+/// The bytes of `input` and of the answer are in a form that you choose.
+async fn reconcile(
+    _cx: Cx,
+    invocation: RemoteComputationInvocation,
+) -> Result<RemoteOutcome, RemoteError> {
+    let mut answer = b"reconciled ".to_vec();
+    answer.extend_from_slice(invocation.request().input.data());
+    Ok(RemoteOutcome::Success(answer))
+}
+
+async fn serve(cx: &Cx) -> Result<(), Box<dyn std::error::Error>> {
+    let mut computations = RemoteComputationRegistry::new();
+    computations.register::<String, String, _, _>("orders.reconcile.v1", reconcile)?;
+    let bootstrap = RemoteComputationServiceBootstrap::from_toml_file(
+        "/etc/asupersync/remote.toml",
+        computations,
+    )?;
+    let (service, identity) = bootstrap.bind().await?;
+    assert_eq!(identity.computations(), ["orders.reconcile.v1"]);
+
+    // `begin_drain` lets running connections end; `force_close` ends them. Give
+    // the handle to the task that hears the operator's signal.
+    let _operator = service.handle();
+    let _report = service.run(cx).await?;
+    Ok(())
+}
 ```
 
 `from_toml_file` is synchronous by design: it consumes the executable registry
@@ -2282,7 +2500,7 @@ authenticated transport identity. `RemotePeerHello` carries `peer_node`,
 `protocol_version`, and `registry_fingerprint`. The following richer handshake
 is a conceptual negotiation sketch, not the shipped hello JSON:
 
-```
+```text
 Hello = {
   protocol_version: "1.0",
   node_id: "node-a",
@@ -2324,7 +2542,7 @@ Abstract model type mappings (not service serialization instructions):
 
 #### 6.3 Envelope Schema
 
-```
+```text
 RemoteEnvelope = {
   version: "1.0",
   sender: NodeId,
@@ -2343,7 +2561,7 @@ LogicalTime =
 #### 6.4 Message Schemas
 
 **SpawnRequest**
-```
+```text
 {
   type: "SpawnRequest",
   remote_task_id: u64,
@@ -2359,7 +2577,7 @@ LogicalTime =
 ```
 
 **SpawnAck**
-```
+```text
 {
   type: "SpawnAck",
   remote_task_id: u64,
@@ -2372,7 +2590,7 @@ LogicalTime =
 ```
 
 **CancelRequest**
-```
+```text
 {
   type: "CancelRequest",
   remote_task_id: u64,
@@ -2382,7 +2600,7 @@ LogicalTime =
 ```
 
 **ResultDelivery**
-```
+```text
 {
   type: "ResultDelivery",
   remote_task_id: u64,
@@ -2392,7 +2610,7 @@ LogicalTime =
 ```
 
 **LeaseRenewal**
-```
+```text
 {
   type: "LeaseRenewal",
   remote_task_id: u64,
@@ -2403,7 +2621,7 @@ LogicalTime =
 ```
 
 **CancelReason** (minimal, deterministic encoding)
-```
+```text
 {
   kind: "User" | "Timeout" | "Deadline" | "PollQuota" | "CostBudget" |
         "FailFast" | "RaceLost" | "ParentCancelled" | "ResourceUnavailable" | "Shutdown",
@@ -2418,7 +2636,7 @@ LogicalTime =
 ```
 
 **RemoteOutcome**
-```
+```text
 { kind: "Success", output: <bytes> } |
 { kind: "Failed", message: "string" } |
 { kind: "Cancelled", reason: CancelReason } |

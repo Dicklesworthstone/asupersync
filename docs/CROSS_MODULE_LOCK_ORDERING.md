@@ -40,14 +40,14 @@ path ordering guard is disabled.
 
 ```rust
 pub enum LockModule {
-    Runtime,     // Core runtime module (scheduler, regions, tasks)
-    Sync,        // Synchronization primitives module  
-    Cx,          // Capability context module
-    Cancel,      // Cancellation protocol module
-    Obligation,  // Obligation tracking module
-    Channel,     // Channel and messaging modules
-    Io,          // I/O and networking modules
-    Other,       // Other/unknown modules
+    Runtime,    // Core runtime module (scheduler, regions, tasks)
+    Sync,       // Synchronization primitives module
+    Cx,         // Capability context module
+    Cancel,     // Cancellation protocol module
+    Obligation, // Obligation tracking module
+    Channel,    // Channel and messaging modules
+    Io,         // I/O and networking modules
+    Other,      // Other/unknown modules
 }
 ```
 
@@ -104,8 +104,21 @@ The system enforces three key cross-module patterns:
 Use a ranked name for runtime locks:
 
 ```rust
-let mutex = Mutex::with_name("obligation_tracker", data);
-let guard = mutex.lock(&cx).await?; // Automatically enforced
+use asupersync::Cx;
+use asupersync::sync::{LockError, Mutex};
+
+async fn count(cx: &Cx, obligations: &Mutex<u64>) -> Result<u64, LockError> {
+    let guard = obligations.lock(cx).await?; // The order is checked here.
+    Ok(*guard)
+}
+
+#[asupersync::main]
+async fn main(cx: &Cx) -> Result<(), LockError> {
+    // The prefix `obligation` gives this lock the rank C.
+    let obligations = Mutex::with_name("obligation_tracker", 3);
+    assert_eq!(count(cx, &obligations).await?, 3);
+    Ok(())
+}
 ```
 
 Use an explicitly documented unranked name only when the lock is intentionally
@@ -118,17 +131,16 @@ requires adding a stable reason string and policy coverage in
 For fine-grained control, use the `LockOrderEnforcer`:
 
 ```rust
-use asupersync::sync::lock_ordering::{LockOrderEnforcer, LockRank, LockModule};
+use asupersync::sync::lock_ordering::{LockModule, LockOrderEnforcer, LockRank};
 
-let enforcer = LockOrderEnforcer::with_module(
-    "runtime_task_queue", 
-    LockRank::Tasks, 
-    LockModule::Runtime
-);
+fn main() {
+    let enforcer =
+        LockOrderEnforcer::with_module("runtime_task_queue", LockRank::Tasks, LockModule::Runtime);
 
-enforcer.acquire(); // Check ordering and record acquisition
-// ... critical section ...  
-enforcer.release();  // Record release
+    enforcer.acquire(); // Checks the order and records the acquisition.
+    // ... critical section ...
+    enforcer.release(); // Records the release.
+}
 ```
 
 ## Implementation Details
@@ -147,7 +159,7 @@ Module classification is automatic based on naming conventions:
 
 Enhanced tracking uses two thread-local data structures:
 
-```rust
+```text
 static HELD_RANKS: RefCell<BTreeSet<LockRank>>;           // Basic rank tracking
 static HELD_LOCKS: RefCell<BTreeMap<LockRank, Vec<LockInfo>>>; // Detailed lock info
 ```

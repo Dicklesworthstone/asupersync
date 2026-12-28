@@ -21,25 +21,54 @@ queries the provider's vectored-write capability outside the group lock but does
 not read or write bytes. A refused registration returns the original provider.
 Identities are application labels, not addresses or authenticated peer identities.
 
-```rust,ignore
+```rust
 use asupersync::io::replay::IoCaptureLimits;
-use asupersync::io::replay_group::{IoGroupCaptureLimits, IoRecordingGroup};
+use asupersync::io::replay_group::{
+    IoGroupCaptureError, IoGroupCaptureLimits, IoRecordingGroup, RecordedIoGroup,
+};
+use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use std::io;
+
+// The code whose behavior is captured: ask one service and tell the other the answer.
+async fn consumer<A, B>(a: &mut A, b: &mut B) -> io::Result<[u8; 4]>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    a.write_all(b"ask\n").await?;
+    let mut answer = [0; 4];
+    a.read_exact(&mut answer).await?;
+    b.write_all(&answer).await?;
+    Ok(answer)
+}
 
 // `first` and `second` are streams already authorized and opened by their owner.
-let group = IoRecordingGroup::new(IoGroupCaptureLimits {
-    max_streams: 2,
-    max_events: 256,
-    per_stream: IoCaptureLimits::new(128, 64 * 1024, 64 * 1024, 16),
-});
-let mut a = group.register(17, first).map_err(|failure| failure.error)?;
-let mut b = group.register(29, second).map_err(|failure| failure.error)?;
-let application_result = consumer(&mut a, &mut b).await;
+async fn capture<A, B>(
+    first: A,
+    second: B,
+) -> Result<(io::Result<[u8; 4]>, RecordedIoGroup), IoGroupCaptureError>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let group = IoRecordingGroup::new(IoGroupCaptureLimits {
+        max_streams: 2,
+        max_events: 256,
+        per_stream: IoCaptureLimits::new(128, 64 * 1024, 64 * 1024, 16),
+    });
+    let mut a = group.register(17, first).map_err(|failure| failure.error)?;
+    let mut b = group
+        .register(29, second)
+        .map_err(|failure| failure.error)?;
+    let application_result = consumer(&mut a, &mut b).await;
 
-// After all users of these adapters are drained, return each original provider.
-let first = a.into_inner();
-let second = b.into_inner();
-let tape = group.finish()?;
-// Keep application_result separate: a complete capture may reproduce an error.
+    // After all users of these adapters are drained, take each original provider back.
+    let _first = a.into_inner();
+    let _second = b.into_inner();
+    let tape = group.finish()?;
+    // Keep application_result separate: a complete capture may reproduce an error.
+    Ok((application_result, tape))
+}
 ```
 
 `into_inner` ends that stream's capture; it does not close the original provider.

@@ -621,3 +621,17 @@ pub struct ReadmeDoctests;
 #[cfg(doctest)]
 #[doc = include_str!("../docs/cancellation-testing.md")]
 pub struct CancellationTestingGuideDoctests;
+
+/// The testing guides of this repository, whose Rust samples use `test-internals` and
+/// dependencies of this package, compiled and run by `cargo test --doc`
+/// (asupersync-bi2462.256). The guides for users of the library are compiled outside this
+/// package, with the features that they name, by
+/// `tests/fixtures/ucr01-host-worker-pump-consumer`.
+#[cfg(all(doctest, feature = "test-internals"))]
+mod test_internals_guide_doctests {
+    #[doc = include_str!("../TESTING.md")]
+    pub struct Testing;
+
+    #[doc = include_str!("../TESTING_FOR_AGENTS.md")]
+    pub struct TestingForAgents;
+}

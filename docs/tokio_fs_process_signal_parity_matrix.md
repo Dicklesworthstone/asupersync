@@ -91,14 +91,14 @@ deletion.
 | `Command::new/arg/args/env/current_dir/std{in,out,err}` | `process::Command` builder methods | Complete | `src/process.rs` | Fluent API largely aligned.
 | `Command::spawn` | `Command::spawn` | Complete | `src/process.rs` | Produces `Child` with optional piped stdio wrappers.
 | Child stdio async traits | `ChildStdin/Stdout/Stderr` implement `AsyncWrite/AsyncRead` | Complete | `src/process.rs` | Integrated with runtime reactor registration.
-| `Child::kill`, `try_wait`, `start_kill` | same names | Complete | `src/process.rs` | Kill and non-blocking status checks provided.
+| `Child::kill`, `try_wait`, `start_kill` | same names | Complete | `src/process.rs` | Non-blocking status check. `kill` and `start_kill` only send the signal; Tokio's `kill` also waits for the end.
 | `kill_on_drop` policy | `Command::kill_on_drop` | Complete | `src/process.rs` | Explicit cleanup behavior knob.
 
 ### 3.2 Process Gap Register (T3)
 
 | Gap ID | Gap | Severity | Divergence Risk | Owner Modules | Evidence Requirements | Downstream Bead |
 |---|---|---|---|---|---|---|
-| `PR-G1` | `Child::wait` / `wait_with_output` are synchronous methods (Tokio uses async futures) | High | Runtime thread blocking and behavioral mismatch in async migrations | `src/process.rs` | Add async parity contract tests proving non-blocking behavior under load/cancellation | `2oh2u.3.4` |
+| `PR-G1` | `Child::wait` / `wait_with_output` are synchronous methods (Tokio uses async futures); the async forms are `wait_async(cx)` / `wait_with_output_async(cx)` | High | Runtime thread blocking and behavioral mismatch in async migrations | `src/process.rs` | Add async parity contract tests proving non-blocking behavior under load/cancellation | `2oh2u.3.4` |
 | `PR-G2` | No PTY/terminal session API parity (`G13`) | Medium | Tooling/interactive process workloads cannot port directly | `src/process.rs` (future `process/pty.rs`) | New PTY capability matrix + e2e terminal lifecycle tests | `2oh2u.3.4` |
 | `PR-G3` | Cross-platform process semantics are Unix-first in implementation details | Medium | Windows behavior drift (signals, exit metadata, handle behavior) | `src/process.rs` | Platform behavior table + CI evidence on supported OS targets | `2oh2u.3.4` |
 | `PR-G4` | Cancellation semantics need explicit protocol-level guarantees for wait/output paths | High | Leaked child processes or output truncation on cancellation paths | `src/process.rs` | Deterministic cancellation drills; prove no zombie/leak outcomes with kill-on-drop variants | `2oh2u.3.6` |
@@ -111,16 +111,16 @@ deletion.
 
 | Tokio Surface | Asupersync Equivalent | Status | Owner Modules | Notes |
 |---|---|---|---|---|
-| `tokio::signal::ctrl_c` | `signal::ctrl_c()` | Partial | `src/signal/ctrl_c.rs` | Cross-platform API shape, Unix-backed runtime behavior.
-| `tokio::signal::unix::signal(kind)` | `signal::signal(SignalKind)` + helpers | Complete on Unix | `src/signal/signal.rs`, `src/signal/kind.rs` | Global dispatcher with per-kind delivery counters.
+| `tokio::signal::ctrl_c` | `signal::ctrl_c()` | Complete on Unix and Windows | `src/signal/ctrl_c.rs` | Async on both. Other platforms return an `Unsupported` error.
+| `tokio::signal::unix::signal(kind)` | `signal::signal(SignalKind)` + helpers | Complete on Unix; interrupt, terminate and quit on Windows | `src/signal/signal.rs`, `src/signal/kind.rs` | Global dispatcher with per-kind delivery counters.
 | Graceful shutdown orchestration | `ShutdownController`, `ShutdownReceiver`, `with_graceful_shutdown` | Complete | `src/signal/shutdown.rs`, `src/signal/graceful.rs` | Strong runtime-level coordination surface.
 
 ### 4.2 Signal Gap Register (T3)
 
 | Gap ID | Gap | Severity | Divergence Risk | Owner Modules | Evidence Requirements | Downstream Bead |
 |---|---|---|---|---|---|---|
-| `SG-G1` | Windows native signal surface parity (`tokio::signal::windows`) missing (`G12`) | Medium | Cross-platform services cannot rely on equivalent signal subscriptions | `src/signal/{mod,ctrl_c,signal}.rs` | Windows-specific contract tests + behavior docs for each signal class | `2oh2u.3.5` |
-| `SG-G2` | Non-Unix behavior currently returns unsupported for signal stream creation | Medium | Portable codepaths need fallback policy and explicit contract | `src/signal/signal.rs`, `src/signal/ctrl_c.rs` | Deterministic fallback tests + migration guidance for non-Unix builds | `2oh2u.3.5` |
+| `SG-G1` | Windows signal surface is a subset (`G12`): Ctrl+C, SIGTERM and Ctrl+Break work, `ctrl_close`, `ctrl_logoff` and `ctrl_shutdown` of `tokio::signal::windows` have no equivalent | Medium | Cross-platform services cannot rely on equivalent signal subscriptions | `src/signal/{mod,ctrl_c,signal}.rs` | Windows-specific contract tests + behavior docs for each signal class | `2oh2u.3.5` |
+| `SG-G2` | Signal stream creation returns `Unsupported` for POSIX-only kinds on Windows and for every kind on platforms that are neither Unix nor Windows | Medium | Portable codepaths need fallback policy and explicit contract | `src/signal/signal.rs`, `src/signal/ctrl_c.rs` | Deterministic fallback tests + migration guidance for non-Unix builds | `2oh2u.3.5` |
 | `SG-G3` | Signal coalescing and delivery ordering contract not yet formalized against Tokio wording | Medium | Operational diagnostics ambiguity under burst signal load | `src/signal/signal.rs` | E2E burst-signal tests asserting monotonic counters and no lost delivery | `2oh2u.3.5` |
 | `SG-G4` | Shutdown-controller and OS-signal coupling policy needs explicit conformance contract | High | Inconsistent shutdown propagation in mixed signal/manual shutdown paths | `src/signal/shutdown.rs`, `src/signal/graceful.rs` | Contract tests covering controller+signal integration under race conditions | `2oh2u.3.6` |
 
@@ -133,8 +133,8 @@ deletion.
 | Filesystem symlink ops | `symlink` direct support | `symlink_file` / `symlink_dir` path split | N/A (host FS usually absent) | Link semantics and permissions differ by OS.
 | Filesystem acceleration | `io_uring` feature path available on Linux | No io_uring path | N/A | Fast path behavior and error classes may drift from blocking-offload path.
 | Process primitives | Primary implementation path and tests are Unix-heavy | Requires explicit parity verification | N/A | Wait/kill/stdio edge behavior can differ by platform.
-| Signal stream API | Full async stream support through `signal-hook` dispatcher | Signal stream creation unsupported in current build | Unsupported | Cross-platform apps need conditional handling to avoid runtime errors.
-| `ctrl_c` | Backed by Unix signal stream | API exposed but availability constrained by backend | Unsupported | Assumptions about Ctrl+C readiness can fail off-Unix.
+| Signal stream API | Full async stream support through `signal-hook` dispatcher | Async streams for SIGINT, SIGTERM and SIGBREAK; other kinds return `Unsupported` | Unsupported | Cross-platform apps need conditional handling to avoid runtime errors.
+| `ctrl_c` | Backed by Unix signal stream | Backed by the Windows SIGINT stream | Unsupported | Check `is_available()` where neither platform is certain.
 
 ---
 
@@ -229,7 +229,7 @@ This section closes `asupersync-2oh2u.3.7` by defining executable conformance co
 |---|---|---|---|---|---|---|
 | `T37C-04` | Process lifecycle protocol conformance | `Command` builder provides `new`/`arg`/`args`/`env`/`current_dir`/`stdin`/`stdout`/`stderr`/`kill_on_drop`/`spawn`; `Child` provides `id`/`kill`/`try_wait`/`wait_async`/`wait_with_output_async`; `ExitStatus` provides `code`/`success`; `Stdio` provides `inherit`/`piped`/`null`. | Emit `PR-G1` diagnostic with owner `src/process.rs` and missing lifecycle method. | `src/process.rs` | `src/process.rs`, `tests/tokio_fs_process_signal_parity_matrix.rs` | `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_fs_process_signal_docs cargo test --test tokio_fs_process_signal_parity_matrix t37c_04 -- --nocapture` |
 | `T37C-05` | Process cancellation and kill_on_drop cleanup | `kill_on_drop` setter exists on `Command`; `Child::kill` returns `Result`; `Drop` impl on `Child` handles cleanup when `kill_on_drop(true)` is set; no zombie process leaks on cancellation paths. | Emit `PR-G4` diagnostic with owner `src/process.rs` and the cleanup invariant that failed. | `src/process.rs` | `src/process.rs`, `tests/tokio_fs_process_signal_parity_matrix.rs` | `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_fs_process_signal_docs cargo test --test tokio_fs_process_signal_parity_matrix t37c_05 -- --nocapture` |
-| `T37C-06` | Process error classification and spawn fault injection | `ProcessError` has `Io`, `NotFound`, `PermissionDenied`, `Signaled` variants; `NotFound` and `PermissionDenied` include program name for diagnostics; `Signaled` includes signal number; `Command::spawn` maps `ENOENT` to `NotFound` and `EACCES` to `PermissionDenied`. | Emit `PR-G3` diagnostic with owner `src/process.rs` and missing error variant or mapping. | `src/process.rs` | `src/process.rs`, `tests/tokio_fs_process_signal_parity_matrix.rs` | `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_fs_process_signal_docs cargo test --test tokio_fs_process_signal_parity_matrix t37c_06 -- --nocapture` |
+| `T37C-06` | Process error classification and spawn fault injection | `ProcessError` has `Io`, `NotFound`, `PermissionDenied`, `Signaled`, `Unsupported`, `InvalidConfiguration` variants; `NotFound` and `PermissionDenied` include program name for diagnostics; `Signaled` includes signal number; `Command::spawn` maps `ENOENT` to `NotFound` and `EACCES` to `PermissionDenied`. | Emit `PR-G3` diagnostic with owner `src/process.rs` and missing error variant or mapping. | `src/process.rs` | `src/process.rs`, `tests/tokio_fs_process_signal_parity_matrix.rs` | `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_fs_process_signal_docs cargo test --test tokio_fs_process_signal_parity_matrix t37c_06 -- --nocapture` |
 
 ### 11.3 Signal Conformance Contracts
 
@@ -340,7 +340,7 @@ This section closes `asupersync-2oh2u.3.9` by providing a complete unit-test cov
 ### 12.6 Deterministic Replay Commands
 
 Full T3 suite (all integration test files):
-```
+```bash
 rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_fs_process_signal_docs cargo test --test fs_verification --test e2e_fs --test compile_test_process --test e2e_signal --test process_lifecycle_hardening --test tokio_process_lifecycle_parity --test tokio_cancel_safe_fs_process_signal --test tokio_fs_process_signal_conformance --test tokio_fs_process_signal_conformance_faults --test tokio_fs_process_signal_parity_matrix -- --nocapture
 ```
 
@@ -352,7 +352,7 @@ Per-bead replay:
 - T3.7: `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_fs_process_signal_docs cargo test --test tokio_fs_process_signal_conformance --test tokio_fs_process_signal_conformance_faults -- --nocapture`
 
 Inline unit tests:
-```
+```bash
 rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_fs_process_signal_docs cargo test --lib fs:: signal:: process -- --nocapture
 ```
 
@@ -413,7 +413,7 @@ Every T3.10 run MUST produce (or validate existence of):
 - `tests/tokio_fs_process_signal_parity_matrix.rs` (contract tests enforcing schema)
 
 Deterministic replay commands:
-```
+```bash
 rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_fs_process_signal_docs cargo test --test tokio_fs_process_signal_parity_matrix t310 -- --nocapture
 ```
 
@@ -454,6 +454,44 @@ This section closes `asupersync-2oh2u.3.8` by providing migration guidance for u
 | N/A | `asupersync::fs::write_atomic(path, contents).await` | Asupersync extension: atomic write via temp+rename |
 | N/A | `asupersync::fs::try_exists(path).await` | Asupersync extension: returns `io::Result<bool>` |
 
+All of them in one program:
+
+```rust
+use asupersync::fs;
+
+#[asupersync::main]
+async fn main() -> std::io::Result<()> {
+    let root = std::env::temp_dir().join(format!("fs-migration-{}", std::process::id()));
+    let folder = root.join("folder");
+    fs::create_dir_all(&root).await?;
+    fs::create_dir(&folder).await?;
+
+    let path = folder.join("a.txt");
+    drop(fs::File::create(&path).await?);
+    fs::write(&path, b"one").await?;
+    drop(fs::File::open(&path).await?);
+    assert_eq!(fs::read(&path).await?, b"one");
+    assert_eq!(fs::read_to_string(&path).await?, "one");
+    assert_eq!(fs::metadata(&path).await?.len(), 3);
+
+    let (copy, moved) = (folder.join("b.txt"), folder.join("c.txt"));
+    fs::copy(&path, &copy).await?;
+    fs::rename(&copy, &moved).await?;
+    fs::write_atomic(&moved, b"two").await?;
+    let mut entries = fs::read_dir(&folder).await?;
+    let mut names = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        names.push(entry.file_name());
+    }
+    names.sort();
+    assert_eq!(names, ["a.txt", "c.txt"]);
+
+    fs::remove_file(&moved).await?;
+    assert!(!fs::try_exists(&moved).await?);
+    fs::remove_dir_all(&root).await
+}
+```
+
 **Caveats:**
 - Asupersync provides `write_atomic` for crash-safe writes; Tokio has no equivalent.
 - `OpenOptions` builder is API-compatible. Add `.mode(u32)` on Unix for permissions.
@@ -469,43 +507,99 @@ This section closes `asupersync-2oh2u.3.8` by providing migration guidance for u
 | `.stdin(Stdio::piped())` | `.stdin(Stdio::piped())` | API-compatible; `Stdio::{inherit,piped,null}` |
 | `.kill_on_drop(true)` | `.kill_on_drop(true)` | API-compatible; Drop sends SIGKILL |
 | `.spawn()` → `Child` | `.spawn()` → `Result<Child, ProcessError>` | Returns `ProcessError` not `io::Error`; use `.map_err()` if needed |
-| `child.wait().await` | `child.wait_async().await` | **Breaking change**: method name differs. `wait()` is synchronous in asupersync. |
-| `child.wait_with_output().await` | `child.wait_with_output_async().await` | **Breaking change**: method name differs. Blocking variant is `wait_with_output()`. |
+| `child.wait().await` | `child.wait_async(cx).await` | **Breaking change**: method name differs, and the async form takes the `Cx`. `wait()` is synchronous in asupersync. |
+| `child.wait_with_output().await` | `child.wait_with_output_async(cx).await` | **Breaking change**: `wait_with_output_async()` is another name, and it takes the `Cx` of the caller. Blocking variant is `wait_with_output()`. |
 | `child.id()` | `child.id()` | API-compatible; returns `Option<u32>` |
-| `child.kill().await` | `child.kill()` | **Sync in asupersync**: no `.await` needed |
+| `child.kill().await` | `child.kill()?; child.wait_async(cx).await` | **Breaking change**: Sync in asupersync, and it only sends the signal. Tokio's `kill` also waits for the end of the child. |
 | `child.try_wait()` | `child.try_wait()` | API-compatible |
 
+All of them in one program for Unix:
+
+```rust
+use asupersync::process::{Command, ProcessError, Stdio};
+
+#[asupersync::main]
+async fn main(cx: &asupersync::Cx) -> Result<(), ProcessError> {
+    let child = Command::new("sh")
+        .arg("-c")
+        .args(["cat; echo $NAME"])
+        .env("NAME", "value")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let output = child.wait_with_output_async(cx).await?;
+    assert_eq!(output.stdout, b"value\n");
+
+    let mut child = Command::new("sleep").arg("60").kill_on_drop(true).spawn()?;
+    assert!(child.id().is_some());
+    assert!(child.try_wait()?.is_none());
+    child.kill()?; // Sends the signal and returns.
+    let status = child.wait_async(cx).await?; // Collects the child.
+    assert!(!status.success());
+    Ok(())
+}
+```
+
 **Caveats:**
-- **`wait()` vs `wait_async()`**: Tokio's `wait()` is async. Asupersync's `wait()` is blocking; use `wait_async()` for the async version. This is the primary migration friction point.
-- **Error type**: Asupersync uses `ProcessError` enum (with `NotFound`, `PermissionDenied`, `Signaled` variants) instead of generic `io::Error`. Use `ProcessError::Io(e)` for the raw IO error.
-- **`kill()` is synchronous**: No `.await` needed in asupersync. Sends SIGKILL immediately.
+- **`wait()` vs `wait_async()`**: Tokio's `wait()` is async. Asupersync's `wait()` is blocking; use `wait_async()`, which takes the `Cx` of the caller, for the async version. If that `Cx` is cancelled, the call ends and reaps the child before it returns. This is the primary migration friction point.
+- **Error type**: Asupersync uses the `ProcessError` enum (`Io`, `NotFound`, `PermissionDenied`, `Signaled`, `Unsupported`, `InvalidConfiguration`) instead of generic `io::Error`. `io::Error::from(error)` converts it, so `?` works in a function that returns `io::Result`.
+- **`kill()` is synchronous**: It sends SIGKILL and returns. The child stays a zombie until `wait()` or `wait_async(cx)` has collected it.
 - PTY support (`G13`) is not yet available; interactive process workloads need alternative approaches.
 
 ### 14.3 Signal Migration Patterns
 
 | Tokio Pattern | Asupersync Equivalent | Migration Notes |
 |---|---|---|
-| `tokio::signal::ctrl_c().await` | `asupersync::signal::ctrl_c().await` | API-compatible on Unix; check `is_available()` for cross-platform |
-| `tokio::signal::unix::signal(kind)` | `asupersync::signal::signal(kind)` | API-compatible on Unix; convenience helpers available (`sigterm()`, `sigint()`, etc.) |
+| `tokio::signal::ctrl_c().await` | `asupersync::signal::ctrl_c().await` | API-compatible on Unix and Windows; check `is_available()` elsewhere |
+| `tokio::signal::unix::signal(kind)` | `asupersync::signal::signal(kind)` | API-compatible on Unix for the ten named kinds; there is no `SignalKind::from_raw`. Convenience helpers available (`sigterm()`, `sigint()`, etc.) |
+| `tokio::signal::windows::ctrl_c()` | `asupersync::signal::sigint()` | Stream with `recv()` |
+| `tokio::signal::windows::ctrl_break()` | `asupersync::signal::sigquit()` | Stream with `recv()` |
 | `signal.recv().await` | `signal.recv().await` | API-compatible; returns `Option<()>` |
 | N/A | `ShutdownController::new()` | Asupersync extension: structured shutdown orchestration |
 | N/A | `controller.subscribe()` → `ShutdownReceiver` | Asupersync extension: multi-subscriber pattern |
 | N/A | `with_graceful_shutdown(fut, receiver).await` | Asupersync extension: races future vs shutdown |
 
+All of them in one program. The documentation tests compile it and do not run it, because it waits for signals:
+
+```rust,no_run
+use std::sync::Arc;
+
+use asupersync::signal::{self, ShutdownController, SignalKind, with_graceful_shutdown};
+
+#[asupersync::main]
+async fn main() -> std::io::Result<()> {
+    signal::ctrl_c().await?; // The first Ctrl+C.
+
+    let mut interrupts = signal::sigint()?;
+    let mut breaks = signal::sigquit()?;
+    let mut terminates = signal::signal(SignalKind::Terminate)?;
+    interrupts.recv().await;
+    breaks.recv().await;
+    terminates.recv().await;
+
+    let controller = Arc::new(ShutdownController::new());
+    controller.listen_for_signals(); // From here on SIGINT and SIGTERM start the shutdown.
+    let work = std::pin::pin!(async { "done" });
+    let outcome = with_graceful_shutdown(work, controller.subscribe()).await;
+    println!("{}", outcome.is_completed());
+    Ok(())
+}
+```
+
 **Caveats:**
-- **Unix-only**: Signal stream creation fails on non-Unix with explicit `SignalError`. Use `#[cfg(unix)]` guards or check `is_available()`.
-- **`ctrl_c()` availability**: On non-Unix, `ctrl_c()` returns `Err(CtrlCError)`. Wrap in a fallback.
-- **No `tokio::signal::windows`**: Windows signal support gap (`SG-G1`, `SG-G2`) remains open.
+- **POSIX-only kinds**: On Windows, `signal(kind)` works for `Interrupt`, `Terminate` and `Quit` (Ctrl+Break) and returns `io::ErrorKind::Unsupported` for the other seven. `sighup()`, `sigusr1()`, `sigusr2()`, `sigchld()`, `sigwinch()`, `sigpipe()` and `sigalrm()` exist only on Unix; gate them with `#[cfg(unix)]`.
+- **`ctrl_c()` availability**: Where the platform is neither Unix nor Windows, `ctrl_c()` returns an `io::Error` of the kind `Unsupported`. Wrap in a fallback.
+- **No `ctrl_close`, `ctrl_logoff`, `ctrl_shutdown`**: this part of `tokio::signal::windows` has no equivalent (`SG-G1`).
 - `ShutdownController` and `GracefulOutcome` are asupersync extensions; no direct Tokio equivalent. Use for structured shutdown patterns.
 
 ### 14.4 Rollback and Troubleshooting Decision Tree
 
 | Symptom | Likely Cause | Resolution | Rollback Path |
 |---|---|---|---|
-| `wait()` blocks the async runtime | Used sync `wait()` instead of `wait_async()` | Replace `child.wait()` with `child.wait_async().await` | Revert to tokio::process |
+| `wait()` blocks the async runtime | Used sync `wait()` instead of `wait_async(cx)` | Replace `child.wait()` with `child.wait_async(cx).await` | Revert to tokio::process |
 | `ProcessError` type mismatch | Tokio code expects `io::Error` | Match on `ProcessError::Io(e)` or use `.into()` | Wrap in adapter |
-| Signal stream creation fails at runtime | Running on non-Unix platform | Add `#[cfg(unix)]` guard or `is_available()` check | Use platform-conditional code |
-| No `kill().await` | `kill()` is synchronous in asupersync | Remove `.await` from `child.kill()` | N/A (compile-time) |
+| Signal stream creation fails at runtime | POSIX-only kind on Windows, or a platform without signals | Add a `#[cfg(unix)]` guard, or handle `io::ErrorKind::Unsupported` | Use platform-conditional code |
+| No `kill().await` | `kill()` is synchronous in asupersync | Remove `.await` from `child.kill()` and collect the child with `wait_async(cx).await` | N/A (compile-time) |
 | Partial write on crash | Used `write()` instead of `write_atomic()` | Switch to `asupersync::fs::write_atomic()` | Keep `write()` with explicit fsync |
 | Missing PTY support | `G13` not yet implemented | Use external PTY crate or raw fd manipulation | Stay on tokio::process for PTY workloads |
 
@@ -548,7 +642,7 @@ This section closes `asupersync-2oh2u.3.5` by defining executable signal contrac
 | Contract ID | Contract Focus | Pass Criteria | Violation Diagnostics | Owner Modules | Evidence Artifacts | Repro Command |
 |---|---|---|---|---|---|---|
 | `SGC-01` | Unix signal stream creation and delivery semantics | `signal(SignalKind::terminate())` succeeds on Unix; injected delivery is observed by `recv()` without silent drop; raw mapping includes `SIGPIPE` and `SIGALRM`. | Emit `SG-G3` diagnostic with owner `src/signal/signal.rs` and failing test name. | `src/signal/signal.rs` | `src/signal/signal.rs` (tests: `signal_creation_platform_contract`, `signal_recv_observes_delivery`, `unix_raw_signal_mapping_covers_pipe_and_alarm`) | `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_fs_process_signal_docs cargo test -p asupersync signal_recv_observes_delivery -- --nocapture` |
-| `SGC-02` | Cross-platform fallback and unsupported semantics | Non-Unix behavior for `signal()` and `ctrl_c()` remains explicit and deterministic (`Unsupported` path + documented availability gate). | Emit `SG-G1`/`SG-G2` diagnostic with owner module + unsupported-path token mismatch. | `src/signal/signal.rs`, `src/signal/ctrl_c.rs` | `src/signal/signal.rs`, `src/signal/ctrl_c.rs` | `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_fs_process_signal_docs cargo test -p asupersync ctrl_c_not_available -- --nocapture` |
+| `SGC-02` | Cross-platform fallback and unsupported semantics | An unsupported kind on Windows, and every kind on a platform without signals, gives an explicit and deterministic `Unsupported` error (+ documented availability gate). | Emit `SG-G1`/`SG-G2` diagnostic with owner module + unsupported-path token mismatch. | `src/signal/signal.rs`, `src/signal/ctrl_c.rs` | `src/signal/signal.rs`, `src/signal/ctrl_c.rs` | `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_fs_process_signal_docs cargo test -p asupersync ctrl_c_not_available -- --nocapture` |
 | `SGC-03` | Shutdown propagation and idempotent coordination | Shutdown reaches all subscribers, double shutdown is idempotent, late subscribers observe shutdown immediately, and concurrent shutdown calls converge. | Emit `SG-G4` diagnostic with owner `src/signal/shutdown.rs` and failing e2e test case ID. | `src/signal/shutdown.rs`, `src/signal/graceful.rs` | `tests/e2e_signal.rs` (`e2e_multi_receiver_notification`, `e2e_double_shutdown_idempotent`, `e2e_late_subscriber_sees_shutdown`, `e2e_concurrent_shutdown_calls`) | `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_fs_process_signal_docs cargo test -p asupersync --test e2e_signal -- --nocapture` |
 | `SGC-04` | Contract drift and diagnostics traceability | Signal gap IDs (`SG-G1..SG-G4`), owner modules, and evidence artifacts remain synchronized between markdown and JSON contract surfaces. | Emit `T3-DRIFT` diagnostic with exact missing field/path/contract ID and owning bead `asupersync-2oh2u.3.5`. | `docs/tokio_fs_process_signal_parity_matrix.md`, `docs/tokio_fs_process_signal_parity_matrix.json`, `tests/tokio_fs_process_signal_parity_matrix.rs` | `docs/tokio_fs_process_signal_parity_matrix.{md,json}` + `tests/tokio_fs_process_signal_parity_matrix.rs` | `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_fs_process_signal_docs cargo test -p asupersync --test tokio_fs_process_signal_parity_matrix -- --nocapture` |
 

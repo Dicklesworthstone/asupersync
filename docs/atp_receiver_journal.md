@@ -15,6 +15,8 @@ are not automatically switched to journaling.
 Source review and Git-object checks are not native execution or power-loss evidence.
 Use the repository-authorized RCH validation before deployment.
 
+The samples below need the `tls` feature of `asupersync`.
+
 ## A concrete private file receiver
 
 Types are under
@@ -23,22 +25,43 @@ Provision the journal and data file in existing trusted private Unix directories
 before starting the runtime. The paths must be distinct and previously absent.
 
 ```rust
-let journal = ReceiverJournalFile::create_new(
-    journal_path,
-    data_path,
-    ReceiverFileLimits {
-        max_data_bytes: 8 * 1024 * 1024,
-        max_snapshots: 4096,
-        max_journal_bytes: 16 * 1024 * 1024,
-    },
-)?;
+use asupersync::Cx;
+use asupersync::net::atp::sdk::NativeClientCertificateId;
+use asupersync::net::atp::sdk::native_auth::live::LiveStreamReceiver;
+use asupersync::net::atp::sdk::native_auth::live::commit::resume::receiver_journal::file::{
+    ReceiverFileLimits, ReceiverJournalFile,
+};
+use asupersync::net::atp::sdk::native_auth::live::commit::resume::{ResumeError, ResumeReport};
+use std::net::SocketAddr;
+use std::path::Path;
+
+fn provision(journal_path: &Path, data_path: &Path) -> std::io::Result<ReceiverJournalFile> {
+    ReceiverJournalFile::create_new(
+        journal_path,
+        data_path,
+        ReceiverFileLimits {
+            max_data_bytes: 8 * 1024 * 1024,
+            max_snapshots: 4096,
+            max_journal_bytes: 16 * 1024 * 1024,
+        },
+    )
+}
 
 // Inside the owning task, with an explicitly authenticated receiver authority:
-let mut incoming = journal
-    .bind_new(&authority, &cx, bind_address, client_certificate_id, 8)
-    .await?;
-let report = incoming.receive(&cx).await;
-// Inspect report.outcome; a saved prefix is not whole-transfer success.
+async fn receive(
+    cx: &Cx,
+    authority: &LiveStreamReceiver,
+    journal: ReceiverJournalFile,
+    bind_address: SocketAddr,
+    client_certificate_id: NativeClientCertificateId,
+) -> Result<ResumeReport, ResumeError> {
+    let mut incoming = journal
+        .bind_new(authority, cx, bind_address, client_certificate_id, 8)
+        .await?;
+    // Inspect report.outcome; a saved prefix is not whole-transfer success.
+    let report = incoming.receive(cx).await;
+    Ok(report)
+}
 ```
 
 `JournaledFileReceiver` owns the listener, session, data inode, and journal. Every
@@ -49,14 +72,32 @@ connection retries reuse this same owner rather than creating another pair of fi
 After process exit, reopen the existing pair and restore:
 
 ```rust
+use asupersync::Cx;
+use asupersync::net::atp::sdk::NativeClientCertificateId;
+use asupersync::net::atp::sdk::native_auth::live::LiveStreamReceiver;
+use asupersync::net::atp::sdk::native_auth::live::commit::resume::receiver_journal::file::ReceiverJournalFile;
+use asupersync::net::atp::sdk::native_auth::live::commit::resume::{ResumeError, ResumeReport};
+use std::net::SocketAddr;
+use std::path::Path;
+
 // Before runtime startup; no missing file is recreated and no history is repaired.
-let journal = ReceiverJournalFile::open_existing(journal_path, data_path)?;
+fn reopen(journal_path: &Path, data_path: &Path) -> std::io::Result<ReceiverJournalFile> {
+    ReceiverJournalFile::open_existing(journal_path, data_path)
+}
 
 // Inside the owning task. Bind the endpoint retained by the original sender.
-let mut incoming = journal
-    .bind_restored(&authority, &cx, bind_address, client_certificate_id)
-    .await?;
-let report = incoming.receive(&cx).await;
+async fn receive_the_rest(
+    cx: &Cx,
+    authority: &LiveStreamReceiver,
+    journal: ReceiverJournalFile,
+    bind_address: SocketAddr,
+    client_certificate_id: NativeClientCertificateId,
+) -> Result<ResumeReport, ResumeError> {
+    let mut incoming = journal
+        .bind_restored(authority, cx, bind_address, client_certificate_id)
+        .await?;
+    Ok(incoming.receive(cx).await)
+}
 ```
 
 Reopen requires the original private, single-link data inode and parent directory,

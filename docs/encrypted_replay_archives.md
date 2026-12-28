@@ -8,7 +8,7 @@ byte-identical and independently usable.
 
 The workflow is:
 
-```
+```text
 authorized live providers -> complete captured tapes -> explicit encrypted export
     -> caller-controlled storage/transport -> authenticate against expected identity
     -> bounded canonical decoding -> offline consumer -> verify complete replay
@@ -77,27 +77,60 @@ into the ordered decoder. `open_poll_aware` additionally rejects an authentic
 completed-only V1 tape instead of silently weakening the caller's requirement.
 A poll-aware tape remains V2 even if it happened to contain no pending polls.
 
-```rust,ignore
-use asupersync::io::replay_archive::{ReplayArchiveBinding, ReplayArchiveKey};
-
-// `capture` is a completed OrderedRecordedSession. The key/prefix originate
-// outside captured providers, at the application's secure provisioning boundary.
-let binding = ReplayArchiveBinding {
-    source: expected_build_and_capture_fingerprint,
-    capture: unique_incident_fingerprint,
+```rust
+use asupersync::io::replay_archive::{
+    ReplayArchiveBinding, ReplayArchiveError, ReplayArchiveKey, ReplayArchiveSealer,
 };
-let mut sealer = ReplayArchiveKey::new(provisioned_fresh_key)
-    .into_sealer(provisioned_unique_prefix);
-let ciphertext = sealer.seal_ordered(&capture, binding, max_ciphertext_bytes)?;
+use asupersync::io::replay_session::ReplayConsumerFuture;
+use asupersync::io::replay_session::ordered::{
+    OrderedRecordedSession, OrderedReplayInputs, OrderedSessionDecodeLimits,
+};
 
-// Persist/transport ciphertext explicitly using the application's own authority.
-// At a separate analysis boundary, load an independently provisioned opening key.
-let opening_key = ReplayArchiveKey::new(opening_key_bytes);
-let restored = opening_key.open_poll_aware(
-    ciphertext.as_ref(), binding, max_ciphertext_bytes, explicit_decode_limits,
-)?;
-let result = restored.replay().run(max_consumer_polls, reconstructed_consumer).await?;
-// `result` may correctly reproduce the original application failure.
+const MAX_CIPHERTEXT_BYTES: usize = 1024 * 1024;
+const MAX_CONSUMER_POLLS: usize = 4096;
+
+// The key and the prefix originate outside captured providers, at the application's
+// secure provisioning boundary. A sealer never repeats a nonce of its prefix.
+fn sealer(
+    provisioned_fresh_key: [u8; 32],
+    provisioned_unique_prefix: [u8; 16],
+) -> ReplayArchiveSealer {
+    ReplayArchiveKey::new(provisioned_fresh_key).into_sealer(provisioned_unique_prefix)
+}
+
+// `capture` is a completed session. The binding holds the fingerprint of the expected build and
+// capture, and a fingerprint of this incident.
+fn seal(
+    sealer: &mut ReplayArchiveSealer,
+    capture: &OrderedRecordedSession,
+    binding: ReplayArchiveBinding,
+) -> Result<Vec<u8>, ReplayArchiveError> {
+    let ciphertext = sealer.seal_ordered(capture, binding, MAX_CIPHERTEXT_BYTES)?;
+    // Persist/transport ciphertext explicitly using the application's own authority.
+    Ok(ciphertext.as_ref().to_vec())
+}
+
+// At a separate analysis boundary, with an independently provisioned opening key.
+async fn reproduce<T>(
+    ciphertext: &[u8],
+    expected: ReplayArchiveBinding,
+    opening_key: [u8; 32],
+    limits: OrderedSessionDecodeLimits,
+    reconstructed_consumer: impl for<'a> FnOnce(OrderedReplayInputs<'a>) -> ReplayConsumerFuture<'a, T>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let restored = ReplayArchiveKey::new(opening_key).open_poll_aware(
+        ciphertext,
+        expected,
+        MAX_CIPHERTEXT_BYTES,
+        limits,
+    )?;
+    let result = restored
+        .replay()
+        .run(MAX_CONSUMER_POLLS, reconstructed_consumer)
+        .await?;
+    // `result` may correctly reproduce the original application failure.
+    Ok(result)
+}
 ```
 
 Authentication does not establish replay completion or application success. The
@@ -111,7 +144,7 @@ memory restoration, or arbitrary-future progress guarantee is added here.
 
 V1 uses this exact byte layout; integers are little-endian:
 
-```
+```text
 magic "ASUPENC\0"[8] | version:u32=1 | profile:u8 | zero[3]
 plaintext_length:u64 | nonce[24] | source[32] | capture[32]
 ciphertext[plaintext_length] | authentication_tag[16]

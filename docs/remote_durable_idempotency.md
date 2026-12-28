@@ -11,6 +11,8 @@ retry with the same peer, key, and input can therefore recover a completed
 result after a process restart, including when the original connection failed
 before delivering the response.
 
+The samples below need the `tls` feature of `asupersync`.
+
 ## What a retry means
 
 | Retained state | Same peer, key, and input | Different input for the retained key |

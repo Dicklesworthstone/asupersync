@@ -13,13 +13,25 @@ worker restart policy and generation drain. No separate executor is introduced.
 
 Construct an immutable set with an explicit maximum dependency count:
 
-```rust,ignore
-use asupersync::cx::worker_readiness::dependencies::WorkerDependencies;
+```rust
+use asupersync::Cx;
+use asupersync::cx::worker_readiness::WorkerReadiness;
+use asupersync::cx::worker_readiness::dependencies::{
+    DependencyError, DependencyLoss, WorkerDependencies,
+};
 
-let dependencies = WorkerDependencies::new(vec![database_ready, index_ready], 8)?;
-let snapshot = dependencies.wait_ready(&cx).await?;
-let generations: Vec<_> = snapshot.generations().collect();
-let changed = snapshot.wait_lost(&cx).await?;
+async fn until_one_is_lost(
+    cx: &Cx,
+    database_ready: WorkerReadiness,
+    index_ready: WorkerReadiness,
+) -> Result<DependencyLoss, DependencyError> {
+    let dependencies = WorkerDependencies::new(vec![database_ready, index_ready], 8)?;
+    let snapshot = dependencies.wait_ready(cx).await?;
+    let generations: Vec<_> = snapshot.generations().collect();
+    assert_eq!(generations.len(), 2);
+    // Returns as soon as one of exactly these two generations is no longer ready.
+    snapshot.wait_lost(cx).await
+}
 ```
 
 Every entry is an existing `WorkerReadiness` observation capability, not a child
@@ -53,28 +65,38 @@ prerequisite, and unregisters only that observation's own waiters.
 
 ## Runtime-owned dependent work
 
-```rust,ignore
-use asupersync::cx::worker_readiness::dependencies::DependencyScopeConfig;
-use asupersync::{Budget, Outcome};
+```rust
+use asupersync::cx::worker_readiness::dependencies::{
+    DependencyScopeConfig, DependencyScopeError, WorkerDependencies,
+};
+use asupersync::{Budget, Cx, Outcome};
 
-let report = dependencies.run(
-    &cx,
-    DependencyScopeConfig::new(Budget::INFINITE),
-    |work_cx, exact_generations| async move {
-        // Start effects only here, with the actual admitted task's Cx.
-        // Every descendant spawned through work_cx stays in this subtree.
-        // Real application code decides what to do with these observations.
-        let _ = exact_generations;
-        work_cx.cancelled().await;
-        let _ = work_cx.checkpoint(); // Acknowledge before asynchronous cleanup.
-        // Await application-specific cleanup before returning its exact outcome.
-        Outcome::<(), String>::Ok(())
-    },
-).await?;
+async fn run_while_ready(
+    cx: &Cx,
+    dependencies: &WorkerDependencies,
+) -> Result<(), DependencyScopeError> {
+    let report = dependencies
+        .run(
+            cx,
+            DependencyScopeConfig::new(Budget::INFINITE),
+            |work_cx, exact_generations| async move {
+                // Start effects only here, with the actual admitted task's Cx.
+                // Every descendant spawned through work_cx stays in this subtree.
+                // Real application code decides what to do with these observations.
+                let _ = exact_generations;
+                work_cx.cancelled().await;
+                let _ = work_cx.checkpoint(); // Acknowledge before asynchronous cleanup.
+                // Await application-specific cleanup before returning its exact outcome.
+                Outcome::<(), String>::Ok(())
+            },
+        )
+        .await?;
 
-// A task join alone is not the operation result or its quiescence proof.
-assert!(report.close.is_ok());
-// This intentionally-stopped example need not have report.is_success() == true.
+    // A task join alone is not the operation result or its quiescence proof.
+    assert!(report.close.is_ok());
+    // This intentionally-stopped example need not have report.is_success() == true.
+    Ok(())
+}
 ```
 
 `run` waits for all prerequisites before admitting its own child region. It

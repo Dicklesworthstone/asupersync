@@ -332,7 +332,7 @@
       "domain": "process",
       "focus": "process error classification and spawn fault injection",
       "pass_criteria": [
-        "ProcessError has Io, NotFound, PermissionDenied, Signaled variants",
+        "ProcessError has Io, NotFound, PermissionDenied, Signaled, Unsupported, InvalidConfiguration variants",
         "NotFound and PermissionDenied include program name",
         "Signaled includes signal number",
         "Command::spawn maps ENOENT to NotFound and EACCES to PermissionDenied"
@@ -547,9 +547,9 @@
     "version": "1.0",
     "domains": ["filesystem", "process", "signal"],
     "breaking_changes": [
-      {"domain": "process", "change": "wait() is synchronous; use wait_async() for async", "severity": "high", "migration": "Replace child.wait().await with child.wait_async().await"},
-      {"domain": "process", "change": "wait_with_output() is synchronous; use wait_with_output_async()", "severity": "high", "migration": "Replace child.wait_with_output().await with child.wait_with_output_async().await"},
-      {"domain": "process", "change": "kill() is synchronous; no .await needed", "severity": "medium", "migration": "Remove .await from child.kill()"},
+      {"domain": "process", "change": "wait() is synchronous; use wait_async() for async", "severity": "high", "migration": "Replace child.wait().await with child.wait_async(cx).await"},
+      {"domain": "process", "change": "wait_with_output() is synchronous; use wait_with_output_async()", "severity": "high", "migration": "Replace child.wait_with_output().await with child.wait_with_output_async(cx).await"},
+      {"domain": "process", "change": "kill() is synchronous and only sends the signal; Tokio also waits", "severity": "medium", "migration": "Replace child.kill().await with child.kill()?; child.wait_async(cx).await"},
       {"domain": "process", "change": "ProcessError enum instead of io::Error", "severity": "medium", "migration": "Match on ProcessError variants or use .into()"},
       {"domain": "signal", "change": "Windows now supports SIGINT, SIGTERM, and SIGBREAK streams; POSIX-only signals still return SignalError off Unix", "severity": "medium", "migration": "Use signal(SignalKind::interrupt/terminate/quit) or sigint/sigterm/sigquit on Unix and Windows; cfg-guard SIGHUP/SIGUSR/SIGCHLD/SIGWINCH/SIGPIPE/SIGALRM helpers to Unix"}
     ],

@@ -33,37 +33,41 @@ Types live in `asupersync::cx::resource_bracket`. Inside a registered task, use
 the runtime-supplied `Cx`; do not construct a replacement runtime or detached
 context. For example, this connection's shutdown is part of its bracket:
 
-```rust,ignore
-use asupersync::cx::{Cx, resource_bracket::{BracketConfig, BracketUseFuture}};
+```rust
+use asupersync::cx::Cx;
+use asupersync::cx::resource_bracket::{BracketConfig, BracketUseFuture};
 use asupersync::io::AsyncWriteExt;
 use asupersync::net::TcpStream;
 use asupersync::types::Outcome;
 use std::{io, net::SocketAddr};
 
 async fn send_request(cx: &Cx, address: SocketAddr) {
-    let mut handle = cx.spawn_bracket(
-        BracketConfig::new(128),
-        move |_acquire_cx| async move {
-            match TcpStream::connect(address).await {
-                Ok(stream) => Outcome::Ok(stream),
-                Err(error) => Outcome::Err(error),
-            }
-        },
-        |_use_cx, stream: &mut TcpStream| -> BracketUseFuture<'_, (), io::Error> {
-            Box::pin(async move {
-                match stream.write_all(b"request\n").await {
+    let mut handle = cx
+        .spawn_bracket(
+            BracketConfig::new(128),
+            move |_acquire_cx| async move {
+                match TcpStream::connect(address).await {
+                    Ok(stream) => Outcome::Ok(stream),
+                    Err(error) => Outcome::Err(error),
+                }
+            },
+            |_use_cx, stream: &mut TcpStream| -> BracketUseFuture<'_, (), io::Error> {
+                Box::pin(async move {
+                    match stream.write_all(b"request\n").await {
+                        Ok(()) => Outcome::Ok(()),
+                        Err(error) => Outcome::Err(error),
+                    }
+                })
+            },
+            |_release_cx, mut stream: TcpStream| async move {
+                // By path: `TcpStream::shutdown` is another method, which takes the half to close.
+                match AsyncWriteExt::shutdown(&mut stream).await {
                     Ok(()) => Outcome::Ok(()),
                     Err(error) => Outcome::Err(error),
                 }
-            })
-        },
-        |_release_cx, mut stream: TcpStream| async move {
-            match stream.shutdown().await {
-                Ok(()) => Outcome::Ok(()),
-                Err(error) => Outcome::Err(error),
-            }
-        },
-    ).expect("controller admission");
+            },
+        )
+        .expect("controller admission");
     let report = handle.join().await.expect("controller supplied its report");
     // A successful join is not successful use or successful cleanup.
     assert!(report.is_success(), "{report:?}");
@@ -188,28 +192,38 @@ factory panic, poll panic, or future-destructor panic is recorded without skippi
 older entries. All cleanup errors share the chosen type C, which may itself be an
 enum; resource types can differ and need only Send, not Clone or Sync.
 
-```rust,ignore
-use asupersync::{Cx, types::Outcome};
+```rust
 use asupersync::cx::resource_bracket::BracketConfig;
+use asupersync::{Outcome, main};
 use std::cell::Cell;
 
-async fn startup(cx: &Cx) {
-    let mut handle = cx.spawn_resource_scope::<(), &'static str, &'static str, _>(
-        BracketConfig::new(16), 2,
-        |_, mut resources| Box::pin(async move {
-            let counter = resources.try_insert(Cell::new(1_u8), |_, value| async move {
-                assert_eq!(value.get(), 2);
-                Outcome::Ok(())
-            }).expect("first slot");
-            resources.get(&counter).unwrap().set(2);
-            resources.try_insert(String::from("temporary state"), |_, value| async move {
-                asupersync::runtime::yield_now().await;
-                assert_eq!(value, "temporary state");
-                Outcome::Ok(())
-            }).expect("second slot");
-            Outcome::Err("a later startup step failed")
-        }),
-    ).expect("controller submission");
+#[main]
+async fn main(cx: &asupersync::Cx) {
+    let mut handle = cx
+        .spawn_resource_scope::<(), &'static str, &'static str, _>(
+            BracketConfig::new(16),
+            2,
+            |_, mut resources| {
+                Box::pin(async move {
+                    let counter = resources
+                        .try_insert(Cell::new(1_u8), |_, value| async move {
+                            assert_eq!(value.get(), 2);
+                            Outcome::Ok(())
+                        })
+                        .expect("first slot");
+                    resources.get(&counter).unwrap().set(2);
+                    resources
+                        .try_insert(String::from("temporary state"), |_, value| async move {
+                            asupersync::runtime::yield_now().await;
+                            assert_eq!(value, "temporary state");
+                            Outcome::Ok(())
+                        })
+                        .expect("second slot");
+                    Outcome::Err("a later startup step failed")
+                })
+            },
+        )
+        .expect("controller submission");
     let report = handle.join().await.expect("controller report");
     assert!(!report.is_success()); // successful cleanup is not successful startup
     let cleanup = report.cleanup.as_ref().unwrap();

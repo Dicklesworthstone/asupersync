@@ -1639,6 +1639,78 @@ fn doctests_run_for_source_or_readme_changes_and_a_failure_names_the_doctest() {
     }
 }
 
+/// A commit that touches a guide runs the weekly row that compiles the guide's Rust samples
+/// (asupersync-bi2462.256). Which guides those are is read from the `include_str!` lines.
+#[test]
+fn a_touched_guide_runs_the_row_that_compiles_its_samples() {
+    const ROOT: &str = "src/lib.rs";
+    const USERS: &str = "tests/fixtures/ucr01-host-worker-pump-consumer/src/lib.rs";
+    const TLS: &str = "tests/fixtures/ucr01-host-worker-pump-consumer/src/tls.rs";
+    const BRIDGE: &str = "asupersync-tokio-compat/src/lib.rs";
+    let planted = json!({
+        ROOT: "#[doc = include_str!(\"../README.md\")]\n#[doc = include_str!(\"../docs/a.md\")]",
+        USERS: "#[doc = include_str!(\"../../../../README.md\")]\n#[doc = include_str!(\"../../../../docs/b.md\")]",
+    });
+    let read = |path: &str| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+        std::fs::read_to_string(path).expect("a crate that compiles guides")
+    };
+    let real = json!({ROOT: read(ROOT), USERS: read(USERS), TLS: read(TLS), BRIDGE: read(BRIDGE)});
+    let cases = [
+        (&planted, json!(["docs/a.md"]), json!(["guide-doctests"])),
+        // The lane `doctests` has the README of the package itself.
+        (&planted, json!(["README.md"]), json!(["user-guides"])),
+        (
+            &planted,
+            json!(["docs/b.md", "src/x.rs", "docs/a.md"]),
+            json!(["guide-doctests", "user-guides"]),
+        ),
+        (&planted, json!(["docs/c.md", "a.md"]), json!([])),
+        (
+            &real,
+            json!(["docs/atp_live_resume.md"]),
+            json!(["guides[tls]"]),
+        ),
+        (&real, json!(["TESTING.md"]), json!(["guide-doctests"])),
+        (&real, json!(["docs/onramp.md"]), json!(["user-guides"])),
+        (
+            &real,
+            json!(["docs/integration.md"]),
+            json!(["tokio-bridge"]),
+        ),
+        (&real, json!(["tests/a.rs", "docs/WASM.md"]), json!([])),
+    ];
+    let probes: Vec<Value> = cases
+        .iter()
+        .map(|(sources, paths, _)| json!({"paths": paths, "sources": sources}))
+        .collect();
+    let probed = evaluate(&json!({
+        "plan": {"commits": [commit(1, "dev@example.com", "x")], "lanes": []},
+        "lane_logs": {},
+        "probes": {"guide_lanes": probes},
+    }));
+    let expected: Vec<&Value> = cases.iter().map(|(_, _, rows)| rows).collect();
+    assert_eq!(probed["probe_results"]["guide_lanes"], json!(expected));
+
+    // Each of these rows is in the calendar and demands that samples passed. The guides that
+    // need a feature have one row for each group in the manifest of their program.
+    let probed = python(
+        "rows = {row.id: row for row in w.PERIODIC_LANES}\n\
+         weak = [name for name in w.GUIDE_LANES.values() \
+         if 'doc' not in rows[name].expected_targets or not rows[name].min_passed]\n\
+         print(json.dumps([len(w.GUIDE_LANES), weak, sorted(w.GUIDE_GROUPS)]))\n",
+    );
+    let manifest = read("tests/fixtures/ucr01-host-worker-pump-consumer/Cargo.toml");
+    let features = manifest.split("[features]\n").nth(1).expect("its features");
+    let mut groups: Vec<&str> = features
+        .lines()
+        .filter_map(|line| line.split_once(" = ["))
+        .map(|(group, _)| group)
+        .collect();
+    groups.sort_unstable();
+    assert_eq!(probed, json!([groups.len() + 3, [], groups]));
+}
+
 /// A batch that touches Cargo.toml or a top-level integration test runs the test
 /// registration contract (bi2462.87): a commit that never ran `cargo test` can
 /// still add a feature-gated test without its `[[test]]` required-features.

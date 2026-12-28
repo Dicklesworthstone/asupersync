@@ -8,6 +8,13 @@ Heavy Cargo work must run through `rch exec -- env CARGO_TARGET_DIR=... cargo`.
 Do not run broad local Cargo validation because shared agent sessions can starve
 the workstation and the RCH fleet.
 
+Every Rust sample here is compiled and run by `cargo test --doc -p asupersync`.
+The samples use `asupersync::test_utils`, which exists only with the feature
+`test-internals`, and the crates that this repository's tests depend on. Fence a
+new sample that holds a `#[test]` or `#[lab_test]` function as
+`rust,test_harness`: in a plain `rust` fence rustdoc never compiles the function
+and still reports the sample as passed.
+
 ## Decision Tree
 
 | Claim | Use | Anchor |
@@ -69,9 +76,15 @@ suite-reported oracle.
 Common selections:
 
 - `task_leak`, `obligation_leak`, `quiescence`: ownership and close invariants
-- `cancellation_protocol`, `cancel_correctness`, `cancel_debt`: cancellation lanes
+- `cancellation_protocol`, `cancel_correctness`: cancellation lanes
 - `loser_drain`, `finalizer`, `region_tree`, `deadline_monotone`: structured concurrency checks
-- `channel_atomicity`, `waker_dedup`: channel and wakeup correctness
+- `down_order`, `supervision`, `reply_linearity`: monitors, supervisors and servers
+
+A `LabRuntime` feeds only the oracles above. Every other name in the next list
+observes only what a test feeds it by hand. In the report of a lab run that feeds
+it nothing, such an oracle passes without having checked anything: do not name
+`cancel_debt`, `channel_atomicity` or `waker_dedup` as proof for a lab test.
+`OracleRegistry::is_fed_by_lab_runtime(name)` tells the two kinds apart.
 
 Reportable registry names:
 
@@ -144,12 +157,18 @@ New tests must be isolated enough to survive that lane:
 Use this for local invariants that do not need real scheduler interleavings.
 Keep the test inline with the module it protects.
 
-```rust
+```rust,test_harness
+use asupersync::Budget;
+
 #[test]
-fn scenario_id_happy_and_edge_cases() {
-    let input = build_fixture();
-    let observed = check_invariant(&input);
-    assert_eq!(observed.verdict(), Expected::Pass);
+fn a_budget_only_ever_gets_tighter() {
+    let wide = Budget::INFINITE.with_poll_quota(100);
+    let narrow = Budget::INFINITE.with_poll_quota(10);
+    assert_eq!(wide.meet(narrow).poll_quota, 10);
+    assert_eq!(narrow.meet(wide).poll_quota, 10);
+    // The edge: a budget without any poll left stays without one.
+    let empty = Budget::INFINITE.with_poll_quota(0);
+    assert_eq!(empty.meet(wide).poll_quota, 0);
 }
 ```
 
@@ -183,7 +202,7 @@ so drive the future inside it rather than returning a future from the closure:
 ```rust
 asupersync::test_utils::with_test_logging_disabled(|| {
     asupersync::test_utils::run_test_with_cx(|cx| async move {
-        exercise_quiet_path(&cx).await;
+        assert!(cx.checkpoint().is_ok());
     });
 });
 ```
@@ -196,12 +215,19 @@ an explicitly cloned and entered `tracing::Dispatch`. See
 [`TESTING.md`](./TESTING.md#logging-standards) for nested, propagation, and
 fresh-process global-bridge examples.
 
-```rust
+```rust,test_harness
+use asupersync::channel::mpsc::{self, RecvError};
+
 #[test]
-fn scenario_id_cancel_path_is_clean() {
+fn a_cancelled_receive_loses_no_value() {
     asupersync::test_utils::run_test_with_cx(|cx| async move {
-        let outcome = exercise_cancel_path(&cx).await;
-        assert!(outcome.is_ok(), "scenario_id failed: {outcome:?}");
+        let (sender, mut receiver) = mpsc::channel::<u32>(1);
+        cx.set_cancel_requested(true);
+        assert_eq!(receiver.recv(&cx).await, Err(RecvError::Cancelled));
+        cx.set_cancel_requested(false);
+
+        sender.try_send(7).expect("the channel is still open");
+        assert_eq!(receiver.recv(&cx).await, Ok(7));
     });
 }
 ```
@@ -229,13 +255,31 @@ in a process wins. Use the direct runtime helpers when a test needs its own
 filter or subscriber. Without that feature the macro starts no log, so a crate
 that uses `asupersync` with its default features can install its own.
 
-```rust
-use asupersync::{lab::LabRuntime, lab_test};
+```rust,test_harness
+use asupersync::runtime::yield_now;
+use asupersync::{Budget, lab::LabRuntime, lab_test};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[lab_test(seeds = 1..5)]
-fn scenario_id_seed_matrix(lab: &mut LabRuntime) {
-    let report = run_scenario(lab);
-    assert!(report.passed(), "seed={} report={report:?}", lab.config().seed);
+fn every_schedule_finishes_both_tasks(lab: &mut LabRuntime) {
+    let finished = Arc::new(AtomicUsize::new(0));
+    let root = lab.state.create_root_region(Budget::INFINITE);
+    for _ in 0..2 {
+        let finished = Arc::clone(&finished);
+        let (task, _handle) = lab
+            .state
+            .create_task(root, Budget::INFINITE, async move {
+                yield_now().await;
+                finished.fetch_add(1, Ordering::SeqCst);
+            })
+            .expect("create a task");
+        lab.scheduler.lock().schedule(task, 0);
+    }
+    lab.run_until_quiescent();
+
+    let seed = lab.config().seed;
+    assert_eq!(finished.load(Ordering::SeqCst), 2, "seed={seed}");
 }
 ```
 
@@ -270,13 +314,16 @@ crashpack path and replay command.
 Use this when a bug depends on interleavings, seed search, or trace equivalence.
 The closeout must include the seed range and replay command.
 
-```rust
+```rust,test_harness
+use asupersync::lab::{Scenario, ScenarioRunner};
+
 #[test]
-fn scenario_id_explores_seed_space() {
-    let scenario = build_scenario();
-    let report = asupersync::lab::ScenarioRunner::explore_seeds(&scenario, 0, 16)
-        .expect("seed exploration");
-    assert!(report.all_passed(), "scenario_id report={report:?}");
+fn the_smoke_scenario_holds_for_sixteen_seeds() {
+    let text = std::fs::read_to_string("examples/scenarios/smoke_happy_path.yaml")
+        .expect("read the scenario");
+    let scenario: Scenario = serde_yaml::from_str(&text).expect("a valid scenario");
+    let report = ScenarioRunner::explore_seeds(&scenario, 0, 16).expect("seed exploration");
+    assert!(report.all_passed(), "smoke-happy-path report={report:?}");
 }
 ```
 
@@ -299,10 +346,15 @@ scenario under `examples/scenarios/` and extend it only when the scenario
 meaning truly changes.
 
 ```rust
-let raw = std::fs::read_to_string("examples/scenarios/smoke_happy_path.yaml")?;
-let scenario: asupersync::lab::Scenario = serde_yaml::from_str(&raw)?;
-let result = asupersync::lab::ScenarioRunner::run(&scenario)?;
-assert!(result.passed());
+use asupersync::lab::{Scenario, ScenarioRunner};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let text = std::fs::read_to_string("examples/scenarios/smoke_happy_path.yaml")?;
+    let scenario: Scenario = serde_yaml::from_str(&text)?;
+    let result = ScenarioRunner::run(&scenario)?;
+    assert!(result.passed());
+    Ok(())
+}
 ```
 
 Backed by compiling code: `src/lab/scenario_runner.rs` module doctest and

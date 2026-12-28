@@ -31,7 +31,7 @@ This document specifies the formal state machines for all cancellation protocol 
 - Terminal states cannot transition
 
 **State Diagram**:
-```
+```text
 Created --[Activate]--> Active
    |                      |
    |                      v
@@ -63,7 +63,7 @@ Created --[Activate]--> Active
 - Terminal states (Completed, Cancelled, Panicked) cannot transition
 
 **State Diagram**:
-```
+```text
 Spawned --[Start]--> Running --[Complete]--> Completed
    |                    |
    |                    v
@@ -145,7 +145,7 @@ Spawned --[Start]--> Running --[Complete]--> Completed
 
 ### Validator Implementation
 
-```rust
+```text
 pub struct CancelProtocolValidator {
     validation_level: ValidationLevel,
     region_machines: HashMap<RegionId, RegionStateMachine>,
@@ -236,48 +236,80 @@ State machines enable comprehensive testing:
 ### Basic Region Tracking
 
 ```rust
-use asupersync::cancel::{RegionStateMachine, RegionEvent, ValidationLevel};
+use asupersync::cancel::{
+    CancelStateMachine, RegionContext, RegionEvent, RegionStateMachine, ValidationLevel,
+};
+use asupersync::types::Time;
 
-let mut machine = RegionStateMachine::new(region_id, ValidationLevel::Full);
-let context = RegionContext { ... };
+#[asupersync::main]
+async fn main(cx: &asupersync::Cx) {
+    let region_id = cx.region_id();
+    let context = RegionContext {
+        region_id,
+        parent_region: None,
+        created_at: Time::ZERO,
+        validation_level: ValidationLevel::Full,
+    };
+    let mut machine = RegionStateMachine::new(region_id, ValidationLevel::Full);
 
-// Activate region
-machine.transition(RegionEvent::Activate, &context)?;
+    // `transition` returns a `TransitionResult`; its `unwrap` panics unless it is `Valid`.
+    machine.transition(RegionEvent::Activate, &context).unwrap();
+    machine
+        .transition(RegionEvent::TaskSpawned, &context)
+        .unwrap();
 
-// Spawn task
-machine.transition(RegionEvent::TaskSpawned, &context)?;
+    // A cancelled region is not quiescent before its last task has drained.
+    let reason = "timeout".into();
+    machine
+        .transition(RegionEvent::Cancel { reason }, &context)
+        .unwrap();
+    assert!(!machine.is_quiesced());
 
-// Cancel region
-machine.transition(RegionEvent::Cancel { reason: "timeout".into() }, &context)?;
-
-// Verify quiescence
-assert!(machine.is_quiesced());
+    machine
+        .transition(RegionEvent::TaskDrained, &context)
+        .unwrap();
+    assert!(machine.is_quiesced());
+}
 ```
 
 ### Protocol Validator
 
 ```rust
-let mut validator = CancelProtocolValidator::new(ValidationLevel::Full);
+use asupersync::cancel::{
+    CancelProtocolValidator, RegionContext, RegionEvent, TransitionResult, ValidationLevel,
+};
+use asupersync::types::Time;
 
-// Register entities
-validator.register_region(region_id);
-validator.register_task(task_id, region_id);
+#[asupersync::main]
+async fn main(cx: &asupersync::Cx) {
+    let region_id = cx.region_id();
+    let context = RegionContext {
+        region_id,
+        parent_region: None,
+        created_at: Time::ZERO,
+        validation_level: ValidationLevel::Full,
+    };
+    let mut validator = CancelProtocolValidator::new(ValidationLevel::Full);
 
-// Validate transitions
-let result = validator.validate_region_transition(
-    region_id, 
-    RegionEvent::Activate, 
-    &context
-);
+    // Register entities
+    validator.register_region(region_id);
+    validator.register_task(cx.task_id(), region_id);
 
-match result {
-    TransitionResult::Valid => { /* continue */ },
-    TransitionResult::Invalid { reason, .. } => {
-        panic!("Protocol violation: {}", reason);
-    },
-    TransitionResult::InvariantViolation { invariant, context } => {
-        panic!("Invariant '{}' violated: {}", invariant, context);
+    // Validate transitions
+    match validator.validate_region_transition(region_id, RegionEvent::Activate, &context) {
+        TransitionResult::Valid => {}
+        TransitionResult::Invalid { reason, .. } => panic!("protocol violation: {reason}"),
+        TransitionResult::InvariantViolation { invariant, context } => {
+            panic!("invariant '{invariant}' violated: {context}")
+        }
     }
+    assert_eq!(validator.violation_count(), 0);
+
+    // No task was spawned in this region, so none can complete.
+    let result =
+        validator.validate_region_transition(region_id, RegionEvent::TaskCompleted, &context);
+    assert!(!result.is_valid());
+    assert_eq!(validator.violation_count(), 1);
 }
 ```
 

@@ -171,7 +171,7 @@ If you already know tokio, this section maps the primitives you use daily to the
 | `FuturesUnordered` / `join_all` over borrowed data | `cx::fiber::scope(\|s\| async move { s.spawn(fut) })` | Fibers run concurrently inside the calling task, may borrow from its stack (no `'static`), and the scope waits for all of them. Each fiber has its own cancellation: the task's cancellation reaches every fiber, `FiberHandle::cancel` stops one, and a panicking fiber cancels its siblings. They are not parallel; use tasks for that. See [`fibers_borrowing.rs`](./examples/fibers_borrowing.rs). |
 | `tokio::time::sleep(dur)` | `sleep(now, dur)` | Takes current `Time` instead of reading the clock implicitly. Works with virtual time in lab runtime. |
 | `tokio::time::timeout(dur, fut)` | `timeout(now, dur, fut)` or `cx.scope().timeout(&cx, dur, \|cx\| op)` | `time::timeout` returns `Result<T, Elapsed>` and drops the inner future when the clock wins; `Scope::timeout` spawns the operation as a region task and cancels **and drains** it on expiry, reporting a late terminal outcome instead of losing it. |
-| `tokio::time::interval(dur)` | `interval(now, dur)` | Same `MissedTickBehavior` options (Burst, Delay, Skip). |
+| `tokio::time::interval(dur)` | `interval(now, dur)` | Wait with `ticks.tick_async(&cx).await?`; `ticks.tick(now)` does not wait. Same `MissedTickBehavior` options (Burst, Delay, Skip). |
 | `tokio::sync::mpsc::channel(n)` | `channel::mpsc::channel::<T>(n)` | Two-phase send: `tx.reserve(&cx).await?.send(val)`. Reserve is cancel-safe; the commit returns an `Outcome`, which is `Err` with the value back if the receiver is gone. |
 | `tokio::sync::oneshot::channel()` | `channel::oneshot::channel::<T>()` | Two-phase: `tx.reserve(&cx)` then `permit.send(val)`. |
 | `tokio::sync::broadcast::channel(n)` | `channel::broadcast::channel::<T>(n)` | Two-phase send. Lagging receivers get `RecvError::Lagged`. |
@@ -181,15 +181,105 @@ If you already know tokio, this section maps the primitives you use daily to the
 | `tokio::sync::Semaphore` | `sync::Semaphore` | `sem.acquire(&cx, n).await?`. Permit is an obligation released on drop. |
 | `tokio::sync::Barrier` | `sync::Barrier` | `barrier.wait(&cx).await?`. Leader election built in (`is_leader`). |
 | `tokio::sync::Notify` | `sync::Notify` | `notify.notified().await` / `notify.notify_one()` / `notify.notify_waiters()`. Differences: `notified()` registers on first poll (use `notified.as_mut().enable()` to arm on creation); `notify_one()` accumulates permits when no waiter is present. |
-| `tokio::sync::OnceCell` | `sync::OnceCell` | `cell.get_or_init(|| async { ... }).await`. Cancel-safe: failed init lets next caller retry. |
-| `tokio::task::yield_now()` | `yield_now()` | Identical concept -- yields to the scheduler. |
+| `tokio::sync::OnceCell` | `sync::OnceCell` | `cell.get_or_init(\|\| async { ... }).await`. Cancel-safe: failed init lets next caller retry. |
+| `tokio::task::yield_now()` | `runtime::yield_now()` | Identical concept -- yields to the scheduler. |
+
+This program uses the entries that the samples further below do not:
+
+```rust
+use std::time::Duration;
+
+use asupersync::channel::{broadcast, watch};
+use asupersync::cx::{RaceFactory, fiber};
+use asupersync::runtime::yield_now;
+use asupersync::sync::{Barrier, Mutex, Notify, OnceCell, RwLock, Semaphore};
+use asupersync::time::interval;
+use asupersync::{Cx, main};
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+#[main]
+async fn main(cx: &Cx) -> Result<(), BoxError> {
+    tasks(cx).await?;
+    channels(cx).await?;
+    locks(cx).await
+}
+
+async fn tasks(cx: &Cx) -> Result<(), BoxError> {
+    let mut answer = cx.spawn_blocking(|_cx| 6 * 7)?;
+    assert_eq!(answer.join(cx).await?, 42);
+
+    let slow: RaceFactory<&str> = Box::new(|cx| {
+        Box::pin(async move {
+            let (_tx, mut rx) = watch::channel(());
+            let _ = rx.changed(&cx).await; // Its own `cx`, so that losing ends the wait.
+            "slow"
+        })
+    });
+    let fast: RaceFactory<&str> = Box::new(|_cx| Box::pin(async { "fast" }));
+    assert_eq!(cx.race_drained_with(vec![slow, fast]).await?, "fast");
+
+    let words = vec!["borrowed", "data"];
+    let words = &words; // No `'static`: the fibers borrow from this function.
+    let letters = fiber::scope(|s| async move {
+        let first = s.spawn(async move { words[0].len() });
+        let second = s.spawn(async move { words[1].len() });
+        Ok::<usize, BoxError>(first.await? + second.await?)
+    });
+    assert_eq!(letters.await?, 12);
+
+    let mut ticks = interval(cx.now(), Duration::from_millis(5));
+    for _ in 0..3 {
+        ticks.tick_async(cx).await?; // The first tick comes at once.
+    }
+    yield_now().await;
+    Ok(())
+}
+
+async fn channels(cx: &Cx) -> Result<(), BoxError> {
+    let (news, mut listener) = broadcast::channel::<&'static str>(8);
+    news.reserve(cx)?.send("started");
+    assert_eq!(listener.recv(cx).await?, "started");
+
+    let (level, mut reader) = watch::channel(1);
+    level.send(2)?;
+    reader.changed(cx).await?;
+    assert_eq!(reader.borrow_and_clone(), 2);
+    Ok(())
+}
+
+async fn locks(cx: &Cx) -> Result<(), BoxError> {
+    let total = Mutex::new(0);
+    *total.lock(cx).await? += 1;
+
+    let names = RwLock::new(vec!["a"]);
+    names.write(cx).await?.push("b");
+    assert_eq!(names.read(cx).await?.len(), 2);
+
+    let seats = Semaphore::new(3);
+    let permit = seats.acquire(cx, 2).await?;
+    assert_eq!(seats.available_permits(), 1);
+    drop(permit);
+
+    let config = OnceCell::new();
+    assert_eq!(*config.get_or_init(|| async { 7 }).await, 7);
+
+    let bell = Notify::new();
+    bell.notify_one(); // Nobody waits yet, so the next `notified()` returns at once.
+    bell.notified().await;
+
+    let barrier = Barrier::new(1);
+    assert!(barrier.wait(cx).await?.is_leader());
+    Ok(())
+}
+```
 
 ### Three things that will surprise you
 
 **1. Every async operation takes `&Cx`.**
 Where tokio reads ambient runtime state from thread-locals, asupersync passes an explicit capability context. This means cancellation and budgets compose structurally -- you can see exactly what a function can do from its signature.
 
-<!-- Illustrative fragment: `tx` and `cx` come from the surrounding code. -->
+<!-- Illustrative fragment: `tx` and `cx` come from the surrounding code (asupersync-bi2462.238). -->
 ```rust,ignore
 // tokio
 let permit = tx.reserve().await?;
@@ -208,9 +298,10 @@ Tokio task results are `Result<T, JoinError>` where JoinError covers panics and 
 
 **tokio:**
 
-```rust
+<!-- Not compiled: Tokio's own code. The crate that compiles this page depends on asupersync only (asupersync-bi2462.256). -->
+```rust,ignore
 use tokio::sync::mpsc;
-use tokio::time::{sleep, Duration};
+use tokio::time::{Duration, sleep};
 
 #[tokio::main]
 async fn main() {
@@ -233,24 +324,26 @@ async fn main() {
 
 ```rust
 use asupersync::channel::mpsc;
-use asupersync::{Cx, Outcome};
 use asupersync::time::sleep;
+use asupersync::{Cx, Outcome};
 use std::time::Duration;
 
 async fn run(cx: &Cx) {
     let (tx, mut rx) = mpsc::channel::<i32>(10);
 
-    let mut producer = cx.spawn(move |cx| async move {
-        for i in 0..5 {
-            let Ok(permit) = tx.reserve(&cx).await else {
-                break; // cancellation or a closed receiver stops production
-            };
-            let Outcome::Ok(()) = permit.send(i) else {
-                break; // the receiver may disconnect after reservation
-            };
-            sleep(cx.now(), Duration::from_millis(100)).await;
-        }
-    }).expect("spawn producer");
+    let mut producer = cx
+        .spawn(move |cx| async move {
+            for i in 0..5 {
+                let Ok(permit) = tx.reserve(&cx).await else {
+                    break; // cancellation or a closed receiver stops production
+                };
+                let Outcome::Ok(()) = permit.send(i) else {
+                    break; // the receiver may disconnect after reservation
+                };
+                sleep(cx.now(), Duration::from_millis(100)).await;
+            }
+        })
+        .expect("spawn producer");
 
     while let Ok(val) = rx.recv(&cx).await {
         println!("got: {val}");
@@ -387,7 +480,7 @@ Cancellation progress is observable through `ProgressCertificate` where the runt
 
 For covered two-phase communication surfaces where cancellation could otherwise lose a message, Asupersync uses reserve/commit:
 
-<!-- Illustrative fragment: `tx`, `cx` and `message` come from the surrounding code. -->
+<!-- Illustrative fragment: `tx`, `cx` and `message` come from the surrounding code (asupersync-bi2462.238). -->
 ```rust,ignore
 let permit = tx.reserve(cx).await?; // nothing committed yet
 let outcome = permit.send(message);
@@ -403,7 +496,7 @@ This is not a blanket claim for every effect. Inherently partial I/O and adapter
 
 Runtime-managed effects flow through explicit capability tokens:
 
-<!-- Illustrative sketch: `...` stands for a task factory. -->
+<!-- Illustrative sketch: `...` stands for a task factory (asupersync-bi2462.238). -->
 ```rust,ignore
 async fn my_task(cx: &Cx) {
     cx.spawn(...);                          // ← spawn capability
@@ -718,6 +811,7 @@ connection. [`examples/http3_get.rs`](./examples/http3_get.rs) is a complete GET
 
 The native session and listener can opt in to dynamic QPACK **decoding**:
 
+<!-- Not compiled: needs `http3,tls`, and this page is compiled with the default features (asupersync-bi2462.256). -->
 ```rust,ignore
 let mut config = NativeH3ListenerConfig::default();
 config.qpack_decoder_table_capacity = std::num::NonZeroUsize::new(4096);
@@ -758,6 +852,7 @@ Default sessions remain static.
 
 The listener can also opt in to dynamic QPACK **encoding** of response headers:
 
+<!-- Not compiled: needs `http3,tls`, and this page is compiled with the default features (asupersync-bi2462.256). -->
 ```rust,ignore
 let mut config = NativeH3ListenerConfig::default();
 config.qpack_encoder_table_capacity = std::num::NonZeroUsize::new(4096);
@@ -789,6 +884,7 @@ execution; external interoperability and deployment readiness remain unproven.
 
 The native H3 listener also has an opt-in live request-body path:
 
+<!-- Not compiled: needs `http3,tls`, and this page is compiled with the default features (asupersync-bi2462.256). -->
 ```rust,ignore
 let mut config = NativeH3ListenerConfig::default();
 config.streaming_request_body_buffer_bytes = std::num::NonZeroUsize::new(64 * 1024);
@@ -875,6 +971,7 @@ chunks; the currently prepared event remains separately bounded by
 so queued DATA is not a promise that the peer received an event. Applications
 can use SSE event IDs and their own resume policy to handle reconnects.
 
+<!-- Not compiled: needs `http2-streaming`, and this page is compiled with the default features (asupersync-bi2462.256). -->
 ```rust,ignore
 async fn events(responder: Http2StreamResponder) -> Response {
     responder.sse(
@@ -900,6 +997,7 @@ supports live uploads with
 `Router::into_http2_streaming_parts` binds the same router to HEADERS-time
 static body-policy admission and to request dispatch:
 
+<!-- Not compiled: needs `http2-streaming`, and this page is compiled with the default features (asupersync-bi2462.256). -->
 ```rust,ignore
 use asupersync::http::h1::server::HostPolicy;
 use asupersync::http::h2::listener::{Http2Listener, Http2StreamingListenerConfig};
@@ -1137,13 +1235,13 @@ consumer-profile contracts.
 
 ### Outcome — Four-Valued Result
 
-<!-- Type shape, not a program: see src/types/outcome.rs. -->
+<!-- Type shape, not a program: see src/types/outcome.rs (asupersync-bi2462.238). -->
 ```rust,ignore
 pub enum Outcome<T, E> {
-    Ok(T),                    // Success
-    Err(E),                   // Application error
-    Cancelled(CancelReason),  // External cancellation
-    Panicked(PanicPayload),   // Task panicked
+    Ok(T),                   // Success
+    Err(E),                  // Application error
+    Cancelled(CancelReason), // External cancellation
+    Panicked(PanicPayload),  // Task panicked
 }
 
 // Severity lattice: Ok < Err < Cancelled < Panicked
@@ -1152,7 +1250,7 @@ pub enum Outcome<T, E> {
 
 ### Budget — Resource Constraints
 
-<!-- Type shape, not a program: see src/types/budget.rs. -->
+<!-- Type shape, not a program: see src/types/budget.rs (asupersync-bi2462.238). -->
 ```rust,ignore
 pub struct Budget {
     pub deadline: Option<Time>,   // Absolute deadline
@@ -1169,17 +1267,17 @@ let effective = outer_budget.meet(inner_budget);
 
 ```rust
 pub enum CancelKind {
-    User,                 // Explicit cancellation
-    Timeout,              // Timeout exceeded
-    Deadline,             // Deadline passed
-    PollQuota,            // Poll budget exhausted
-    CostBudget,           // Cost budget exhausted
-    FailFast,             // Sibling failed
-    RaceLost,             // Lost a race
-    ParentCancelled,      // Parent region cancelled
-    ResourceUnavailable,  // A required resource is unavailable
-    Shutdown,             // Runtime shutdown
-    LinkedExit,           // A linked task exited
+    User,                // Explicit cancellation
+    Timeout,             // Timeout exceeded
+    Deadline,            // Deadline passed
+    PollQuota,           // Poll budget exhausted
+    CostBudget,          // Cost budget exhausted
+    FailFast,            // Sibling failed
+    RaceLost,            // Lost a race
+    ParentCancelled,     // Parent region cancelled
+    ResourceUnavailable, // A required resource is unavailable
+    Shutdown,            // Runtime shutdown
+    LinkedExit,          // A linked task exited
 }
 
 // Severity (CancelKind::severity):
@@ -1190,14 +1288,17 @@ pub enum CancelKind {
 
 ### Cx — Capability Context
 
-<!-- Signature sketch, not a program: see src/cx/cx.rs. -->
+<!-- Signature sketch, not a program: see src/cx/cx.rs (asupersync-bi2462.238). -->
 ```rust,ignore
-pub struct Cx { /* ... */ }
+pub struct Cx {/* ... */}
 
 impl Cx {
     pub fn spawn<F, Fut>(&self, f: F) -> Result<TaskHandle<Fut::Output>, SpawnError>;
-    pub fn spawn_in<F, Fut, P>(&self, scope: &Scope<'_, P>, f: F)
-        -> Result<TaskHandle<Fut::Output>, SpawnError>;
+    pub fn spawn_in<F, Fut, P>(
+        &self,
+        scope: &Scope<'_, P>,
+        f: F,
+    ) -> Result<TaskHandle<Fut::Output>, SpawnError>;
     pub fn checkpoint(&self) -> Result<(), Error>; // Err once cancellation is requested
     pub fn masked<F, R>(&self, f: F) -> R; // Run a synchronous closure with cancellation deferred
     pub fn trace(&self, message: &str);
@@ -1637,15 +1738,20 @@ region, with asynchronous cleanup registered before the process starts. It
 requires a runtime context with spawn, I/O, time, and a timer driver. The
 monitor does not reserve a blocking-pool worker for the process lifetime.
 
-```rust,ignore
-use asupersync::process::{Command, OwnedProcessConfig, Stdio};
+```rust
+use asupersync::Cx;
+use asupersync::process::{
+    Command, OwnedProcessConfig, OwnedProcessError, OwnedProcessReport, Stdio,
+};
 
-let mut command = Command::new("worker");
-command.arg("--once").stdin(Stdio::Null);
-let mut child = command
-    .spawn_owned(&cx, OwnedProcessConfig::default())
-    .await?;
-let report = child.join(&cx).await?;
+async fn run_worker(cx: &Cx) -> Result<OwnedProcessReport, OwnedProcessError> {
+    let mut command = Command::new("worker");
+    command.arg("--once").stdin(Stdio::Null);
+    let mut child = command
+        .spawn_owned(cx, OwnedProcessConfig::default())
+        .await?;
+    child.join(cx).await
+}
 ```
 
 `OwnedChild::cancel`, dropping the handle, or closing an ancestor region
@@ -1671,18 +1777,22 @@ borrowed input without copying it into another buffer. Each stream has its
 own byte limit, and stdin closes when input finishes or the child closes its
 read end. These methods use the same region-owned termination and reap path.
 
-```rust,ignore
-use asupersync::process::{Command, OwnedProcessConfig, OutputCaptureLimits};
+```rust
+use asupersync::Cx;
+use asupersync::process::{Command, OutputCaptureLimits, OwnedOutputError, OwnedProcessConfig};
 
-let captured = Command::new("worker")
-    .communicate_owned_bounded(
-        &cx,
-        b"request\n",
-        OwnedProcessConfig::default(),
-        OutputCaptureLimits::new(1024 * 1024, 256 * 1024),
-    )
-    .await?;
-let status = captured.process.status;
+async fn ask_worker(cx: &Cx) -> Result<Vec<u8>, OwnedOutputError> {
+    let captured = Command::new("worker")
+        .communicate_owned_bounded(
+            cx,
+            b"request\n",
+            OwnedProcessConfig::default(),
+            OutputCaptureLimits::new(1024 * 1024, 256 * 1024),
+        )
+        .await?;
+    // Inspect captured.process.status before using the output.
+    Ok(captured.stdout)
+}
 ```
 
 An existing `OwnedChild` can instead be consumed by
@@ -1742,6 +1852,7 @@ do not occupy the ordinary SQLite operation pool or another connection's
 producer pool. SQLite's own sorting, query execution, and `RETURNING`
 allocations remain outside that channel bound.
 
+<!-- Not compiled: needs `postgres`, and this page is compiled with the default features (asupersync-bi2462.256). -->
 ```rust,ignore
 let mut transaction = connection.begin_streaming(&cx).await?;
 let mut rows = transaction
@@ -1848,18 +1959,23 @@ bounded per-node connection pools. Callers declare the command's routing keys;
 the client checks every supported key position, including destinations, and
 rejects cross-slot work before sending any command:
 
-```rust,ignore
-use asupersync::messaging::redis::RedisCluster;
+```rust
+use asupersync::Cx;
+use asupersync::messaging::redis::{RedisCluster, RedisError, RespValue};
 
-let cluster = RedisCluster::connect(&cx, "redis://127.0.0.1:7000").await?;
-cluster.cmd_for_key(
-    &cx, "{user:42}:name", &["SET", "{user:42}:name", "Ada"],
-).await?;
-let values = cluster.cmd_for_keys(
-    &cx,
-    &["{user:42}:name", "{user:42}:email"],
-    &["MGET", "{user:42}:name", "{user:42}:email"],
-).await?;
+async fn rename_and_read(cx: &Cx) -> Result<RespValue, RedisError> {
+    let cluster = RedisCluster::connect(cx, "redis://127.0.0.1:7000").await?;
+    cluster
+        .cmd_for_key(cx, "{user:42}:name", &["SET", "{user:42}:name", "Ada"])
+        .await?;
+    cluster
+        .cmd_for_keys(
+            cx,
+            &["{user:42}:name", "{user:42}:email"],
+            &["MGET", "{user:42}:name", "{user:42}:email"],
+        )
+        .await
+}
 ```
 
 `MOVED` updates the permanent slot owner; `ASK` sends `ASKING` and exactly one
@@ -2048,6 +2164,7 @@ application can host its own statically linked named computations through the
 same strict boundary without rebuilding TLS, pin, grant, listener, or drain
 plumbing:
 
+<!-- Not compiled: needs `tls`, and this page is compiled with the default features (asupersync-bi2462.256). -->
 ```rust,ignore
 let mut computations = RemoteComputationRegistry::new();
 computations.register::<Request, Response, _, _>(
@@ -2336,10 +2453,10 @@ worker. Input storage, configured pool buffers, and matrix workspace remain
 separate memory costs.
 
 ```rust
-use asupersync::{Cx, Error};
 use asupersync::raptorq::{RaptorQSender, SendOutcome};
 use asupersync::transport::SymbolSink;
 use asupersync::types::ObjectId;
+use asupersync::{Cx, Error};
 
 async fn send_owned<T: SymbolSink + Unpin>(
     sender: &mut RaptorQSender<T>,
@@ -2557,7 +2674,7 @@ The donor-side forward binds loopback on the receiver's chosen control port by d
 
 **Programmatic use** — the `BondedTransfer` SDK builder drives a real bonded transfer over the same data path, cancel-correctly:
 
-<!-- Illustrative fragment: `dest`, `local_src`, `key_hex` and `cx` come from the caller. -->
+<!-- Illustrative fragment: `dest`, `local_src`, `key_hex` and `cx` come from the caller (asupersync-bi2462.238). -->
 ```rust,ignore
 use asupersync::net::atp::sdk::BondedTransfer;
 
@@ -2621,46 +2738,49 @@ For structural runtime risk, diagnostics also maintain a spectral health monitor
 
 `asupersync-macros/` provides proc macros for ergonomic structured concurrency:
 
-<!-- Illustrative: `worker_a`, `worker_b`, `task_a` and `task_b` are user code, and
-     `scope!` needs the `&mut RuntimeState` that lab and custom runtimes expose.
-     See docs/macro-dsl.md. -->
-```rust,ignore
-use asupersync::{join, race, scope, spawn, Cx};
-use asupersync::runtime::RuntimeState;
+```rust
+use asupersync::channel::oneshot;
+use asupersync::{join, main, race, scope};
 
-async fn macro_example(cx: &Cx, state: &mut RuntimeState) {
+#[main]
+async fn main(cx: &asupersync::Cx) {
     // `join!` awaits futures side by side and returns all their outputs.
-    let (a, b) = join!(worker_a(), worker_b());
+    let (a, b) = join!(async { 1 }, async { 2 });
+    assert_eq!(a + b, 3);
 
-    // `spawn!` inside `scope!` creates region-owned tasks; the scope does not
-    // return until they are done. A `TaskHandle` is not a future to `join!`.
-    scope!(cx, state: state, {
-        let _task = spawn!(async { worker_a().await });
+    // `scope!` names the current region. A task started in it belongs to that
+    // region, which does not close before the task has ended.
+    let answer = scope!(cx, {
+        let mut task = cx.spawn_in(&scope, |_| async { 42 }).expect("spawn a task");
+        task.join(cx).await.expect("the task ends well")
     });
+    assert_eq!(answer, 42);
 
     // Each branch gets its own child `Cx`, so a losing branch observes its
     // cancellation and is drained before `race!` returns.
+    let (_silent, mut never) = oneshot::channel::<()>();
     let winner = race!(cx, {
-        move |child| task_a(child),
-        move |child| task_b(child),
+        move |_child| async move { "fast" },
+        move |child| async move {
+            let _ = never.recv(&child).await;
+            "slow"
+        },
     });
-    let _ = winner;
+    assert_eq!(winner.expect("one branch wins"), "fast");
 }
 ```
 
-These macros are available in the default feature set. The default production
-feature set is intentionally limited to `proc-macros` plus
-`nightly-outcome-try` plus the empty compatibility markers `runtime-core` and
-`native-runtime`, plus `process`; test-only internals are opt-in. The two
-markers gate nothing yet. They are on by default so that default builds keep
-those modules when the planned runtime split puts them behind the markers.
-The host child-process module (`asupersync::process`) remains available in
-existing native feature selections, including bare `default-features = false`
-consumers. To deliberately omit it, select `slim-runtime-profile` with defaults
-off and leave `process` out. Selecting `process` restores the module in that
-profile. This first module reduction excludes no shared dependency and makes
-no no-thread, heap-size or minimal-runtime claim. If you opt out of default
-features and need the macros, re-enable `proc-macros` explicitly.
+These macros are available in the default feature set, which holds the whole
+runtime; test-only internals are opt-in. [Feature Flags](#feature-flags) lists
+what each feature adds.
+The host child-process module (`asupersync::process`) needs `native-runtime`, so
+it is in every native build with the default features or with `full-runtime`. A
+build with `default-features = false` and no further feature leaves it out, and
+so does `slim-runtime-profile` with defaults off. Selecting `process` restores
+the module in both. Neither selection makes a no-thread, heap-size or
+minimal-runtime claim. If you opt out of default features and need the macros,
+re-enable `proc-macros` explicitly; `#[lab_test]` also needs `full-runtime`,
+which holds the lab.
 
 Cargo unifies dependency features within a build. Select the reduced profile
 from a final device binary and build host tools separately; a host consumer in
@@ -2670,8 +2790,8 @@ the module for every consumer sharing that Asupersync instance.
 Current contract:
 
 - Supported root macros in `proc-macros` builds are `scope!`, `spawn!`, `join!`, `join_all!`, `race!`, and `select!`; the root also exports the `#[main]`, `#[test]`, and `#[lab_test]` entry attributes.
-- `scope!` binds a `Scope` for the current region; it does not create a fresh child-region boundary. Use `Scope::region(...)` when you need quiescence on scope exit.
-- `spawn!` requires runtime state (`state: &mut RuntimeState` or ambient `__state`) in addition to `Cx`.
+- `scope!` binds a `Scope` for the current region; it does not create a fresh child-region boundary, and it does not wait for the tasks started in it. Use `Cx::open_child_region(...)` when you need quiescence before the parent ends.
+- `spawn!` requires runtime state (`state: &mut RuntimeState` or ambient `__state`) in addition to `Cx`. Only a lab or test harness holds that; a running program uses `cx.spawn(...)` or `cx.spawn_in(&scope, ...)`.
 - `join!` and `join_all!` pin every branch once and poll all unfinished branches concurrently inside one `poll_fn`; neither macro serializes branches.
 - `race!` expands only to the drain-correct `Cx::race_drained*` family: spawned losers are protocol-cancelled and drained before return. Prefer the factory form (`move |child| work(child)`), where each branch receives its own child `Cx`: loser cancellation targets the branch's task, so a prebuilt branch awaiting on the caller's `cx` never observes it and the drain waits for that branch to finish on its own. Each branch runs in its own child region, so the drain also cancels and awaits the tasks a losing branch spawned through its own `Cx`; tasks the winner spawned keep running and its region closes once they finish (a caller region with admission limits keeps branches in that region instead). On a `race!` `timeout:` expiry, the factory form cancels and drains every branch and returns `Err(JoinError::Cancelled(_))`; the prebuilt form abandons the race by drop.
 - Blocking `select!` is also drain-correct; its `else` form instead polls each branch exactly once in source order, returns immediately, and drops all still-pending branches without draining.
@@ -2759,6 +2879,51 @@ deterministic lab runtime.
 | Registry | Names as leases: reserve, then commit or abort. A name in `TrackedNameRegistry` is a runtime obligation, so region close checks it ([guide](./docs/tracked_names.md)). A raw `NameRegistry` lease is not: dropping it unresolved panics |
 | call/cast | Request/response and mailbox protocols with bounded drain on cancel |
 
+A supervisor that restarts its worker once:
+
+```rust
+use asupersync::runtime::{RuntimeState, SpawnError};
+use asupersync::supervision::{
+    ChildSpec, ManagedChildBinding, ManagedGeneration, ManagedRestartMode, SupervisionConfig,
+    SupervisorBuilder,
+};
+use asupersync::types::policy::FailFast;
+use asupersync::{Cx, Outcome, Scope, TaskId, main};
+
+// A `ChildSpec` asks for a start function. A managed supervisor starts its children through
+// their bindings and never calls it.
+fn not_used(
+    _: &Scope<'static, FailFast>,
+    _: &mut RuntimeState,
+    _: &Cx,
+) -> Result<TaskId, SpawnError> {
+    unreachable!("a managed child starts through its binding")
+}
+
+async fn worker(_cx: Cx, generation: ManagedGeneration) -> Outcome<(), &'static str> {
+    if generation.number == 1 {
+        return Outcome::Err("the connection was lost");
+    }
+    Outcome::Ok(())
+}
+
+#[main]
+async fn main(cx: &Cx) -> Result<(), Box<dyn std::error::Error>> {
+    // `Transient`: again after an error or a panic, not after success or cancellation.
+    let binding = ManagedChildBinding::new("worker", ManagedRestartMode::Transient, worker);
+    let supervisor = SupervisorBuilder::new("service")
+        .child(ChildSpec::new("worker", not_used))
+        .compile()? // A `CompiledSupervisor`: names, start order and dependencies are checked.
+        .bind_managed(vec![binding], SupervisionConfig::default())?;
+
+    let report = supervisor.run(cx).await; // Returns when no child runs any more.
+    assert!(report.outcome.is_ok());
+    assert_eq!((report.started, report.joined), (2, 2));
+    assert_eq!(report.restart_batches, 1);
+    Ok(())
+}
+```
+
 ### Managed GenServer generations
 
 `Cx::spawn_managed_gen_server(factory, config)` runs a request/reply service
@@ -2774,17 +2939,58 @@ the caller observes `NoReply`. Use `begin_call` when reply observation itself
 must survive cancellation without submitting the request again. Callers still
 need a non-root region for reply obligations.
 
-```rust,ignore
-let config = ManagedGenServerConfig::new(
-    64, SupervisionConfig::default(), Budget::MINIMAL,
-);
-let mut service = cx.spawn_managed_gen_server(Counter::new, config)?;
-let reference = service.server_ref();
-let ready = service.wait_ready(&cx).await?;
-let reply = reference.call(&cx, Request::Total).await?;
-// After a failure, wait_ready_after(&cx, ready.generation) observes a replacement.
-service.stop();
-let report = service.join(&cx).await?;
+```rust
+use asupersync::gen_server::{GenServer, ManagedGenServerConfig, Reply, SystemMsg};
+use asupersync::supervision::SupervisionConfig;
+use asupersync::{Budget, Cx};
+use std::future::Future;
+use std::pin::Pin;
+
+#[derive(Default)]
+struct Counter {
+    total: u64,
+}
+
+enum Request {
+    Add(u64),
+    Total,
+}
+
+impl GenServer for Counter {
+    type Call = Request;
+    type Reply = u64;
+    type Cast = ();
+    type Info = SystemMsg;
+
+    fn handle_call(
+        &mut self,
+        _cx: &Cx,
+        request: Request,
+        reply: Reply<u64>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        if let Request::Add(amount) = request {
+            self.total += amount;
+        }
+        let _ = reply.send(self.total);
+        Box::pin(async {})
+    }
+}
+
+// `cx` belongs to a task in a non-root region.
+async fn count(cx: &Cx) -> Result<(), Box<dyn std::error::Error>> {
+    let config = ManagedGenServerConfig::new(64, SupervisionConfig::default(), Budget::MINIMAL);
+    let mut service = cx.spawn_managed_gen_server(Counter::default, config)?;
+    let reference = service.server_ref();
+    let ready = service.wait_ready(cx).await?;
+    cx.trace(&format!("generation {} is ready", ready.generation));
+    reference.call(cx, Request::Add(2)).await?;
+    assert_eq!(reference.call(cx, Request::Total).await?, 2);
+    // After a failure, wait_ready_after(cx, ready.generation) observes a replacement.
+    service.stop();
+    let report = service.join(cx).await?;
+    assert!(report.task_outcome.is_ok());
+    Ok(())
+}
 ```
 
 Inspect `report.server`, `report.supervision`, and `report.task_outcome`
@@ -3054,8 +3260,8 @@ left; add `full-runtime` to get the rest back.
 | `nightly-outcome-try` | `Outcome` `Try`/residual impls that enable `?`; active only on a nightly compiler (on stable the crate builds without them) | Yes |
 | `runtime-core` | Compatibility marker for the planned runtime module split; gates nothing yet | Yes |
 | `native-runtime` | The operating system side: the polling reactor, sockets, `net` and `process`; a compile error on wasm32 browser builds | Yes |
-| `process` | Retains host child-process APIs in the explicit slim profile; existing native feature selections retain them either way; always absent on wasm32 | Yes |
-| `slim-runtime-profile` | Explicit reduced native module surface; currently omits child-process support unless `process` is also enabled; no dependency or memory-size guarantee | No |
+| `process` | The child-process module `asupersync::process`, also in the explicit slim profile; always absent on wasm32 | Yes |
+| `slim-runtime-profile` | For small devices, with defaults off: the core with `native-runtime`, without child processes unless `process` is also enabled; no memory-size guarantee | No |
 | `tower` | Tower `Service` adapter support | No |
 | `trace-compression` | LZ4 compression for trace files | No |
 | `debug-server` | Selects `full-runtime` and gates nothing itself; the debug HTTP server (`web::debug`) is in every default build | No |
@@ -3161,29 +3367,40 @@ See `docs/api_audit.md` for the current public API audit and stability notes.
 
 ```rust
 use asupersync::{
+    // Resource management
+    Budget,
+    // Cancellation
+    CancelKind,
+    CancelReason,
+
     // Capability context
-    Cx, Scope,
+    Cx,
+    // Error handling
+    Error,
+    ErrorKind,
+    // Testing
+    LabConfig,
+    LabRuntime,
+
+    ObligationId,
 
     // Outcome types (four-valued result)
-    Outcome, OutcomeError, PanicPayload, Severity, join_outcomes,
-
-    // Cancellation
-    CancelKind, CancelReason,
-
-    // Resource management
-    Budget, Time,
-
-    // Error handling
-    Error, ErrorKind, Recoverability,
-
-    // Identifiers
-    RegionId, TaskId, ObligationId,
-
-    // Testing
-    LabConfig, LabRuntime,
-
+    Outcome,
+    OutcomeError,
+    PanicPayload,
     // Policy
     Policy,
+    Recoverability,
+
+    // Identifiers
+    RegionId,
+    Scope,
+
+    Severity,
+    TaskId,
+    Time,
+
+    join_outcomes,
 };
 ```
 
@@ -3286,7 +3503,7 @@ and terminal transition to locate the owner or adapter that lost it. Ordinary
 MPSC permit destruction aborts and resolves the reservation; dropping that
 permit is a supported path, not itself a leak.
 
-<!-- Illustrative fragment: `tx`, `cx` and `message` come from the surrounding code. -->
+<!-- Illustrative fragment: `tx`, `cx` and `message` come from the surrounding code (asupersync-bi2462.238). -->
 ```rust,ignore
 // Abort an unused reservation and release its capacity.
 let permit = tx.reserve(cx).await?;
@@ -3302,7 +3519,7 @@ let outcome = permit.send(message);
 
 A region is stuck waiting for children that won't complete.
 
-<!-- Illustrative fragment: runs inside a task that has a `cx`. -->
+<!-- Illustrative fragment: runs inside a task that has a `cx` (asupersync-bi2462.238). -->
 ```rust,ignore
 // Check for: infinite loops without checkpoints
 loop {
@@ -3315,7 +3532,7 @@ loop {
 
 A task is holding obligations but not making progress.
 
-<!-- Illustrative fragment: `tx`, `cx`, `other_thing` and `msg` come from the surrounding code. -->
+<!-- Illustrative fragment: `tx`, `cx`, `other_thing` and `msg` come from the surrounding code (asupersync-bi2462.238). -->
 ```rust,ignore
 // Check for: awaiting something that will never resolve
 // while holding a permit/lock
@@ -3329,7 +3546,7 @@ let outcome = permit.send(msg);
 
 Same seed should give same execution. If not:
 
-<!-- Illustrative fragment: runs inside a task that has a `cx`. -->
+<!-- Illustrative fragment: runs inside a task that has a `cx` (asupersync-bi2462.238). -->
 ```rust,ignore
 // Check for: time-based operations
 // WRONG: uses wall-clock time
@@ -3341,7 +3558,7 @@ let now = cx.now();
 
 Also check for ambient randomness:
 
-<!-- Illustrative fragment: the WRONG line names a crate asupersync does not depend on. -->
+<!-- Illustrative fragment: the WRONG line names a crate asupersync does not depend on (asupersync-bi2462.238). -->
 ```rust,ignore
 // WRONG: ambient entropy breaks determinism
 let id = rand::random::<u64>();

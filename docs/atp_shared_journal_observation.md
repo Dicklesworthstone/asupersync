@@ -10,6 +10,8 @@ file handoff. It does not implement another transfer engine, file backend, wire
 format, listener, or restart catalog. The observer does not read or synchronize
 files and cannot mutate a journal, deliver a byte, or initiate/retry publication.
 
+The samples below need the `tls` feature of `asupersync`.
+
 ## Why the persisted view is separate
 
 A receiver may have flushed an epoch but failed to persist its new checkpoint.
@@ -36,33 +38,53 @@ because an old journal failed to open. Retain an observer before transferring
 ownership. A schematic single-key factory is:
 
 ```rust
+use asupersync::Cx;
+use asupersync::net::atp::sdk::native_auth::live::LiveStreamReceiver;
+use asupersync::net::atp::sdk::native_auth::live::commit::resume::receiver_journal::file::ReceiverJournalFile;
+use asupersync::net::atp::sdk::native_auth::live::commit::resume::service::{
+    ResumeServiceConfig, ResumeSessionKey,
+};
 use std::collections::BTreeMap;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use asupersync::Cx;
-use asupersync::net::atp::sdk::native_auth::live::commit::resume::receiver_journal::file::ReceiverJournalFile;
 
-// Outside runtime workers: retain the original journal, data inode and key.
-let journal = ReceiverJournalFile::open_existing(journal_path, data_path)?;
-let observer = journal.observer();
-let files = Arc::new(Mutex::new(BTreeMap::from([(original_key, journal)])));
+// `journal` was reopened outside runtime workers, with `ReceiverJournalFile::open_existing`.
+// It holds the original journal and data inode of `original_key`.
+async fn serve_one(
+    cx: &Cx,
+    authority: &LiveStreamReceiver,
+    bind_address: SocketAddr,
+    service_limits: ResumeServiceConfig,
+    original_key: ResumeSessionKey,
+    journal: ReceiverJournalFile,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let observer = journal.observer();
+    let files = Arc::new(Mutex::new(BTreeMap::from([(original_key, journal)])));
 
-// Inside the owning task: the shared service supplies the listener and credits.
-let scope = cx.scope();
-let mut service = authority
-    .bind_resumable_service::<_>(&cx, bind_address, service_limits)
-    .await?;
-let factory = move |_: Cx, authenticated_key| {
-    let files = Arc::clone(&files);
-    async move {
-        let journal = files.lock().unwrap().remove(&authenticated_key)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
-        journal.into_service_session().await
-    }
-};
-let completion = service.next_journaled(&cx, &scope, factory).await?;
-// Inspect the canonical completion independently of observer.checkpoint().
-// Continue driving, then stop/cancel and drain_next until None as usual.
+    // The shared service supplies the listener and credits.
+    let scope = cx.scope();
+    let mut service = authority
+        .bind_resumable_service(cx, bind_address, service_limits)
+        .await?;
+    let factory = move |_: Cx, authenticated_key: ResumeSessionKey| {
+        let files = Arc::clone(&files);
+        async move {
+            let journal = files
+                .lock()
+                .unwrap()
+                .remove(&authenticated_key)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
+            journal.into_service_session().await
+        }
+    };
+    let completion = service.next_journaled(cx, &scope, factory).await?;
+    // Inspect the canonical completion independently of the observer's checkpoint.
+    let _saved = observer.checkpoint()?;
+    assert!(completion.is_some(), "the service was not stopped");
+    // Continue driving, then stop/cancel and drain_next until None as usual.
+    Ok(())
+}
 ```
 
 A real application keeps the exact certificate/nonce-to-file mapping under its

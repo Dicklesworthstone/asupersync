@@ -168,12 +168,23 @@ If you are evaluating the preview public builder directly, inspect the truthful
 execution ladder before promoting it in your own crate:
 
 ```rust
-let ladder = RuntimeBuilder::new().inspect_browser_execution_ladder();
-let preferred = RuntimeBuilder::new()
-    .inspect_browser_execution_ladder_with_preferred_lane(
+use asupersync::runtime::RuntimeBuilder;
+use asupersync::runtime::builder::BrowserExecutionLane;
+
+fn main() {
+    let ladder = RuntimeBuilder::new().inspect_browser_execution_ladder();
+    let preferred = RuntimeBuilder::new().inspect_browser_execution_ladder_with_preferred_lane(
         BrowserExecutionLane::DedicatedWorkerDirectRuntime,
     );
-let selection = RuntimeBuilder::browser().build_selection();
+    println!("{ladder:#?}\n{preferred:#?}");
+
+    // Outside a browser there is no runtime, and the ladder says why.
+    let selection = RuntimeBuilder::browser().build_selection();
+    assert_eq!(
+        selection.runtime.is_some(),
+        selection.execution_ladder.supported
+    );
+}
 ```
 
 The minimum fields to log or inspect are:

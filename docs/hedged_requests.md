@@ -9,13 +9,27 @@ the implementation portion of R37b / `asupersync-bi2462.90`.
 the initial delay and both attempts. Starting the backup does not restart the
 timeout. For example, with two owned mutable channel receivers:
 
-```rust,ignore
-let result = cx.hedge_drained_with_timeout(
-    Duration::from_millis(25), // backup eligibility delay
-    Duration::from_secs(2),   // overall result deadline, not cleanup deadline
-    move |child| async move { primary.recv(&child).await },
-    move |child| async move { backup.recv(&child).await },
-).await;
+```rust
+use asupersync::channel::oneshot;
+use asupersync::main;
+use std::time::Duration;
+
+#[main]
+async fn main(cx: &asupersync::Cx) {
+    let (_silent, mut primary) = oneshot::channel::<&str>();
+    let (answer, mut backup) = oneshot::channel::<&str>();
+    answer.send(cx, "backup").expect("the receiver is open");
+
+    let result = cx
+        .hedge_drained_with_timeout(
+            Duration::from_millis(25), // backup eligibility delay
+            Duration::from_secs(2),    // overall result deadline, not cleanup deadline
+            move |child| async move { primary.recv(&child).await },
+            move |child| async move { backup.recv(&child).await },
+        )
+        .await;
+    assert_eq!(result.expect("one attempt answers in time"), Ok("backup"));
+}
 ```
 
 Use each supplied `child` for cancellation-aware operations. Capturing a

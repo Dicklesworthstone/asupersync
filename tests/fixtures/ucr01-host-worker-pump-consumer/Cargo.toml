@@ -8,3 +8,14 @@ publish = false
 
 [dependencies]
 asupersync = { path = "../../.." }
+
+[dev-dependencies]
+parking_lot = "0.12" # docs/named_supervision.md tells its reader to add it.
+
+# Each compiles the guides in src/NAME.rs with these features of asupersync and no others, so that a feature which
+# those guides do not name is missed here as it is by a reader (asupersync-bi2462.256). Build them one at a time.
+[features]
+databases = ["asupersync/postgres", "asupersync/mysql", "asupersync/sqlite"]
+metrics = ["asupersync/metrics"]
+supervision = ["asupersync/test-internals"]
+tls = ["asupersync/tls"]

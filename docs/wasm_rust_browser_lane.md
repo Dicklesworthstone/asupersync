@@ -137,33 +137,47 @@ its terminal methods (`inspect_execution_ladder`, `build_selection`, `build`)
 **consumes `self`**, so start from a fresh `RuntimeBuilder::browser()` per call.
 
 ```rust
+use asupersync::WasmAbiVersion;
 use asupersync::runtime::RuntimeBuilder;
-use asupersync::runtime::builder::BrowserExecutionLane;
+use asupersync::runtime::builder::{BrowserExecutionLane, BrowserRuntimeBuildError};
 
-// 1) Inspect the truthful execution ladder with no side effects.
-let ladder = RuntimeBuilder::browser().inspect_execution_ladder();
-// Useful fields: ladder.supported, ladder.selected_lane, ladder.host_role,
-//                ladder.reason_code, ladder.preferred_lane,
-//                ladder.downgrade_order, ladder.message.
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 1) Inspect the truthful execution ladder with no side effects.
+    let ladder = RuntimeBuilder::browser().inspect_execution_ladder();
+    // Useful fields: ladder.supported, ladder.selected_lane, ladder.host_role,
+    //                ladder.reason_code, ladder.preferred_lane,
+    //                ladder.downgrade_order, ladder.message.
 
-// 2) No-throw selection: get diagnostics AND (when supported) a runtime.
-let selection = RuntimeBuilder::browser().build_selection();
-if let Some(runtime) = selection.runtime {
-    // Structured-concurrency root over the WASM ABI dispatcher.
-    let scope = runtime.enter_scope(Some("app-root"))?;
-    // ... drive task lifecycle / fetch / websocket through the ABI exports ...
-    runtime.close_scope(&scope)?;
-    runtime.close()?;
-} else {
-    // Fail-closed: inspect selection.error / selection.execution_ladder.
-    eprintln!("browser runtime unavailable: {}", selection.execution_ladder.message);
+    // 2) No-throw selection: get diagnostics AND (when supported) a runtime.
+    let selection = RuntimeBuilder::browser().build_selection();
+    if let Some(runtime) = selection.runtime {
+        // Structured-concurrency root over the WASM ABI dispatcher.
+        let scope = runtime.enter_scope(Some("app-root"))?;
+        // ... drive task lifecycle / fetch / websocket through the ABI exports ...
+        runtime.close_scope(&scope)?;
+        runtime.close()?;
+    } else {
+        // Fail-closed: inspect selection.error / selection.execution_ladder.
+        eprintln!(
+            "browser runtime unavailable: {}",
+            selection.execution_ladder.message
+        );
+    }
+
+    // 3) Fallible build (same selection, but returns Result).
+    let built = RuntimeBuilder::browser()
+        .consumer_version(WasmAbiVersion::CURRENT) // optional: pin ABI
+        .preferred_lane(BrowserExecutionLane::BrowserMainThreadDirectRuntime) // optional
+        .build();
+    if !ladder.supported {
+        // Every host that is not a browser ends here.
+        assert!(matches!(
+            built,
+            Err(BrowserRuntimeBuildError::Unsupported { .. })
+        ));
+    }
+    Ok(())
 }
-
-// 3) Fallible build (same selection, but returns Result).
-let runtime = RuntimeBuilder::browser()
-    .consumer_version(asupersync::WasmAbiVersion::CURRENT) // optional: pin ABI
-    .preferred_lane(BrowserExecutionLane::BrowserMainThreadDirectRuntime) // optional
-    .build()?; // Err(BrowserRuntimeBuildError::Unsupported { .. }) on a non-browser host
 ```
 
 ### `BrowserRuntimeBuilder` API

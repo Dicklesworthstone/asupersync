@@ -64,6 +64,7 @@ must_use_candidate = "allow"
 missing_panics_doc = "allow"
 
 [dev-dependencies]
-asupersync = { version = "0.7.0", path = "..", features = ["test-internals"] }
+# All but `test-internals` are for the guides whose samples src/lib.rs compiles. `remote-service` brings `tls`.
+asupersync = { version = "0.7.0", path = "..", features = ["test-internals", "remote-service", "http3", "postgres"] }
 futures-lite = "2"
 hyper = { version = "1", features = ["http2", "client", "server"] }

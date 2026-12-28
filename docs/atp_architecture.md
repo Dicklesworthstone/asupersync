@@ -105,9 +105,11 @@ happens on `main`.
 ### Planned module families and write boundaries
 
 The design intentionally reserves the following module families even when their
-full implementations are not committed yet. A bead may create one of these
-modules only when it also lands unit tests, e2e or lab proof where applicable,
-and a contributor-guide row.
+full implementations are not committed yet. Most of them have code on `main` by
+now, and some of it is in other files than were intended here:
+[`atp_contributor_guide.md`](atp_contributor_guide.md) names the files that exist.
+A bead may create one of these modules only when it also lands unit tests, e2e or
+lab proof where applicable, and a contributor-guide row.
 
 | Planned boundary | Owner workstream | Intended modules | Required proof shape |
 | --- | --- | --- | --- |

@@ -534,7 +534,7 @@ let report = lab(42)
     .with_cancellation_injection(InjectionStrategy::AllPoints)
     .run_owned(|injector| InstrumentedFuture::new(async { 7 }, injector));
 let json = report.to_json();
-println!("{}", serde_json::to_string_pretty(&json).unwrap());
+println!("{json:#}");
 assert_eq!(json["summary"]["verdict"], "PASS");
 ```
 
@@ -598,7 +598,7 @@ fn cancellation_injection_ci() {
 
     if !report.all_passed() {
         // Output JSON for CI parsing
-        eprintln!("{}", serde_json::to_string_pretty(&report.to_json()).unwrap());
+        eprintln!("{:#}", report.to_json());
         panic!("Cancellation injection tests failed. Seed: {seed}");
     }
 }

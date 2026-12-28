@@ -33,7 +33,7 @@ cannot accidentally be started against another topology's readiness views.
 
 ## Use
 
-```rust,ignore
+```rust
 use asupersync::cx::worker_readiness::dependencies::supervisor::{
     InitializedChildBinding, InitializedRunResult, InitializedStartConfig,
     InitializedTopologyLimits,
@@ -41,7 +41,7 @@ use asupersync::cx::worker_readiness::dependencies::supervisor::{
 use asupersync::supervision::{
     BackoffStrategy, ManagedRestartMode, SupervisionConfig, SupervisorBuilder,
 };
-use asupersync::{Budget, Cx, Outcome};
+use asupersync::{Budget, Outcome, main};
 use std::time::Duration;
 
 type Failure = Box<InitializedRunResult<&'static str>>;
@@ -54,7 +54,8 @@ fn classify(result: InitializedRunResult<&'static str>) -> Outcome<(), Failure> 
     }
 }
 
-async fn application(cx: &Cx) {
+#[main]
+async fn main(cx: &asupersync::Cx) {
     let worker = InitializedChildBinding::new(
         "index",
         ManagedRestartMode::Temporary,
@@ -69,17 +70,25 @@ async fn application(cx: &Cx) {
     );
     let prepared = SupervisorBuilder::new("service")
         .child(worker.spec())
-        .compile().unwrap()
+        .compile()
+        .unwrap()
         .bind_initialized_owned(
             vec![worker],
-            SupervisionConfig::new(0, Duration::from_secs(60))
-                .with_backoff(BackoffStrategy::None),
-            InitializedTopologyLimits { max_children: 1, max_edges: 0 },
-        ).unwrap();
+            SupervisionConfig::new(0, Duration::from_secs(60)).with_backoff(BackoffStrategy::None),
+            InitializedTopologyLimits {
+                max_children: 1,
+                max_edges: 0,
+            },
+        )
+        .unwrap();
 
-    let mut running = match prepared.start(cx, InitializedStartConfig::new(
-        Duration::from_secs(5), Budget::INFINITE,
-    )).await {
+    let started = prepared
+        .start(
+            cx,
+            InitializedStartConfig::new(Duration::from_secs(5), Budget::INFINITE),
+        )
+        .await;
+    let mut running = match started {
         Ok(running) => running,
         Err(error) => {
             // Inspect error.cause, error.cancellation and error.cleanup.
@@ -96,7 +105,7 @@ async fn application(cx: &Cx) {
 }
 ```
 
-The example is retained source, not an executed compile claim. Resource-bearing
+The documentation tests compile this example; they do not run it. Resource-bearing
 initializers still own partial-acquisition cleanup. The existing initialized
 worker adapter hands late successful acquisition to run for cleanup without
 publishing Ready after cancellation.

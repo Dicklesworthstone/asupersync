@@ -7,7 +7,11 @@
 
 ## Stages
 
-The compiler is two pure, inspectable stages plus one runtime-bound lowering:
+The compiler is two pure, inspectable stages plus one runtime-bound lowering.
+This document describes the lowering into the builder-style `AppSpec`. The other
+way from the same plan to a running application is `AppSpecV1::bind_managed`: it
+takes the implementations of the work units and starts and restarts them itself
+([`appspec_v1.md`](appspec_v1.md)).
 
 1. **Validate** — `AppSpecV1::validate()` enforces every cross-field invariant
    serde cannot express: schema discriminator, unique names, resolvable
@@ -76,8 +80,8 @@ an artifact row for the lab fixture/proof layer (A3).
   supervision groups, but `compile_with_child_specs` lowers only a single group
   into the current builder `AppSpec`. A multi-group manifest fails closed with
   `UnsupportedRuntimeMapping` rather than silently flattening a restart
-  boundary. Lowering nested sub-supervisors awaits a dedicated runtime
-  sub-supervisor factory surface.
+  boundary. `AppSpecV1::bind_managed_groups` runs such a manifest, with one
+  supervision configuration for each group.
 - **Stop-on-failure groups** — `restart_policy: stop` has no builder mapping yet
   and fails closed (`UnsupportedRuntimeMapping`).
 - **Child-factory mismatch** — missing, duplicate, or unexpected factories all

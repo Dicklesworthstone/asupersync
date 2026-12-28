@@ -371,21 +371,24 @@ fn mr_pr_05_process_error_type() {
 
 #[test]
 fn mr_sg_01_signal_kind_enum_variants() {
-    // Validates MR-SG-01: SignalKind uses enum variants, not constructor functions
-    // All 10 variants must exist and be distinct
+    // Validates MR-SG-01: each of the 10 kinds is an enum variant, and Tokio's constructor
+    // function for it, where Tokio has one, returns that variant.
     let kinds = [
-        SignalKind::Interrupt,
-        SignalKind::Terminate,
-        SignalKind::Hangup,
-        SignalKind::Quit,
-        SignalKind::User1,
-        SignalKind::User2,
-        SignalKind::Child,
-        SignalKind::WindowChange,
-        SignalKind::Pipe,
-        SignalKind::Alarm,
+        (SignalKind::Interrupt, SignalKind::interrupt()),
+        (SignalKind::Terminate, SignalKind::terminate()),
+        (SignalKind::Hangup, SignalKind::hangup()),
+        (SignalKind::Quit, SignalKind::quit()),
+        (SignalKind::User1, SignalKind::user_defined1()),
+        (SignalKind::User2, SignalKind::user_defined2()),
+        (SignalKind::Child, SignalKind::child()),
+        (SignalKind::WindowChange, SignalKind::window_change()),
+        (SignalKind::Pipe, SignalKind::pipe()),
+        (SignalKind::Alarm, SignalKind::alarm()),
     ];
-    let set: HashSet<_> = kinds.iter().collect();
+    for (variant, constructed) in &kinds {
+        assert_eq!(variant, constructed);
+    }
+    let set: HashSet<_> = kinds.iter().map(|(variant, _)| variant).collect();
     assert_eq!(set.len(), 10);
 }
 

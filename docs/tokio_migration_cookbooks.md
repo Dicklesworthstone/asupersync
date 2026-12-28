@@ -12,6 +12,9 @@
 with concrete before/after examples, anti-patterns, failure-mode guidance, and
 structured-log expectations.
 
+The Asupersync samples are compiled with the features `http3`, `tls` and
+`postgres`, as doctests of `asupersync-tokio-compat`.
+
 ---
 
 ## 1. Scope
@@ -59,24 +62,33 @@ equivalents while preserving backpressure semantics and zero-copy patterns.
 
 | Recipe | From | To | Notes |
 |--------|------|-----|-------|
-| R2-01 | tokio::io::AsyncRead | asupersync::io::AsyncRead | Trait-compatible |
-| R2-02 | tokio::io::AsyncWrite | asupersync::io::AsyncWrite | Trait-compatible |
+| R2-01 | tokio::io::AsyncRead | asupersync::io::AsyncRead | Same shape, another trait: R7-04 wraps a type that implements only one |
+| R2-02 | tokio::io::AsyncWrite | asupersync::io::AsyncWrite | As R2-01 |
 | R2-03 | tokio_util::codec | asupersync::codec | Encoder/Decoder traits |
-| R2-04 | tokio::io::copy | asupersync::io::copy | Zero-copy when possible |
+| R2-04 | tokio::io::copy | asupersync::io::copy | Copies through a buffer; `copy_buf` keeps what it has read when it is dropped |
 | R2-05 | tokio::net::TcpStream | asupersync::net::TcpStream | Direct replacement |
 
 ### 3.3 Before/After
 
-```rust
+```text
 // Before: tokio
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 let mut stream = tokio::net::TcpStream::connect("127.0.0.1:8080").await?;
 stream.write_all(b"hello").await?;
+```
 
+```rust,no_run
 // After: asupersync
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
-let mut stream = asupersync::net::TcpStream::connect("127.0.0.1:8080").await?;
-stream.write_all(b"hello").await?;
+use asupersync::net::TcpStream;
+
+async fn greet() -> std::io::Result<Vec<u8>> {
+    let mut stream = TcpStream::connect("127.0.0.1:8080").await?;
+    stream.write_all(b"hello").await?;
+    let mut answer = vec![0; 5];
+    stream.read_exact(&mut answer).await?;
+    Ok(answer)
+}
 ```
 
 ### 3.4 Anti-Patterns
@@ -127,19 +139,23 @@ preserving POSIX signal safety and process lifecycle management.
 | Recipe | From | To | Notes |
 |--------|------|-----|-------|
 | R3-01 | tokio::fs::read | asupersync::fs::read | Async file I/O |
-| R3-02 | tokio::fs::write | asupersync::fs::write | Atomic write option |
+| R3-02 | tokio::fs::write | asupersync::fs::write | `write_atomic` replaces a file in one step |
 | R3-03 | tokio::process::Command | asupersync::process::Command | Structured exit |
 | R3-04 | tokio::signal::ctrl_c | asupersync::signal::ctrl_c | Signal handler |
 | R3-05 | tokio::fs::metadata | asupersync::fs::metadata | TOCTOU-aware |
 
 ### 4.3 Before/After
 
-```rust
+```text
 // Before: tokio
 let contents = tokio::fs::read_to_string("config.toml").await?;
+```
 
+```rust,no_run
 // After: asupersync
-let contents = asupersync::fs::read_to_string("config.toml").await?;
+async fn read_config() -> std::io::Result<String> {
+    asupersync::fs::read_to_string("config.toml").await
+}
 ```
 
 ### 4.4 Anti-Patterns
@@ -190,22 +206,62 @@ implementations, preserving RFC 9000/9114 compliance.
 
 | Recipe | From | To | Notes |
 |--------|------|-----|-------|
-| R4-01 | quinn::Endpoint | asupersync::net::quic::Endpoint | QUIC transport |
-| R4-02 | h3::client | asupersync::http::h3_native | H3 client primitives (Tokio-free) |
-| R4-03 | h3::server | asupersync::http::h3_native | H3 server primitives (Tokio-free) |
-| R4-04 | quinn::Connection | asupersync::net::quic::Connection | Stream mux |
+| R4-01 | quinn::Endpoint | asupersync::net::quic_native::QuicUdpEndpoint | The UDP socket of one client; a server has `ManagedQuicEndpoint` |
+| R4-02 | h3::client | asupersync::http::h3::NativeH3Client | One exchange on a connection of its own (Tokio-free) |
+| R4-03 | h3::server | asupersync::web::NativeH3Listener | Serves a `Router` (Tokio-free) |
+| R4-04 | quinn::Connection | asupersync::net::quic_native::NativeQuicUdpConnection | Its owner drives it; there is no task behind it |
 | R4-05 | QPACK encoder | asupersync::http::h3_native::{qpack_encode_field_section, qpack_decode_field_section} | Header compression |
 
 ### 5.3 Before/After
 
-```rust
+```text
 // Before: quinn + h3
 let endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
 let connection = endpoint.connect(addr, "example.com")?.await?;
+let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(connection)).await?;
+```
 
-// After: asupersync
-let endpoint = asupersync::net::quic::Endpoint::client("0.0.0.0:0".parse()?)?;
-let connection = endpoint.connect(addr, "example.com")?.await?;
+The connection is one owned value here, with no driver task beside it. The
+trust roots, the connection IDs and the transport parameters go into the
+handshake driver; `examples/http3_get.rs` is the whole program.
+
+```rust,no_run
+// After: asupersync with the features `http3` and `tls`
+use asupersync::Cx;
+use asupersync::bytes::Bytes;
+use asupersync::http::h3::{
+    H3RequestHead, NativeH3Client, NativeH3ClientConfig, NativeH3ClientResponse,
+};
+use asupersync::net::quic_core::ConnectionId;
+use asupersync::net::quic_native::handshake_driver::QuicHandshakeDriver;
+use asupersync::net::quic_native::{
+    NativeQuicConnectionConfig, NativeQuicUdpConnection, QuicUdpEndpoint, QuicUdpEndpointConfig,
+};
+
+async fn get(
+    cx: &Cx,
+    server: std::net::SocketAddr,
+    driver: QuicHandshakeDriver,
+    first_server_id: ConnectionId,
+    client_id: ConnectionId,
+    request: H3RequestHead,
+) -> Result<NativeH3ClientResponse, Box<dyn std::error::Error + Send + Sync>> {
+    let endpoint =
+        QuicUdpEndpoint::bind(cx, "0.0.0.0:0".parse()?, QuicUdpEndpointConfig::default()).await?;
+    let connection = NativeQuicUdpConnection::connect(
+        cx,
+        endpoint,
+        server,
+        driver,
+        first_server_id,
+        client_id,
+        NativeQuicConnectionConfig::default(),
+        b"h3",
+    )
+    .await?;
+    let client = NativeH3Client::new(connection, NativeH3ClientConfig::default())?;
+    Ok(client.execute(cx, request, Bytes::new()).await?)
+}
 ```
 
 ### 5.4 Anti-Patterns
@@ -257,24 +313,44 @@ layer equivalents. See dedicated runbook at
 | Recipe | From | To | Notes |
 |--------|------|-----|-------|
 | R5-01 | axum::Router | asupersync::web::Router | HTTP routing |
-| R5-02 | axum::extract::Json | asupersync::web::Json | Request extraction |
+| R5-02 | axum::extract::Json | asupersync::web::JsonExtract | Request extraction; `web::Json` is the response |
 | R5-03 | tonic::transport::Server | asupersync::grpc::Server | gRPC server |
 | R5-04 | tower::Layer | asupersync::service::Layer | Middleware |
 | R5-05 | tonic-web | asupersync::grpc::web | gRPC-web bridge |
 
 ### 6.3 Before/After
 
-```rust
+```text
 // Before: axum + tokio
 use axum::{Router, routing::get, Json};
 let app = Router::new().route("/api", get(handler));
 axum::serve(listener, app).await?;
-
-// After: asupersync
-use asupersync::web::{Router, routing::get, Json};
-let app = Router::new().route("/api", get(handler));
-asupersync::web::serve(listener, app).await?;
 ```
+
+```rust,no_run
+// After: asupersync
+use asupersync::http::h1::Http1Listener;
+use asupersync::runtime::Runtime;
+use asupersync::web::{FnHandler, Json, Router, get};
+
+fn hello() -> Json<&'static str> {
+    Json("hello")
+}
+
+#[asupersync::main]
+async fn main() -> std::io::Result<()> {
+    let app = Router::new().route("/api", get(FnHandler::new(hello)));
+    let listener =
+        Http1Listener::bind_upgradeable("127.0.0.1:8080", app.into_http1_handler()).await?;
+    let runtime = Runtime::current_handle().expect("the entry macro built a runtime");
+    listener.run(&runtime).await?;
+    Ok(())
+}
+```
+
+A handler is wrapped by its kind: `FnHandler` for a plain function,
+`AsyncCxFnHandler` for an async one that takes the request's `Cx`, and a number
+at the end of the name for each extractor.
 
 ### 6.4 Anti-Patterns
 
@@ -325,23 +401,37 @@ and message broker adapters with asupersync equivalents.
 
 | Recipe | From | To | Notes |
 |--------|------|-----|-------|
-| R6-01 | deadpool::Pool | asupersync::service::pool::Pool | Connection pool |
-| R6-02 | sqlx::PgPool | asupersync compatible pool | Postgres adapter |
-| R6-03 | redis::Client | asupersync compatible client | Redis adapter |
-| R6-04 | rdkafka::producer | asupersync compatible producer | Kafka adapter |
-| R6-05 | nats::Client | asupersync compatible client | NATS adapter |
+| R6-01 | deadpool::Pool | asupersync::database::AsyncDbPool | Connection pool |
+| R6-02 | sqlx::PgPool | asupersync::database::postgres::PgConnectionManager | The manager that makes R6-01 a Postgres pool |
+| R6-03 | redis::Client | asupersync::messaging::RedisClient | Each call takes the `Cx` |
+| R6-04 | rdkafka::producer | asupersync::messaging::KafkaProducer | Needs the feature `kafka`; without it a send returns an error |
+| R6-05 | nats::Client | asupersync::messaging::NatsClient | Each call takes the `Cx` |
 
 ### 7.3 Before/After
 
-```rust
+```text
 // Before: sqlx + tokio
 let pool = sqlx::PgPool::connect("postgres://...").await?;
 let row = sqlx::query("SELECT 1").fetch_one(&pool).await?;
-
-// After: asupersync
-let pool = asupersync::database::postgres::Pool::connect("postgres://...").await?;
-let row = pool.query("SELECT 1").fetch_one().await?;
 ```
+
+```rust,no_run
+// After: asupersync with the feature `postgres`
+use asupersync::Cx;
+use asupersync::database::postgres::PgConnectionManager;
+use asupersync::database::{AsyncDbPool, DbPoolConfig, PgRow};
+
+async fn first_row(cx: &Cx) -> Result<Option<PgRow>, Box<dyn std::error::Error + Send + Sync>> {
+    let manager = PgConnectionManager::from_url("postgres://app@localhost/app")?;
+    let pool = AsyncDbPool::new(manager, DbPoolConfig::with_max_size(10));
+    // The connection goes back to the pool when it is dropped.
+    let mut connection = pool.get(cx).await?;
+    Ok(connection.query_one(cx, "SELECT 1").await.into_result()?)
+}
+```
+
+`query_one` answers `None` for an empty result, where sqlx's `fetch_one` returns
+an error.
 
 ### 7.4 Anti-Patterns
 
@@ -403,15 +493,17 @@ Tokio island until they are replaced.
 
 ### 8.3 Before/After
 
-```rust
-// Before: bare tokio crate dependency
+```toml
+# Before: bare tokio crate dependency
 [dependencies]
 tokio = { version = "1", features = ["full"] }
+```
 
-// After: asupersync with compat bridge
+```toml
+# After: asupersync with compat bridge
 [dependencies]
-asupersync = "0.4.9"
-asupersync-tokio-compat = { version = "0.4.9", features = ["full"] }
+asupersync = "0.7.0"
+asupersync-tokio-compat = { version = "0.7.0", features = ["full"] }
 ```
 
 This dependency change alone does not let a Tokio-runtime-dependent library run
@@ -500,7 +592,7 @@ T7 when all of the following are true:
 ### 8.6 Anti-Patterns
 
 - AP-T7-01: Hiding a second runtime instead of making its lifecycle boundary explicit
-- AP-T7-02: Mixing tokio::spawn and asupersync::spawn without coordination
+- AP-T7-02: Mixing `tokio::spawn` and `Cx::spawn` without coordination
 - AP-T7-03: Not propagating cancellation across runtime boundary
 
 ### 8.7 Failure Modes
@@ -554,6 +646,34 @@ Each recipe includes explicit rollback criteria:
 - Error rate > 1%
 - Test failure in T8.12 e2e logging gates
 
+### 9.4 Every Replacement by Name
+
+The right-hand sides of all recipe tables. A name that goes away breaks the
+build of this page.
+
+```rust
+use asupersync::codec::{Decoder, Encoder};
+use asupersync::database::AsyncDbPool;
+use asupersync::database::postgres::PgConnectionManager;
+use asupersync::fs::{metadata, read, write, write_atomic};
+use asupersync::grpc::{Server, web as grpc_web};
+use asupersync::http::h3::NativeH3Client;
+use asupersync::http::h3_native::{qpack_decode_field_section, qpack_encode_field_section};
+use asupersync::io::{AsyncRead, AsyncWrite, copy, copy_buf};
+use asupersync::messaging::{KafkaProducer, NatsClient, RedisClient};
+use asupersync::net::TcpStream;
+use asupersync::net::quic_native::{ManagedQuicEndpoint, NativeQuicUdpConnection, QuicUdpEndpoint};
+use asupersync::process::Command;
+use asupersync::service::Layer;
+use asupersync::signal::ctrl_c;
+use asupersync::web::{Json, JsonExtract, NativeH3Listener, Router};
+use asupersync_tokio_compat::body_bridge::{IntoHttpBody, collect_body, collect_body_limited};
+use asupersync_tokio_compat::hyper_bridge::{AsupersyncExecutor, AsupersyncTimer};
+use asupersync_tokio_compat::io::{AsupersyncIo, TokioIo};
+use asupersync_tokio_compat::runtime::with_tokio_context;
+use asupersync_tokio_compat::tower_bridge::FromTower;
+```
+
 ---
 
 ## 10. User-Friction Assumptions
@@ -569,7 +689,7 @@ Each recipe includes explicit rollback criteria:
 
 ## 11. CI Commands
 
-```
+```bash
 rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_tokio_migration_cookbooks_docs cargo test --test tokio_migration_cookbook_enforcement -- --nocapture
 ```
 

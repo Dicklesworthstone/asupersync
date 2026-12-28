@@ -9,7 +9,11 @@
 
 **Transaction API update**: The explicit-state examples below describe the
 unreleased API after `v0.7.0`. See Section 4.2 for compatibility and borrowing
-boundaries; the original minimum-version note does not cover these additions.
+boundaries; the minimum version in Section 1 does not cover these additions.
+
+The Rust samples need the features `postgres`, `mysql` and `sqlite` of
+`asupersync`. A program outside this workspace compiles them with these
+features. A sample that needs a server is compiled and not run.
 
 ---
 
@@ -17,7 +21,7 @@ boundaries; the original minimum-version note does not cover these additions.
 
 Before migrating, ensure:
 
-1. `asupersync` is added to `Cargo.toml` (minimum version: `0.2.8`)
+1. `asupersync` is added to `Cargo.toml` (minimum version: `0.7.0`)
 2. Enable the required feature flags for your backends
 3. For incremental migration, add `asupersync-tokio-compat` with relevant features
 
@@ -38,13 +42,24 @@ All Asupersync async operations differ from Tokio-ecosystem crates in two ways:
 1. **Cancellation context (`&Cx`)**: Every async call takes a `&Cx` parameter for structured cancellation
 2. **Return type (`Outcome<T, E>`)**: Four outcomes: `Ok(T)`, `Err(E)`, `Cancelled(reason)`, and `Panicked(payload)`
 
-```rust
+```text
 // Tokio pattern:
 let rows = client.query("SELECT 1", &[]).await?;
-
-// Asupersync pattern:
-let rows = conn.query(&cx, "SELECT 1").await?;
 ```
+
+```rust,no_run
+// Asupersync pattern:
+use asupersync::database::{PgConnection, PgError};
+use asupersync::{Cx, Outcome};
+
+async fn count(conn: &mut PgConnection, cx: &Cx) -> Outcome<usize, PgError> {
+    let rows = conn.query(cx, "SELECT 1").await?;
+    Outcome::Ok(rows.len())
+}
+```
+
+`?` on an `Outcome` works in a function that returns an `Outcome` with the same
+error type. In a function that returns a `Result`, write `.await.into_result()?`.
 
 ---
 
@@ -55,21 +70,22 @@ let rows = conn.query(&cx, "SELECT 1").await?;
 #### Import Changes
 
 **Before (tokio-postgres)**:
-```rust
+```text
 use tokio_postgres::{Client, NoTls, Error, Row};
 use tokio_postgres::types::ToSql;
 ```
 
 **After (Asupersync)**:
 ```rust
-use asupersync::database::{PgConnection, PgConnectOptions, PgError, PgRow, PgValue};
-use asupersync::database::{ToSql, FromSql, SslMode};
+use asupersync::database::{
+    PgConnectOptions, PgConnection, PgError, PgFromSql, PgRow, PgToSql, PgValue, SslMode,
+};
 ```
 
 #### Connection
 
 **Before**:
-```rust
+```text
 let (client, connection) = tokio_postgres::connect(
     "host=localhost user=app dbname=mydb", NoTls
 ).await?;
@@ -77,9 +93,14 @@ tokio::spawn(async move { connection.await.unwrap(); });
 ```
 
 **After**:
-```rust
-let conn = PgConnection::connect(&cx, "postgres://app@localhost/mydb").await?;
-// No background task needed — connection management is internal
+```rust,no_run
+use asupersync::database::{PgConnection, PgError};
+use asupersync::{Cx, Outcome};
+
+async fn connect(cx: &Cx) -> Outcome<PgConnection, PgError> {
+    // No background task: the connection does its I/O while it is used.
+    PgConnection::connect(cx, "postgres://app@localhost/mydb").await
+}
 ```
 
 > **Caveat**: tokio-postgres requires spawning a background task for the connection driver. Asupersync handles this internally. Remove any `tokio::spawn(connection)` calls.
@@ -94,48 +115,71 @@ let conn = PgConnection::connect(&cx, "postgres://app@localhost/mydb").await?;
 | `client.prepare(sql)` | `conn.prepare(&cx, sql)` | Returns `PgStatement` |
 | `client.query(&stmt, &[])` | `conn.query_prepared(&cx, &stmt, &[])` | Execute prepared |
 
+```rust,no_run
+use asupersync::database::{PgConnection, PgError, PgRow};
+use asupersync::{Cx, Outcome};
+
+async fn adults(conn: &mut PgConnection, cx: &Cx, age: i32) -> Outcome<Vec<PgRow>, PgError> {
+    let sql = "SELECT name, age FROM users WHERE age >= $1";
+    let once = conn.query_params(cx, sql, &[&age]).await?;
+
+    // For a statement that runs often, the server parses it one time:
+    let statement = conn.prepare(cx, sql).await?;
+    let again = conn.query_prepared(cx, &statement, &[&age]).await?;
+    println!("{} {}", once.len(), again.len());
+    Outcome::Ok(again)
+}
+```
+
 #### Row Access
 
 **Before**:
-```rust
+```text
 let name: String = row.get(0);
 let age: i32 = row.get("age");
 ```
 
 **After**:
-```rust
-let name = row.get_str("name").unwrap();
-let age = row.get_i32("age").unwrap();
-// Or type-safe:
-let name: String = row.get_typed("name").unwrap();
+```rust,no_run
+use asupersync::database::{PgError, PgRow};
+
+fn person(row: &PgRow) -> Result<(String, i32), PgError> {
+    let name = row.get_str("name")?; // borrowed from the row
+    let age = row.get_i32("age")?;
+    // Or by the type you want, through `PgFromSql`:
+    let owned: String = row.get_typed("name")?;
+    assert_eq!(name, owned);
+    Ok((owned, age))
+}
 ```
 
-> **Caveat**: tokio-postgres uses generic `row.get::<_, T>(idx)` with compile-time type inference. Asupersync uses explicit typed accessors (`get_i32`, `get_str`, `get_bool`) or `get_typed::<T>()` via the `FromSql` trait.
+> **Caveat**: tokio-postgres uses generic `row.get::<_, T>(idx)` with compile-time type inference. Asupersync uses explicit typed accessors (`get_i32`, `get_str`, `get_bool`) or `get_typed::<T>()` via the `PgFromSql` trait. Each returns a `Result`: a missing column, another type or an unexpected NULL is an error, not a panic. For a column that can be NULL, ask for `Option<T>`.
 
 #### Transactions
 
 **Before**:
-```rust
+```text
 let tx = client.transaction().await?;
 tx.execute("INSERT INTO ...", &[]).await?;
 tx.commit().await?;
 ```
 
 **After**:
-```rust
-use asupersync::database::transaction::{
-    ScopedTransactionFuture, with_pg_transaction_with_state,
-};
+```rust,no_run
+use asupersync::database::transaction::{ScopedTransactionFuture, with_pg_transaction_with_state};
+use asupersync::database::{PgConnection, PgError};
+use asupersync::{Cx, Outcome};
 
-let sql = String::from("UPDATE accounts SET balance = balance + 100 WHERE id = $1");
-let account_id = 2_i64;
-let mut state = (sql.as_str(), &account_id);
-let outcome = with_pg_transaction_with_state(&mut conn, &cx, &mut state, |tx, cx, state| {
-    ScopedTransactionFuture::new(async move {
-        tx.execute_params(cx, state.0, &[state.1]).await
+async fn credit(conn: &mut PgConnection, cx: &Cx, account_id: i64) -> Outcome<u64, PgError> {
+    let sql = String::from("UPDATE accounts SET balance = balance + 100 WHERE id = $1");
+    let mut state = (sql.as_str(), &account_id);
+    with_pg_transaction_with_state(conn, cx, &mut state, |tx, cx, state| {
+        ScopedTransactionFuture::new(
+            async move { tx.execute_params(cx, state.0, &[state.1]).await },
+        )
     })
-}).await;
-// outcome is Outcome<u64, PgError>; SQL and the parameter remain caller-owned.
+    .await // SQL and parameter still belong to this function.
+}
 ```
 
 The helper owns finalization: a successful body is committed only while its
@@ -147,7 +191,7 @@ different cleanup boundary; see Section 4.2.
 #### Transaction Retry on Serialization Failure
 
 **Before** (manual retry):
-```rust
+```text
 loop {
     let tx = client.transaction().await?;
     match do_work(&tx).await {
@@ -159,22 +203,32 @@ loop {
 ```
 
 **After**:
-```rust
+```rust,no_run
 use asupersync::database::transaction::{
     RetryPolicy, ScopedTransactionFuture, TransactionReplaySafety,
     with_pg_transaction_retry_with_state,
 };
+use asupersync::database::{PgConnection, PgError};
+use asupersync::{Cx, Outcome};
 
-let policy = RetryPolicy::default_retry(); // 3 retries, 50ms base, 2s cap
-let sql = String::from("UPDATE accounts SET balance = balance + 100 WHERE id = $1");
-let account_id = 2_i64;
-let mut state = (sql.as_str(), &account_id);
-let outcome = with_pg_transaction_retry_with_state(
-    &mut conn, &cx, &policy, TransactionReplaySafety::ReplaySafe, &mut state,
-    |tx, cx, state| ScopedTransactionFuture::new(async move {
-        tx.execute_params(cx, state.0, &[state.1]).await
-    }),
-).await;
+async fn credit(conn: &mut PgConnection, cx: &Cx, account_id: i64) -> Outcome<u64, PgError> {
+    let policy = RetryPolicy::default_retry(); // 3 retries, 50ms base, 2s cap
+    let sql = String::from("UPDATE accounts SET balance = balance + 100 WHERE id = $1");
+    let mut state = (sql.as_str(), &account_id);
+    with_pg_transaction_retry_with_state(
+        conn,
+        cx,
+        &policy,
+        TransactionReplaySafety::ReplaySafe,
+        &mut state,
+        |tx, cx, state| {
+            ScopedTransactionFuture::new(
+                async move { tx.execute_params(cx, state.0, &[state.1]).await },
+            )
+        },
+    )
+    .await
+}
 ```
 
 `ReplaySafe` is appropriate here only because the callback's effect is confined
@@ -192,10 +246,28 @@ begin-time failures to retry before the body starts.
 | Manual SQLSTATE matching | `e.is_transient()` | Composite check |
 | Manual pattern matching | `e.is_connection_error()` | I/O + class 08 |
 
+```rust
+use asupersync::database::PgError;
+
+fn advice(error: &PgError) -> &'static str {
+    if error.is_unique_violation() {
+        "the row exists already"
+    } else if error.is_serialization_failure() {
+        "run the transaction again"
+    } else if error.is_connection_error() {
+        "connect again"
+    } else if error.is_transient() {
+        "try again"
+    } else {
+        "report it"
+    }
+}
+```
+
 #### Custom Types (ToSql/FromSql)
 
 **Before**:
-```rust
+```text
 impl tokio_postgres::types::ToSql for MyType {
     fn to_sql(&self, ty: &Type, out: &mut BytesMut)
         -> Result<IsNull, Box<dyn Error + Send + Sync>> { ... }
@@ -206,36 +278,48 @@ impl tokio_postgres::types::ToSql for MyType {
 
 **After**:
 ```rust
-impl asupersync::database::ToSql for MyType {
-    fn to_sql(&self) -> (asupersync::database::Format, Vec<u8>, asupersync::database::IsNull) {
-        (Format::Text, self.0.as_bytes().to_vec(), IsNull::No)
+use asupersync::database::{PgError, PgFormat, PgIsNull, PgToSql, pg_oid};
+
+struct Tag(String);
+
+impl PgToSql for Tag {
+    fn to_sql(&self, buf: &mut Vec<u8>) -> Result<PgIsNull, PgError> {
+        buf.extend_from_slice(self.0.as_bytes());
+        Ok(PgIsNull::No)
     }
-    fn oid(&self) -> u32 { asupersync::database::pg_oid::TEXT }
+
+    fn type_oid(&self) -> u32 {
+        pg_oid::TEXT
+    }
+
+    fn format(&self) -> PgFormat {
+        PgFormat::Text
+    }
 }
 ```
 
-> **Caveat**: The `ToSql`/`FromSql` trait signatures differ. Asupersync returns a tuple `(Format, Vec<u8>, IsNull)` instead of writing to `BytesMut`. OID declaration is explicit rather than macro-based.
+> **Caveat**: The trait signatures differ. `PgToSql::to_sql` appends to a `Vec<u8>`, not to a `BytesMut`, and gets no type argument: the implementation names its one OID in `type_oid`. The format is binary unless `format` says otherwise. The crate root of `database` exports both traits with the prefix `Pg`, because MySQL has a `ToSql` of its own.
 
 ### 2.2 From `sqlx` (PostgreSQL)
 
 #### Import Changes
 
 **Before (sqlx)**:
-```rust
+```text
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row, FromRow};
 ```
 
 **After**:
 ```rust
-use asupersync::database::{PgConnection, PgConnectOptions, PgRow, PgError};
-use asupersync::database::pool::{DbPool, DbPoolConfig, ConnectionManager};
+use asupersync::database::postgres::PgConnectionManager;
+use asupersync::database::{AsyncDbPool, DbPoolConfig, DbPoolError, PgConnection, PgError, PgRow};
 ```
 
 #### Connection Pool
 
 **Before**:
-```rust
+```text
 let pool = PgPoolOptions::new()
     .max_connections(20)
     .min_connections(5)
@@ -247,46 +331,35 @@ let row = sqlx::query("SELECT 1 AS n").fetch_one(&pool).await?;
 ```
 
 **After**:
-```rust
-// 1. Define a ConnectionManager implementation
-struct PgManager { url: String }
+```rust,no_run
+use std::time::Duration;
 
-impl ConnectionManager for PgManager {
-    type Connection = PgConnection;
-    type Error = PgError;
+use asupersync::Cx;
+use asupersync::database::postgres::PgConnectionManager;
+use asupersync::database::{AsyncDbPool, DbPoolConfig, PgRow};
 
-    fn connect(&self) -> Result<PgConnection, PgError> {
-        // Synchronous pool — blocking connect call
-        asupersync::runtime::block_on(|cx| async {
-            PgConnection::connect(&cx, &self.url).await
-        })
-    }
-    fn is_valid(&self, conn: &PgConnection) -> bool {
-        conn.is_connected()
-    }
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+async fn first_row(cx: &Cx) -> Result<Option<PgRow>, BoxError> {
+    let manager = PgConnectionManager::from_url("postgres://app@localhost/mydb")?;
+    let config = DbPoolConfig::with_max_size(20)
+        .min_idle(5)
+        .connection_timeout(Duration::from_secs(30))
+        .idle_timeout(Duration::from_secs(600));
+    let pool = AsyncDbPool::new(manager, config);
+    pool.warm_up(cx).await.into_result()?; // Open the idle connections now.
+
+    let mut conn = pool.get(cx).await?; // Goes back to the pool when dropped.
+    Ok(conn.query_one(cx, "SELECT 1 AS n").await.into_result()?)
 }
-
-// 2. Configure pool
-let config = DbPoolConfig::with_max_size(20)
-    .min_idle(5)
-    .connection_timeout(Duration::from_secs(30))
-    .idle_timeout(Duration::from_secs(600))
-    .validate_on_checkout(true);
-
-let pool = DbPool::new(PgManager { url: url.into() }, config);
-pool.warm_up(); // Pre-create min_idle connections
-
-// 3. Acquire and query
-let conn = pool.get()?;
-let rows = conn.query(&cx, "SELECT 1 AS n").await?;
 ```
 
-> **Caveat**: sqlx uses an async pool with integrated query execution. Asupersync's `DbPool` is synchronous (uses `std::sync::Mutex`) and generic over any `ConnectionManager`. You must implement `ConnectionManager` for your connection type.
+> **Caveat**: sqlx runs a query on the pool itself. Here you take a connection from the pool and run the query on that. `AsyncDbPool` needs a manager, and PostgreSQL and MySQL have one ready. The synchronous `DbPool` of Section 9 is for drivers whose `connect` blocks.
 
 #### `#[derive(FromRow)]` Replacement
 
 **Before**:
-```rust
+```text
 #[derive(sqlx::FromRow)]
 struct User { id: i64, name: String, email: String }
 
@@ -296,21 +369,31 @@ let user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
 ```
 
 **After**:
-```rust
-struct User { id: i64, name: String, email: String }
+```rust,no_run
+use asupersync::database::{PgConnection, PgError, PgRow};
+use asupersync::{Cx, Outcome};
+
+struct User {
+    id: i64,
+    name: String,
+    email: String,
+}
 
 impl User {
     fn from_row(row: &PgRow) -> Result<Self, PgError> {
         Ok(Self {
-            id: row.get_i64("id").ok_or_else(|| PgError::Protocol("missing id".into()))?,
-            name: row.get_str("name").unwrap_or_default().to_string(),
-            email: row.get_str("email").unwrap_or_default().to_string(),
+            id: row.get_typed("id")?,
+            name: row.get_typed("name")?,
+            email: row.get_typed("email")?,
         })
     }
 }
 
-let row = conn.query_one(&cx, "SELECT * FROM users WHERE id = $1").await?;
-let user = row.map(|r| User::from_row(&r)).transpose()?;
+async fn user(conn: &mut PgConnection, cx: &Cx, id: i64) -> Outcome<Option<User>, PgError> {
+    let sql = "SELECT id, name, email FROM users WHERE id = $1";
+    let row = conn.query_one_params(cx, sql, &[&id]).await?;
+    Outcome::Ok(row.as_ref().map(User::from_row).transpose()?)
+}
 ```
 
 > **Caveat**: Asupersync does not provide derive macros for row mapping. Implement `from_row` manually. This is more verbose but eliminates the compile-time query checking dependency.
@@ -332,37 +415,42 @@ sqlx's `query!()` and `query_as!()` macros validate SQL against a live database 
 #### Import Changes
 
 **Before (mysql_async)**:
-```rust
+```text
 use mysql_async::prelude::*;
 use mysql_async::{Pool, Opts, OptsBuilder, Row, Error};
 ```
 
 **After**:
 ```rust
-use asupersync::database::{MySqlConnection, MySqlConnectOptions, MySqlError, MySqlRow, MySqlValue};
-use asupersync::database::SslMode; // MySQL variant
+use asupersync::database::{
+    MySqlConnectOptions, MySqlConnection, MySqlError, MySqlRow, MySqlSslMode, MySqlValue,
+};
 ```
 
 #### Connection
 
 **Before**:
-```rust
+```text
 let pool = Pool::new("mysql://user:pass@localhost:3306/mydb");
 let mut conn = pool.get_conn().await?;
 ```
 
 **After**:
-```rust
-let mut conn = MySqlConnection::connect(&cx, "mysql://user:pass@localhost:3306/mydb").await?;
-// Or with explicit options:
-let opts = MySqlConnectOptions::parse("mysql://user:pass@localhost:3306/mydb")?;
-let mut conn = MySqlConnection::connect_with_options(&cx, opts).await?;
+```rust,no_run
+use asupersync::database::{MySqlConnectOptions, MySqlConnection, MySqlError};
+use asupersync::{Cx, Outcome};
+
+async fn connect(cx: &Cx) -> Outcome<MySqlConnection, MySqlError> {
+    // `MySqlConnection::connect(cx, url)` does both steps.
+    let options = MySqlConnectOptions::parse("mysql://user:pass@localhost:3306/mydb")?;
+    MySqlConnection::connect_with_options(cx, options).await
+}
 ```
 
 #### Queries
 
 **Before**:
-```rust
+```text
 let rows: Vec<Row> = conn.query("SELECT id, name FROM users").await?;
 let name: String = rows[0].get("name").unwrap();
 
@@ -373,12 +461,28 @@ let affected = conn.exec_first::<u64, _, _>(
 ```
 
 **After**:
-```rust
-let rows = conn.query(&cx, "SELECT id, name FROM users").await?;
-let name = rows[0].get_str("name").unwrap();
+```rust,no_run
+use asupersync::database::{MySqlConnection, MySqlError};
+use asupersync::{Cx, Outcome};
 
-let affected = conn.execute(&cx, "INSERT INTO users (name) VALUES ('alice')").await?;
-let affected = conn.execute(&cx, "UPDATE users SET name = 'bob' WHERE id = 1").await?;
+async fn rename(
+    conn: &mut MySqlConnection,
+    cx: &Cx,
+    id: i64,
+    name: &str,
+) -> Outcome<u64, MySqlError> {
+    let rows = conn
+        .query_static_sql(cx, "SELECT id, name FROM users")
+        .await?;
+    for row in &rows {
+        println!("{}: {}", row.get_i64("id")?, row.get_str("name")?);
+    }
+
+    let update = conn
+        .prepare(cx, "UPDATE users SET name = ? WHERE id = ?")
+        .await?;
+    conn.execute_prepared(cx, &update, &[&name, &id]).await
+}
 ```
 
 Asupersync exposes `prepare`, `execute_prepared`, and `query_prepared`
@@ -389,23 +493,28 @@ application-authored constants.
 #### Transactions
 
 **Before**:
-```rust
+```text
 let mut tx = conn.start_transaction(Default::default()).await?;
 tx.query_drop("INSERT INTO ...").await?;
 tx.commit().await?;
 ```
 
 **After**:
-```rust
+```rust,no_run
 use asupersync::database::transaction::{
     ScopedTransactionFuture, with_mysql_transaction_with_state,
 };
+use asupersync::database::{MySqlConnection, MySqlError};
+use asupersync::{Cx, Outcome};
 
-let sql = String::from("UPDATE counters SET n = n + 1 WHERE id = 1");
-let mut state = sql.as_str();
-let outcome = with_mysql_transaction_with_state(&mut conn, &cx, &mut state, |tx, cx, sql| {
-    ScopedTransactionFuture::new(async move { tx.execute_static_sql(cx, *sql).await })
-}).await;
+async fn count_up(conn: &mut MySqlConnection, cx: &Cx) -> Outcome<u64, MySqlError> {
+    let sql = String::from("UPDATE counters SET n = n + 1 WHERE id = 1");
+    let mut state = sql.as_str();
+    with_mysql_transaction_with_state(conn, cx, &mut state, |tx, cx, sql| {
+        ScopedTransactionFuture::new(async move { tx.execute_static_sql(cx, *sql).await })
+    })
+    .await
+}
 ```
 
 This SQL contains only application-authored constants. For user-supplied
@@ -421,10 +530,26 @@ values, pass borrowed parameters in the state and use the transaction's
 | Manual error code matching | `e.is_transient()` | Composite check |
 | `e.server_error()` | `e.server_code()` | Raw error number |
 
+```rust
+use asupersync::database::MySqlError;
+
+fn advice(error: &MySqlError) -> String {
+    if error.is_unique_violation() {
+        "the row exists already".to_owned()
+    } else if error.is_deadlock() {
+        "run the transaction again".to_owned()
+    } else if error.is_transient() {
+        "try again".to_owned()
+    } else {
+        format!("report it: {:?}", error.server_code())
+    }
+}
+```
+
 #### Transaction Retry on Deadlock
 
 **Before** (manual):
-```rust
+```text
 loop {
     match do_transaction(&pool).await {
         Ok(v) => return Ok(v),
@@ -435,27 +560,35 @@ loop {
 ```
 
 **After**:
-```rust
+```rust,no_run
 use asupersync::database::transaction::{
     RetryPolicy, ScopedTransactionFuture, TransactionReplaySafety,
     with_mysql_transaction_retry_with_state,
 };
+use asupersync::database::{MySqlConnection, MySqlError};
+use asupersync::{Cx, Outcome};
 
-let sql = String::from("UPDATE counters SET n = n + 1 WHERE id = 1");
-let mut state = sql.as_str();
-let outcome = with_mysql_transaction_retry_with_state(
-    &mut conn, &cx, &RetryPolicy::default_retry(),
-    TransactionReplaySafety::ReplaySafe, &mut state,
-    |tx, cx, sql| ScopedTransactionFuture::new(async move {
-        tx.execute_static_sql(cx, *sql).await
-    }),
-).await;
-// Retryable deadlock/lock-wait errors (1213/1205) use exponential backoff.
+async fn count_up(conn: &mut MySqlConnection, cx: &Cx) -> Outcome<u64, MySqlError> {
+    let sql = String::from("UPDATE counters SET n = n + 1 WHERE id = 1");
+    let mut state = sql.as_str();
+    // Deadlocks and lock-wait timeouts (1213/1205) are tried again, with exponential backoff.
+    with_mysql_transaction_retry_with_state(
+        conn,
+        cx,
+        &RetryPolicy::default_retry(),
+        TransactionReplaySafety::ReplaySafe,
+        &mut state,
+        |tx, cx, sql| {
+            ScopedTransactionFuture::new(async move { tx.execute_static_sql(cx, *sql).await })
+        },
+    )
+    .await
+}
 ```
 
 ### 3.2 From `sqlx` (MySQL)
 
-The pool setup follows the same pattern as PostgreSQL (Section 2.2) but with `MySqlConnection` as the connection type and `MySqlError` as the error type.
+The pool setup follows the same pattern as PostgreSQL (Section 2.2) but with a `MySqlConnectionManager`, made from `MySqlConnectOptions`, and with `MySqlError` as the error type.
 
 ---
 
@@ -466,13 +599,13 @@ The pool setup follows the same pattern as PostgreSQL (Section 2.2) but with `My
 #### Import Changes
 
 **Before (sqlx-sqlite)**:
-```rust
+```text
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::{SqlitePool, Row};
 ```
 
 **Before (rusqlite)**:
-```rust
+```text
 use rusqlite::{Connection, params};
 ```
 
@@ -484,22 +617,29 @@ use asupersync::database::{SqliteConnection, SqliteError, SqliteRow, SqliteValue
 #### Connection
 
 **Before (sqlx)**:
-```rust
+```text
 let pool = SqlitePoolOptions::new()
     .max_connections(5)
     .connect("sqlite:mydb.sqlite").await?;
 ```
 
 **Before (rusqlite)**:
-```rust
+```text
 let conn = Connection::open("mydb.sqlite")?;
 ```
 
 **After**:
-```rust
-let conn = SqliteConnection::open(&cx, "mydb.sqlite").await?;
-// Or in-memory:
-let conn = SqliteConnection::open_in_memory(&cx).await?;
+```rust,no_run
+use asupersync::database::{SqliteConnection, SqliteError};
+use asupersync::{Cx, Outcome};
+
+async fn open(cx: &Cx, in_memory: bool) -> Outcome<SqliteConnection, SqliteError> {
+    if in_memory {
+        SqliteConnection::open_in_memory(cx).await
+    } else {
+        SqliteConnection::open(cx, "mydb.sqlite").await
+    }
+}
 ```
 
 > **Caveat**: Asupersync uses a blocking pool internally for SQLite operations. The async interface is thin — `open` dispatches to a blocking thread. WAL mode and foreign keys are enabled by default.
@@ -507,7 +647,7 @@ let conn = SqliteConnection::open_in_memory(&cx).await?;
 #### Queries
 
 **Before (sqlx)**:
-```rust
+```text
 let row = sqlx::query("SELECT name FROM users WHERE id = ?")
     .bind(1i64)
     .fetch_one(&pool).await?;
@@ -515,7 +655,7 @@ let name: String = row.get("name");
 ```
 
 **Before (rusqlite)**:
-```rust
+```text
 let name: String = conn.query_row(
     "SELECT name FROM users WHERE id = ?1",
     params![1i64],
@@ -525,16 +665,43 @@ let name: String = conn.query_row(
 
 **After**:
 ```rust
-let rows = conn.query(&cx, "SELECT name FROM users WHERE id = ?1", &["1"]).await?;
-let name = rows.first().and_then(|r| r.get_str("name")).unwrap();
+use asupersync::database::{SqliteConnection, SqliteError, SqliteValue};
+use asupersync::{Cx, Outcome};
+
+async fn name_of(
+    conn: &SqliteConnection,
+    cx: &Cx,
+    id: i64,
+) -> Outcome<Option<String>, SqliteError> {
+    let sql = "SELECT name FROM users WHERE id = ?1";
+    let row = conn.query_row(cx, sql, &[SqliteValue::Integer(id)]).await?;
+    Outcome::Ok(match row {
+        Some(row) => Some(row.get_str("name")?.to_owned()),
+        None => None,
+    })
+}
+
+#[asupersync::main]
+async fn main(cx: &Cx) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = SqliteConnection::open_in_memory(cx).await.into_result()?;
+    let create = "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)";
+    conn.execute(cx, create, &[]).await.into_result()?;
+    let insert = "INSERT INTO users (name) VALUES (?1)";
+    let alice = SqliteValue::Text("alice".to_owned());
+    conn.execute(cx, insert, &[alice]).await.into_result()?;
+
+    let name = name_of(&conn, cx, 1).await.into_result()?;
+    assert_eq!(name.as_deref(), Some("alice"));
+    Ok(())
+}
 ```
 
-> **Caveat**: SQLite parameters use `?1`, `?2` positional syntax. Parameters are passed as string slices — Asupersync handles SQLite's type affinity system. For typed access, use `get_i64`, `get_f64`, `get_str`, or `get_blob`.
+> **Caveat**: SQLite parameters use `?1`, `?2` positional syntax. Parameters are a slice of `SqliteValue`: `Null`, `Integer`, `Real`, `Text` or `Blob`. For typed access, use `get_i64`, `get_f64`, `get_str`, or `get_blob`.
 
 #### Batch Execution
 
 **Before (rusqlite)**:
-```rust
+```text
 conn.execute_batch("
     CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
     CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER);
@@ -542,35 +709,46 @@ conn.execute_batch("
 ```
 
 **After**:
-```rust
-conn.execute_batch(&cx, "
-    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
-    CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER);
-").await?;
+```rust,no_run
+use asupersync::database::{SqliteConnection, SqliteError};
+use asupersync::{Cx, Outcome};
+
+async fn create_tables(conn: &SqliteConnection, cx: &Cx) -> Outcome<(), SqliteError> {
+    conn.execute_batch(
+        cx,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
+         CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER);",
+    )
+    .await
+}
 ```
 
 #### Transactions
 
 **Before (rusqlite)**:
-```rust
+```text
 let tx = conn.transaction()?;
 tx.execute("INSERT INTO users (name) VALUES (?1)", params!["alice"])?;
 tx.commit()?;
 ```
 
 **After**:
-```rust
-use asupersync::database::SqliteValue;
+```rust,no_run
 use asupersync::database::transaction::{
     ScopedTransactionFuture, with_sqlite_transaction_with_state,
 };
+use asupersync::database::{SqliteConnection, SqliteError, SqliteValue};
+use asupersync::{Cx, Outcome};
 
-let sql = String::from("INSERT INTO users (name) VALUES (?1)");
-let parameters = [SqliteValue::Text(String::from("alice"))];
-let mut state = (sql.as_str(), parameters.as_slice());
-let outcome = with_sqlite_transaction_with_state(&conn, &cx, &mut state, |tx, cx, state| {
-    ScopedTransactionFuture::new(async move { tx.execute(cx, state.0, state.1).await })
-}).await;
+async fn add_user(conn: &SqliteConnection, cx: &Cx, name: &str) -> Outcome<u64, SqliteError> {
+    let sql = String::from("INSERT INTO users (name) VALUES (?1)");
+    let parameters = [SqliteValue::Text(name.to_owned())];
+    let mut state = (sql.as_str(), parameters.as_slice());
+    with_sqlite_transaction_with_state(conn, cx, &mut state, |tx, cx, state| {
+        ScopedTransactionFuture::new(async move { tx.execute(cx, state.0, state.1).await })
+    })
+    .await
+}
 ```
 
 Use `with_sqlite_transaction_immediate_with_state` with the same arguments
@@ -581,44 +759,65 @@ and lend `&SqliteTransaction` to the callback, matching SQLite's existing API.
 #### Transaction Retry on BUSY/LOCKED
 
 **Before** (manual retry with busy handler):
-```rust
+```text
 conn.busy_timeout(Duration::from_secs(5))?;
 // Or manual retry loop
 ```
 
 **After**:
-```rust
+```rust,no_run
+use std::time::Duration;
+
 use asupersync::database::transaction::{
     RetryPolicy, ScopedTransactionFuture, TransactionReplaySafety,
     with_sqlite_transaction_retry_with_state,
 };
+use asupersync::database::{SqliteConnection, SqliteError, SqliteValue};
+use asupersync::{Cx, Outcome};
 
-// Busy timeout is also available:
-conn.set_busy_timeout(&cx, Duration::from_secs(5)).await?;
+async fn add_user(conn: &SqliteConnection, cx: &Cx, name: &str) -> Outcome<u64, SqliteError> {
+    // How long one statement waits for a lock:
+    conn.set_busy_timeout(cx, Duration::from_secs(5)).await?;
 
-// Or structured retry, using the borrowed SQL and parameters from above:
-let outcome = with_sqlite_transaction_retry_with_state(
-    &conn, &cx, &RetryPolicy::default_retry(),
-    TransactionReplaySafety::ReplaySafe, &mut state,
-    |tx, cx, state| ScopedTransactionFuture::new(async move {
-        tx.execute(cx, state.0, state.1).await
-    }),
-).await;
-// Retries on SQLITE_BUSY and SQLITE_LOCKED
+    // And the whole transaction again on SQLITE_BUSY and SQLITE_LOCKED:
+    let parameters = [SqliteValue::Text(name.to_owned())];
+    let mut state = parameters.as_slice();
+    with_sqlite_transaction_retry_with_state(
+        conn,
+        cx,
+        &RetryPolicy::default_retry(),
+        TransactionReplaySafety::ReplaySafe,
+        &mut state,
+        |tx, cx, parameters| {
+            ScopedTransactionFuture::new(async move {
+                let sql = "INSERT INTO users (name) VALUES (?1)";
+                tx.execute(cx, sql, *parameters).await
+            })
+        },
+    )
+    .await
+}
 ```
 
 #### Savepoints
 
 All three backends (PostgreSQL, MySQL, SQLite) support savepoints for nested transactions:
 
-```rust
+```rust,no_run
 use asupersync::database::transaction::PgSavepoint;
+use asupersync::database::{PgConnection, PgError};
+use asupersync::{Cx, Outcome};
 
-let mut tx = conn.begin(&cx).await?;
-let sp = PgSavepoint::new(&mut tx, &cx, "my_savepoint").await?;
-// Do nested work...
-sp.release(&cx).await?; // or sp.rollback(&cx).await?
-tx.commit(&cx).await?;
+async fn nested(conn: &mut PgConnection, cx: &Cx) -> Outcome<(), PgError> {
+    let mut tx = conn.begin(cx).await?;
+    let mut savepoint = PgSavepoint::new(&mut tx, cx, "my_savepoint").await?;
+    savepoint
+        .transaction()
+        .execute(cx, "DELETE FROM drafts")
+        .await?;
+    savepoint.release(cx).await?; // or savepoint.rollback(cx).await?
+    tx.commit(cx).await
+}
 ```
 
 ### 4.2 Transaction Callbacks and Caller-Owned State
@@ -639,7 +838,7 @@ The retry helpers reborrow that state for each successive attempt.
 All these functions are in `asupersync::database::transaction`. The callback's
 public return type has one lifetime:
 
-```rust
+```text
 ScopedTransactionFuture<'borrow, T, E>
 ```
 
@@ -652,21 +851,32 @@ return `Box::pin(...)`.
 
 **Moving an independently captured reference into explicit state:**
 
-```rust
-// `sql` and `attempts` belong to the surrounding caller.
-let sql = String::from("UPDATE counters SET n = n + 1 WHERE id = 1");
-let mut attempts = 0_usize;
-let outcome = {
-    let mut state = (sql.as_str(), &mut attempts);
-    with_mysql_transaction_with_state(&mut conn, &cx, &mut state, |tx, cx, state| {
-        ScopedTransactionFuture::new(async move {
-            let outcome = tx.execute_static_sql(cx, state.0).await;
-            *state.1 += 1; // Mutable caller data remains available after await.
-            outcome
-        })
-    }).await
+```rust,no_run
+use asupersync::database::transaction::{
+    ScopedTransactionFuture, with_mysql_transaction_with_state,
 };
-// The helper has released its borrow; the caller can inspect attempts and sql.
+use asupersync::database::{MySqlConnection, MySqlError};
+use asupersync::{Cx, Outcome};
+
+async fn count_up(conn: &mut MySqlConnection, cx: &Cx) -> Outcome<u64, MySqlError> {
+    // `sql` and `attempts` belong to this function.
+    let sql = String::from("UPDATE counters SET n = n + 1 WHERE id = 1");
+    let mut attempts = 0_usize;
+    let outcome = {
+        let mut state = (sql.as_str(), &mut attempts);
+        with_mysql_transaction_with_state(conn, cx, &mut state, |tx, cx, state| {
+            ScopedTransactionFuture::new(async move {
+                let outcome = tx.execute_static_sql(cx, state.0).await;
+                *state.1 += 1; // Mutable caller data remains available after await.
+                outcome
+            })
+        })
+        .await
+    };
+    // The helper has released its borrow; both can be used again.
+    println!("{attempts} attempts at {sql}");
+    outcome
+}
 ```
 
 The state bound is `S: Send + ?Sized`; there is no blanket `S: Sync`, `Clone`,
@@ -721,7 +931,7 @@ use the explicit-state form for that case.
 #### Import Changes
 
 **Before (redis)**:
-```rust
+```text
 use redis::{Client, AsyncCommands, RedisError};
 use redis::aio::MultiplexedConnection;
 ```
@@ -734,14 +944,19 @@ use asupersync::messaging::{RedisClient, RedisConfig, RedisError};
 #### Connection
 
 **Before**:
-```rust
+```text
 let client = redis::Client::open("redis://localhost:6379/")?;
 let mut conn = client.get_multiplexed_async_connection().await?;
 ```
 
 **After**:
-```rust
-let client = RedisClient::connect(&cx, "redis://localhost:6379/").await?;
+```rust,no_run
+use asupersync::Cx;
+use asupersync::messaging::{RedisClient, RedisError};
+
+async fn connect(cx: &Cx) -> Result<RedisClient, RedisError> {
+    RedisClient::connect(cx, "redis://localhost:6379/").await
+}
 ```
 
 > **Caveat**: The redis crate separates `Client` (config) from `Connection` (I/O). Asupersync's `RedisClient` combines both with internal connection pooling.
@@ -749,7 +964,7 @@ let client = RedisClient::connect(&cx, "redis://localhost:6379/").await?;
 #### Commands
 
 **Before**:
-```rust
+```text
 let _: () = conn.set("key", "value").await?;
 let val: String = conn.get("key").await?;
 let _: () = conn.del("key").await?;
@@ -757,44 +972,51 @@ let n: i64 = conn.incr("counter", 1).await?;
 ```
 
 **After**:
-```rust
-client.cmd(&cx, &["SET", "key", "value"]).await?;
-let val = client.get(&cx, "key").await?; // Returns Option<Vec<u8>>
-client.cmd(&cx, &["DEL", "key"]).await?;
-client.cmd(&cx, &["INCR", "counter", "1"]).await?;
+```rust,no_run
+use asupersync::Cx;
+use asupersync::messaging::{RedisClient, RedisError};
+
+async fn commands(client: &RedisClient, cx: &Cx) -> Result<i64, RedisError> {
+    client.set(cx, "key", b"value", None).await?; // `None`: the key does not expire
+    let value: Option<Vec<u8>> = client.get(cx, "key").await?;
+    assert_eq!(value.as_deref(), Some(b"value".as_slice()));
+    client.del(cx, &["key"]).await?;
+    client.incr(cx, "counter").await
+}
 ```
 
-> **Caveat**: The redis crate provides typed convenience methods (`set`, `get`, `del`, `incr`). Asupersync uses `cmd()` with string argument arrays for generic commands, plus `get()` as a typed convenience. Response values are `RespValue` enums that need manual extraction.
+> **Caveat**: `get` returns bytes and not a type of your choice, and `None` for a missing key. `set` takes the time to live as its last argument. Commands without a method of their own go through `cmd()`, or through `cmd_bytes()` when an argument is not UTF-8, and return a `RespValue`.
 
 #### Response Handling
 
 **Before**:
-```rust
+```text
 let val: String = conn.get("key").await?;
 let vals: Vec<String> = conn.lrange("list", 0, -1).await?;
 ```
 
 **After**:
-```rust
+```rust,no_run
+use asupersync::Cx;
 use asupersync::messaging::redis::RespValue;
+use asupersync::messaging::{RedisClient, RedisError};
 
-let resp = client.cmd(&cx, &["GET", "key"]).await?;
-let val = match resp {
-    RespValue::BulkString(Some(bytes)) => String::from_utf8(bytes).ok(),
-    _ => None,
-};
-
-let resp = client.cmd(&cx, &["LRANGE", "list", "0", "-1"]).await?;
-let vals = match resp {
-    RespValue::Array(Some(items)) => items.iter().filter_map(|v| {
-        if let RespValue::BulkString(Some(b)) = v { String::from_utf8(b.clone()).ok() }
-        else { None }
-    }).collect::<Vec<_>>(),
-    _ => vec![],
-};
+async fn list(client: &RedisClient, cx: &Cx) -> Result<Vec<String>, RedisError> {
+    let reply = client.cmd(cx, &["LRANGE", "list", "0", "-1"]).await?;
+    let RespValue::Array(Some(items)) = reply else {
+        return Err(RedisError::Protocol(
+            "LRANGE did not return an array".to_owned(),
+        ));
+    };
+    Ok(items
+        .iter()
+        .filter_map(RespValue::as_bytes)
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+        .collect())
+}
 ```
 
-> **Caveat**: The redis crate auto-deserializes responses via `FromRedisValue`. Asupersync returns raw `RespValue` that must be pattern-matched. This is more explicit but requires more code at call sites.
+> **Caveat**: The redis crate deserializes replies through `FromRedisValue`. `cmd()` returns the raw `RespValue`, which you match, or read with `as_bytes()` and `as_integer()`.
 
 #### Error Classification
 
@@ -805,6 +1027,30 @@ let vals = match resp {
 | Manual `kind()` matching | `e.is_transient()` | I/O + pool exhausted |
 | N/A | `e.is_capacity_error()` | Pool exhaustion |
 
+```rust
+use asupersync::messaging::RedisError;
+
+fn advice(error: &RedisError) -> &'static str {
+    if !error.is_retryable() {
+        "report it"
+    } else if error.is_connection_error() {
+        "connect again"
+    } else if error.is_capacity_error() {
+        "wait for a free connection"
+    } else {
+        "try again"
+    }
+}
+
+fn main() {
+    assert_eq!(
+        advice(&RedisError::PoolExhausted),
+        "wait for a free connection"
+    );
+    assert_eq!(advice(&RedisError::NoAuth), "report it");
+}
+```
+
 ---
 
 ## 6. NATS Migration
@@ -814,7 +1060,7 @@ let vals = match resp {
 #### Import Changes
 
 **Before (async-nats)**:
-```rust
+```text
 use async_nats::{Client, ConnectOptions, Message};
 ```
 
@@ -826,7 +1072,7 @@ use asupersync::messaging::{NatsClient, NatsConfig, NatsError, NatsMessage};
 #### Connection
 
 **Before**:
-```rust
+```text
 let client = async_nats::connect("nats://localhost:4222").await?;
 // Or with options:
 let client = async_nats::ConnectOptions::new()
@@ -835,11 +1081,15 @@ let client = async_nats::ConnectOptions::new()
 ```
 
 **After**:
-```rust
-let mut client = NatsClient::connect(&cx, "nats://localhost:4222").await?;
-// Or with config:
-let config = NatsConfig::from_url("nats://user:pass@localhost:4222")?;
-let mut client = NatsClient::connect_with_config(&cx, config).await?;
+```rust,no_run
+use asupersync::Cx;
+use asupersync::messaging::{NatsClient, NatsConfig, NatsError};
+
+async fn connect(cx: &Cx) -> Result<NatsClient, NatsError> {
+    // `NatsClient::connect(cx, url)` does both steps.
+    let config = NatsConfig::from_url("nats://user:pass@localhost:4222")?;
+    NatsClient::connect_with_config(cx, config).await
+}
 ```
 
 > **Caveat**: `NatsClient` requires `&mut self` for publish/subscribe (single-owner pattern). The async-nats client is `Clone + Send` for shared usage. If you need concurrent publishers, create multiple client instances or use a `Mutex`.
@@ -847,7 +1097,7 @@ let mut client = NatsClient::connect_with_config(&cx, config).await?;
 #### Publish/Subscribe
 
 **Before**:
-```rust
+```text
 client.publish("subject", "payload".into()).await?;
 
 let mut subscriber = client.subscribe("subject").await?;
@@ -857,29 +1107,39 @@ while let Some(msg) = subscriber.next().await {
 ```
 
 **After**:
-```rust
-client.publish(&cx, "subject", b"payload").await?;
+```rust,no_run
+use asupersync::Cx;
+use asupersync::messaging::{NatsClient, NatsError};
 
-let mut subscriber = client.subscribe(&cx, "subject").await?;
-client.process(&cx).await?;
-while let Some(msg) = subscriber.try_next() {
-    println!("Received: {:?}", msg.payload);
+async fn listen(client: &mut NatsClient, cx: &Cx) -> Result<(), NatsError> {
+    let mut subscriber = client.subscribe(cx, "subject").await?;
+    client.publish(cx, "subject", b"payload").await?;
+    while let Some(message) = subscriber.next(cx).await? {
+        println!("Received: {:?}", message.payload);
+    }
+    Ok(())
 }
 ```
 
-> **Caveat**: NATS subscription is implemented, but it follows the single-owner `NatsClient` design. The owning client must keep calling `process(&cx)` to parse and dispatch server frames; use separate clients or a `Mutex` when a design needs concurrent publishers and subscribers.
+> **Caveat**: A client connected inside an Asupersync runtime has a task that reads the connection, so the subscriber alone is enough. With a `Cx` that cannot start tasks, as in some test harnesses, the client's owner must call `process(&cx)` to dispatch what arrives. A subscription keeps 256 messages and drops further ones until you read; `subscribe_with_capacity` changes the number and `next_event` reports the loss.
 
 #### Request/Reply
 
 **Before**:
-```rust
+```text
 let response = client.request("service.endpoint", "request".into()).await?;
 ```
 
 **After**:
-```rust
-let response = client.request(&cx, "service.endpoint", b"request").await?;
-// response.subject, response.payload, response.reply_to
+```rust,no_run
+use asupersync::Cx;
+use asupersync::messaging::{NatsClient, NatsError};
+
+async fn call(client: &mut NatsClient, cx: &Cx) -> Result<Vec<u8>, NatsError> {
+    let response = client.request(cx, "service.endpoint", b"request").await?;
+    // Also response.subject, response.reply_to and response.headers.
+    Ok(response.payload)
+}
 ```
 
 ---
@@ -891,7 +1151,7 @@ let response = client.request(&cx, "service.endpoint", b"request").await?;
 #### Import Changes
 
 **Before**:
-```rust
+```text
 use async_nats::jetstream;
 use async_nats::jetstream::consumer::PullConsumer;
 ```
@@ -899,32 +1159,38 @@ use async_nats::jetstream::consumer::PullConsumer;
 **After**:
 ```rust
 use asupersync::messaging::{
-    JetStreamContext, StreamConfig, ConsumerConfig,
-    AckPolicy, DeliverPolicy, RetentionPolicy, StorageType, DiscardPolicy,
-    PubAck, JsMessage, StreamInfo, JsError,
+    AckPolicy, ConsumerConfig, DeliverPolicy, DiscardPolicy, JetStreamContext, JsError, JsMessage,
+    PubAck, RetentionPolicy, StorageType, StreamConfig, StreamInfo,
 };
 ```
 
 #### Context Creation
 
 **Before**:
-```rust
+```text
 let client = async_nats::connect("nats://localhost:4222").await?;
 let jetstream = async_nats::jetstream::new(client);
 ```
 
 **After**:
-```rust
-let client = NatsClient::connect(&cx, "nats://localhost:4222").await?;
-let mut js = JetStreamContext::new(client);
-// Or with custom API prefix:
-let mut js = JetStreamContext::with_prefix(client, "$JS.MYACCOUNT.API");
+```rust,no_run
+use asupersync::Cx;
+use asupersync::messaging::{JetStreamContext, NatsClient, NatsError};
+
+async fn context(cx: &Cx, prefix: Option<&str>) -> Result<JetStreamContext, NatsError> {
+    let client = NatsClient::connect(cx, "nats://localhost:4222").await?;
+    Ok(match prefix {
+        None => JetStreamContext::new(client),
+        // For another account, such as "$JS.MYACCOUNT.API":
+        Some(prefix) => JetStreamContext::with_prefix(client, prefix),
+    })
+}
 ```
 
 #### Stream Management
 
 **Before**:
-```rust
+```text
 let stream = jetstream.create_stream(jetstream::stream::Config {
     name: "orders".into(),
     subjects: vec!["orders.>".into()],
@@ -936,32 +1202,47 @@ let stream = jetstream.create_stream(jetstream::stream::Config {
 ```
 
 **After**:
-```rust
-let config = StreamConfig::new("orders")
-    .subjects(vec!["orders.>".into()])
-    .retention(RetentionPolicy::Limits)
-    .storage(StorageType::File)
-    .max_messages(1_000_000);
+```rust,no_run
+use asupersync::Cx;
+use asupersync::messaging::{
+    JetStreamContext, JsError, RetentionPolicy, StorageType, StreamConfig, StreamInfo,
+};
 
-let info = js.create_stream(&cx, config).await?;
+async fn create(js: &mut JetStreamContext, cx: &Cx) -> Result<StreamInfo, JsError> {
+    let config = StreamConfig::new("orders")
+        .subjects(&["orders.>"])
+        .retention(RetentionPolicy::Limits)
+        .storage(StorageType::File)
+        .max_messages(1_000_000);
+    js.create_stream(cx, config).await
+}
 ```
 
 #### Publishing
 
 **Before**:
-```rust
+```text
 let ack = jetstream.publish("orders.new", payload.into()).await?.await?;
 // Note: double-await — first sends, second waits for ack
 ```
 
 **After**:
-```rust
-let ack = js.publish(&cx, "orders.new", payload).await?;
-// Single await — returns PubAck with stream, seq, duplicate fields
-assert!(!ack.duplicate);
+```rust,no_run
+use asupersync::Cx;
+use asupersync::messaging::{JetStreamContext, JsError};
 
-let dedup_ack = js.publish_with_id(&cx, "orders.new", "order-123", payload).await?;
-assert!(dedup_ack.seq >= ack.seq);
+async fn publish(js: &mut JetStreamContext, cx: &Cx, order: &[u8]) -> Result<u64, JsError> {
+    // One await: the acknowledgement of the server, with stream, seq and duplicate.
+    let ack = js.publish(cx, "orders.new", order).await?;
+    println!("stored in {} as {}", ack.stream, ack.seq);
+
+    // A second message with the same ID is acknowledged as a duplicate and not stored.
+    let ack = js
+        .publish_with_id(cx, "orders.new", "order-123", order)
+        .await?;
+    println!("duplicate: {}", ack.duplicate);
+    Ok(ack.seq)
+}
 ```
 
 > **Caveat**: async-nats JetStream publish returns a `PublishAckFuture` that requires a second `.await` for the server acknowledgement. Asupersync combines send + ack into a single await. `publish_with_id()` sends the `Nats-Msg-Id` header for broker-side deduplication and requires a NATS server that advertises `headers:true` (NATS 2.2+); older brokers fail with a protocol error instead of silently dropping deduplication.
@@ -969,7 +1250,7 @@ assert!(dedup_ack.seq >= ack.seq);
 #### Consumer Management
 
 **Before**:
-```rust
+```text
 let consumer = stream.create_consumer(jetstream::consumer::pull::Config {
     durable_name: Some("processor".into()),
     ack_policy: AckPolicy::Explicit,
@@ -978,14 +1259,22 @@ let consumer = stream.create_consumer(jetstream::consumer::pull::Config {
 ```
 
 **After**:
-```rust
-let config = ConsumerConfig::new("processor")
-    .deliver_policy(DeliverPolicy::All)
-    .ack_policy(AckPolicy::Explicit)
-    .ack_wait(Duration::from_secs(30))
-    .max_deliver(5);
+```rust,no_run
+use std::time::Duration;
 
-let consumer = js.create_consumer(&cx, "orders", config).await?;
+use asupersync::Cx;
+use asupersync::messaging::{
+    AckPolicy, Consumer, ConsumerConfig, DeliverPolicy, JetStreamContext, JsError,
+};
+
+async fn consumer(js: &mut JetStreamContext, cx: &Cx) -> Result<Consumer, JsError> {
+    let config = ConsumerConfig::new("processor")
+        .deliver_policy(DeliverPolicy::All)
+        .ack_policy(AckPolicy::Explicit)
+        .ack_wait(Duration::from_secs(30))
+        .max_deliver(5);
+    js.create_consumer(cx, "orders", config).await
+}
 ```
 
 #### Error Classification
@@ -999,6 +1288,32 @@ let consumer = js.create_consumer(&cx, "orders", config).await?;
 | Timeout (implicit) | `JsError::Api { code: 408, .. }` | Request timeout |
 | N/A | `e.is_transient()` | Code 503/408 or NotAcked |
 
+```rust
+use asupersync::messaging::JsError;
+
+fn advice(error: &JsError) -> String {
+    match error {
+        JsError::StreamNotFound(name) => format!("create the stream {name}"),
+        JsError::ConsumerNotFound { stream, consumer } => format!("create {consumer} on {stream}"),
+        JsError::InvalidConfig(reason) => format!("correct the configuration: {reason}"),
+        JsError::Api { code: 408, .. } => "no answer in time".to_owned(),
+        _ if error.is_transient() => "try again".to_owned(),
+        JsError::Api { code, description } => format!("refused with {code}: {description}"),
+        _ => error.to_string(),
+    }
+}
+
+fn main() {
+    let api = |code| JsError::Api {
+        code,
+        description: "no text".to_owned(),
+    };
+    assert_eq!(advice(&api(408)), "no answer in time");
+    assert_eq!(advice(&api(503)), "try again");
+    assert_eq!(advice(&api(400)), "refused with 400: no text");
+}
+```
+
 ---
 
 ## 8. Kafka Migration
@@ -1008,7 +1323,7 @@ let consumer = js.create_consumer(&cx, "orders", config).await?;
 #### Import Changes
 
 **Before (rdkafka)**:
-```rust
+```text
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::consumer::{StreamConsumer, Consumer};
 use rdkafka::ClientConfig;
@@ -1017,16 +1332,15 @@ use rdkafka::ClientConfig;
 **After**:
 ```rust
 use asupersync::messaging::{
-    KafkaProducer, ProducerConfig, Compression, Acks,
-    KafkaConsumer, KafkaConsumerConfig, AutoOffsetReset,
-    RecordMetadata, KafkaError, TopicPartitionOffset,
+    Acks, AutoOffsetReset, Compression, KafkaConsumer, KafkaConsumerConfig, KafkaError,
+    KafkaProducer, ProducerConfig, RecordMetadata, TopicPartitionOffset,
 };
 ```
 
 #### Producer
 
 **Before**:
-```rust
+```text
 let producer: FutureProducer = ClientConfig::new()
     .set("bootstrap.servers", "localhost:9092")
     .set("message.timeout.ms", "5000")
@@ -1039,18 +1353,25 @@ let (partition, offset) = producer.send(record, Duration::from_secs(5)).await??;
 ```
 
 **After**:
-```rust
-let config = ProducerConfig::new(vec!["localhost:9092".into()])
-    .acks(Acks::All)
-    .compression(Compression::Snappy)
-    .enable_idempotence(true)
-    .retries(3);
+```rust,no_run
+use asupersync::Cx;
+use asupersync::messaging::{
+    Acks, Compression, KafkaError, KafkaProducer, ProducerConfig, RecordMetadata,
+};
 
-let producer = KafkaProducer::new(config)?;
-let metadata = producer.send(
-    &cx, "topic", Some(b"key"), b"value", None
-).await?;
-// metadata.topic, metadata.partition, metadata.offset
+async fn send(cx: &Cx) -> Result<RecordMetadata, KafkaError> {
+    let config = ProducerConfig::new(vec!["localhost:9092".to_owned()])
+        .acks(Acks::All)
+        .compression(Compression::Snappy)
+        .enable_idempotence(true)
+        .retries(3);
+    let producer = KafkaProducer::new(config)?;
+    // The last argument is a partition, or `None` to let the key choose it.
+    // The answer has topic, partition and offset.
+    producer
+        .send(cx, "topic", Some(b"key"), b"value", None)
+        .await
+}
 ```
 
 > **Caveat**: Real broker I/O is gated behind the `kafka` feature and uses rdkafka/librdkafka under the hood. Without that feature, downstream production builds fail loudly with `KafkaError::FeatureDisabled`; the deterministic in-process broker path is limited to crate-local tests and contract validation.
@@ -1067,7 +1388,7 @@ rdkafka = { version = "0.40", default-features = false, features = ["ssl", "libz
 #### Transactional Producer
 
 **Before**:
-```rust
+```text
 let producer: FutureProducer = ClientConfig::new()
     .set("bootstrap.servers", "localhost:9092")
     .set("transactional.id", "my-tx")
@@ -1079,18 +1400,28 @@ producer.commit_transaction(Duration::from_secs(10))?;
 ```
 
 **After**:
-```rust
-use asupersync::messaging::{TransactionalProducer, TransactionalConfig, Transaction};
+```rust,no_run
+use std::time::Duration;
 
-let config = TransactionalConfig::new()
-    .transaction_timeout(Duration::from_secs(60));
-// Note: transaction_id is auto-generated
+use asupersync::Cx;
+use asupersync::messaging::{
+    KafkaError, ProducerConfig, TransactionalConfig, TransactionalProducer,
+};
 
-let tx_producer = TransactionalProducer::new(config)?;
-let tx = tx_producer.begin_transaction(&cx).await?;
-tx.send(&cx, "topic", Some(b"key"), b"value").await?;
-tx.commit(&cx).await?;
-// Or tx.abort(&cx).await? on failure
+async fn send(cx: &Cx) -> Result<(), KafkaError> {
+    let producer = ProducerConfig::new(vec!["localhost:9092".to_owned()]);
+    // The ID must be unique for each producer that runs at the same time.
+    let config = TransactionalConfig::new(producer, "my-tx".to_owned())
+        .transaction_timeout(Duration::from_secs(60));
+
+    let producer = TransactionalProducer::new(config)?;
+    let tx = producer.begin_transaction(cx).await?;
+    if let Err(error) = tx.send(cx, "topic", Some(b"key"), b"value").await {
+        tx.abort(cx).await?;
+        return Err(error);
+    }
+    tx.commit(cx).await
+}
 ```
 
 > **Caveat**: Transactional state is implemented with explicit begin/send/commit/abort phases. With the `kafka` feature enabled, begin/commit/abort are delegated to rdkafka and failed commits poison the producer until abort recovery runs; without the feature, only the deterministic crate-local test backend can stage records.
@@ -1098,7 +1429,7 @@ tx.commit(&cx).await?;
 #### Consumer
 
 **Before**:
-```rust
+```text
 let consumer: StreamConsumer = ClientConfig::new()
     .set("bootstrap.servers", "localhost:9092")
     .set("group.id", "my-group")
@@ -1113,21 +1444,28 @@ while let Some(msg) = consumer.recv().await? {
 ```
 
 **After**:
-```rust
-let config = KafkaConsumerConfig::new(
-    vec!["localhost:9092".into()],
-    "my-group".into(),
-)
-.auto_offset_reset(AutoOffsetReset::Earliest);
+```rust,no_run
+use std::time::Duration;
 
-let consumer = KafkaConsumer::new(config)?;
-consumer.subscribe(&cx, &["topic"]).await?;
-while let Some(record) = consumer.poll(&cx, Duration::from_secs(1)).await? {
-    println!("Received: {:?}", record.payload);
-    consumer.commit_offsets(
-        &cx,
-        &[TopicPartitionOffset::new(&record.topic, record.partition, record.offset + 1)],
-    ).await?;
+use asupersync::Cx;
+use asupersync::messaging::{
+    AutoOffsetReset, KafkaConsumer, KafkaConsumerConfig, KafkaError, TopicPartitionOffset,
+};
+
+async fn consume(cx: &Cx) -> Result<(), KafkaError> {
+    let config = KafkaConsumerConfig::new(vec!["localhost:9092".to_owned()], "my-group")
+        .auto_offset_reset(AutoOffsetReset::Earliest);
+    let consumer = KafkaConsumer::new(config)?;
+    consumer.subscribe(cx, &["topic"]).await?;
+    loop {
+        // `None`: no record came within the second. Cancelling `cx` ends the loop with an error.
+        let Some(record) = consumer.poll(cx, Duration::from_secs(1)).await? else {
+            continue;
+        };
+        println!("Received: {:?}", record.payload);
+        let next = TopicPartitionOffset::new(&record.topic, record.partition, record.offset + 1);
+        consumer.commit_offsets(cx, &[next]).await?;
+    }
 }
 ```
 
@@ -1137,40 +1475,61 @@ while let Some(record) = consumer.poll(&cx, Duration::from_secs(1)).await? {
 
 ### 9.1 Generic Pool Pattern
 
-All Asupersync database backends use the same generic pool framework:
+`AsyncDbPool` (Section 2.2) is the pool for PostgreSQL and MySQL. `DbPool` has the same configuration, for a driver whose `connect` blocks:
 
 ```rust
-use asupersync::database::pool::{DbPool, DbPoolConfig, DbPoolError, ConnectionManager};
+use std::time::Duration;
 
-// Step 1: Implement ConnectionManager for your backend
-impl ConnectionManager for MyManager {
-    type Connection = MyConn;
-    type Error = MyError;
-    fn connect(&self) -> Result<MyConn, MyError> { ... }
-    fn is_valid(&self, conn: &MyConn) -> bool { ... }
-    fn disconnect(&self, _conn: MyConn) { /* optional cleanup */ }
+use asupersync::combinator::RetryPolicy;
+use asupersync::database::{ConnectionManager, DbPool, DbPoolConfig, DbPoolError};
+
+// Step 1: Implement ConnectionManager for your driver
+struct MyConn {
+    broken: bool,
 }
 
-// Step 2: Configure
-let config = DbPoolConfig::with_max_size(20)
-    .min_idle(5)
-    .validate_on_checkout(true)
-    .idle_timeout(Duration::from_secs(600))
-    .max_lifetime(Duration::from_secs(3600))
-    .connection_timeout(Duration::from_secs(30));
+struct MyManager;
 
-// Step 3: Create and warm up
-let pool = DbPool::new(MyManager::new(), config);
-pool.warm_up();
+impl ConnectionManager for MyManager {
+    type Connection = MyConn;
+    type Error = std::io::Error;
 
-// Step 4: Use
-let conn = pool.get()?;              // Blocking acquire
-let maybe_conn = pool.try_get()?;    // Immediate attempt; None => at capacity
-let conn = pool.get_with_retry(&RetryPolicy::default_retry())?; // With backoff
+    fn connect(&self) -> Result<MyConn, std::io::Error> {
+        Ok(MyConn { broken: false })
+    }
 
-// Step 5: Observe
-let stats = pool.stats();
-// stats.idle, stats.active, stats.total, stats.total_acquisitions, etc.
+    fn is_valid(&self, conn: &MyConn) -> bool {
+        !conn.broken
+    }
+}
+
+fn main() -> Result<(), DbPoolError<std::io::Error>> {
+    // Step 2: Configure
+    let config = DbPoolConfig::with_max_size(2)
+        .min_idle(1)
+        .validate_on_checkout(true)
+        .idle_timeout(Duration::from_secs(600))
+        .max_lifetime(Duration::from_secs(3600))
+        .connection_timeout(Duration::from_secs(30));
+
+    // Step 3: Create and warm up
+    let pool = DbPool::new(MyManager, config);
+    assert_eq!(pool.warm_up(), 1);
+
+    // Step 4: Use
+    let first = pool.get()?; // A new connection if none is idle; an error if the pool is full
+    let second = pool.get_with_retry(&RetryPolicy::new())?; // With backoff
+    assert!(matches!(pool.get(), Err(DbPoolError::Full)));
+    assert!(pool.try_get().is_none()); // As get(), without the reason
+
+    // Step 5: Observe
+    let stats = pool.stats();
+    assert_eq!((stats.active, stats.idle, stats.total), (2, 0, 2));
+
+    drop((first, second)); // Back to the pool
+    assert_eq!(pool.stats().idle, 2);
+    Ok(())
+}
 ```
 
 ### 9.2 Pool Config Equivalents
@@ -1179,26 +1538,31 @@ let stats = pool.stats();
 |----------------------|------------------------|-------|
 | `max_connections(n)` | `with_max_size(n)` | Same semantics |
 | `min_connections(n)` | `min_idle(n)` | Pre-created idle connections |
-| `acquire_timeout(d)` | `connection_timeout(d)` | Max wait for acquire |
+| `acquire_timeout(d)` | `connection_timeout(d)` | Max wait for acquire; `DbPool::get` never waits, see Section 11.2 |
 | `idle_timeout(d)` | `idle_timeout(d)` | Same |
 | `max_lifetime(d)` | `max_lifetime(d)` | Same |
 | `test_before_acquire(true)` | `validate_on_checkout(true)` | Health check on acquire |
 
 ### 9.3 Pool Lifecycle
 
-```rust
-// Return connection to pool (default on drop):
-drop(conn);  // or conn.return_to_pool();
+```rust,no_run
+use asupersync::database::{ConnectionManager, DbPool, DbPoolError};
 
-// Discard unhealthy connection:
-conn.discard();  // Does not return to pool
+fn lifecycle<M: ConnectionManager>(pool: &DbPool<M>) -> Result<(), DbPoolError<M::Error>> {
+    // Return a connection to the pool (what dropping it does):
+    pool.get()?.return_to_pool();
 
-// Evict stale connections:
-pool.evict_stale();
+    // Close one that must not be used again:
+    pool.get()?.discard();
 
-// Graceful shutdown:
-pool.close();
-assert!(pool.is_closed());
+    // Close idle connections that are too old or no longer valid:
+    pool.evict_stale();
+
+    // Shutdown: idle connections are closed now, the others when they come back.
+    pool.close();
+    assert!(pool.is_closed());
+    Ok(())
+}
 ```
 
 ---
@@ -1208,7 +1572,7 @@ assert!(pool.is_closed());
 ### 10.1 From Manual Retry Loops
 
 **Before** (common tokio pattern):
-```rust
+```text
 let mut attempts = 0;
 loop {
     match do_operation().await {
@@ -1223,33 +1587,41 @@ loop {
 ```
 
 **After**:
-```rust
+```rust,no_run
+use std::time::Duration;
+
 use asupersync::database::transaction::{
     RetryPolicy, ScopedTransactionFuture, TransactionReplaySafety,
     with_pg_transaction_retry_with_state,
 };
+use asupersync::database::{PgConnection, PgError};
+use asupersync::{Cx, Outcome};
 
-// Pre-built policies:
-let policy = RetryPolicy::default_retry();  // 3 retries, 50ms base, 2s cap
-let policy = RetryPolicy::none();           // No retries
+async fn count_up(conn: &mut PgConnection, cx: &Cx, id: i64) -> Outcome<u64, PgError> {
+    // `RetryPolicy::default_retry()` is 3 retries, 50ms base and a 2s cap;
+    // `RetryPolicy::none()` tries once.
+    let policy = RetryPolicy {
+        max_retries: 5,
+        base_delay: Duration::from_millis(100),
+        max_delay: Duration::from_secs(10),
+    };
 
-// Custom policy:
-let policy = RetryPolicy {
-    max_retries: 5,
-    base_delay: Duration::from_millis(100),
-    max_delay: Duration::from_secs(10),
-};
-
-// Used with a transaction that borrows caller-owned SQL:
-let sql = String::from("UPDATE counters SET n = n + 1 WHERE id = $1");
-let id = 1_i64;
-let mut state = (sql.as_str(), &id);
-let outcome = with_pg_transaction_retry_with_state(
-    &mut conn, &cx, &policy, TransactionReplaySafety::ReplaySafe, &mut state,
-    |tx, cx, state| ScopedTransactionFuture::new(async move {
-        tx.execute_params(cx, state.0, &[state.1]).await
-    }),
-).await;
+    let sql = String::from("UPDATE counters SET n = n + 1 WHERE id = $1");
+    let mut state = (sql.as_str(), &id);
+    with_pg_transaction_retry_with_state(
+        conn,
+        cx,
+        &policy,
+        TransactionReplaySafety::ReplaySafe,
+        &mut state,
+        |tx, cx, state| {
+            ScopedTransactionFuture::new(
+                async move { tx.execute_params(cx, state.0, &[state.1]).await },
+            )
+        },
+    )
+    .await
+}
 ```
 
 The transaction policy above is `database::transaction::RetryPolicy`.
@@ -1264,22 +1636,24 @@ the two policies are not interchangeable.
 
 All Asupersync operations honour structured cancellation via `&Cx`. When a `Cx` is cancelled:
 
-- Active queries will be interrupted and return `Err` (or `Outcome::Cancelled`)
-- Pool acquisitions waiting in queue will be cancelled
+- Active queries are interrupted: the database clients return `Outcome::Cancelled`,
+  the messaging clients an `Err` with their `Cancelled` variant
+- `AsyncDbPool` acquisitions waiting in the queue end with an error; `get_outcome`
+  tells a cancellation from a timeout
 - Transaction helpers drive their rollback path for cooperative cancellation;
   hard drop, panic unwind, and rollback failure retain the backend cleanup
   boundaries described in Section 4.2
 - JetStream unacked messages will be redelivered by the server
 
-**Action**: Ensure your error handling distinguishes between operational errors and cancellation. Use `match outcome { Outcome::Cancelled => ..., ... }` where needed.
+**Action**: Ensure your error handling distinguishes between operational errors and cancellation. Use `match outcome { Outcome::Cancelled(reason) => ..., ... }` where needed.
 
 ### 11.2 Synchronous Pool
 
-Unlike sqlx/deadpool/bb8 which use async pools, `DbPool` uses `std::sync::Mutex`:
+In async code use `AsyncDbPool`, as with sqlx, deadpool or bb8. `DbPool` is its synchronous counterpart:
 
 - **Advantage**: No runtime dependency for pool management; works in any context
-- **Constraint**: `pool.get()` blocks the calling thread during acquire
-- **Recommendation**: Use `pool.try_get()` when you need immediate capacity feedback without retrying, or use `pool.get_with_retry()` for fault-tolerant acquisition
+- **Constraint**: `pool.get()` opens a connection on the calling thread, and with all connections in use it returns `DbPoolError::Full` at once. `pool.get_with_retry()` sleeps on the calling thread between its attempts
+- **Recommendation**: Call it from a blocking thread, and use `pool.get_with_retry()` where a full pool should be waited for
 
 ### 11.3 Messaging Feature Gates
 
@@ -1287,11 +1661,11 @@ The messaging APIs below are implemented, but have operational boundaries that d
 
 | Module | Boundary |
 |--------|----------|
-| Kafka | Real broker I/O requires the `kafka` feature; production builds without it return `KafkaError::FeatureDisabled` instead of writing to a test backend. TLS, SCRAM, gzip and zstd also require the `rdkafka` line of section 9 in your manifest; a client that lacks it is refused with an error that names it |
-| NATS | `NatsClient::subscribe()` is available, but the owning client must keep driving `process(&cx)` to dispatch messages |
+| Kafka | Real broker I/O requires the `kafka` feature; production builds without it return `KafkaError::FeatureDisabled` instead of writing to a test backend. TLS, SCRAM, gzip and zstd also require the `rdkafka` line of Section 8.1 in your manifest; a client that lacks it is refused with an error that names it |
+| NATS | A client whose `Cx` cannot start tasks dispatches messages only while its owner calls `process(&cx)`; inside a runtime a task does it |
 | JetStream | `publish_with_id()` depends on broker header support (`headers:true`) for `Nats-Msg-Id` deduplication |
 
-**Recommendation**: For real Kafka deployments, enable `--features kafka` and add the `rdkafka` line of section 9, keep NATS subscription processing in the same owner task or behind a `Mutex`, and verify JetStream brokers support headers before relying on deduplication.
+**Recommendation**: For real Kafka deployments, enable `--features kafka` and add the `rdkafka` line of Section 8.1, connect NATS clients inside the runtime, and verify JetStream brokers support headers before relying on deduplication.
 
 ### 11.4 Type System Differences
 
@@ -1299,7 +1673,7 @@ The messaging APIs below are implemented, but have operational boundaries that d
 |---------|----------------|------------|
 | Row mapping | `#[derive(FromRow)]` (sqlx) | Manual `from_row()` impl |
 | Query checking | `query!()` compile-time (sqlx) | Runtime `prepare()` |
-| Parameter binding | Generic `.bind(val)` | Explicit `&[&dyn ToSql]` or string slices |
+| Parameter binding | Generic `.bind(val)` | Explicit `&[&dyn ToSql]`; `&[SqliteValue]` for SQLite |
 | Error types | Crate-specific | Unified `is_transient()`/`is_retryable()` |
 | Connection driver | Background task (tokio-postgres) | Internal management |
 
@@ -1313,10 +1687,13 @@ For projects that cannot migrate all at once, `asupersync-tokio-compat` provides
 
 ```toml
 [dependencies]
-asupersync-tokio-compat = { version = "0.1", features = ["postgres", "mysql"] }
+asupersync-tokio-compat = { version = "0.7.0", features = ["full"] }
 ```
 
-This allows running Asupersync operations within a Tokio runtime context and vice versa.
+It adapts traits: Tokio's I/O traits, hyper's executor and timer, `tower` services.
+It has no database or messaging adapters and does not start a Tokio runtime. A
+client that needs one, such as `tokio-postgres`, keeps a Tokio runtime of its own
+until you replace the client.
 
 ### 12.2 Rollback Checklist
 
@@ -1332,7 +1709,7 @@ If migration encounters issues:
 
 During migration, run tests against both stacks:
 
-```rust
+```text
 #[cfg(feature = "asupersync-backend")]
 mod asupersync_tests {
     use asupersync::database::*;
@@ -1352,7 +1729,7 @@ mod legacy_tests {
 
 ### 13.1 Connection Failures
 
-```
+```text
 Symptom: PgError::Io / MySqlError::Io / RedisError::Io
 ├── Check: Is the database/service reachable? (network, firewall, DNS)
 ├── Check: Are credentials correct? (PgConnectOptions, MySqlConnectOptions)
@@ -1362,8 +1739,8 @@ Symptom: PgError::Io / MySqlError::Io / RedisError::Io
 
 ### 13.2 Pool Exhaustion
 
-```
-Symptom: DbPoolError::Full / DbPoolError::Timeout
+```text
+Symptom: DbPoolError::Full / DbPoolError::Timeout / DbPoolError::AcquireTimeout
 ├── Check: pool.stats() — are all connections active?
 ├── Check: Are connections being returned? (RAII drop or explicit return_to_pool)
 ├── Check: Is max_size adequate for your concurrency level?
@@ -1373,7 +1750,7 @@ Symptom: DbPoolError::Full / DbPoolError::Timeout
 
 ### 13.3 Transaction Deadlocks
 
-```
+```text
 Symptom: PgError::is_deadlock() / MySqlError::is_deadlock()
 ├── Check: Are transactions acquiring locks in consistent order?
 ├── Check: Are transaction scopes minimal (hold locks briefly)?
@@ -1383,7 +1760,7 @@ Symptom: PgError::is_deadlock() / MySqlError::is_deadlock()
 
 ### 13.4 SQLite Busy/Locked
 
-```
+```text
 Symptom: SqliteError::is_busy() / SqliteError::is_locked()
 ├── Check: Is WAL mode enabled? (default: yes)
 ├── Check: Is busy_timeout set? (default: 250ms)
@@ -1404,9 +1781,9 @@ Symptom: SqliteError::is_busy() / SqliteError::is_locked()
 | Fault injection recovery | `tests/e2e_t6_data_path.rs` (DP-06, DP-09, DP-20) |
 | Connection pool framework | `src/database/pool.rs` |
 | Transaction helpers | `src/database/transaction.rs` |
-| PostgreSQL wire protocol | `src/database/postgres.rs` (4,722 lines, SCRAM-SHA-256) |
-| MySQL wire protocol | `src/database/mysql.rs` (2,767 lines, auth plugins) |
-| SQLite integration | `src/database/sqlite.rs` (1,626 lines, blocking pool) |
+| PostgreSQL wire protocol | `src/database/postgres.rs` (SCRAM-SHA-256) |
+| MySQL wire protocol | `src/database/mysql.rs` (auth plugins) |
+| SQLite integration | `src/database/sqlite.rs` (blocking pool) |
 | Unit test coverage | T6.12 (exhaustive unit-test matrix — closed) |
 | Integration test coverage | T6.10 (fault-injection suites — closed) |
 
@@ -1417,3 +1794,4 @@ Symptom: SqliteError::is_busy() / SqliteError::is_locked()
 | Version | Date | Changes |
 |---------|------|---------|
 | 1.0.0 | 2026-03-04 | Initial migration packs for all T6 backends |
+| 1.1.0 | 2026-12-26 | Every Asupersync sample compiles; pools, parameters, NATS dispatch and the compatibility crate described as they are |

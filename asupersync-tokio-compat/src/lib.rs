@@ -74,6 +74,15 @@ pub mod body_bridge;
 #[cfg(feature = "tower-bridge")]
 pub mod tower_bridge;
 
+// The Rust samples of two guides are compiled here because this is the crate that has asupersync, tokio, hyper and tower.
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../docs/integration.md")]
+pub struct IntegrationGuideDoctests;
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../docs/tokio_migration_cookbooks.md")]
+pub struct MigrationCookbookDoctests;
+
 /// Cancellation mode for adapter-wrapped futures.
 ///
 /// Controls how Asupersync cancellation interacts with Tokio-originated futures

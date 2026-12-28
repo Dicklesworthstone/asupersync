@@ -14,30 +14,37 @@ timer driver, destination/name/input, and `RemoteRunConfig`. The timeout starts
 before child-region admission. Region constraints use the existing
 `ChildRegionSpec` and cannot restore attenuated capabilities.
 
-```rust,ignore
+```rust
+use asupersync::Cx;
 use asupersync::cx::ChildRegionSpec;
-use asupersync::distributed::remote_owned::{run_remote, RemoteRunConfig};
+use asupersync::distributed::remote_owned::{RemoteRunConfig, RemoteRunReply, run_remote};
 use asupersync::remote::{ComputationName, NodeId, RemoteInput};
 use std::time::Duration;
 
 // cx belongs to a real task and already has its explicitly provisioned RemoteCap.
-let report = run_remote(
-    &cx,
-    NodeId::new("worker"),
-    ComputationName::new("encode-block"),
-    RemoteInput::new(encoded_request),
-    RemoteRunConfig {
-        timeout: Duration::from_secs(30),
-        child: ChildRegionSpec::inherit(),
-    },
-).await?;
-if !report.is_success() {
-    // Inspect trigger, task, close, and cancel_error without treating a remote
-    // payload, an attempted cancellation, or a closed channel as success.
-    return handle_remote_failure(report);
+async fn encode_block(
+    cx: &Cx,
+    encoded_request: Vec<u8>,
+) -> Result<RemoteRunReply, Box<dyn std::error::Error>> {
+    let report = run_remote(
+        cx,
+        NodeId::new("worker"),
+        ComputationName::new("encode-block"),
+        RemoteInput::new(encoded_request),
+        RemoteRunConfig {
+            timeout: Duration::from_secs(30),
+            child: ChildRegionSpec::inherit(),
+        },
+    )
+    .await?;
+    if !report.is_success() {
+        // Inspect trigger, task, close, and cancel_error without treating a remote
+        // payload, an attempted cancellation, or a closed channel as success.
+        return Err(format!("the remote run did not succeed: {report:?}").into());
+    }
+    // Decode and independently validate the application-specific Success payload.
+    Ok(report.task?)
 }
-let reply = report.task.expect("is_success checked task result");
-// Decode and independently validate the application-specific Success payload.
 ```
 
 The example deliberately leaves route provisioning and application decoding to

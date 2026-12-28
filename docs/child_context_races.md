@@ -2,11 +2,22 @@
 
 The context-aware form of `race!` accepts one factory per branch:
 
-```rust,ignore
-let result = asupersync::race!(cx, {
-    move |child| async move { primary.recv(&child).await },
-    move |child| async move { backup.recv(&child).await },
-});
+```rust
+use asupersync::channel::oneshot;
+use asupersync::{main, race};
+
+#[main]
+async fn main(cx: &asupersync::Cx) {
+    let (answer, mut primary) = oneshot::channel::<&str>();
+    let (_silent, mut backup) = oneshot::channel::<&str>();
+    answer.send(cx, "primary").expect("the receiver is open");
+
+    let result = race!(cx, {
+        move |child| async move { primary.recv(&child).await },
+        move |child| async move { backup.recv(&child).await },
+    });
+    assert_eq!(result.expect("one branch wins"), Ok("primary"));
+}
 ```
 
 The factory receives its actual runtime-admitted child `Cx`. Use that context
@@ -81,11 +92,30 @@ not establish full R37 closure, native/lab panic-path equivalence, or a repaired
 
 The blocking `select!` form also accepts factories, including with `biased`:
 
-```rust,ignore
-let result = asupersync::select!(cx, {
-    value = move |child| read_number(child) => value.to_string(),
-    value = move |child| read_text(child) => value,
-});
+```rust
+use asupersync::channel::oneshot;
+use asupersync::{main, select};
+
+#[main]
+async fn main(cx: &asupersync::Cx) {
+    let (_silent, mut number) = oneshot::channel::<u32>();
+    let (answer, mut text) = oneshot::channel::<String>();
+    answer
+        .send(cx, "ready".to_owned())
+        .expect("the receiver is open");
+
+    let result = select!(cx, {
+        number = move |child| async move { number.recv(&child).await } => match number {
+            Ok(number) => number.to_string(),
+            Err(_) => "no number".to_owned(),
+        },
+        text = move |child| async move { text.recv(&child).await } => match text {
+            Ok(text) => text,
+            Err(_) => "no text".to_owned(),
+        },
+    });
+    assert_eq!(result.expect("one branch wins"), "ready");
+}
 ```
 
 Per-branch input values may have different types; handler outputs still share

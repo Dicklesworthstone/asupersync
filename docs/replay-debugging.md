@@ -6,15 +6,15 @@ This guide explains how to use asupersync's deterministic replay debugging to di
 
 ### What is Deterministic Replay?
 
-Deterministic replay captures every decision point during program execution and allows you to replay that exact execution later. For concurrent programs, this includes:
+Deterministic replay records the decisions of one execution, so that you can run the same execution again and look at it step by step. A lab recording contains:
 
-- **Scheduling decisions**: Which task runs when
-- **Time advancement**: Virtual time progression
-- **RNG values**: Randomness consumed by the runtime
-- **I/O results**: What data was read/written
-- **Chaos injections**: Any fault injection events
+- **Scheduling decisions**: which task was polled, at which step, and whether it yielded or completed
+- **Time advancement**: every jump of the virtual clock
+- **RNG values**: the seed and the random values that the lab's scheduler drew
+- **I/O readiness**: which registered source became ready (not the bytes that were read)
+- **Chaos injections**: every fault that the lab injected
 
-When you replay a trace, the runtime makes the same decisions in the same order, producing identical behavior.
+A lab run with the same seed, the same configuration and the same inputs makes the same decisions in the same order. The recording shows you what they were, and lets you check that a later run still makes them.
 
 ### Why Asupersync Uniquely Enables This
 
@@ -43,7 +43,7 @@ If any precondition is violated, replay should fail fast with explicit diagnosti
 
 ### Lab-Test Crashpack Replay
 
-Auto-crashpacks produced by `#[lab_test]` and `#[explore_seeds]` record the
+Auto-crashpacks produced by `#[lab_test]` and by `#[explore_seeds]` (of the crate `asupersync-macros`) record the
 exact libtest name, seed, worker count, step limit, and (when the source tree
 was clean at build time) Git revision. Their generated replay command uses the
 same environment variables consumed by the test harness:
@@ -152,17 +152,38 @@ to replay and the checked capture API rejects it. Sequence gaps alone do not
 prove loss because the runtime may reserve and abandon an event sequence.
 
 ```rust
-let runtime = asupersync::runtime::RuntimeBuilder::new()
-    .capture_schedules(true)
-    .build()?;
-// Run and await the workload. Observe task retirement before taking a complete snapshot.
-let capture = runtime.schedule_capture_snapshot().expect("capture enabled");
-let schedule = capture.production_schedule()?;
-for (spawn_ordinal, tick) in schedule.steps() {
-    // the recorded interleaving: which task (by birth order) was polled, when
+use asupersync::Cx;
+use asupersync::runtime::{RuntimeBuilder, yield_now};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = RuntimeBuilder::current_thread()
+        .capture_schedules(true)
+        .build()?;
+    runtime.block_on(async {
+        let cx = Cx::current().expect("block_on installs a context");
+        let mut worker = cx
+            .spawn(|_| async { yield_now().await })
+            .expect("spawn the workload");
+        worker.join(&cx).await.expect("the workload ends well");
+    });
+
+    let capture = runtime
+        .schedule_capture_snapshot()
+        .expect("capture is enabled");
+    let schedule = capture.production_schedule()?;
+    for (spawn_ordinal, tick) in schedule.steps() {
+        // The recorded interleaving: which task (by birth order) was polled, and when.
+        println!("{tick}: task {spawn_ordinal}");
+    }
+    let replay_trace = schedule.into_trace(); // feeds trace::replayer::TraceReplayer
+    assert!(!replay_trace.is_empty());
+    Ok(())
 }
-let replay_trace = schedule.into_trace(); // feeds trace::replayer::TraceReplayer
 ```
+
+With several workers, `join` can return before the worker has recorded the
+completion. Take the snapshot again while `production_schedule()` answers
+`ScheduleCaptureError::UnfinishedTasks`.
 
 Reconstruct the task workload and external inputs in a fresh `LabRuntime`, then
 call `run_production_schedule_strict` with explicit
@@ -190,30 +211,30 @@ are available separately through `report.canonical_trace().flatten()`.
 
 ```rust
 use asupersync::lab::{LabRuntime, NativeTraceAnalysisLimits};
+use asupersync::trace::ScheduleCaptureSnapshot;
 use asupersync::trace::capture::ScheduleCaptureArchiveLimits;
 
-// Enable capture_schedules(true), run the workload, and observe task retirement.
-let capture = runtime.schedule_capture_snapshot().expect("capture enabled");
-let limits = NativeTraceAnalysisLimits::default();
-let report = LabRuntime::analyze_native_capture(&capture, limits)?;
-let normalized = report.canonical_trace().flatten();
-let fingerprint = report.fingerprint();
-for conflict in report.races() {
-    let earlier = &report.source_events()[conflict.race.earlier];
-    let later = &report.source_events()[conflict.race.later];
-    // Inspect these exact source observations and the report's causal evidence.
-}
+/// `capture` comes from a runtime with `capture_schedules(true)`, after all its tasks ended.
+fn analyze(capture: &ScheduleCaptureSnapshot) -> Result<(), Box<dyn std::error::Error>> {
+    let limits = NativeTraceAnalysisLimits::default();
+    let report = LabRuntime::analyze_native_capture(capture, limits)?;
+    println!("{} layers", report.canonical_trace().depth());
+    for conflict in report.races() {
+        // The exact source observations; the report also has their causal evidence.
+        let earlier = &report.source_events()[conflict.race.earlier];
+        let later = &report.source_events()[conflict.race.later];
+        println!("{earlier:?} conflicts with {later:?}");
+    }
 
-// Persist the complete evidence using the existing bounded capture archive.
-let archive_limits = ScheduleCaptureArchiveLimits::default();
-let archive = capture.to_bytes(archive_limits)?;
-let reopened = LabRuntime::analyze_native_capture_archive(
-    archive.as_bytes(),
-    archive_limits,
-    limits,
-)?;
-assert_eq!(reopened.source_events(), report.source_events());
-assert_eq!(reopened.fingerprint(), fingerprint);
+    // Save the complete evidence in the bounded capture archive, and read it back.
+    let archive_limits = ScheduleCaptureArchiveLimits::default();
+    let archive = capture.to_bytes(archive_limits)?;
+    let reopened =
+        LabRuntime::analyze_native_capture_archive(archive.as_bytes(), archive_limits, limits)?;
+    assert_eq!(reopened.source_events(), report.source_events());
+    assert_eq!(reopened.fingerprint(), report.fingerprint());
+    Ok(())
+}
 ```
 
 The default analysis budget admits at most 1,024 events and 523,776 unordered
@@ -302,13 +323,21 @@ its golden fixtures instead of only checking pass/fail.
 - Emit a triage bundle with a one-command repro string for fast incident handoff.
 
 ```rust
+use asupersync::trace::TraceEvent;
 use asupersync::trace::format::{GoldenTraceConfig, GoldenTraceFixture};
 
-let expected = GoldenTraceFixture::from_events(cfg.clone(), &expected_events, std::iter::empty::<String>());
-let actual = GoldenTraceFixture::from_events(cfg, &actual_events, std::iter::empty::<String>());
-let report = expected.delta_report(&actual);
-
-assert!(report.is_clean(), "golden replay drift detected: {}", report.to_json()?);
+/// Both event lists come from `LabRuntime::trace().snapshot()`.
+fn assert_no_drift(config: &GoldenTraceConfig, expected: &[TraceEvent], actual: &[TraceEvent]) {
+    let fixture = |events| {
+        GoldenTraceFixture::from_events(config.clone(), events, std::iter::empty::<String>())
+    };
+    let report = fixture(expected).delta_report(&fixture(actual));
+    assert!(
+        report.is_clean(),
+        "golden replay drift detected: {}",
+        report.to_json().expect("the report serializes")
+    );
+}
 ```
 
 The report classifies drift into `config`, `timing`, `semantic`, and `observability` and
@@ -338,13 +367,26 @@ Two modes are available:
 ### Example: Seed Sweep
 
 ```rust
+use asupersync::lab::LabRuntime;
 use asupersync::lab::explorer::{ExplorerConfig, ScheduleExplorer};
+use asupersync::runtime::yield_now;
+use asupersync::types::Budget;
+
+/// Two tasks whose steps the scheduler can interleave.
+fn two_tasks(runtime: &mut LabRuntime) {
+    let root = runtime.state.create_root_region(Budget::INFINITE);
+    for _ in 0..2 {
+        let (task, _handle) = runtime
+            .state
+            .create_task(root, Budget::INFINITE, async { yield_now().await })
+            .expect("spawn a task");
+        runtime.scheduler.lock().schedule(task, 0);
+    }
+    runtime.run_until_quiescent();
+}
 
 let mut explorer = ScheduleExplorer::new(ExplorerConfig::new(42, 50));
-let report = explorer.explore(|runtime| {
-    // setup tasks, then run
-    runtime.run_until_quiescent();
-});
+let report = explorer.explore(two_tasks);
 
 assert!(!report.has_violations());
 println!("Unique classes: {}", report.unique_classes);
@@ -356,12 +398,23 @@ coverage, so `unique_classes` is 0 when the body runs no task.
 ### Example: DPOR-Guided Exploration
 
 ```rust
+use asupersync::lab::LabRuntime;
 use asupersync::lab::explorer::{DporExplorer, ExplorerConfig};
+use asupersync::types::Budget;
+
+fn one_task(runtime: &mut LabRuntime) {
+    let root = runtime.state.create_root_region(Budget::INFINITE);
+    let (task, _handle) = runtime
+        .state
+        .create_task(root, Budget::INFINITE, async {})
+        .expect("spawn a task");
+    runtime.scheduler.lock().schedule(task, 0);
+    runtime.run_until_quiescent();
+}
 
 let mut explorer = DporExplorer::new(ExplorerConfig::new(42, 25));
-let report = explorer.explore(|runtime| {
-    runtime.run_until_quiescent();
-});
+let report = explorer.explore(one_task);
+assert!(!report.has_violations());
 
 let coverage = explorer.dpor_coverage();
 println!("Total races: {}", coverage.total_races);
@@ -384,13 +437,12 @@ Use the JSON export helpers on `ExplorationReport` to write a deterministic,
 machine‑readable summary for CI artifacts:
 
 ```rust
-// After exploration:
-let report = explorer.explore(|runtime| {
-    runtime.run_until_quiescent();
-});
+use asupersync::lab::explorer::ExplorationReport;
 
-// Write to a stable artifact path
-report.write_json_summary("target/test-artifacts/dpor_report.json", true)?;
+/// Writes the summary to a stable artifact path; the directory must exist.
+fn save(report: &ExplorationReport) -> std::io::Result<()> {
+    report.write_json_summary("target/test-artifacts/dpor_report.json", true)
+}
 ```
 
 The JSON output is intentionally lightweight: it records coverage metrics,
@@ -417,7 +469,7 @@ We use one **primary test seed** and derive all secondary seeds deterministicall
 - `fuzz_seed`: property/fuzz generators
 
 **Derivation rule (canonical):**
-```
+```text
 derived = H(test_seed || purpose_tag || scope_id)
 ```
 Where `H` is a stable 64-bit hash (e.g., SplitMix64 or xxhash64) and
@@ -440,7 +492,7 @@ artifact root is controlled by `ASUPERSYNC_TEST_ARTIFACTS_DIR` so CI and
 local runs can write to stable, deterministic locations.
 
 **Directory layout (current harness):**
-```
+```text
 $ASUPERSYNC_TEST_ARTIFACTS_DIR/
   {test_id}/
     repro_manifest.json
@@ -602,9 +654,9 @@ failure without guesswork.
 2. Re-run through `rch`:
    `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_replay_debugging_repro ASUPERSYNC_SEED=<seed> ASUPERSYNC_TEST_ARTIFACTS_DIR=target/test-artifacts cargo test <test_id> -- --nocapture`
 3. Inspect trace artifacts (if present):
-   `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_replay_debugging_repro cargo run --bin asupersync trace info <trace.async>`
+   `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_replay_debugging_repro cargo run --features cli --bin asupersync -- trace info <trace.async>`
 4. If two traces differ, use:
-   `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_replay_debugging_repro cargo run --bin asupersync trace diff <trace_a> <trace_b>`
+   `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_replay_debugging_repro cargo run --features cli --bin asupersync -- trace diff <trace_a> <trace_b>`
 
 ### Deterministic Logging Rules (Reference)
 
@@ -618,10 +670,10 @@ failure without guesswork.
 |----------|------------|
 | Intermittent test failure | **Yes** - Record the failing run, replay to investigate |
 | Race condition | **Yes** - Replay lets you step through the race |
-| Cancellation misbehavior | **Yes** - Trace cancellation propagation step by step |
-| Timer interaction bugs | **Yes** - See exact firing order |
+| Cancellation misbehavior | **Yes** - See what each task did after the request |
+| Timer interaction bugs | **Yes** - See at which virtual time each task ran |
 | Performance investigation | Maybe - Traces add overhead; use for correctness first |
-| Production debugging | **Partly** - `Runtime::trace_snapshot()` exports the production ring buffer (default 4096 events) for offline analysis (canonicalization, happens-before, race detection). Schedule re-execution of a production interleaving is not available; replay drives lab-recorded runs. |
+| Production debugging | **Yes, with capture** - `RuntimeBuilder::capture_schedules(true)` records the order in which a native run polled its tasks, and the lab can run that order again with reconstructed tasks (see [Production schedule projection](#production-schedule-projection-what-a-production-trace-can-re-drive)). Without it, `Runtime::trace_snapshot()` exports the ring buffer (default 4096 events) for offline analysis only: canonicalization, happens-before, race detection. |
 
 ---
 
@@ -632,43 +684,57 @@ failure without guesswork.
 Enable replay recording when creating the Lab runtime:
 
 ```rust
-use asupersync::{Cx, LabConfig, LabRuntime, Outcome, Scope};
-use asupersync::trace::{RecorderConfig, TraceRecorder};
-use asupersync::types::{policy::FailFast, Budget};
+use asupersync::lab::{LabConfig, LabRuntime};
+use asupersync::types::Budget;
 
-// Enable recording with default config
-let config = LabConfig::new(42)
-    .with_default_replay_recording();
-
+let config = LabConfig::new(42).with_default_replay_recording();
 let mut runtime = LabRuntime::new(config);
 let root = runtime.state.create_root_region(Budget::INFINITE);
-let cx = Cx::for_testing();
-let scope = Scope::<FailFast>::new(root, Budget::INFINITE);
 
-// Spawn the root task explicitly, then enqueue it.
-let handle = scope
-    .spawn_registered(&mut runtime.state, &cx, |_task_cx| async move {
-        // Exercise the code under test here.
-        Outcome::ok(())
+// Create the root task, then put it on the scheduler.
+let (task, mut handle) = runtime
+    .state
+    .create_task(root, Budget::INFINITE, async {
+        // The code under test.
+        7
     })
-    .expect("spawn root task");
-runtime.scheduler.lock().schedule(handle.task_id(), 0);
+    .expect("spawn the root task");
+runtime.scheduler.lock().schedule(task, 0);
 runtime.run_until_quiescent();
+
+assert_eq!(handle.try_join().expect("the task ended well"), Some(7));
+let trace = runtime.finish_replay_trace().expect("recording was enabled");
+assert_eq!(trace.metadata.seed, 42);
+assert!(!trace.is_empty());
 ```
+
+The lab records these events:
+
+| Event | Recorded when |
+|---|---|
+| `RngSeed`, `RngValue` | the run starts; the scheduler draws a random value (once per step) |
+| `TaskScheduled`, `TaskYielded`, `TaskCompleted` | a task is polled; the poll returned `Pending`; the task ended |
+| `TimeAdvanced` | the virtual clock moved |
+| `IoReady` | a source of the lab reactor became ready |
+| `ChaosInjection` | the lab injected a fault |
+
+`ReplayEvent` has more variants, for example for timers, wakers and regions. A
+lab run does not write them. Cancellation requests and region events are in the
+event buffer, `runtime.trace().snapshot()`.
 
 For more control over what gets recorded:
 
 ```rust
+use asupersync::lab::LabConfig;
 use asupersync::trace::RecorderConfig;
 
 // Custom recorder configuration
 let recorder_config = RecorderConfig::enabled()
-    .with_capacity(10_000)      // Pre-allocate for 10k events
-    .with_rng(true)             // Record RNG values (verbose but complete)
-    .with_wakers(false);        // Skip waker events (reduces noise)
+    .with_capacity(10_000) // Reserve room for 10,000 events up front
+    .with_rng(false); // Leave out the random values, one per scheduler step
 
-let config = LabConfig::new(42)
-    .with_replay_recording(recorder_config);
+let config = LabConfig::new(42).with_replay_recording(recorder_config);
+assert!(config.has_replay_recording());
 ```
 
 ### Saving the Trace
@@ -676,18 +742,16 @@ let config = LabConfig::new(42)
 After execution, extract and save the trace:
 
 ```rust
-use asupersync::trace::file::TraceWriter;
+use asupersync::lab::LabRuntime;
+use asupersync::trace::{TraceFileError, write_trace};
 
-// Get the trace from the runtime
-let trace = runtime.take_replay_trace()
-    .expect("replay recording was enabled");
-
-// Save to file
-let mut writer = TraceWriter::create("failing_test.trace")?;
-writer.write_trace(&trace)?;
-writer.finish()?;
-
-println!("Saved {} events to failing_test.trace", trace.len());
+/// `runtime` was created with replay recording and has finished its run.
+fn save_trace(runtime: &mut LabRuntime) -> Result<(), TraceFileError> {
+    let trace = runtime.take_replay_trace().expect("recording was enabled");
+    write_trace("failing_test.trace", &trace.metadata, &trace.events)?;
+    println!("Saved {} events to failing_test.trace", trace.len());
+    Ok(())
+}
 ```
 
 ### Loading and Replaying
@@ -695,17 +759,17 @@ println!("Saved {} events to failing_test.trace", trace.len());
 Load a saved trace and create a replayer:
 
 ```rust
-use asupersync::trace::file::TraceReader;
-use asupersync::trace::replayer::{TraceReplayer, ReplayMode};
+use asupersync::trace::{ReplayTrace, TraceFileError, TraceReplayer, read_trace};
 
-// Load the trace
-let trace = TraceReader::open("failing_test.trace")?.read_all()?;
+fn load_replayer(path: &str) -> Result<TraceReplayer, TraceFileError> {
+    let (metadata, events) = read_trace(path)?;
+    println!("Loaded trace with seed: {}", metadata.seed);
+    println!("Event count: {}", events.len());
 
-println!("Loaded trace with seed: {}", trace.metadata.seed);
-println!("Event count: {}", trace.len());
-
-// Create a replayer
-let mut replayer = TraceReplayer::new(trace);
+    let mut trace = ReplayTrace::new(metadata);
+    trace.events = events;
+    Ok(TraceReplayer::new(trace))
+}
 ```
 
 ### Basic Debugging Workflow
@@ -717,22 +781,26 @@ The typical workflow:
 3. **Load**: Load the trace in a debugging session
 4. **Step**: Walk through events to find the bug
 5. **Fix**: Make your change
-6. **Verify**: Replay the trace to confirm the fix
+6. **Verify**: Run the test again with the same seed, and compare its events with the trace
 
 ```rust
-// Step through the trace
-replayer.set_mode(ReplayMode::Step);
+use asupersync::trace::TraceReplayer;
 
-while let Some(event) = replayer.next() {
-    println!("[{}] {:?}", replayer.current_index(), event);
+/// Prints every event with its position.
+fn walk(replayer: &mut TraceReplayer) {
+    loop {
+        let index = replayer.current_index();
+        let Some(event) = replayer.next() else { break };
+        println!("[{index}] {event:?}");
 
-    // Your analysis here...
-}
-
-if replayer.is_completed() {
-    println!("Replay complete");
+        // Your analysis here...
+    }
+    assert!(replayer.is_completed());
 }
 ```
+
+`next()` lends you the event from the replayer. Read the position before the
+call, as above, or clone the event.
 
 ---
 
@@ -740,53 +808,77 @@ if replayer.is_completed() {
 
 ### Stepping Through Execution
 
-Use `ReplayMode::Step` to stop after each event:
+`next()` always advances by one event. Look at the ones that matter to you:
 
 ```rust
-replayer.set_mode(ReplayMode::Step);
+use asupersync::trace::{ReplayEvent, TraceReplayer};
 
-while let Some(event) = replayer.next() {
-    // Examine the event
-    match event {
-        ReplayEvent::TaskScheduled { task, at_tick } => {
-            println!("Tick {}: Task {:?} scheduled", at_tick, task);
+fn explain(replayer: &mut TraceReplayer) {
+    while let Some(event) = replayer.next() {
+        match event {
+            ReplayEvent::TaskScheduled { task, at_tick } => {
+                println!("Tick {at_tick}: task {task:?} scheduled");
+            }
+            ReplayEvent::TaskCompleted { task, outcome } => {
+                println!("Task {task:?} completed with outcome {outcome}");
+            }
+            ReplayEvent::ChaosInjection { kind, task, data } => {
+                println!("Chaos: kind={kind} task={task:?} data={data}");
+            }
+            _ => {}
         }
-        ReplayEvent::TaskCompleted { task, outcome } => {
-            println!("Task {:?} completed with outcome {}", task, outcome);
-        }
-        ReplayEvent::ChaosInjection { kind, task, data } => {
-            println!("Chaos: kind={} task={:?} data={}", kind, task, data);
-        }
-        _ => {}
     }
-
-    // Optionally wait for user input
-    // readline().unwrap();
 }
 ```
 
+`outcome` is the severity of the result: 0 = Ok, 1 = Err, 2 = Cancelled, 3 = Panicked.
+
 ### Setting Breakpoints
 
-Run until a specific point:
+Run until a specific point. `run()` stops at the breakpoint or at the end of the
+trace, and returns how many events it passed:
 
 ```rust
-use asupersync::trace::replayer::Breakpoint;
+use asupersync::trace::{
+    Breakpoint, CompactTaskId, ReplayError, ReplayEvent, ReplayMode, ReplayTrace, TraceMetadata,
+    TraceReplayer,
+};
 
-// Run until tick 500
-replayer.set_mode(ReplayMode::RunTo(Breakpoint::Tick(500)));
-while let Some(event) = replayer.next() {
-    if replayer.at_breakpoint() {
-        println!("Hit breakpoint at event {}", replayer.current_index());
-        break;
-    }
+fn main() -> Result<(), ReplayError> {
+    let (first, second) = (CompactTaskId(1), CompactTaskId(2));
+    let mut trace = ReplayTrace::new(TraceMetadata::new(42));
+    trace.push(ReplayEvent::TaskScheduled {
+        task: first,
+        at_tick: 1,
+    });
+    trace.push(ReplayEvent::TaskYielded { task: first });
+    trace.push(ReplayEvent::TaskScheduled {
+        task: second,
+        at_tick: 2,
+    });
+    trace.push(ReplayEvent::TaskScheduled {
+        task: first,
+        at_tick: 3,
+    });
+    let mut replayer = TraceReplayer::new(trace);
+
+    // Until tick 2 or later is scheduled
+    replayer.set_mode(ReplayMode::RunTo(Breakpoint::Tick(2)));
+    assert_eq!(replayer.run()?, 3);
+    assert!(replayer.at_breakpoint());
+
+    // Until a specific task is scheduled. Outside of examples, take the id from
+    // an event of the trace, or from `CompactTaskId::from(task_id)`.
+    replayer.reset();
+    replayer.set_mode(ReplayMode::RunTo(Breakpoint::Task(second)));
+    assert_eq!(replayer.run()?, 3);
+
+    // Until the event with index 1 has been replayed
+    replayer.reset();
+    replayer.set_mode(ReplayMode::RunTo(Breakpoint::EventIndex(1)));
+    assert_eq!(replayer.run()?, 2);
+    Ok(())
 }
-
-// Run until a specific task is scheduled
-let target_task = CompactTaskId::from_raw(42);
-replayer.set_mode(ReplayMode::RunTo(Breakpoint::Task(target_task)));
-
-// Run until event index 1000
-replayer.set_mode(ReplayMode::RunTo(Breakpoint::EventIndex(1000)));
 ```
 
 ### Inspecting State at Each Step
@@ -794,62 +886,59 @@ replayer.set_mode(ReplayMode::RunTo(Breakpoint::EventIndex(1000)));
 Combine replay with state inspection:
 
 ```rust
-// Track state as you replay
-let mut task_states: HashMap<CompactTaskId, &'static str> = HashMap::new();
-let mut scheduled_count = 0;
-let mut completed_count = 0;
+use asupersync::trace::{ReplayEvent, TraceReplayer};
+use std::collections::BTreeMap;
 
-while let Some(event) = replayer.next() {
-    match event {
-        ReplayEvent::TaskScheduled { task, .. } => {
-            task_states.insert(*task, "scheduled");
-            scheduled_count += 1;
-        }
-        ReplayEvent::TaskYielded { task } => {
-            task_states.insert(*task, "yielded");
-        }
-        ReplayEvent::TaskCompleted { task, .. } => {
-            task_states.insert(*task, "completed");
-            completed_count += 1;
-        }
-        _ => {}
+/// The last thing that each task did, by the raw id of the task.
+fn last_states(replayer: &mut TraceReplayer) -> BTreeMap<u64, &'static str> {
+    let mut states = BTreeMap::new();
+    while let Some(event) = replayer.next() {
+        match event {
+            ReplayEvent::TaskScheduled { task, .. } => states.insert(task.0, "scheduled"),
+            ReplayEvent::TaskYielded { task } => states.insert(task.0, "yielded"),
+            ReplayEvent::TaskCompleted { task, .. } => states.insert(task.0, "completed"),
+            _ => None,
+        };
     }
-
-    // Print summary at intervals
-    if replayer.current_index() % 100 == 0 {
-        println!("Progress: {} scheduled, {} completed",
-                 scheduled_count, completed_count);
-    }
+    states
 }
 ```
 
 ### Handling Divergence Errors
 
-If you modify code and replay, the execution may diverge:
+If you change the code and run it again with the same seed, the execution may
+diverge from the trace. Compare the new events with the old ones:
 
 ```rust
-use asupersync::trace::replayer::ReplayError;
+use asupersync::trace::{ReplayError, ReplayEvent, ReplayTrace, TraceMetadata, TraceReplayer};
 
-match replayer.verify_event(&actual_event) {
-    Ok(()) => {
-        // Execution matches trace
-    }
-    Err(ReplayError::Divergence(div)) => {
-        eprintln!("Divergence at event {}!", div.index);
-        eprintln!("Expected: {:?}", div.expected);
-        eprintln!("Actual:   {:?}", div.actual);
-        eprintln!("Context:  {}", div.context);
+let mut recorded = ReplayTrace::new(TraceMetadata::new(42));
+recorded.push(ReplayEvent::RngSeed { seed: 42 });
+recorded.push(ReplayEvent::TimeAdvanced { from_nanos: 0, to_nanos: 100 });
 
-        // This tells you where your fix changed behavior
-    }
-    Err(ReplayError::UnexpectedEnd { index }) => {
-        eprintln!("Trace ended at event {}, but execution continued", index);
-    }
-    Err(e) => {
-        eprintln!("Replay error: {}", e);
+let new_run = [
+    ReplayEvent::RngSeed { seed: 42 },
+    ReplayEvent::TimeAdvanced { from_nanos: 0, to_nanos: 200 },
+];
+
+let mut replayer = TraceReplayer::new(recorded);
+let mut first_difference = None;
+for actual in &new_run {
+    if let Err(ReplayError::Divergence(divergence)) = replayer.verify_and_advance(actual) {
+        println!("Divergence at event {}", divergence.index);
+        println!("Expected: {:?}", divergence.expected);
+        println!("Actual:   {:?}", divergence.actual);
+        println!("Context:  {}", divergence.context);
+        first_difference = Some(divergence.index);
+        break;
     }
 }
+// This tells you where your change altered the behavior.
+assert_eq!(first_difference, Some(1));
 ```
+
+`verify(actual)` makes the same comparison without advancing. If the new run has
+more events than the trace, the divergence has `expected: None`.
 
 ### Divergence Diagnostics Protocol (spec)
 
@@ -872,7 +961,7 @@ earlier certificate mismatch to avoid chasing the wrong symptom.
 
 Conceptual report:
 
-```
+```text
 DivergenceReport = {
   index: u64,
   expected: EventSummary,
@@ -907,242 +996,179 @@ To keep diagnostics lightweight:
 
 ### Example 1: Race Condition
 
-**Problem**: A test occasionally fails with "message received out of order."
+**Problem**: A test fails now and then with "message received out of order." Two
+tasks write to one list, and nothing decides who comes first.
+
+Try seeds until one of them shows the failure. That seed reproduces it from now on:
 
 ```rust
-#[test]
-fn test_message_ordering() {
-    // This test fails ~10% of the time
-    let config = LabConfig::from_time()  // Random seed for variety
-        .with_default_replay_recording();
+use asupersync::lab::{LabConfig, LabRuntime};
+use asupersync::trace::{CompactTaskId, ReplayEvent, ReplayTrace};
+use asupersync::types::Budget;
+use std::sync::{Arc, Mutex};
+
+/// Runs both senders under one seed: the messages, the trace, and the id of the second sender.
+fn run(seed: u64) -> (Vec<&'static str>, ReplayTrace, CompactTaskId) {
+    let config = LabConfig::new(seed).with_default_replay_recording();
     let mut runtime = LabRuntime::new(config);
+    let root = runtime.state.create_root_region(Budget::INFINITE);
+    let log = Arc::new(Mutex::new(Vec::new()));
 
-    // ... test code that spawns sender and receiver ...
-
+    let mut senders = Vec::new();
+    for message in ["first", "second"] {
+        let log = Arc::clone(&log);
+        let (task, _handle) = runtime
+            .state
+            .create_task(root, Budget::INFINITE, async move {
+                log.lock().expect("no sender panicked").push(message);
+            })
+            .expect("spawn a sender");
+        runtime.scheduler.lock().schedule(task, 0);
+        senders.push(task);
+    }
     runtime.run_until_quiescent();
 
-    // On failure, save the trace
-    if !messages_in_order(&received) {
-        let trace = runtime.take_replay_trace().unwrap();
-        TraceWriter::create("race_failure.trace")
-            .unwrap()
-            .write_trace(&trace)
-            .unwrap()
-            .finish()
-            .unwrap();
-
-        panic!("Messages out of order! Trace saved to race_failure.trace");
-    }
+    let trace = runtime.finish_replay_trace().expect("recording was enabled");
+    let messages = log.lock().expect("no sender panicked").clone();
+    (messages, trace, CompactTaskId::from(senders[1]))
 }
+
+let (seed, trace, second) = (0..100)
+    .find_map(|seed| {
+        let (messages, trace, second) = run(seed);
+        (messages == ["second", "first"]).then_some((seed, trace, second))
+    })
+    .expect("one of 100 seeds runs the second sender first");
+println!("Messages out of order with seed {seed}");
+
+// The trace shows the decision: which task did the scheduler poll first?
+let polled_first = trace.iter().find_map(|event| match event {
+    ReplayEvent::TaskScheduled { task, .. } => Some(*task),
+    _ => None,
+});
+assert_eq!(polled_first, Some(second));
 ```
 
-**Debugging**:
-
-```rust
-fn analyze_race() {
-    let trace = TraceReader::open("race_failure.trace")
-        .unwrap()
-        .read_all()
-        .unwrap();
-
-    let mut replayer = TraceReplayer::new(trace);
-    replayer.set_mode(ReplayMode::Step);
-
-    // Find the interleaving
-    let mut sender_events = vec![];
-    let mut receiver_events = vec![];
-
-    while let Some(event) = replayer.next() {
-        if let ReplayEvent::TaskScheduled { task, at_tick } = event {
-            // Assuming task IDs: sender=1, receiver=2
-            if task.as_raw() == 1 {
-                sender_events.push(*at_tick);
-            } else if task.as_raw() == 2 {
-                receiver_events.push(*at_tick);
-            }
-        }
-    }
-
-    println!("Sender scheduled at ticks: {:?}", sender_events);
-    println!("Receiver scheduled at ticks: {:?}", receiver_events);
-    // Now you can see the exact interleaving that caused the bug
-}
-```
+The fix is an order that the program states itself, for example one sender, or a
+second sender that waits for the first.
 
 ### Example 2: Cancellation Bug
 
-**Problem**: A task doesn't clean up properly when cancelled.
+**Problem**: A worker publishes its result after a waiting period of ten seconds.
+Somebody cancels it before that, and it publishes anyway.
 
 ```rust
-use asupersync::{CancelReason, Cx, LabConfig, LabRuntime, Outcome, Scope};
-use asupersync::time::{sleep, wall_now};
-use asupersync::types::{policy::FailFast, Budget};
+use asupersync::Cx;
+use asupersync::lab::{LabConfig, LabRuntime};
+use asupersync::time::{sleep, sleep_cx};
+use asupersync::trace::{ReplayEvent, ReplayTrace};
+use asupersync::types::{Budget, CancelReason};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-#[test]
-fn test_cancellation_cleanup() {
-    let config = LabConfig::new(42)
-        .with_default_replay_recording();
+const WAITING_PERIOD: Duration = Duration::from_secs(10);
+
+/// Cancels the worker while it waits. Did it publish, and what did the lab record?
+fn cancel_while_waiting(repaired: bool) -> (bool, ReplayTrace) {
+    let config = LabConfig::new(42).with_default_replay_recording();
     let mut runtime = LabRuntime::new(config);
     let root = runtime.state.create_root_region(Budget::INFINITE);
-    let cx = Cx::for_testing();
-    let scope = Scope::<FailFast>::new(root, Budget::INFINITE);
 
-    // Spawn a task and cancel it mid-operation
-    let handle = scope
-        .spawn_registered(&mut runtime.state, &cx, |task_cx| async move {
-            let permit = resource.acquire(&task_cx).await.expect("acquire permit");
-            let now = task_cx.timer_driver().map_or_else(wall_now, |driver| driver.now());
-            // Long operation that gets cancelled
-            sleep(now, Duration::from_secs(10)).await;
-            // Cleanup code that should run
-            permit.release();
-            Outcome::ok(())
+    let published = Arc::new(AtomicBool::new(false));
+    let output = Arc::clone(&published);
+    let (task, handle) = runtime
+        .state
+        .create_task(root, Budget::INFINITE, async move {
+            let cx = Cx::current().expect("a lab task has a context");
+            if repaired {
+                if sleep_cx(&cx, WAITING_PERIOD).await.is_err() {
+                    return; // cancelled: nothing to publish
+                }
+            } else {
+                sleep(cx.now(), WAITING_PERIOD).await; // the bug
+            }
+            output.store(true, Ordering::SeqCst);
         })
-        .expect("spawn cancellable task");
+        .expect("spawn the worker");
+    runtime.scheduler.lock().schedule(task, 0);
 
-    runtime.scheduler.lock().schedule(handle.task_id(), 0);
-    runtime.step_n(100);
-    let cancel_reason = CancelReason::user("debug cancellation");
-    let cancelled = runtime.state.cancel_task(handle.task_id(), &cancel_reason);
-    assert!(cancelled, "task should accept cancellation");
-    runtime.scheduler.lock().schedule_cancel(
-        handle.task_id(),
-        cancel_reason.cleanup_budget().priority,
-    );
+    runtime.run_until_idle(); // the worker is parked in its wait
+    assert!(!handle.is_finished());
+    handle.abort_with_reason(CancelReason::user("no longer wanted"));
     runtime.run_until_quiescent();
 
-    // Bug: permit wasn't released!
-    if resource.permits_held() > 0 {
-        let trace = runtime.take_replay_trace().unwrap();
-        save_trace(&trace, "cancel_bug.trace");
-        panic!("Resource leak after cancellation");
-    }
+    let trace = runtime.finish_replay_trace().expect("recording was enabled");
+    (published.load(Ordering::SeqCst), trace)
 }
+
+let (published, trace) = cancel_while_waiting(false);
+assert!(published, "this is the bug");
+
+// The worker ended, but the trace has no jump of the clock: it never waited ten seconds.
+let ended = |event: &ReplayEvent| matches!(event, ReplayEvent::TaskCompleted { .. });
+let waited = |event: &ReplayEvent| matches!(event, ReplayEvent::TimeAdvanced { .. });
+assert!(trace.iter().any(ended));
+assert!(!trace.iter().any(waited));
+
+let (published, _) = cancel_while_waiting(true);
+assert!(!published);
 ```
 
-**Debugging**:
-
-```rust
-fn analyze_cancellation() {
-    let trace = TraceReader::open("cancel_bug.trace")
-        .unwrap()
-        .read_all()
-        .unwrap();
-
-    let mut replayer = TraceReplayer::new(trace);
-
-    // Find cancellation events
-    while let Some(event) = replayer.next() {
-        match event {
-            ReplayEvent::ChaosInjection { kind, task, .. }
-                if *kind == chaos_kind::CANCEL => {
-                println!("Cancel injected for task {:?} at event {}",
-                         task, replayer.current_index());
-            }
-            ReplayEvent::TaskCompleted { task, outcome } => {
-                println!("Task {:?} completed with outcome {} at event {}",
-                         task, outcome, replayer.current_index());
-                // Check if outcome indicates proper cancellation handling
-            }
-            _ => {}
-        }
-    }
-
-    // The trace shows the task was cancelled but never got to run
-    // its cleanup code because sleep() didn't checkpoint properly
-}
-```
+`sleep` ends early when its task is cancelled. It returns `()` in both cases, so
+the next line runs as if the time had passed. `sleep_cx` returns an error instead.
+Code that keeps using `sleep` can ask `cx.checkpoint()` afterwards.
 
 ### Example 3: Timer Interaction
 
-**Problem**: Timers fire in unexpected order.
+**Problem**: Two retries end in an order that nobody expected.
+
+The recording has no timer events. It has the jumps of the clock and the tasks
+that ran after each of them, which answers the question:
 
 ```rust
-use asupersync::{join, Cx, LabConfig, LabRuntime, Outcome, Scope};
-use asupersync::time::{sleep, wall_now};
-use asupersync::types::{policy::FailFast, Budget};
+use asupersync::Cx;
+use asupersync::lab::{LabConfig, LabRuntime};
+use asupersync::time::sleep;
+use asupersync::trace::{CompactTaskId, ReplayEvent};
+use asupersync::types::Budget;
 use std::time::Duration;
 
-#[test]
-fn test_timer_ordering() {
-    let config = LabConfig::new(42)
-        .with_default_replay_recording();
-    let mut runtime = LabRuntime::new(config);
-    let root = runtime.state.create_root_region(Budget::INFINITE);
-    let cx = Cx::for_testing();
-    let scope = Scope::<FailFast>::new(root, Budget::INFINITE);
+let config = LabConfig::new(42)
+    .with_auto_advance() // jump to the next timer when no task can run
+    .with_default_replay_recording();
+let mut runtime = LabRuntime::new(config);
+let root = runtime.state.create_root_region(Budget::INFINITE);
 
-    let handle = scope
-        .spawn_registered(&mut runtime.state, &cx, |task_cx| async move {
-            let now = task_cx.timer_driver().map_or_else(wall_now, |driver| driver.now());
-            // These should complete in order
-            let t1 = sleep(now, Duration::from_millis(100));
-            let t2 = sleep(now, Duration::from_millis(200));
-            let t3 = sleep(now, Duration::from_millis(300));
-
-            let mut order = vec![];
-
-            join!(
-                async { t1.await; order.push(1); },
-                async { t2.await; order.push(2); },
-                async { t3.await; order.push(3); },
-            );
-
-            assert_eq!(order, vec![1, 2, 3], "Timers fired out of order!");
-            Outcome::ok(())
+let mut names = Vec::new();
+for (name, delay) in [("slow", 300), ("fast", 100)] {
+    let (task, _handle) = runtime
+        .state
+        .create_task(root, Budget::INFINITE, async move {
+            let cx = Cx::current().expect("a lab task has a context");
+            sleep(cx.now(), Duration::from_millis(delay)).await;
         })
-        .expect("spawn timer task");
-
-    runtime.scheduler.lock().schedule(handle.task_id(), 0);
-    runtime.run_until_quiescent();
+        .expect("spawn a retry");
+    runtime.scheduler.lock().schedule(task, 0);
+    names.push((CompactTaskId::from(task), name));
 }
-```
+runtime.run_until_quiescent();
+let trace = runtime.finish_replay_trace().expect("recording was enabled");
 
-**Debugging**:
-
-```rust
-fn analyze_timers() {
-    let trace = TraceReader::open("timer_bug.trace")
-        .unwrap()
-        .read_all()
-        .unwrap();
-
-    let mut replayer = TraceReplayer::new(trace);
-
-    // Track timer lifecycle
-    let mut timers: HashMap<u64, (u128, Option<u128>)> = HashMap::new();
-
-    while let Some(event) = replayer.next() {
-        match event {
-            ReplayEvent::TimerCreated { timer_id, deadline_nanos } => {
-                timers.insert(*timer_id, (*deadline_nanos, None));
-                println!("Timer {} created, deadline={}ns", timer_id, deadline_nanos);
-            }
-            ReplayEvent::TimerFired { timer_id } => {
-                if let Some((deadline, fired)) = timers.get_mut(timer_id) {
-                    *fired = Some(replayer.current_index() as u128);
-                    println!("Timer {} fired at event {} (deadline was {}ns)",
-                             timer_id, replayer.current_index(), deadline);
-                }
-            }
-            ReplayEvent::TimeAdvanced { from_nanos, to_nanos } => {
-                println!("Time advanced: {}ns -> {}ns", from_nanos, to_nanos);
-            }
-            _ => {}
+// The virtual time, in milliseconds, at which each task ended
+let mut now = 0;
+let mut ended = Vec::new();
+for event in trace.iter() {
+    match event {
+        ReplayEvent::TimeAdvanced { to_nanos, .. } => now = to_nanos / 1_000_000,
+        ReplayEvent::TaskCompleted { task, .. } => {
+            let (_, name) = names.iter().find(|(id, _)| id == task).expect("a known task");
+            ended.push((now, *name));
         }
-    }
-
-    // Analyze firing order vs deadline order
-    let mut by_deadline: Vec<_> = timers.iter().collect();
-    by_deadline.sort_by_key(|(_, (deadline, _))| *deadline);
-
-    println!("\nTimer analysis:");
-    for (id, (deadline, fired)) in by_deadline {
-        println!("  Timer {}: deadline={}ns, fired_at_event={:?}",
-                 id, deadline, fired);
+        _ => {}
     }
 }
+assert_eq!(ended, [(100, "fast"), (300, "slow")]);
 ```
 
 ---
@@ -1154,17 +1180,18 @@ fn analyze_timers() {
 Large traces are slow to save and load. Filter what you record:
 
 ```rust
-// For normal testing, skip verbose events
-let config = RecorderConfig::enabled()
-    .with_rng(false)      // Skip RNG values unless debugging randomness
-    .with_wakers(false);  // Skip waker events unless debugging wake patterns
+use asupersync::trace::RecorderConfig;
+
+// The random values are the largest part of most traces: one per scheduler step
+let config = RecorderConfig::enabled().with_rng(false);
+assert!(!config.record_rng);
 ```
 
 ### Version Control Trace Files
 
 Save trace files for known regressions:
 
-```
+```text
 tests/
   traces/
     issue_123_race_condition.trace
@@ -1172,109 +1199,131 @@ tests/
 ```
 
 Then add regression tests that load the saved trace and run the analysis
-that caught the bug (see `tests/runtime_trace_export_e2e.rs` for the
-production export path end to end):
+that caught the bug. The ring buffer of a native runtime can be analyzed the same
+way (see `tests/runtime_trace_export_e2e.rs` for the export path end to end):
 
 ```rust
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::trace::{RaceDetector, normalize_trace_default};
 
-// Export the production ring buffer (default 4096 events) after the
-// suspicious run; save it with serde_json for later.
-let runtime = RuntimeBuilder::multi_thread().build()?;
-runtime.block_on(app());
-let events = runtime.trace_snapshot();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Export the ring buffer (default 4096 events) after the suspicious run.
+    // `TraceEvent` implements serde's traits, so you can save the events for later.
+    let runtime = RuntimeBuilder::multi_thread().build()?;
+    runtime.block_on(async { /* the suspicious workload */ });
+    let events = runtime.trace_snapshot();
 
-// Offline: canonicalize and look for races in the exported trace.
-let (canonical, _geodesic) = normalize_trace_default(&events);
-let detector = RaceDetector::from_trace(&canonical);
-assert_eq!(detector.race_count(), 0, "the fix removed the race");
+    // Offline: canonicalize, and look for conflicts in the exported trace.
+    let (canonical, _geodesic) = normalize_trace_default(&events);
+    assert_eq!(canonical.len(), events.len());
+    for race in RaceDetector::from_trace(&canonical).races() {
+        println!("{race:?}");
+    }
+    Ok(())
+}
 ```
+
+The detector reports pairs of conflicting events without a recorded order between
+them. An empty list does not prove that the program has no race.
 
 ### Combine with Tracing
 
-For richer context, enable the tracing integration:
+With the feature `tracing-integration`, the lab reports its steps through the
+`tracing` crate as well. Before the run, install a subscriber that lets the level
+`TRACE` through, for example
+`tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE).init()`. Both crates
+are dependencies of your own.
 
-```rust
-// Before running, enable tracing subscriber
-tracing_subscriber::fmt()
-    .with_max_level(tracing::Level::TRACE)
-    .init();
-
-// The replay events will correlate with tracing spans
-// Use the task IDs to cross-reference
-```
+The messages name the same task ids as the events of the recording.
 
 ---
 
 ## Troubleshooting
 
-### "Trace file not found"
+### No trace after the run
 
-Ensure you saved the trace before the runtime was dropped:
+Take the trace before you drop the runtime. It keeps the events in memory only:
 
 ```rust
-// Wrong: runtime dropped, trace lost
-{
-    let mut runtime = LabRuntime::new(config);
-    runtime.run_until_quiescent();
-} // trace gone!
+use asupersync::lab::{LabConfig, LabRuntime};
 
-// Right: extract trace before drop
-{
-    let mut runtime = LabRuntime::new(config);
+let trace = {
+    let mut runtime = LabRuntime::new(LabConfig::new(42).with_default_replay_recording());
     runtime.run_until_quiescent();
-    let trace = runtime.take_replay_trace();  // Extract first
-}
+    runtime.finish_replay_trace() // without this line, the events go with the runtime
+};
+assert!(trace.is_some());
 ```
 
-### "Version mismatch"
+`finish_replay_trace()` returns `None` when the configuration has no replay
+recording.
 
-The trace file version doesn't match the current code:
+### "schema version mismatch" or "unsupported file version"
+
+The file was written by a version of asupersync with another trace format:
 
 ```rust
-// The trace was recorded with an older/newer schema version
-Err(ReplayError::VersionMismatch { expected: 1, found: 2 })
+use asupersync::trace::{TraceFileError, read_trace};
 
-// Solution: Re-record the trace with the current version
-// Or use the git revision that matches the trace
+fn explain(path: &str) {
+    match read_trace(path) {
+        Ok((metadata, events)) => println!("seed {}, {} events", metadata.seed, events.len()),
+        Err(
+            error @ (TraceFileError::SchemaMismatch { .. }
+            | TraceFileError::UnsupportedVersion { .. }),
+        ) => println!("{error}: record the trace again, or use the version that wrote it"),
+        Err(error) => println!("not a readable trace: {error}"),
+    }
+}
 ```
 
 ### "Divergence at event 0"
 
-The trace's seed doesn't match:
+The new run used another seed or another configuration. Take the seed from the trace:
 
 ```rust
-// Make sure you're using the same seed
-let trace = TraceReader::open("test.trace")?.read_all()?;
-let config = LabConfig::new(trace.metadata.seed);  // Use trace's seed
+use asupersync::lab::LabConfig;
+use asupersync::trace::{TraceFileError, read_trace};
+
+fn config_of(path: &str) -> Result<LabConfig, TraceFileError> {
+    let (metadata, _events) = read_trace(path)?;
+    Ok(LabConfig::new(metadata.seed).with_default_replay_recording())
+}
 ```
 
 ### "Events seem wrong"
 
-Verify the trace was recorded correctly:
+Look at the first events as they were recorded:
 
 ```rust
-// Dump raw events to inspect
-for (i, event) in trace.events.iter().enumerate().take(50) {
-    println!("[{:4}] {:?}", i, event);
+use asupersync::trace::ReplayTrace;
+
+fn print_start(trace: &ReplayTrace) {
+    for (index, event) in trace.iter().enumerate().take(50) {
+        println!("[{index:4}] {event:?}");
+    }
 }
 ```
 
 ### Large trace files
 
-Traces grow linearly with execution length. For long-running tests:
+Traces grow linearly with execution length. `with_capacity` only reserves memory.
+For a limit, set the maximum number of events and say what happens when it is reached:
 
 ```rust
-// Limit trace size
-let config = RecorderConfig::enabled()
-    .with_capacity(100_000);  // Cap at 100k events
+use asupersync::trace::{LimitAction, RecorderConfig};
 
-// Or record only the interesting part
-runtime.step_n(900_000);  // Skip to near the bug
-runtime.enable_recording();  // Start recording
-runtime.step_n(1000);  // Capture just the problematic section
+// Stop recording after 100,000 events; the beginning of the run is kept
+let first = RecorderConfig::enabled().with_max_events(Some(100_000));
+
+// Keep the newest events instead: what happened shortly before the failure
+let last = RecorderConfig::enabled()
+    .with_max_events(Some(100_000))
+    .on_limit(LimitAction::DropOldest);
 ```
+
+`LabRuntime::finish_replay_recording()` returns the trace together with the number
+of lost events. `TraceReplayer::from_recording` refuses a recording that lost any.
 
 ---
 
@@ -1282,32 +1331,41 @@ runtime.step_n(1000);  // Capture just the problematic section
 
 ### RecorderConfig
 
-```rust
+```text
 pub struct RecorderConfig {
     pub enabled: bool,           // Primary switch
     pub initial_capacity: usize, // Pre-allocated event buffer
     pub record_rng: bool,        // Include RNG values
-    pub record_wakers: bool,     // Include waker events
+    pub record_wakers: bool,     // Include waker events (a lab run writes none)
+    pub max_events: Option<u64>, // No limit by default
+    pub max_memory: usize,       // 100 MB by default
+    pub max_file_size: u64,      // Not enforced by the recorder
+    pub on_limit: LimitAction,   // StopRecording by default
 }
 
 impl RecorderConfig {
     pub fn enabled() -> Self;           // Recording on, all features
     pub fn disabled() -> Self;          // Recording off
-    pub fn with_capacity(self, n: usize) -> Self;
-    pub fn with_rng(self, b: bool) -> Self;
-    pub fn with_wakers(self, b: bool) -> Self;
+    pub const fn with_capacity(self, capacity: usize) -> Self;
+    pub const fn with_rng(self, record: bool) -> Self;
+    pub const fn with_wakers(self, record: bool) -> Self;
+    pub const fn with_max_events(self, max_events: Option<u64>) -> Self;
+    pub const fn with_max_memory(self, max_memory: usize) -> Self;
+    pub const fn with_max_file_size(self, max_file_size: u64) -> Self;
+    pub fn on_limit(self, action: LimitAction) -> Self;
 }
 ```
 
 ### TraceReplayer
 
-```rust
+```text
 pub struct TraceReplayer {
     // ...
 }
 
 impl TraceReplayer {
     pub fn new(trace: ReplayTrace) -> Self;
+    pub fn from_recording(recording: TraceRecording) -> Result<Self, TraceRecordingError>;
     pub fn metadata(&self) -> &TraceMetadata;
     pub fn event_count(&self) -> usize;
     pub fn current_index(&self) -> usize;
@@ -1319,16 +1377,18 @@ impl TraceReplayer {
 
     pub fn peek(&self) -> Option<&ReplayEvent>;
     pub fn next(&mut self) -> Option<&ReplayEvent>;
+    pub fn run(&mut self) -> Result<usize, ReplayError>;
     pub fn reset(&mut self);
     pub fn seek(&mut self, index: usize) -> Result<(), ReplayError>;
 
-    pub fn verify_event(&self, actual: &ReplayEvent) -> Result<(), ReplayError>;
+    pub fn verify(&self, actual: &ReplayEvent) -> Result<(), DivergenceError>;
+    pub fn verify_and_advance(&mut self, actual: &ReplayEvent) -> Result<(), ReplayError>;
 }
 ```
 
 ### ReplayMode and Breakpoint
 
-```rust
+```text
 pub enum ReplayMode {
     Run,                    // Run to completion
     Step,                   // Stop after each event
@@ -1336,34 +1396,41 @@ pub enum ReplayMode {
 }
 
 pub enum Breakpoint {
-    Tick(u64),              // Stop at specific tick/step
-    Task(CompactTaskId),    // Stop when task scheduled
-    EventIndex(usize),      // Stop at event index
+    Tick(u64),              // Stop when a task is scheduled at this tick or later
+    Task(CompactTaskId),    // Stop when this task is scheduled
+    EventIndex(usize),      // Stop after the event with this index
 }
 ```
 
 ### TraceWriter / TraceReader
 
 ```rust
-// Writing
-let mut writer = TraceWriter::create("trace.bin")?;
-writer.write_metadata(&trace.metadata)?;
-for event in &trace.events {
-    writer.write_event(event)?;
+use asupersync::trace::{ReplayTrace, TraceFileError, TraceReader, TraceWriter};
+
+/// The same as `write_trace`, event by event.
+fn write(trace: &ReplayTrace) -> Result<(), TraceFileError> {
+    let mut writer = TraceWriter::create("trace.bin")?;
+    writer.write_metadata(&trace.metadata)?;
+    for event in &trace.events {
+        writer.write_event(event)?;
+    }
+    writer.finish()
 }
-writer.finish()?;
 
-// Reading all events
-let reader = TraceReader::open("trace.bin")?;
-let file_version = reader.file_version();
-let metadata = reader.metadata().clone();
-let events = reader.load_all()?;
+fn read_all_events() -> Result<(), TraceFileError> {
+    let reader = TraceReader::open("trace.bin")?;
+    println!("container version {}", reader.file_version());
+    println!("seed {}", reader.metadata().seed);
+    println!("{} events", reader.load_all()?.len());
+    Ok(())
+}
 
-// Streaming read (large traces)
-let reader = TraceReader::open("trace.bin")?;
-for event in reader.events() {
-    let event = event?;
-    // process event
+/// For large traces: one event in memory at a time.
+fn stream_events() -> Result<(), TraceFileError> {
+    for event in TraceReader::open("trace.bin")?.events() {
+        println!("{:?}", event?);
+    }
+    Ok(())
 }
 ```
 
@@ -1406,7 +1473,11 @@ budget. `--max-events 0` inspects the header without recovering any events.
 
 ### ReplayEvent Variants
 
-```rust
+A lab run writes only the events in the table of
+[Recording a Test Execution](#recording-a-test-execution). `TaskSpawned` and the
+timer events also occur in a trace that was projected from a native capture.
+
+```text
 pub enum ReplayEvent {
     // Task lifecycle
     TaskScheduled { task: CompactTaskId, at_tick: u64 },
@@ -1415,15 +1486,15 @@ pub enum ReplayEvent {
     TaskSpawned { task: CompactTaskId, region: CompactRegionId, at_tick: u64 },
 
     // Time
-    TimeAdvanced { from_nanos: u128, to_nanos: u128 },
-    TimerCreated { timer_id: u64, deadline_nanos: u128 },
+    TimeAdvanced { from_nanos: u64, to_nanos: u64 },
+    TimerCreated { timer_id: u64, deadline_nanos: u64 },
     TimerFired { timer_id: u64 },
     TimerCancelled { timer_id: u64 },
 
     // I/O
     IoReady { token: u64, readiness: u8 },
     IoResult { token: u64, bytes: i64 },
-    IoError { token: u64, error_kind: u8 },
+    IoError { token: u64, kind: u8 },
 
     // RNG
     RngSeed { seed: u64 },
@@ -1432,9 +1503,15 @@ pub enum ReplayEvent {
     // Chaos
     ChaosInjection { kind: u8, task: Option<CompactTaskId>, data: u64 },
 
+    // Regions
+    RegionCreated { region: CompactRegionId, parent: Option<CompactRegionId>, at_tick: u64 },
+    RegionClosed { region: CompactRegionId, outcome: u8 },
+    RegionCancelled { region: CompactRegionId, cancel_kind: u8 },
+
     // Wakers
     WakerWake { task: CompactTaskId },
     WakerBatchWake { count: u32 },
+    // ... and `Checkpoint`
 }
 ```
 

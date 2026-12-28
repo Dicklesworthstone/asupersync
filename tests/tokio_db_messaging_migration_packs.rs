@@ -85,12 +85,19 @@ fn doc_references_cx_context() {
 }
 
 #[test]
-fn doc_references_resolved() {
-    // Migration docs must explain .resolved()? bridging pattern
-    assert!(
-        CONTRACT_MD.contains(".resolved()?"),
-        "doc must reference .resolved()? pattern"
-    );
+fn doc_references_the_bridge_from_outcome_to_result() {
+    // `Outcome::into_result` is the bridge. This test asked for `.resolved()?` before, a
+    // method that `Outcome` has never had (asupersync-bi2462.256).
+    for (name, text) in [("doc", CONTRACT_MD), ("json", CONTRACT_JSON)] {
+        assert!(
+            text.contains(".into_result()?"),
+            "{name} must reference the .into_result()? pattern"
+        );
+        assert!(
+            !text.contains(".resolved()"),
+            "{name} names `.resolved()`, which does not exist"
+        );
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════

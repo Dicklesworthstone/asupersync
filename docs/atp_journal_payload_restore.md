@@ -25,6 +25,8 @@ negotiated offset. Completed and empty restores still require fresh canonical
 manifest verification before commit. Pinned chunk-only authorization and final
 on-disk verification retain their existing requirements.
 
+The samples below need the `tls` feature of `asupersync`.
+
 ## Ownership, cancellation and limits
 
 The entire restore is one job through the existing region-owned filesystem
@@ -106,20 +108,39 @@ and a lossless UTF-8 destination. Manifest byte and receipt ceilings also bound 
 checkpoint/restore inputs; write buffers remain capped at 64 KiB.
 
 ```rust
-let mut sink = ManifestFileSink::new_journaled(
-    &cx,
-    expected_file,
-    ManifestFileJournalConfig { journal, transfer_id, timestamp },
-).await?;
-let initial = sink.journal_checkpoint().expect("initial checkpoint").clone();
-// Persist initial.source_path, the transfer ID, trusted key reference and expected
-// manifest in an application-owned recovery catalog before exposing the listener.
-let report = listener.receive_committing(&cx, &mut sink).await;
-let retirement = sink.drain_pending(&cx).await;
-let publication = sink.journal_publication().cloned();
-let retained_journal = sink.release_journal()?;
-// Inspect report.outcome, retirement and publication separately. Never turn a
-// failed peer exchange or completion record into permission to publish again.
+use asupersync::Cx;
+use asupersync::atp::journal::AppendJournal;
+use asupersync::net::atp::sdk::native_auth::live::commit::{
+    ManifestFileJournalConfig, ManifestFileSink, ManifestFileSinkConfig,
+};
+use asupersync::net::atp::sdk::native_auth::live::{LiveStreamListener, LiveStreamReport};
+
+async fn receive_journaled(
+    cx: &Cx,
+    listener: LiveStreamListener,
+    expected_file: ManifestFileSinkConfig,
+    journal: ManifestFileJournalConfig,
+) -> std::io::Result<(LiveStreamReport, AppendJournal)> {
+    let mut sink = ManifestFileSink::new_journaled(cx, expected_file, journal).await?;
+    let initial = sink
+        .journal_checkpoint()
+        .expect("initial checkpoint")
+        .clone();
+    // Persist initial.source_path, the transfer ID, trusted key reference and expected
+    // manifest in an application-owned recovery catalog before exposing the listener.
+    cx.trace(&format!("staging in {}", initial.source_path.display()));
+
+    let report = listener.receive_committing(cx, &mut sink).await;
+    let retirement = sink.drain_pending(cx).await;
+    let publication = sink.journal_publication().cloned();
+    let retained_journal = sink.release_journal()?;
+    // Inspect report.outcome, retirement and publication separately. Never turn a
+    // failed peer exchange or completion record into permission to publish again.
+    if retirement.is_err() || publication.is_none() {
+        cx.trace("the file was not published");
+    }
+    Ok((report, retained_journal))
+}
 ```
 
 The constructor persists an initial empty checkpoint before returning. Its staging

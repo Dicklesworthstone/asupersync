@@ -40,17 +40,20 @@ the listed files, and run or extend the listed proof lane.
 | Rendezvous and endpoint observation | `ATP-F3`, `asupersync-uh6u63` | `src/net/atp/rendezvous/mod.rs`, `src/net/atp/stun/mod.rs` | NAT classifier, signed-candidate, quota, replay, and cancellation tests |
 | Optional Tailscale path candidates | `ATP-F6`, `asupersync-92vqmc` | `src/net/atp/path/mod.rs`, `tailscale-path-provider` Cargo feature | fake-provider unit tests for prefer, disabled, provider failure, metrics, and proof summary |
 | Platform policy and doctor | `ATP-D1`, `asupersync-1tgbxe` | `src/atp/platform/mod.rs`, `src/atp/doctor/mod.rs`, `src/bin/asupersync.rs` | `atp doctor --platform` tests |
-| Transfer actor and ownership topology | `ATP-E1`, `asupersync-9yjgrz` | planned `src/atp/actor/`, `src/atp/transfer/` | actor state-machine tests and `scripts/run_atp_transfer_actor_e2e.sh` once committed |
-| Chunking profiles | `ATP-C3`, `asupersync-9jgb8r` | planned `src/net/atp/chunk/` | bulk, sync-tree, media, sparse-image, artifact, and stream profile tests |
-| ACK/loss/PTO/congestion feedback | `ATP-A6`, `asupersync-51uf70` | planned `src/net/atp/loss/`, `src/net/atp/quic/` | ACK/loss/PTO/congestion tests and deterministic network replay |
-| RaptorQ repair coordinator | `ATP-G2`, `asupersync-3ui2zb` | planned `src/atp/repair/` plus existing `src/raptorq/` primitives | symbol-auth, K/K-prime, malicious-peer, decode-proof, resume/relay/swarm e2e |
-| Crash-safe disk and journal | `ATP-D2`, `ATP-D3`, `ATP-D5` | planned `src/atp/disk/`, `src/atp/journal/` | sparse/prealloc/fsync/atomic-commit tests and crash/fault matrix |
-| SDK facade | `ATP-B4`, `asupersync-sbk7th` | planned `src/net/atp/sdk/` or stable `src/atp/sdk/` facade | Cx-first send/receive/sync/stream tests, diagnostics, cancellation and resume e2e |
-| Daemon, identity, peer directory, receive preflight | `ATP-H1`, `ATP-H2`, `ATP-H5`, `ATP-H6`, `ATP-H7` | planned `src/atp/daemon/`, `src/atp/identity/` | AppSpec lifecycle, PeerId/TransferId, key-store, quota, consent, quarantine tests |
-| CLI, share/pairing, first-run packaging | `ATP-B5`, `ATP-I5`, `ATP-I6` | `src/bin/asupersync.rs`, packaging scripts | deterministic CLI output, share-code, service-integration, shell-completion, upgrade smoke tests |
-| Mailbox, relay, Tailscale candidate, path doctor | `ATP-F5`, `ATP-F6`, `ATP-F10`, `ATP-J4` | planned relay/mailbox/path-provider modules plus optional Tailscale path provider | encrypted store-and-forward, relay opacity, TCP/TLS 443 fallback, Tailscale candidate selection, path-doctor e2e |
-| Lab, replay, crashpacks, benchmark cartel | `ATP-L`, `ATP-N` | planned `src/atp/lab/`, replay/minimizer modules, benchmark adapters | deterministic NAT/network/disk/adversary models, transfer oracles, replay minimization, comparator scripts |
+| Transfer actor and ownership topology | `ATP-E1`, `asupersync-9yjgrz` | `src/atp/actor/`, `src/atp/transfer/`, `src/atp/transfer_actor.rs` | actor state-machine tests and `scripts/run_atp_transfer_actor_e2e.sh` |
+| Chunking profiles | `ATP-C3`, `asupersync-9jgb8r` | `src/net/atp/chunk/` | bulk, sync-tree, media, sparse-image, artifact, and stream profile tests |
+| ACK/loss/PTO/congestion feedback | `ATP-A6`, `asupersync-51uf70` | `src/net/atp/loss/`, `src/net/atp/quic/recovery.rs`, `src/net/atp/quic/metrics.rs` | ACK/loss/PTO/congestion tests and deterministic network replay |
+| RaptorQ repair coordinator | `ATP-G2`, `asupersync-3ui2zb` | `src/atp/repair_coordinator.rs`, `src/atp/repair_receiver.rs`, `src/atp/repair_scheduler.rs`, `src/atp/repair_roi.rs` on the primitives in `src/raptorq/` | symbol-auth, K/K-prime, malicious-peer, decode-proof, resume/relay/swarm e2e |
+| Crash-safe disk and journal | `ATP-D2`, `ATP-D3`, `ATP-D5` | `src/atp/journal/` (`sparse_writer.rs`, `append_journal.rs`, `chunk_bitmap.rs`, `commit_policy.rs`, `recovery.rs`) | sparse/prealloc/fsync/atomic-commit tests and crash/fault matrix |
+| SDK facade | `ATP-B4`, `asupersync-sbk7th` | `src/atp/sdk/`, `src/net/atp/sdk/` | Cx-first send/receive/sync/stream tests, diagnostics, cancellation and resume e2e |
+| Daemon, identity, peer directory, receive preflight | `ATP-H1`, `ATP-H2`, `ATP-H5`, `ATP-H6`, `ATP-H7` | `src/bin/atpd.rs`, `src/atp/atpd/`, `src/atp/identity/`, `src/atp/directory/`, `src/atp/inbox/`, `src/atp/quota/` | AppSpec lifecycle, PeerId/TransferId, key-store, quota, consent, quarantine tests |
+| CLI, share/pairing, first-run packaging | `ATP-B5`, `ATP-I5`, `ATP-I6` | `src/bin/atp.rs`, `src/bin/asupersync.rs`, packaging scripts | deterministic CLI output, share-code, service-integration, shell-completion, upgrade smoke tests |
+| Mailbox, relay, Tailscale candidate, path doctor | `ATP-F5`, `ATP-F6`, `ATP-F10`, `ATP-J4` | `src/atp/remote_transfer_service.rs`, `src/atp/mailbox/`, `src/net/atp/relay/`, `src/net/atp/path/mod.rs` | encrypted store-and-forward, relay opacity, TCP/TLS 443 fallback, Tailscale candidate selection, path-doctor e2e |
+| Lab, replay, crashpacks, benchmark cartel | `ATP-L`, `ATP-N` | `src/atp/lab/`, `src/atp/benchmark/`, `scripts/atp_bench/` | deterministic NAT/network/disk/adversary models, transfer oracles, replay minimization, comparator scripts |
 | Governance, dependency gates, Definition of Done | `ATP-M`, `ATP-N`, `asupersync-jaghjr`, `asupersync-xvaftm` | docs, artifacts, dependency-audit tests | module-map contract, no-external-QUIC checks, proof-lane manifest, unit/e2e/logging DoD |
+
+A row says where the code of a workstream is, not that the workstream is finished:
+its beads and the proof surface in the last column say that.
 
 If your intended file is not represented here, do not improvise a new subtree
 silently. Update the ATP-M4 contract first, name the owning bead, explain the
@@ -87,11 +90,13 @@ boundary.
 
 ## CLI, Daemon, SDK, Relay, Mailbox, Swarm, Replay
 
-CLI work should start in `src/bin/asupersync.rs`. The currently wired ATP CLI
-surface is:
+CLI work should start in `src/bin/atp.rs` for transfers between hosts, and in
+`src/bin/asupersync.rs` for the commands below `asupersync atp`. The lists of
+commands that a build has:
 
 ```bash
-asupersync atp doctor --platform
+atp --help
+asupersync atp --help
 ```
 
 Daemon work should route through session negotiation, path selection, validation

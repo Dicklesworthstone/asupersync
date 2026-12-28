@@ -31,11 +31,13 @@ whose `Cx` carries IO are not affected.
 
 ## Example
 
-```rust,ignore
+```rust
 use asupersync::cx::IoCapabilityDenied;
+use asupersync::net::TcpStream;
 
-match asupersync::net::TcpStream::connect("127.0.0.1:8080").await {
-    Err(error) => {
+async fn connect() -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect("127.0.0.1:8080").await;
+    if let Err(error) = &stream {
         if let Some(denied) = error
             .get_ref()
             .and_then(|inner| inner.downcast_ref::<IoCapabilityDenied>())
@@ -43,7 +45,7 @@ match asupersync::net::TcpStream::connect("127.0.0.1:8080").await {
             eprintln!("{} needs the IO capability", denied.operation());
         }
     }
-    Ok(stream) => { /* ... */ }
+    stream
 }
 ```
 

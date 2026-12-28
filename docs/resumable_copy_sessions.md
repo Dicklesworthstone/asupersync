@@ -10,16 +10,25 @@ when the caller already owns an `AsyncBufRead` buffer.
 
 ## One-way transfer
 
-```rust,ignore
+```rust
 use asupersync::io::CopySession;
+use asupersync::main;
 
-// reader and writer are existing, explicitly supplied AsyncRead/AsyncWrite owners.
-let mut transfer = CopySession::with_capacity(reader, writer, 16 * 1024)?;
-let total_written = transfer.run(&cx).await?;
-assert!(transfer.is_complete());
-assert_eq!(transfer.progress().written, total_written);
-let (reader, writer, pending) = transfer.into_parts();
-assert!(pending.is_empty());
+#[main]
+async fn main(cx: &asupersync::Cx) -> std::io::Result<()> {
+    // Any AsyncRead and AsyncWrite owners; here a slice and a vector.
+    let reader: &[u8] = b"some bytes to move";
+    let writer = Vec::<u8>::new();
+
+    let mut transfer = CopySession::with_capacity(reader, writer, 16 * 1024)?;
+    let total_written = transfer.run(cx).await?;
+    assert!(transfer.is_complete());
+    assert_eq!(transfer.progress().written, total_written);
+    let (_reader, writer, pending) = transfer.into_parts();
+    assert!(pending.is_empty());
+    assert_eq!(writer, b"some bytes to move");
+    Ok(())
+}
 ```
 
 A run returns cumulative bytes accepted by the writer, including previous runs.
@@ -56,7 +65,7 @@ progress cannot be made resumable by this wrapper.
 
 For known completed I/O operations, each direction maintains:
 
-```
+```text
 read - written == buffered
 ```
 
@@ -68,14 +77,28 @@ recovery, durable checkpointing, source rewind, or network reconnection.
 
 ## Duplex forwarding and half-close
 
-```rust,ignore
-use asupersync::io::BidirectionalCopySession;
+```rust
+use asupersync::io::{AsyncWriteExt, BidirectionalCopySession, duplex};
+use asupersync::main;
 
-let mut tunnel = BidirectionalCopySession::with_capacities(a, b, 8192, 8192)?;
-let (a_to_b, b_to_a) = tunnel.run(&cx).await?;
-assert!(tunnel.is_complete());
-assert!(tunnel.progress().a_to_b.write_shutdown);
-assert!(tunnel.progress().b_to_a.write_shutdown);
+#[main]
+async fn main(cx: &asupersync::Cx) -> std::io::Result<()> {
+    // Two in-memory connections; the tunnel joins their near ends.
+    let (mut client, a) = duplex(64);
+    let (mut server, b) = duplex(64);
+    client.write_all(b"request").await?;
+    client.shutdown().await?;
+    server.write_all(b"the answer").await?;
+    server.shutdown().await?;
+
+    let mut tunnel = BidirectionalCopySession::with_capacities(a, b, 8192, 8192)?;
+    let (a_to_b, b_to_a) = tunnel.run(cx).await?;
+    assert_eq!((a_to_b, b_to_a), (7, 10));
+    assert!(tunnel.is_complete());
+    assert!(tunnel.progress().a_to_b.write_shutdown);
+    assert!(tunnel.progress().b_to_a.write_shutdown);
+    Ok(())
+}
 ```
 
 The engine interleaves both directions; a pending A-to-B write does not suppress

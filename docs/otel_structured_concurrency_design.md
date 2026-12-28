@@ -37,40 +37,25 @@ Create a validated mapper and borrowed span inputs:
 
 ```rust
 use asupersync::observability::{
-    OtlpTraceSpanInput, OtlpTraceStatus, OwnedOtlpStatusCode,
-    OwnedOtlpTraceConfig, OwnedOtlpTraces,
+    OtlpTraceSpanInput, OtlpTraceStatus, OwnedOtlpStatusCode, OwnedOtlpTraceConfig,
+    OwnedOtlpTraceError, OwnedOtlpTraces,
 };
 
-let traces = OwnedOtlpTraces::try_new(OwnedOtlpTraceConfig::new())?;
-let trace_id = [0x11; 16];
-let root_id = [0x21; 8];
-let child_id = [0x22; 8];
+fn main() -> Result<(), OwnedOtlpTraceError> {
+    let traces = OwnedOtlpTraces::try_new(OwnedOtlpTraceConfig::new())?;
+    let trace_id = [0x11; 16];
+    let root_id = [0x21; 8];
+    let child_id = [0x22; 8];
 
-let root = OtlpTraceSpanInput::new(
-    trace_id,
-    root_id,
-    "region.root",
-    1_000,
-    5_000,
-);
-let child = OtlpTraceSpanInput::new(
-    trace_id,
-    child_id,
-    "task.worker",
-    2_000,
-    4_000,
-)
-.with_parent_span_id(root_id)
-.with_status(OtlpTraceStatus::new(
-    OwnedOtlpStatusCode::Ok,
-    "completed",
-));
+    let root = OtlpTraceSpanInput::new(trace_id, root_id, "region.root", 1_000, 5_000);
+    let child = OtlpTraceSpanInput::new(trace_id, child_id, "task.worker", 2_000, 4_000)
+        .with_parent_span_id(root_id)
+        .with_status(OtlpTraceStatus::new(OwnedOtlpStatusCode::Ok, "completed"));
 
-let collection = traces.collect(
-    &[child, root],
-    &[("service.name", "example")],
-)?;
-assert_eq!(collection.sampled_spans(), 2);
+    let collection = traces.collect(&[child, root], &[("service.name", "example")])?;
+    assert_eq!(collection.sampled_spans(), 2);
+    Ok(())
+}
 ```
 
 All IDs and timestamps are explicit. The mapper does not read an ambient clock
@@ -150,8 +135,19 @@ different input ordering produce byte-identical request bodies.
 sequentially:
 
 ```rust
-let cx = /* caller-owned Cx */;
-exporter.send_owned_traces(&cx, &traces, &[root, child]).await?;
+use asupersync::Cx;
+use asupersync::observability::{
+    ExportError, OtlpHttpExporter, OtlpTraceSpanInput, OwnedOtlpTraces,
+};
+
+async fn export(
+    cx: &Cx,
+    exporter: &OtlpHttpExporter,
+    traces: &OwnedOtlpTraces,
+    spans: &[OtlpTraceSpanInput<'_>],
+) -> Result<(), ExportError> {
+    exporter.send_owned_traces(cx, traces, spans).await
+}
 ```
 
 The method uses the same validated endpoint, TLS/auth, timeout, retry, and
