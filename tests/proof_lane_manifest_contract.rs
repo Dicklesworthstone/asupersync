@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const AGENTS_PATH: &str = "AGENTS.md";
 const CARGO_PATH: &str = "Cargo.toml";
@@ -1236,7 +1237,7 @@ fn ci_executes_native_cancellation_regression_before_broader_proofs() {
     );
 }
 
-fn native_cancellation_sentinels() -> [&'static str; 46] {
+fn native_cancellation_sentinels() -> [&'static str; 56] {
     [
         "run_test_preserves_typed_cancellation_from_a_parked_spawn",
         "abort_repolls_a_mutex_parked_operation_to_graceful_cancellation",
@@ -1284,6 +1285,16 @@ fn native_cancellation_sentinels() -> [&'static str; 46] {
         "checked_owned_permit_cancellation_and_same_poll_reuse_on_native_sharded_workers",
         "checked_other_primitives_refuse_cancel_and_reuse_on_native_current_thread",
         "checked_other_primitives_refuse_cancel_and_reuse_on_native_sharded_workers",
+        "a_cancelled_loop_of_sleeps_returns_to_the_scheduler_every_turn",
+        "cancellable_join_releases_region_cancelled_blocking_caller_before_pool_retirement",
+        "cancellable_join_forwards_cross_thread_owner_cancel_to_blocking_task",
+        "crate_atomic_ordering_is_the_core_ordering_the_publication_pins_name",
+        "stable_publication_pins_reject_relaxed_orderings",
+        "watch_and_broadcast_cancel_without_producer_on_native_current_thread",
+        "watch_and_broadcast_cancel_without_producer_on_native_sharded_workers",
+        "native_nested_masks_preserve_checkpoint_deferral_and_unwind_restoration",
+        "stream_cancellation::channel_streams_cancel_without_producer_on_native_current_thread",
+        "stream_cancellation::channel_streams_cancel_without_producer_on_native_sharded_workers",
     ]
 }
 
@@ -1305,9 +1316,7 @@ fn escaped_defect_sentinels_from_wrapper(source: &str, context: &str) -> Vec<Str
             continue;
         }
         assert!(
-            sentinel
-                .chars()
-                .all(|ch| ch == '_' || ch.is_ascii_alphanumeric()),
+            sentinel.split("::").all(is_plain_name),
             "{context} contains malformed escaped-defect sentinel `{sentinel}`",
         );
         sentinels.push(sentinel.to_owned());
@@ -1331,10 +1340,37 @@ fn assert_exact_escaped_defect_sentinel_sequence(source: &str, context: &str) {
     );
 }
 
-#[test]
-fn native_cancellation_sentinels_cover_every_test_in_the_target() {
-    let source = read_repo_file(RUNTIME_ABORT_CONTRACT_PATH);
-    let mut discovered = BTreeSet::new();
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+/// The names of the modules that `source` declares. An inline module fails: its tests would be
+/// counted without the module path that libtest prints.
+fn declared_modules(path: &str, source: &str) -> Vec<String> {
+    source
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            line.strip_prefix("pub ")
+                .unwrap_or(line)
+                .strip_prefix("mod ")
+        })
+        .map(|declaration| {
+            let name = declaration.strip_suffix(';').unwrap_or_else(|| {
+                panic!("{path} must keep `mod {declaration}` in a file of its own")
+            });
+            assert!(is_plain_name(name), "{path} declares `mod {name}`");
+            name.to_owned()
+        })
+        .collect()
+}
+
+/// Adds the tests of one source file of the native cancellation target, as libtest names them.
+fn collect_native_cancellation_tests(path: &str, module: &str, discovered: &mut BTreeSet<String>) {
+    let source = read_repo_file(path);
     let test_attributes: Vec<_> = source.match_indices("#[test]").collect();
     for (index, (attribute_offset, _)) in test_attributes.iter().enumerate() {
         let declaration_start = attribute_offset + "#[test]".len();
@@ -1344,32 +1380,129 @@ fn native_cancellation_sentinels_cover_every_test_in_the_target() {
         let declaration = &source[declaration_start..declaration_end];
         let function_offset = declaration.find("fn ").unwrap_or_else(|| {
             panic!(
-                "every #[test] in {RUNTIME_ABORT_CONTRACT_PATH} must lead to a named free function before the next #[test]"
+                "every #[test] in {path} must lead to a named free function before the next #[test]"
             )
         });
         let name = declaration[function_offset + "fn ".len()..]
             .split_once('(')
             .map(|(name, _)| name.trim())
-            .filter(|name| {
-                !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
-            })
+            .filter(|name| is_plain_name(name))
             .unwrap_or_else(|| {
-                panic!(
-                    "every #[test] in {RUNTIME_ABORT_CONTRACT_PATH} must have a plain free-function name"
-                )
+                panic!("every #[test] in {path} must have a plain free-function name")
             });
         assert!(
-            discovered.insert(name.to_owned()),
-            "duplicate native cancellation test name `{name}`"
+            discovered.insert(format!("{module}{name}")),
+            "duplicate native cancellation test name `{module}{name}`"
         );
     }
     assert!(
         !test_attributes.is_empty(),
-        "{RUNTIME_ABORT_CONTRACT_PATH} must retain a nonempty behavioral test matrix"
+        "{path} must retain a nonempty behavioral test matrix"
     );
+}
+
+/// Runs the texts of both wrappers with a cargo command that only prints `output` and succeeds.
+/// Returns what each of them exits with, and its complaint.
+fn native_wrapper_verdicts(output: &str) -> Vec<(&'static str, Option<i32>, String)> {
+    let runner = read_repo_file(PROOF_RUNNER_PATH);
+    let function = runner
+        .split_once("run_native_parked_task_cancellation() {")
+        .and_then(|(_, rest)| rest.split_once("\n}\n"))
+        .map(|(body, _)| body)
+        .expect("proof runner must define the native cancellation wrapper");
+    let workflow = read_repo_file(CI_WORKFLOW_PATH);
+    let step = workflow
+        .split_once("- name: Native parked-task cancellation contract\n        run: |\n")
+        .and_then(|(_, rest)| rest.split_once("- name: Certificate verification tests"))
+        .map(|(body, _)| body)
+        .expect("CI must run the native cancellation step before the certificate step");
+    let runner_script = format!(
+        "set -euo pipefail\n\
+         validate_remote_rch_binary() {{ :; }}\n\
+         count_tests() {{ :; }}\n\
+         planted() {{ printf '%s\\n' \"$PLANTED_OUTPUT\"; }}\n\
+         RCH_BIN=planted RCH_CARGO_TARGET_DIR=unused\n\
+         wrapper() {{{function}\n}}\n\
+         wrapper\n"
+    );
+    let step_script = format!("env() {{ printf '%s\\n' \"$PLANTED_OUTPUT\"; }}\n{step}");
+    [("proof runner", runner_script), ("CI step", step_script)]
+        .into_iter()
+        .map(|(context, script)| {
+            let result = Command::new("bash")
+                .args(["-c", &script])
+                .env("PLANTED_OUTPUT", output)
+                .output()
+                .expect("bash must run the wrapper");
+            let complaint = String::from_utf8_lossy(&result.stderr).into_owned();
+            (context, result.status.code(), complaint)
+        })
+        .collect()
+}
+
+/// With `--nocapture`, the output of one test can stand between another test's name and its
+/// result. Three of four recorded runs of the target had such a line, and the wrappers called the
+/// test that had passed missing. A name without a result of its own must still be refused.
+#[test]
+fn native_wrappers_find_a_result_that_other_output_has_split_and_nothing_else() {
+    let noise = "2026-12-27T14:40:53.533979Z DEBUG region: opened\nok, a line of a test\n";
+    let sentinels = native_cancellation_sentinels();
+    let count = sentinels.len();
+    let output = |line_of: &dyn Fn(&str) -> String| {
+        let lines: String = sentinels.into_iter().map(line_of).collect();
+        format!(
+            "running {count} tests\n{lines}\ntest result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s\n"
+        )
+    };
+    let whole = |name: &str| format!("test {name} ... ok\n");
+    let split = |name: &str| format!("test {name} ... {noise}ok\n");
+    for accepted in [output(&whole), output(&split)] {
+        for (context, code, complaint) in native_wrapper_verdicts(&accepted) {
+            assert_eq!(code, Some(0), "{context}: {complaint}");
+        }
+    }
+
+    for victim in [sentinels[0], sentinels[count / 2], sentinels[count - 1]] {
+        let absent = |_: &str| String::new();
+        let unfinished = |name: &str| format!("test {name} ... {noise}");
+        let failed = |name: &str| format!("test {name} ... {noise}FAILED\nok\n");
+        let refused: [&dyn Fn(&str) -> String; 3] = [&absent, &unfinished, &failed];
+        for line_of_victim in refused {
+            let planted = output(&|name: &str| {
+                if name == victim {
+                    line_of_victim(name)
+                } else {
+                    whole(name)
+                }
+            });
+            for (context, code, complaint) in native_wrapper_verdicts(&planted) {
+                assert_eq!(code, Some(88), "{context}: {planted}");
+                assert!(
+                    complaint.contains(&format!("did not pass required sentinel {victim}")),
+                    "{context}: {complaint}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn native_cancellation_sentinels_cover_every_test_in_the_target() {
+    let mut discovered = BTreeSet::new();
+    collect_native_cancellation_tests(RUNTIME_ABORT_CONTRACT_PATH, "", &mut discovered);
+    let directory = RUNTIME_ABORT_CONTRACT_PATH
+        .strip_suffix(".rs")
+        .expect("the target is one Rust file");
+    let root = read_repo_file(RUNTIME_ABORT_CONTRACT_PATH);
+    for module in declared_modules(RUNTIME_ABORT_CONTRACT_PATH, &root) {
+        let path = format!("{directory}/{module}.rs");
+        collect_native_cancellation_tests(&path, &format!("{module}::"), &mut discovered);
+        assert_eq!(
+            declared_modules(&path, &read_repo_file(&path)),
+            Vec::<String>::new(),
+            "{path} has modules of its own, which this census does not read"
+        );
+    }
     let required: BTreeSet<_> = native_cancellation_sentinels()
         .into_iter()
         .map(str::to_owned)

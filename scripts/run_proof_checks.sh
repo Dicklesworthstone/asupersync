@@ -239,6 +239,14 @@ run_native_parked_task_cancellation() {
             "FATAL: native parked-task cancellation proof must run a nonzero, completely unfiltered test matrix" >&2
         return 87
     fi
+    # libtest writes a test's name and its result apart. With --nocapture the output of another thread
+    # can stand in between, and the result is then a line of its own, before the next test's name.
+    local rejoined=""
+    rejoined=$(awk '
+        /^test [^ ]+ \.\.\. (ok|FAILED|ignored)$/ { name = ""; next }
+        /^test [^ ]+ \.\.\. / { name = $2; next }
+        name != "" && /^(ok|FAILED|ignored)$/ { print "test " name " ... " $0; name = "" }
+    ' <<<"$output")
     for required_test in \
         run_test_preserves_typed_cancellation_from_a_parked_spawn \
         abort_repolls_a_mutex_parked_operation_to_graceful_cancellation \
@@ -285,9 +293,19 @@ run_native_parked_task_cancellation() {
         checked_owned_permit_cancellation_and_same_poll_reuse_on_native_current_thread \
         checked_owned_permit_cancellation_and_same_poll_reuse_on_native_sharded_workers \
         checked_other_primitives_refuse_cancel_and_reuse_on_native_current_thread \
-        checked_other_primitives_refuse_cancel_and_reuse_on_native_sharded_workers
+        checked_other_primitives_refuse_cancel_and_reuse_on_native_sharded_workers \
+        a_cancelled_loop_of_sleeps_returns_to_the_scheduler_every_turn \
+        cancellable_join_releases_region_cancelled_blocking_caller_before_pool_retirement \
+        cancellable_join_forwards_cross_thread_owner_cancel_to_blocking_task \
+        crate_atomic_ordering_is_the_core_ordering_the_publication_pins_name \
+        stable_publication_pins_reject_relaxed_orderings \
+        watch_and_broadcast_cancel_without_producer_on_native_current_thread \
+        watch_and_broadcast_cancel_without_producer_on_native_sharded_workers \
+        native_nested_masks_preserve_checkpoint_deferral_and_unwind_restoration \
+        stream_cancellation::channel_streams_cancel_without_producer_on_native_current_thread \
+        stream_cancellation::channel_streams_cancel_without_producer_on_native_sharded_workers
     do
-        if ! grep -Fq "test ${required_test} ... ok" <<<"$output"; then
+        if ! grep -Fq "test ${required_test} ... ok" <<<"$output"$'\n'"$rejoined"; then
             printf '%s\n' \
                 "FATAL: native parked-task cancellation proof did not pass required sentinel ${required_test}" >&2
             return 88
