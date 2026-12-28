@@ -203,16 +203,16 @@
     "production wiring or dependency removal"
   ],
   "current_source_review": {
-    "reviewed_at_utc": "2026-10-16",
+    "reviewed_at_utc": "2026-12-27",
     "release_bead": "asupersync-ae4jmn",
     "claim_scope": "CURRENT_SOURCE_STATIC_REVIEW_ONLY",
     "execution_receipts_rebound": false,
-    "review": "Against the exact 4455cb7756 source pin, b12cc7ad adds PrivateCompileOutput, compile_private_with_captures and bounded capture-name extraction through shared analyze_and_lower. The existing lower and compile_private results remain Program and retain validation. da992970 adds deny_unknown_fields Serde support to the six limit structures. e80034f77 replaces the dense per-copy state remap in clone_fragment with an indexed RemapTable and the linear semantic-class, fold and boundary span searches with a span-keyed SpanIndex; static review r21-d0 B3 (asupersync-ae4jmn) found both equivalent to the structures they replace. Save/Split emission, greedy and lazy priority, capture numbering, repetition and resource accounting are unchanged. Original execution receipts are retained for their original source only and none is rebound to e80034f77; this review grants no replacement-template, configured-pattern, matcher or production acceptance. c5012547e then moves the inline #[cfg(test)] unit-test module of each of these five sources into a sibling *_inline_tests.rs file declared with #[path] (crates.io 10 MiB package cap); re-inlining each file reproduces the parent bytes exactly, so production lowering, IR, syntax, semantics and boundary code are byte-identical and no execution receipt is rebound.",
+    "review": "Against the exact 4455cb7756 source pin, b12cc7ad adds PrivateCompileOutput, compile_private_with_captures and bounded capture-name extraction through shared analyze_and_lower. The existing lower and compile_private results remain Program and retain validation. da992970 adds deny_unknown_fields Serde support to the six limit structures. e80034f77 replaces the dense per-copy state remap in clone_fragment with an indexed RemapTable and the linear semantic-class, fold and boundary span searches with a span-keyed SpanIndex; static review r21-d0 B3 (asupersync-ae4jmn) found both equivalent to the structures they replace. Save/Split emission, greedy and lazy priority, capture numbering, repetition and resource accounting are unchanged. Original execution receipts are retained for their original source only and none is rebound to e80034f77; this review grants no replacement-template, configured-pattern, matcher or production acceptance. c5012547e then moves the inline #[cfg(test)] unit-test module of each of these five sources into a sibling *_inline_tests.rs file declared with #[path] (crates.io 10 MiB package cap); re-inlining each file reproduces the parent bytes exactly, so production lowering, IR, syntax, semantics and boundary code are byte-identical and no execution receipt is rebound. The step to nightly-2026-12-12 (asupersync-bi2462.321) then removes one `&` in translate_pending: map_optional passes the closure `map` by value instead of by reference (clippy::needless_borrows_for_generic_args). Static review: the closure captures a shared reference and the Copy value `span`, so the call copies the same closure; Save/Split emission, priority order, capture numbering and the MissingFragment error stay as they were, and no execution receipt is rebound.",
     "sources": [
       {
         "path": "src/observability/regex_lowering.rs",
-        "sha256": "0b483efd443087c46ceda2b0214becb10373f2e0ad9f23b7cfa63dd3ecea79ca",
-        "bytes": 60738
+        "sha256": "6aea90e67efa3dda6be1deec53d1d42bacf5673fdc8bb976eb0d2c6a149bf0f0",
+        "bytes": 60737
       },
       {
         "path": "src/observability/regex_ir.rs",

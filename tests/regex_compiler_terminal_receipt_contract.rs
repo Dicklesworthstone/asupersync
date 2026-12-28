@@ -158,12 +158,12 @@ fn terminal_validate(value: &Value) -> Result<(), String> {
         (
             "artifacts/regex_ir_lowering_contract_v1.json",
             "6293e939cf7a8c21176325503f8709e50a69b3f9643b5e28383953bdddee6dc6",
-            "559b002c852ff230fd45895523f9edb746c53eeaaaeb877bdfbbe6657395ffe9",
+            "940c8f474ac0f09a0eb0313f79c20302ebbc262d80111c66e950200ca609af4a",
         ),
         (
             "artifacts/regex_priority_capture_lowering_contract_v1.json",
             "27334fd193274b52ccf1952b212dd7d07237fdd96240e4e61587ee3b2d41257a",
-            "602a48bc9100085c1c17e811674f2c73bbf765d9859291e9c6fc0065e1b06752",
+            "c7f2440aac14f991dff6fcd511d354586e5b4fd285908f6ddfc66ba33034acff",
         ),
     ];
     if predecessors.len() != expected_predecessors.len() {

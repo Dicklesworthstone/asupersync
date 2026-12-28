@@ -329,16 +329,16 @@
     "r3_3_2_claim_rewritten": false
   },
   "current_source_review": {
-    "reviewed_at_utc": "2026-10-16",
+    "reviewed_at_utc": "2026-12-27",
     "release_bead": "asupersync-ae4jmn",
     "claim_scope": "CURRENT_SOURCE_STATIC_REVIEW_ONLY",
     "execution_receipts_rebound": false,
-    "review": "R3.3.3 retains ownership of the successor lowerer. Subsequent b12cc7ad adds a separate capture-name output through shared analyze_and_lower; the original lower function still returns only Program. da992970 adds deny_unknown_fields Serde support to the six limit structures. e80034f77 changes only lowering internals: clone_fragment, which copies a fragment for bounded repetition, maps states through an indexed RemapTable over the fragment's state-id range instead of a dense table sized to every state, and semantic-class, fold and boundary lookups use a span-keyed SpanIndex instead of a linear scan. Static review r21-d0 B3 (asupersync-ae4jmn) found both return exactly what the replaced structures returned, including the MissingFragment and duplicate-span InvalidAnalysis errors. Instruction layout, validation, defaults, semantic analysis and existing lowering behavior are unchanged. Original R3.3.2 decisions, deferred rows, source pins and execution receipts remain historical and do not prove these later APIs; no execution receipt is rebound to e80034f77. c5012547e then moves the inline #[cfg(test)] unit-test module of each of these five sources into a sibling *_inline_tests.rs file declared with #[path] (crates.io 10 MiB package cap); re-inlining each file reproduces the parent bytes exactly, so production lowering, IR, syntax, semantics and boundary code are byte-identical and no execution receipt is rebound.",
+    "review": "R3.3.3 retains ownership of the successor lowerer. Subsequent b12cc7ad adds a separate capture-name output through shared analyze_and_lower; the original lower function still returns only Program. da992970 adds deny_unknown_fields Serde support to the six limit structures. e80034f77 changes only lowering internals: clone_fragment, which copies a fragment for bounded repetition, maps states through an indexed RemapTable over the fragment's state-id range instead of a dense table sized to every state, and semantic-class, fold and boundary lookups use a span-keyed SpanIndex instead of a linear scan. Static review r21-d0 B3 (asupersync-ae4jmn) found both return exactly what the replaced structures returned, including the MissingFragment and duplicate-span InvalidAnalysis errors. Instruction layout, validation, defaults, semantic analysis and existing lowering behavior are unchanged. Original R3.3.2 decisions, deferred rows, source pins and execution receipts remain historical and do not prove these later APIs; no execution receipt is rebound to e80034f77. c5012547e then moves the inline #[cfg(test)] unit-test module of each of these five sources into a sibling *_inline_tests.rs file declared with #[path] (crates.io 10 MiB package cap); re-inlining each file reproduces the parent bytes exactly, so production lowering, IR, syntax, semantics and boundary code are byte-identical and no execution receipt is rebound. The step to nightly-2026-12-12 (asupersync-bi2462.321) then removes one `&` in translate_pending: map_optional passes the closure `map` by value instead of by reference (clippy::needless_borrows_for_generic_args). Static review: the closure captures a shared reference and the Copy value `span`, so the call copies the same closure, and every mapped state and every MissingFragment error stays as it was; no execution receipt is rebound.",
     "sources": [
       {
         "path": "src/observability/regex_lowering.rs",
-        "sha256": "0b483efd443087c46ceda2b0214becb10373f2e0ad9f23b7cfa63dd3ecea79ca",
-        "bytes": 60738
+        "sha256": "6aea90e67efa3dda6be1deec53d1d42bacf5673fdc8bb976eb0d2c6a149bf0f0",
+        "bytes": 60737
       },
       {
         "path": "src/observability/regex_ir.rs",
