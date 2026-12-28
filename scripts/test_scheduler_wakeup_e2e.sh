@@ -127,8 +127,10 @@ fi
 # 4. Loom systematic concurrency tests
 # --------------------------------------------------------------------------
 if [ "${SKIP_LOOM:-0}" != "1" ]; then
+    # Without --nocapture: four models panic on purpose, and the analysis below looks for panics. A model that fails
+    # still prints its output.
     run_suite "loom_tests" \
-        run_cargo test --test scheduler_loom --features loom-tests --release -- --nocapture || true
+        run_cargo test --test scheduler_loom --features loom-tests --release || true
 else
     echo "[skip] Loom tests (SKIP_LOOM=1)"
 fi

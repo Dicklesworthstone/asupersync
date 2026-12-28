@@ -2992,6 +2992,19 @@ PERIODIC_LANES = (
         expected_targets=("lib",),
         min_passed=100,
     ),
+    # The loom models of the scheduler's parker, queues and fences. They need a feature that nothing else uses, and an
+    # abort had left seven of them without a result (bi2462.335).
+    Periodic(
+        "loom-models",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "-p", "asupersync", "--release", "--no-fail-fast", "--features",
+            "loom-tests", "--test", "scheduler_loom",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=("scheduler_loom",),
+        min_passed=27,
+    ),
     # What a user of the `asupersync` program meets: a daemon and its clients, local trees, stored traces, and the
     # programs behind the README's links and in the map of the API (bi2462.233, .282, .283). No other lane runs these
     # suites, and they build the crate once for each feature set that an entry point needs.
@@ -3026,7 +3039,7 @@ BROWSER_PROFILES = ("wasm-browser-dev", "wasm-browser-prod", "wasm-browser-deter
 # Features that `cargo check --lib` cannot take alone. A red feature that is not here is a defect.
 FEATURE_MATRIX_EXCEPTIONS = {
     "default": "in every row that keeps the defaults",
-    "loom-tests": "needs RUSTFLAGS=--cfg loom",
+    "loom-tests": "only tests/scheduler_loom.rs uses it, which has the row `loom-models`",
     **{profile: "wasm32 only, and never with the defaults: `native-runtime` is a compile error there" for profile in BROWSER_PROFILES},
     **{
         part: "wasm32 only, and there only inside one of the browser profiles, which have their own rows"
@@ -3634,8 +3647,8 @@ def rotation_pick(names: list[str], cursor: int, count: int) -> tuple[list[str],
 FEATURE_ROTATION_LANE = "rotation[features]"
 CFG_OPEN_RE = re.compile(r"\bcfg(?:_attr)?!?\s*\(")
 FEATURE_NAME_RE = re.compile(r'\bfeature\s*=\s*"([^"]+)"')
-# Features the fleet cannot run a plain `cargo test` under.
-FEATURE_ROTATION_EXEMPT = {"loom-tests": "needs RUSTFLAGS=--cfg loom"}
+# Features whose targets have a row of their own.
+FEATURE_ROTATION_EXEMPT = {"loom-tests": "the row `loom-models` runs it, with the release profile"}
 
 
 def code_and_mask(source: str) -> tuple[str, str]:

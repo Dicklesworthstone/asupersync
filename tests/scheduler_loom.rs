@@ -55,6 +55,11 @@ impl LoomParker {
         self.cvar.notify_one();
     }
 
+    /// Whether a `park` would return at once.
+    fn has_permit(&self) -> bool {
+        *self.inner.lock().unwrap()
+    }
+
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -1132,17 +1137,13 @@ impl StandbyModel {
     }
 
     /// The standby read `epoch`, then saw the turn running: WAITING, fence S,
-    /// epoch re-read, park. Returns whether it re-armed without sleeping.
+    /// epoch re-read. Returns whether it goes to sleep now.
     fn standby_saw_turn(&self, epoch: u64, fence_s: bool) -> bool {
         self.standby.store(SB_WAITING, Ordering::Relaxed);
         if fence_s {
             fence(Ordering::SeqCst); // S
         }
-        if self.release_epoch.load(Ordering::Relaxed) != epoch {
-            return true;
-        }
-        self.standby_parker.park();
-        false
+        self.release_epoch.load(Ordering::Relaxed) == epoch
     }
 
     /// The standby leaves for work before its deadline: NONE, fence L, then
@@ -1162,29 +1163,39 @@ impl StandbyModel {
 
 /// A release lands between the standby's `is_polling` read and its WAITING
 /// store. Either the release reads WAITING and unparks it, or the standby's
-/// re-read sees the new epoch; a lost wake shows as a loom deadlock.
-fn standby_waiting_race(fence_s: bool) {
+/// re-read sees the new epoch. With `parks` the standby really sleeps, and a
+/// lost wake is a loom deadlock. Loom's panic for a deadlock aborts the whole
+/// test process while it cleans up, so the planted run asks for the wake
+/// after the release instead (asupersync-bi2462.335).
+fn standby_waiting_race(fence_s: bool, parks: bool) {
     loom::model(move || {
         let model = StandbyModel::new(SB_TIMED);
         let releaser = model.clone();
         let release = thread::spawn(move || releaser.release());
         let epoch = model.release_epoch.load(Ordering::Acquire);
-        if model.is_polling.load(Ordering::Relaxed) {
-            model.standby_saw_turn(epoch, fence_s);
+        let asleep =
+            model.is_polling.load(Ordering::Relaxed) && model.standby_saw_turn(epoch, fence_s);
+        if asleep && parks {
+            model.standby_parker.park();
         }
         release.join().unwrap();
+        assert!(
+            !asleep || parks || model.standby_parker.has_permit(),
+            "the standby sleeps through the release"
+        );
     });
 }
 
 #[test]
 fn loom_standby_waiting_store_pairs_with_the_release() {
-    standby_waiting_race(true);
+    standby_waiting_race(true, true);
+    standby_waiting_race(true, false);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "the standby sleeps through the release")]
 fn loom_standby_plant_without_fence_s_sleeps_through_the_release() {
-    standby_waiting_race(false);
+    standby_waiting_race(false, false);
 }
 
 /// A release races the standby leaving for work. The release may read TIMED
