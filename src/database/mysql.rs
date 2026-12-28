@@ -9760,8 +9760,11 @@ fn mysql_statement_rebinds_within(sql: &str, executable_comments: &mut u32) -> b
             break;
         }
     }
+    // MySQL ends a word at the first character that a name cannot have, so
+    // `SET@@sql_mode = ''` and `USE#x` with the name on the next line are
+    // statements like any other.
     let verb = rest
-        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '`' | '/' | '('))
+        .split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && !matches!(c, '_' | '$'))
         .next()
         .unwrap_or("");
     verb.eq_ignore_ascii_case("USE")

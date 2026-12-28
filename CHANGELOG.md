@@ -33,6 +33,10 @@ artifacts.
     labels or file capabilities, and there is no option to restore them. On other Unix systems all
     names outside these three groups are applied. The help of the option and
     `docs/xattr_boundary_inventory.md` say it now. No behaviour changes.
+  - **MySQL: a `USE` or a change of `sql_mode` without a space after the first word also empties the
+    prepared-statement cache (`asupersync-i5e6x9`)**: after `SET@@sql_mode = ''`, or a `USE` whose
+    name follows a `#` or `--` comment, a vertical tab or a double quote, `prepare` could return a
+    statement that was still bound to the previous database or mode. Affected: v0.7.0 and earlier.
   - **`#[lab_test]` works in a crate that uses `asupersync` with its default features
     (`asupersync-bi2462.324`)**: the generated test called a function that only exists with
     `test-internals`, so it did not compile there, in any release that has the macro. The same
