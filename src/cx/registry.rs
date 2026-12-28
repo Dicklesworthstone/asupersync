@@ -1808,6 +1808,11 @@ impl NameRegistry {
     /// Note: this removes active leases, pending permits, and waiters held
     /// in the region. The caller is responsible for resolving the corresponding
     /// obligations (leases released/aborted; permits aborted).
+    ///
+    /// Waiters for the freed names are judged at a fixed time of one second,
+    /// not at the current time: a waiter with an earlier deadline is removed,
+    /// and one with a later deadline can get the name even if that deadline
+    /// has passed. If tasks wait for names, call [`Self::cleanup_region_at`].
     pub fn cleanup_region(&mut self, region: RegionId) -> Vec<String> {
         self.cleanup_region_at(region, Time::from_nanos(1_000_000_000))
     }
@@ -1881,6 +1886,10 @@ impl NameRegistry {
     /// Note: this removes active leases, pending permits, and waiters held
     /// by the task. The caller is responsible for resolving the corresponding
     /// obligations.
+    ///
+    /// Waiters for the freed names are judged at a fixed time of one second,
+    /// as in [`Self::cleanup_region`]. If tasks wait for names, call
+    /// [`Self::cleanup_task_at`].
     pub fn cleanup_task(&mut self, task: TaskId) -> Vec<String> {
         self.cleanup_task_at(task, Time::from_nanos(1_000_000_000))
     }
