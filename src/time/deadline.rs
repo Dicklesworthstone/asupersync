@@ -126,9 +126,11 @@ impl DeadlineJitterPolicy {
         task_id: TaskId,
         region_id: RegionId,
     ) -> DeadlineJitterDecision {
-        let jitter = self.jitter_for(task_id, region_id);
-        let jitter_ns = duration_to_nanos(jitter);
-        let jittered_deadline = original_deadline.saturating_add_nanos(jitter_ns);
+        let derived_ns = duration_to_nanos(self.jitter_for(task_id, region_id));
+        let jittered_deadline = original_deadline.saturating_add_nanos(derived_ns);
+        // Near `Time::MAX` the sum is cut off: report the slack that was added.
+        let jitter_ns = jittered_deadline.as_nanos() - original_deadline.as_nanos();
+        let jitter = Duration::from_nanos(jitter_ns);
 
         debug!(
             policy_id = self.policy_id,

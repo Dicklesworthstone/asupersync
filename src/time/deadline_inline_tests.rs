@@ -319,3 +319,19 @@ fn with_deadline_zero_deadline() {
     );
     crate::test_complete!("with_deadline_zero_deadline");
 }
+
+#[test]
+fn deadline_jitter_reports_the_slack_that_was_added_at_time_max() {
+    let task_id = crate::types::TaskId::from_arena(ArenaIndex::new(3, 1));
+    let policy = DeadlineJitterPolicy::new(Duration::from_secs(1), 7);
+    let derived = policy.jitter_for(task_id, test_region());
+    assert!(derived > Duration::from_nanos(5), "the case needs slack");
+
+    let original = Time::from_nanos(u64::MAX - 5);
+    let decision = policy.apply(original, task_id, test_region());
+    assert_eq!(decision.jittered_deadline, Time::MAX);
+    assert_eq!(decision.jitter, Duration::from_nanos(5));
+
+    let decision = policy.apply(Time::from_secs(1), task_id, test_region());
+    assert_eq!(decision.jitter, derived);
+}
