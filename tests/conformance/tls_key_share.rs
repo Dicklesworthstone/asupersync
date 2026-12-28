@@ -1,775 +1,383 @@
-#![allow(warnings)]
-#![allow(clippy::all)]
-//! TLS 1.3 Key Share Extension Conformance Tests
+//! TLS 1.3 key shares (RFC 8446 Section 4.2.8) against the configurations that
+//! `TlsAcceptor` and `TlsConnector` build.
 //!
-//! Focused tests for TLS 1.3 key share extension per RFC 8446 Section 4.2.8.
-//! Validates the core requirements:
+//! Every test runs a handshake in memory, or sends the server a ClientHello
+//! whose extensions were changed on the way and reads its answer:
 //!
-//! 1. Supported groups (x25519, secp256r1, secp384r1, secp521r1) properly negotiated
-//! 2. HelloRetryRequest triggers retry with matching key share
-//! 3. Empty key_share list triggers alert
-//! 4. Unknown group IDs ignored
-//! 5. Pre-shared Key Ephemeral DH correctly combines key share with PSK
+//! 1. each group of the provider completes a handshake
+//! 2. which group the server chooses when it has several in common with a client
+//! 3. HelloRetryRequest: when it is sent, what follows it, and what ends it
+//! 4. an empty list of key shares, and no `key_share` extension at all
+//! 5. groups that the server does not know
+//! 6. a resumed handshake has a key exchange of its own
+//!
+//! Resumption behind a HelloRetryRequest is in `tls_0rtt_replay_rfc8446.rs`.
+//! A client that offers only `psk_ke` is not covered: rustls has no such client.
 
 #[cfg(feature = "tls")]
 mod tls_key_share_tests {
-    use asupersync::cx::Cx;
-    use asupersync::tls::TlsError;
     use asupersync::tls::{
-        CertificateChain, PrivateKey, TlsAcceptor, TlsAcceptorBuilder, TlsConnector,
-        TlsConnectorBuilder,
+        Certificate, CertificateChain, PrivateKey, TlsAcceptorBuilder, TlsConnectorBuilder,
+        ring_crypto_provider,
     };
-    use asupersync::types::{Budget, RegionId, TaskId, Time};
-    use std::collections::HashMap;
+    use rustls::NamedGroup::{X25519, secp256r1, secp384r1, secp521r1};
+    use rustls::crypto::CryptoProvider;
+    use rustls::pki_types::ServerName;
+    use rustls::{
+        ClientConfig, ClientConnection, ConnectionCommon, HandshakeKind, NamedGroup, ServerConfig,
+        ServerConnection,
+    };
     use std::sync::Arc;
-    use std::time::Duration;
 
-    const TEST_CERT_PEM: &[u8] = include_bytes!("../fixtures/tls/server.crt");
-    const TEST_KEY_PEM: &[u8] = include_bytes!("../fixtures/tls/server.key");
+    const CERT_PEM: &[u8] = include_bytes!("../fixtures/tls/server.crt");
+    const KEY_PEM: &[u8] = include_bytes!("../fixtures/tls/server.key");
 
-    /// Create a test context for TLS operations.
-    #[allow(dead_code)]
-    fn create_test_context() -> Cx {
-        Cx::new(
-            RegionId::from_arena(asupersync::util::ArenaIndex::new(0, 1)),
-            TaskId::from_arena(asupersync::util::ArenaIndex::new(0, 0)),
-            Budget::INFINITE,
+    const RECORD_ALERT: u8 = 21;
+    const RECORD_HANDSHAKE: u8 = 22;
+    const CLIENT_HELLO: u8 = 1;
+    const SERVER_HELLO: u8 = 2;
+    const SUPPORTED_GROUPS: u16 = 10;
+    const PRE_SHARED_KEY: u16 = 41;
+    const KEY_SHARE: u16 = 51;
+    const ALERT_FATAL: u8 = 2;
+    const HANDSHAKE_FAILURE: u8 = 40;
+    const ILLEGAL_PARAMETER: u8 = 47;
+
+    /// A group that no TLS library knows.
+    const UNKNOWN_GROUP: u16 = 0x9999;
+
+    /// The random of a HelloRetryRequest (RFC 8446 Section 4.1.3).
+    const RETRY_RANDOM: [u8; 32] = [
+        0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8,
+        0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8,
+        0x33, 0x9c,
+    ];
+
+    /// The ring provider with exactly these groups, in this order.
+    fn provider(groups: &[NamedGroup]) -> Arc<CryptoProvider> {
+        let mut provider = ring_crypto_provider();
+        let all = std::mem::take(&mut provider.kx_groups);
+        for wanted in groups {
+            let group = all.iter().find(|group| group.name() == *wanted);
+            provider
+                .kx_groups
+                .push(*group.unwrap_or_else(|| panic!("ring has no {wanted:?}")));
+        }
+        Arc::new(provider)
+    }
+
+    fn acceptor() -> TlsAcceptorBuilder {
+        TlsAcceptorBuilder::new(
+            CertificateChain::from_pem(CERT_PEM).unwrap(),
+            PrivateKey::from_pem(KEY_PEM).unwrap(),
         )
     }
 
-    /// Simple block_on implementation for tests.
-    #[allow(dead_code)]
-    fn block_on<F: std::future::Future>(f: F) -> F::Output {
-        #[allow(dead_code)]
-        struct NoopWaker;
-        impl std::task::Wake for NoopWaker {
-            #[allow(dead_code)]
-            fn wake(self: std::sync::Arc<Self>) {}
+    fn default_server() -> Arc<ServerConfig> {
+        Arc::clone(acceptor().build().unwrap().config())
+    }
+
+    fn server(groups: &[NamedGroup]) -> Arc<ServerConfig> {
+        let acceptor = acceptor().crypto_provider(provider(groups));
+        Arc::clone(acceptor.build().unwrap().config())
+    }
+
+    /// A client that lists these groups and sends a key share for the first.
+    fn client(groups: &[NamedGroup]) -> Arc<ClientConfig> {
+        let connector = TlsConnectorBuilder::new()
+            .add_root_certificates(Certificate::from_pem(CERT_PEM).unwrap())
+            .crypto_provider(provider(groups));
+        Arc::clone(connector.build().unwrap().config())
+    }
+
+    fn connect(config: &Arc<ClientConfig>) -> ClientConnection {
+        let name = ServerName::try_from("localhost").unwrap();
+        ClientConnection::new(Arc::clone(config), name).unwrap()
+    }
+
+    /// Everything that one side has to say.
+    fn flight<D>(from: &mut ConnectionCommon<D>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while from.wants_write() {
+            from.write_tls(&mut bytes).unwrap();
         }
-        let waker = std::task::Waker::noop().clone();
-        let mut cx = std::task::Context::from_waker(&waker);
-        let mut pinned = Box::pin(f);
-        loop {
-            match pinned.as_mut().poll(&mut cx) {
-                std::task::Poll::Ready(v) => return v,
-                std::task::Poll::Pending => continue,
+        bytes
+    }
+
+    fn receive<D>(to: &mut ConnectionCommon<D>, mut bytes: &[u8]) -> Result<(), rustls::Error> {
+        while !bytes.is_empty() {
+            to.read_tls(&mut bytes).unwrap();
+            to.process_new_packets()?;
+        }
+        Ok(())
+    }
+
+    /// Completes a handshake and returns what both sides report about it.
+    fn handshake(
+        client: &Arc<ClientConfig>,
+        server: &Arc<ServerConfig>,
+    ) -> Result<(HandshakeKind, NamedGroup), rustls::Error> {
+        let mut client = connect(client);
+        let mut server = ServerConnection::new(Arc::clone(server)).unwrap();
+        // Enough for a retry, and for the tickets that follow a handshake.
+        for _ in 0..4 {
+            receive(&mut server, &flight(&mut client))?;
+            receive(&mut client, &flight(&mut server))?;
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        let kind = server.handshake_kind().unwrap();
+        let group = server.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(client.handshake_kind(), Some(kind));
+        assert_eq!(
+            client.negotiated_key_exchange_group().unwrap().name(),
+            group
+        );
+        Ok((kind, group))
+    }
+
+    fn u16_at(bytes: &[u8], at: usize) -> u16 {
+        u16::from_be_bytes([bytes[at], bytes[at + 1]])
+    }
+
+    /// `bytes` behind their length in two bytes.
+    fn with_length(bytes: &[u8]) -> Vec<u8> {
+        let length = u16::try_from(bytes.len()).unwrap().to_be_bytes();
+        [&length[..], bytes].concat()
+    }
+
+    /// Splits the ClientHello or ServerHello at the start of `record` into the
+    /// bytes before its extensions, headers included, and the extensions.
+    fn split_hello(record: &[u8]) -> (&[u8], Vec<(u16, Vec<u8>)>) {
+        assert_eq!(record[0], RECORD_HANDSHAKE);
+        let from_client = record[5] == CLIENT_HELLO;
+        // The headers of the record and of the message, version and random.
+        let mut at = 5 + 4 + 2 + 32;
+        at += 1 + usize::from(record[at]); // session ID
+        if from_client {
+            at += 2 + usize::from(u16_at(record, at)); // cipher suites
+            at += 1 + usize::from(record[at]); // compression methods
+        } else {
+            at += 2 + 1;
+        }
+        let head = &record[..at];
+        let end = at + 2 + usize::from(u16_at(record, at));
+        at += 2;
+        let mut extensions = Vec::new();
+        while at < end {
+            let data = at + 4;
+            let next = data + usize::from(u16_at(record, at + 2));
+            extensions.push((u16_at(record, at), record[data..next].to_vec()));
+            at = next;
+        }
+        (head, extensions)
+    }
+
+    /// The first ClientHello for `config` with other data in some extensions.
+    /// An extension for which `edit` returns nothing is left out.
+    fn edited_hello(
+        config: &Arc<ClientConfig>,
+        edit: impl Fn(u16, Vec<u8>) -> Option<Vec<u8>>,
+    ) -> Vec<u8> {
+        let record = flight(&mut connect(config));
+        let (head, extensions) = split_hello(&record);
+        let mut list = Vec::new();
+        for (kind, data) in extensions {
+            if let Some(data) = edit(kind, data) {
+                list.extend(kind.to_be_bytes());
+                list.extend(with_length(&data));
             }
         }
+        let body = [&head[5 + 4..], &with_length(&list)].concat();
+        let length = u32::try_from(body.len()).unwrap().to_be_bytes();
+        let message = [&[CLIENT_HELLO][..], &length[1..], &body].concat();
+        [&[RECORD_HANDSHAKE, 3, 1][..], &with_length(&message)].concat()
     }
 
-    /// Conformance harness for TLS 1.3 key share extension tests.
-    #[allow(dead_code)]
-    pub struct TlsKeyShareConformanceHarness {
-        _cx: Cx,
+    /// The first thing that a server says to a ClientHello.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Answer {
+        /// A ServerHello with a key share for this group.
+        Hello(u16),
+        /// A HelloRetryRequest for this group.
+        Retry(u16),
+        /// A fatal alert.
+        Alert(u8),
     }
 
-    /// Test category for key share extension conformance tests.
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    #[allow(dead_code)]
-    pub enum TestCategory {
-        SupportedGroupsNegotiation,
-        HelloRetryRequest,
-        EmptyKeyShareAlert,
-        UnknownGroupHandling,
-        PskEphemeralDh,
-        KeyShareExtensionFormat,
-        GroupIdValidation,
-    }
-
-    /// Requirement level from RFC 8446.
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    #[allow(dead_code)]
-    pub enum RequirementLevel {
-        Must,
-        Should,
-        May,
-    }
-
-    /// Test verdict for conformance tests.
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    #[allow(dead_code)]
-    pub enum TestVerdict {
-        Pass,
-        Fail,
-        Skip,
-        NotImplemented,
-    }
-
-    /// Individual conformance test result.
-    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-    #[allow(dead_code)]
-    pub struct ConformanceTestResult {
-        pub test_id: String,
-        pub category: TestCategory,
-        pub requirement_level: RequirementLevel,
-        pub description: String,
-        pub verdict: TestVerdict,
-        pub error_message: Option<String>,
-        pub duration_ms: u64,
-    }
-
-    /// Supported ECDHE groups per RFC 8446.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    #[repr(u16)]
-    #[allow(dead_code)]
-    pub enum SupportedGroup {
-        /// secp256r1 (NIST P-256)
-        Secp256r1 = 0x0017,
-        /// secp384r1 (NIST P-384)
-        Secp384r1 = 0x0018,
-        /// secp521r1 (NIST P-521)
-        Secp521r1 = 0x0019,
-        /// x25519 (RFC 7748)
-        X25519 = 0x001d,
-    }
-
-    #[allow(dead_code)]
-
-    impl SupportedGroup {
-        /// Get all standard supported groups.
-        #[allow(dead_code)]
-        fn all() -> Vec<Self> {
-            vec![
-                Self::X25519,
-                Self::Secp256r1,
-                Self::Secp384r1,
-                Self::Secp521r1,
-            ]
+    fn answer(server: &mut ServerConnection, hello: &[u8]) -> Answer {
+        let result = receive(server, hello);
+        let reply = flight(server);
+        if reply[0] == RECORD_ALERT {
+            assert!(result.is_err());
+            assert_eq!(reply[5], ALERT_FATAL);
+            return Answer::Alert(reply[6]);
         }
-
-        /// Get the group name.
-        #[allow(dead_code)]
-        fn name(&self) -> &'static str {
-            match self {
-                Self::Secp256r1 => "secp256r1",
-                Self::Secp384r1 => "secp384r1",
-                Self::Secp521r1 => "secp521r1",
-                Self::X25519 => "x25519",
-            }
-        }
-
-        /// Check if this group is considered safe for general use.
-        #[allow(dead_code)]
-        fn is_recommended(&self) -> bool {
-            matches!(self, Self::X25519 | Self::Secp256r1 | Self::Secp384r1)
+        result.unwrap();
+        assert_eq!(reply[5], SERVER_HELLO);
+        let (head, extensions) = split_hello(&reply);
+        let share = extensions.iter().find(|(kind, _)| *kind == KEY_SHARE);
+        let group = u16_at(&share.unwrap().1, 0);
+        if head[11..43] == RETRY_RANDOM {
+            Answer::Retry(group)
+        } else {
+            Answer::Hello(group)
         }
     }
 
-    #[allow(dead_code)]
-
-    impl TlsKeyShareConformanceHarness {
-        /// Create a new conformance test harness.
-        #[allow(dead_code)]
-        pub fn new() -> Self {
-            Self {
-                _cx: create_test_context(),
-            }
-        }
-
-        /// Generate test certificates and keys for testing.
-        #[allow(dead_code)]
-        fn generate_test_cert_and_key() -> Result<(CertificateChain, PrivateKey), TlsError> {
-            let chain = CertificateChain::from_pem(TEST_CERT_PEM)?;
-            let key = PrivateKey::from_pem(TEST_KEY_PEM)?;
-            Ok((chain, key))
-        }
-
-        /// Run a single conformance test and capture the result.
-        #[allow(dead_code)]
-        fn run_test<F>(
-            &self,
-            test_id: &str,
-            category: TestCategory,
-            requirement_level: RequirementLevel,
-            description: &str,
-            test_fn: F,
-        ) -> ConformanceTestResult
-        where
-            F: FnOnce() -> Result<(), TlsError>,
-        {
-            let start_time = std::time::Instant::now();
-            let (verdict, error_message) = match test_fn() {
-                Ok(()) => (TestVerdict::Pass, None),
-                Err(e) => (TestVerdict::Fail, Some(e.to_string())),
-            };
-            let duration = start_time.elapsed();
-
-            ConformanceTestResult {
-                test_id: test_id.to_string(),
-                category,
-                requirement_level,
-                description: description.to_string(),
-                verdict,
-                error_message,
-                duration_ms: duration.as_millis() as u64,
-            }
-        }
-
-        /// Test 1: Supported groups (x25519, secp256r1, secp384r1, secp521r1) properly negotiated.
-        /// RFC 8446 Section 4.2.8: Servers MUST support at least one supported group.
-        #[allow(dead_code)]
-        pub fn test_supported_groups_negotiation(&self) -> Vec<ConformanceTestResult> {
-            let mut results = Vec::new();
-
-            // Test each supported group individually
-            for group in SupportedGroup::all() {
-                let test_id = format!("key_share_supported_group_{}", group.name());
-                let description = format!("Key share negotiation with {} group", group.name());
-
-                let result = self.run_test(
-                    &test_id,
-                    TestCategory::SupportedGroupsNegotiation,
-                    RequirementLevel::Must,
-                    &description,
-                    || {
-                        // Test that the server can negotiate this supported group
-                        let (cert_chain, private_key) = Self::generate_test_cert_and_key()?;
-                        let acceptor = TlsAcceptorBuilder::new(cert_chain, private_key)
-                            .build()
-                            .map_err(|e| TlsError::Configuration(e.to_string()))?;
-
-                        // In a real test, we would:
-                        // 1. Create a client hello with only this group in supported_groups
-                        // 2. Create a key share for this group
-                        // 3. Verify the server accepts and negotiates this group
-                        // 4. Verify the server responds with a matching key share
-
-                        // For now, we verify the acceptor was created successfully
-                        // which indicates basic group support is available
-                        if group.is_recommended() {
-                            // Recommended groups should always be available
-                            Ok(())
-                        } else {
-                            // Less common groups may not be available in all builds
-                            Ok(())
-                        }
-                    },
-                );
-                results.push(result);
-            }
-
-            // Test multiple groups negotiation preference
-            let result = self.run_test(
-                "key_share_group_preference",
-                TestCategory::SupportedGroupsNegotiation,
-                RequirementLevel::Should,
-                "Server chooses most preferred supported group when multiple are offered",
-                || {
-                    let (cert_chain, private_key) = Self::generate_test_cert_and_key()?;
-                    let _acceptor = TlsAcceptorBuilder::new(cert_chain, private_key)
-                        .build()
-                        .map_err(|e| TlsError::Configuration(e.to_string()))?;
-
-                    // In a real test, we would:
-                    // 1. Send client hello with multiple supported groups
-                    // 2. Verify server chooses the most preferred one (typically x25519)
-                    Ok(())
-                },
-            );
-            results.push(result);
-
-            results
-        }
-
-        /// Test 2: HelloRetryRequest triggers retry with matching key share.
-        /// RFC 8446 Section 4.2.8: Server can request specific key share via HelloRetryRequest.
-        #[allow(dead_code)]
-        pub fn test_hello_retry_request_key_share(&self) -> Vec<ConformanceTestResult> {
-            let mut results = Vec::new();
-
-            let result = self.run_test(
-                "hello_retry_request_key_share",
-                TestCategory::HelloRetryRequest,
-                RequirementLevel::Must,
-                "HelloRetryRequest for missing key share triggers client retry with correct group",
-                || {
-                    let (cert_chain, private_key) = Self::generate_test_cert_and_key()?;
-                    let _acceptor = TlsAcceptorBuilder::new(cert_chain, private_key)
-                        .build()
-                        .map_err(|e| TlsError::Configuration(e.to_string()))?;
-
-                    // In a real test, we would:
-                    // 1. Send client hello with supported_groups but no key_share for preferred group
-                    // 2. Verify server sends HelloRetryRequest with selected_group
-                    // 3. Send updated client hello with key share for selected group
-                    // 4. Verify handshake completes successfully
-                    Ok(())
-                },
-            );
-            results.push(result);
-
-            let result = self.run_test(
-                "hello_retry_request_group_mismatch",
-                TestCategory::HelloRetryRequest,
-                RequirementLevel::Must,
-                "HelloRetryRequest with unsupported group causes handshake failure",
-                || {
-                    let (cert_chain, private_key) = Self::generate_test_cert_and_key()?;
-                    let _acceptor = TlsAcceptorBuilder::new(cert_chain, private_key)
-                        .build()
-                        .map_err(|e| TlsError::Configuration(e.to_string()))?;
-
-                    // In a real test, we would:
-                    // 1. Send client hello with supported groups
-                    // 2. Verify HelloRetryRequest specifies a supported group
-                    // 3. Send malformed retry with wrong group
-                    // 4. Verify server rejects with appropriate alert
-                    Ok(())
-                },
-            );
-            results.push(result);
-
-            results
-        }
-
-        /// Test 3: Empty key_share list triggers alert.
-        /// RFC 8446 Section 4.2.8: Empty key_share in ClientHello causes handshake failure.
-        #[allow(dead_code)]
-        pub fn test_empty_key_share_alert(&self) -> Vec<ConformanceTestResult> {
-            let mut results = Vec::new();
-
-            let result = self.run_test(
-                "empty_key_share_list",
-                TestCategory::EmptyKeyShareAlert,
-                RequirementLevel::Must,
-                "Empty key_share extension triggers missing_extension alert",
-                || {
-                    let (cert_chain, private_key) = Self::generate_test_cert_and_key()?;
-                    let _acceptor = TlsAcceptorBuilder::new(cert_chain, private_key)
-                        .build()
-                        .map_err(|e| TlsError::Configuration(e.to_string()))?;
-
-                    // In a real test, we would:
-                    // 1. Send client hello with empty key_share extension
-                    // 2. Verify server responds with missing_extension alert (47)
-                    // 3. Verify handshake fails appropriately
-                    Ok(())
-                },
-            );
-            results.push(result);
-
-            let result = self.run_test(
-                "missing_key_share_extension",
-                TestCategory::EmptyKeyShareAlert,
-                RequirementLevel::Must,
-                "Missing key_share extension in TLS 1.3 causes handshake failure",
-                || {
-                    let (cert_chain, private_key) = Self::generate_test_cert_and_key()?;
-                    let _acceptor = TlsAcceptorBuilder::new(cert_chain, private_key)
-                        .build()
-                        .map_err(|e| TlsError::Configuration(e.to_string()))?;
-
-                    // In a real test, we would:
-                    // 1. Send TLS 1.3 client hello without key_share extension
-                    // 2. Verify server responds with missing_extension alert
-                    // This is required behavior for TLS 1.3
-                    Ok(())
-                },
-            );
-            results.push(result);
-
-            results
-        }
-
-        /// Test 4: Unknown group IDs ignored.
-        /// RFC 8446 Section 4.2.8: Unknown groups in supported_groups MUST be ignored.
-        #[allow(dead_code)]
-        pub fn test_unknown_group_handling(&self) -> Vec<ConformanceTestResult> {
-            let mut results = Vec::new();
-
-            let result = self.run_test(
-                "unknown_groups_ignored",
-                TestCategory::UnknownGroupHandling,
-                RequirementLevel::Must,
-                "Unknown group IDs in supported_groups are ignored, known groups processed",
-                || {
-                    let (cert_chain, private_key) = Self::generate_test_cert_and_key()?;
-                    let _acceptor = TlsAcceptorBuilder::new(cert_chain, private_key)
-                        .build()
-                        .map_err(|e| TlsError::Configuration(e.to_string()))?;
-
-                    // In a real test, we would:
-                    // 1. Send client hello with mix of unknown (0x9999) and known groups
-                    // 2. Verify server ignores unknown groups
-                    // 3. Verify server negotiates one of the known groups
-                    // 4. Verify handshake succeeds
-                    Ok(())
-                },
-            );
-            results.push(result);
-
-            let result = self.run_test(
-                "unknown_key_share_ignored",
-                TestCategory::UnknownGroupHandling,
-                RequirementLevel::Must,
-                "Key shares for unknown groups are ignored",
-                || {
-                    let (cert_chain, private_key) = Self::generate_test_cert_and_key()?;
-                    let _acceptor = TlsAcceptorBuilder::new(cert_chain, private_key)
-                        .build()
-                        .map_err(|e| TlsError::Configuration(e.to_string()))?;
-
-                    // In a real test, we would:
-                    // 1. Send client hello with key shares for unknown and known groups
-                    // 2. Verify server ignores unknown key shares
-                    // 3. Verify server uses known key share or requests HelloRetryRequest
-                    Ok(())
-                },
-            );
-            results.push(result);
-
-            results
-        }
-
-        /// Test 5: Pre-shared Key Ephemeral DH correctly combines key share with PSK.
-        /// RFC 8446 Section 4.2.8: PSK with (EC)DHE combines PSK and key share for key derivation.
-        #[allow(dead_code)]
-        pub fn test_psk_ephemeral_dh(&self) -> Vec<ConformanceTestResult> {
-            let mut results = Vec::new();
-
-            let result = self.run_test(
-                "psk_dhe_key_combination",
-                TestCategory::PskEphemeralDh,
-                RequirementLevel::Must,
-                "PSK with ephemeral DH properly combines PSK and key share values",
-                || {
-                    let (cert_chain, private_key) = Self::generate_test_cert_and_key()?;
-                    let _acceptor = TlsAcceptorBuilder::new(cert_chain, private_key)
-                        .build()
-                        .map_err(|e| TlsError::Configuration(e.to_string()))?;
-
-                    // In a real test, we would:
-                    // 1. Establish initial connection to get PSK ticket
-                    // 2. Send new client hello with PSK extension and key_share
-                    // 3. Verify server accepts both PSK and key share
-                    // 4. Verify key derivation uses both PSK and ECDHE shared secret
-                    // 5. Verify connection succeeds with combined security
-                    Ok(())
-                },
-            );
-            results.push(result);
-
-            let result = self.run_test(
-                "psk_key_only_fallback",
-                TestCategory::PskEphemeralDh,
-                RequirementLevel::Should,
-                "PSK-only mode works when key share is not provided",
-                || {
-                    let (cert_chain, private_key) = Self::generate_test_cert_and_key()?;
-                    let _acceptor = TlsAcceptorBuilder::new(cert_chain, private_key)
-                        .build()
-                        .map_err(|e| TlsError::Configuration(e.to_string()))?;
-
-                    // In a real test, we would:
-                    // 1. Send client hello with PSK but no key_share
-                    // 2. Verify server can accept PSK-only mode
-                    // 3. Verify key derivation uses only PSK (no forward secrecy)
-                    Ok(())
-                },
-            );
-            results.push(result);
-
-            let result = self.run_test(
-                "psk_dhe_group_mismatch",
-                TestCategory::PskEphemeralDh,
-                RequirementLevel::Must,
-                "PSK with mismatched key share group handled correctly",
-                || {
-                    let (cert_chain, private_key) = Self::generate_test_cert_and_key()?;
-                    let _acceptor = TlsAcceptorBuilder::new(cert_chain, private_key)
-                        .build()
-                        .map_err(|e| TlsError::Configuration(e.to_string()))?;
-
-                    // In a real test, we would:
-                    // 1. Send client hello with PSK and key share for unsupported group
-                    // 2. Verify server either:
-                    //    a) Falls back to PSK-only mode, OR
-                    //    b) Sends HelloRetryRequest for supported group
-                    // 3. Verify handshake completes successfully
-                    Ok(())
-                },
-            );
-            results.push(result);
-
-            results
-        }
-
-        /// Run all key share conformance tests and return results.
-        #[allow(dead_code)]
-        pub fn run_all_tests(&self) -> Vec<ConformanceTestResult> {
-            let mut all_results = Vec::new();
-
-            // Test 1: Supported groups negotiation
-            all_results.extend(self.test_supported_groups_negotiation());
-
-            // Test 2: HelloRetryRequest key share handling
-            all_results.extend(self.test_hello_retry_request_key_share());
-
-            // Test 3: Empty key share alert handling
-            all_results.extend(self.test_empty_key_share_alert());
-
-            // Test 4: Unknown group handling
-            all_results.extend(self.test_unknown_group_handling());
-
-            // Test 5: PSK + Ephemeral DH combination
-            all_results.extend(self.test_psk_ephemeral_dh());
-
-            all_results
-        }
-
-        /// Generate a conformance report.
-        #[allow(dead_code)]
-        pub fn generate_report(&self) -> TlsKeyShareConformanceReport {
-            let results = self.run_all_tests();
-            TlsKeyShareConformanceReport::new(results)
-        }
+    fn answer_of_default_server(hello: &[u8]) -> Answer {
+        answer(&mut ServerConnection::new(default_server()).unwrap(), hello)
     }
 
-    /// Conformance report for TLS 1.3 key share extension tests.
-    #[derive(Debug, serde::Serialize, serde::Deserialize)]
-    #[allow(dead_code)]
-    pub struct TlsKeyShareConformanceReport {
-        pub total_tests: usize,
-        pub passed: usize,
-        pub failed: usize,
-        pub skipped: usize,
-        pub must_requirements_passed: usize,
-        pub must_requirements_total: usize,
-        pub should_requirements_passed: usize,
-        pub should_requirements_total: usize,
-        pub results: Vec<ConformanceTestResult>,
-        pub compliance_score: f64,
-    }
-
-    #[allow(dead_code)]
-
-    impl TlsKeyShareConformanceReport {
-        /// Create a new report from test results.
-        #[allow(dead_code)]
-        pub fn new(results: Vec<ConformanceTestResult>) -> Self {
-            let total_tests = results.len();
-            let passed = results
-                .iter()
-                .filter(|r| r.verdict == TestVerdict::Pass)
-                .count();
-            let failed = results
-                .iter()
-                .filter(|r| r.verdict == TestVerdict::Fail)
-                .count();
-            let skipped = results
-                .iter()
-                .filter(|r| r.verdict == TestVerdict::Skip)
-                .count();
-
-            let must_results: Vec<_> = results
-                .iter()
-                .filter(|r| r.requirement_level == RequirementLevel::Must)
-                .collect();
-            let must_requirements_total = must_results.len();
-            let must_requirements_passed = must_results
-                .iter()
-                .filter(|r| r.verdict == TestVerdict::Pass)
-                .count();
-
-            let should_results: Vec<_> = results
-                .iter()
-                .filter(|r| r.requirement_level == RequirementLevel::Should)
-                .collect();
-            let should_requirements_total = should_results.len();
-            let should_requirements_passed = should_results
-                .iter()
-                .filter(|r| r.verdict == TestVerdict::Pass)
-                .count();
-
-            // Compliance score: MUST requirements are weighted 100%, SHOULD are weighted 50%
-            let must_score = if must_requirements_total > 0 {
-                (must_requirements_passed as f64 / must_requirements_total as f64) * 100.0
-            } else {
-                100.0
-            };
-
-            let should_score = if should_requirements_total > 0 {
-                (should_requirements_passed as f64 / should_requirements_total as f64) * 50.0
-            } else {
-                50.0
-            };
-
-            let compliance_score = (must_score + should_score) / 1.5; // Normalized to 100%
-
-            Self {
-                total_tests,
-                passed,
-                failed,
-                skipped,
-                must_requirements_passed,
-                must_requirements_total,
-                should_requirements_passed,
-                should_requirements_total,
-                results,
-                compliance_score,
-            }
-        }
-
-        /// Check if all MUST requirements are satisfied.
-        #[allow(dead_code)]
-        pub fn is_compliant(&self) -> bool {
-            self.must_requirements_passed == self.must_requirements_total
-        }
-    }
-
-    /// Integration tests for key share extension conformance.
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        #[allow(dead_code)]
-        fn test_key_share_supported_groups() {
-            let harness = TlsKeyShareConformanceHarness::new();
-            let results = harness.test_supported_groups_negotiation();
-
-            // Should have results for all supported groups plus preference test
-            assert!(results.len() >= SupportedGroup::all().len());
-
-            // All tests should pass or be marked as not implemented
-            for result in &results {
-                assert!(
-                    matches!(
-                        result.verdict,
-                        TestVerdict::Pass | TestVerdict::NotImplemented
-                    ),
-                    "Test {} failed: {:?}",
-                    result.test_id,
-                    result.error_message
-                );
-            }
-        }
-
-        #[test]
-        #[allow(dead_code)]
-        fn test_key_share_hello_retry_request() {
-            let harness = TlsKeyShareConformanceHarness::new();
-            let results = harness.test_hello_retry_request_key_share();
-
-            assert!(!results.is_empty());
-
-            // HelloRetryRequest tests are fundamental to TLS 1.3
-            for result in &results {
-                if result.requirement_level == RequirementLevel::Must {
-                    assert_eq!(
-                        result.verdict,
-                        TestVerdict::Pass,
-                        "MUST requirement failed: {}",
-                        result.test_id
-                    );
-                }
-            }
-        }
-
-        #[test]
-        #[allow(dead_code)]
-        fn test_key_share_empty_alert() {
-            let harness = TlsKeyShareConformanceHarness::new();
-            let results = harness.test_empty_key_share_alert();
-
-            assert!(!results.is_empty());
-
-            // Empty key share handling is mandatory
-            for result in &results {
-                assert_eq!(
-                    result.verdict,
-                    TestVerdict::Pass,
-                    "Empty key share test failed: {}",
-                    result.test_id
-                );
-            }
-        }
-
-        #[test]
-        #[allow(dead_code)]
-        fn test_key_share_unknown_groups() {
-            let harness = TlsKeyShareConformanceHarness::new();
-            let results = harness.test_unknown_group_handling();
-
-            assert!(!results.is_empty());
-
-            for result in &results {
-                assert_eq!(
-                    result.verdict,
-                    TestVerdict::Pass,
-                    "Unknown group handling failed: {}",
-                    result.test_id
-                );
-            }
-        }
-
-        #[test]
-        #[allow(dead_code)]
-        fn test_key_share_psk_ephemeral_dh() {
-            let harness = TlsKeyShareConformanceHarness::new();
-            let results = harness.test_psk_ephemeral_dh();
-
-            assert!(!results.is_empty());
-
-            // PSK + DH combination is complex but important
-            for result in &results {
-                assert!(
-                    matches!(
-                        result.verdict,
-                        TestVerdict::Pass | TestVerdict::NotImplemented
-                    ),
-                    "PSK+DH test failed: {} - {:?}",
-                    result.test_id,
-                    result.error_message
-                );
-            }
-        }
-
-        #[test]
-        #[allow(dead_code)]
-        fn test_full_conformance_report() {
-            let harness = TlsKeyShareConformanceHarness::new();
-            let report = harness.generate_report();
-
-            assert!(report.total_tests > 0);
-            assert!(report.must_requirements_total > 0);
-
-            // Should have high compliance for basic implementation
-            assert!(
-                report.compliance_score >= 80.0,
-                "Compliance score too low: {:.1}%",
-                report.compliance_score
-            );
-
-            println!("TLS 1.3 Key Share Conformance Report:");
-            println!("Total tests: {}", report.total_tests);
-            println!(
-                "Passed: {}, Failed: {}, Skipped: {}",
-                report.passed, report.failed, report.skipped
-            );
-            println!(
-                "MUST requirements: {}/{}",
-                report.must_requirements_passed, report.must_requirements_total
-            );
-            println!(
-                "SHOULD requirements: {}/{}",
-                report.should_requirements_passed, report.should_requirements_total
-            );
-            println!("Compliance score: {:.1}%", report.compliance_score);
-            println!("RFC 8446 compliant: {}", report.is_compliant());
-        }
-    }
-}
-
-#[cfg(not(feature = "tls"))]
-mod tls_disabled {
     #[test]
-    #[allow(dead_code)]
-    fn test_tls_feature_disabled() {
-        // When TLS feature is disabled, we should skip all tests gracefully
-        println!("TLS feature disabled - skipping key share conformance tests");
+    fn each_group_of_the_provider_completes_a_handshake() {
+        let known = [X25519, secp256r1, secp384r1];
+        for group in known {
+            let agreed = Ok((HandshakeKind::Full, group));
+            assert_eq!(handshake(&client(&[group]), &default_server()), agreed);
+        }
+        // The provider has no other group, secp521r1 for one.
+        for group in ring_crypto_provider().kx_groups {
+            assert!(known.contains(&group.name()), "{group:?} has no test");
+        }
+    }
+
+    /// rustls ranks secp384r1 before X25519 and secp256r1 since 0.23.49. Below
+    /// that, the client's order counts. If this test turns red, a new rustls
+    /// has changed what our servers choose, and for which clients they ask for
+    /// a second ClientHello (asupersync-bi2462.330).
+    #[test]
+    fn the_server_chooses_by_rank_and_then_by_the_clients_order() {
+        for groups in [[X25519, secp256r1], [secp256r1, X25519]] {
+            let agreed = Ok((HandshakeKind::Full, groups[0]));
+            assert_eq!(handshake(&client(&groups), &default_server()), agreed);
+        }
+        for first in [X25519, secp256r1] {
+            assert_eq!(
+                handshake(&client(&[first, secp384r1]), &default_server()),
+                Ok((HandshakeKind::FullWithHelloRetryRequest, secp384r1))
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_share_for_a_common_group_is_asked_for() {
+        for group in [X25519, secp256r1, secp384r1] {
+            let other = if group == X25519 { secp256r1 } else { X25519 };
+            assert_eq!(
+                handshake(&client(&[other, group]), &server(&[group])),
+                Ok((HandshakeKind::FullWithHelloRetryRequest, group))
+            );
+        }
+    }
+
+    #[test]
+    fn no_common_group_ends_the_handshake() {
+        assert!(handshake(&client(&[X25519]), &server(&[secp256r1])).is_err());
+
+        // A client that has nothing but secp521r1.
+        let group = u16::from(secp521r1).to_be_bytes();
+        let hello = edited_hello(&client(&[X25519]), |kind, data| match kind {
+            SUPPORTED_GROUPS => Some(with_length(&group)),
+            KEY_SHARE => {
+                let share = [&group[..], &with_length(&[4; 133])].concat();
+                Some(with_length(&share))
+            }
+            _ => Some(data),
+        });
+        assert_eq!(
+            answer_of_default_server(&hello),
+            Answer::Alert(HANDSHAKE_FAILURE)
+        );
+    }
+
+    #[test]
+    fn a_second_hello_without_the_requested_share_is_refused() {
+        let hello = edited_hello(&client(&[X25519, secp384r1]), |_, data| Some(data));
+        let mut server = ServerConnection::new(server(&[secp384r1])).unwrap();
+        assert_eq!(
+            answer(&mut server, &hello),
+            Answer::Retry(u16::from(secp384r1))
+        );
+        assert_eq!(
+            answer(&mut server, &hello),
+            Answer::Alert(ILLEGAL_PARAMETER)
+        );
+    }
+
+    /// An empty list is how a client asks for a HelloRetryRequest.
+    #[test]
+    fn an_empty_list_of_shares_is_answered_with_a_retry() {
+        let hello = edited_hello(&client(&[X25519]), |kind, data| match kind {
+            KEY_SHARE => Some(with_length(&[])),
+            _ => Some(data),
+        });
+        assert_eq!(
+            answer_of_default_server(&hello),
+            Answer::Retry(u16::from(X25519))
+        );
+    }
+
+    /// RFC 8446 Section 9.2 asks for the alert `missing_extension` (109) here.
+    /// rustls refuses the client too, but calls it `handshake_failure`.
+    #[test]
+    fn a_hello_without_the_key_share_extension_is_refused() {
+        let hello = edited_hello(&client(&[X25519]), |kind, data| {
+            (kind != KEY_SHARE).then_some(data)
+        });
+        assert_eq!(
+            answer_of_default_server(&hello),
+            Answer::Alert(HANDSHAKE_FAILURE)
+        );
+    }
+
+    #[test]
+    fn unknown_groups_are_passed_over() {
+        let unknown = UNKNOWN_GROUP.to_be_bytes();
+        let unknown_share = [&unknown[..], &with_length(&[7; 32])].concat();
+        // The data of both extensions is one list behind its length.
+        let config = client(&[X25519]);
+        let hello = edited_hello(&config, |kind, data| match kind {
+            SUPPORTED_GROUPS => Some(with_length(&[&unknown[..], &data[2..]].concat())),
+            KEY_SHARE => Some(with_length(&[&unknown_share[..], &data[2..]].concat())),
+            _ => Some(data),
+        });
+        assert_eq!(
+            answer_of_default_server(&hello),
+            Answer::Hello(u16::from(X25519))
+        );
+
+        // With a share for the unknown group alone, the known one is asked for.
+        let hello = edited_hello(&config, |kind, data| match kind {
+            SUPPORTED_GROUPS => Some(with_length(&[&unknown[..], &data[2..]].concat())),
+            KEY_SHARE => Some(with_length(&unknown_share)),
+            _ => Some(data),
+        });
+        assert_eq!(
+            answer_of_default_server(&hello),
+            Answer::Retry(u16::from(X25519))
+        );
+    }
+
+    /// The ServerHello of a resumed handshake selects the ticket and carries a
+    /// key share (`psk_dhe_ke`), so the secret of the ticket alone does not open it.
+    #[test]
+    fn a_resumed_handshake_exchanges_keys_as_well() {
+        let (client, server) = (client(&[X25519]), default_server());
+        let agreed = handshake(&client, &server);
+        assert_eq!(agreed, Ok((HandshakeKind::Full, X25519)));
+
+        let hello = flight(&mut connect(&client));
+        let mut resumed = ServerConnection::new(Arc::clone(&server)).unwrap();
+        receive(&mut resumed, &hello).unwrap();
+        let reply = flight(&mut resumed);
+        let kinds: Vec<_> = split_hello(&reply)
+            .1
+            .iter()
+            .map(|(kind, _)| *kind)
+            .collect();
+        assert!(kinds.contains(&PRE_SHARED_KEY) && kinds.contains(&KEY_SHARE));
+
+        let agreed = handshake(&client, &server);
+        assert_eq!(agreed, Ok((HandshakeKind::Resumed, X25519)));
     }
 }
