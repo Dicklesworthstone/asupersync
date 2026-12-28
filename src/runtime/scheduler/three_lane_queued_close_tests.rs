@@ -248,6 +248,15 @@ impl Fixture {
         self.retired_holders.push(holder);
     }
 
+    /// Runs the callbacks of the queued cancel batches, as `next_task` does
+    /// behind the lanes that these tests drain one by one. A close that such a
+    /// batch names is announced at its end, not before.
+    fn announce_close(&self, probe: &CloseProbe) {
+        probe.assert_unannounced();
+        self.worker.drain_deferred_cancel_dispatches();
+        probe.assert_delivered();
+    }
+
     fn finish_healthy(&mut self) {
         let mut completed = false;
         // A queued close can have published cancellation for an explicitly
@@ -315,7 +324,7 @@ fn run_queued_close(layout: TableLayout, command: CloseCommand, panic: ClosePani
     probe.assert_pending();
     assert_eq!(fixture.worker.drain_region_commands(), expected_commands);
     assert_eq!(fixture.worker.drain_heap_retirements(), 1);
-    probe.assert_delivered();
+    fixture.announce_close(&probe);
     let receipt = match close.as_mut().poll(&mut poll) {
         Poll::Ready(Ok(receipt)) => receipt,
         result => panic!("queued close did not publish its receipt: {result:?}"),
@@ -495,7 +504,7 @@ fn queued_child_close_keeps_earlier_notifications_when_a_parent_leak_panics() {
         }));
         let payload = applied.expect_err("the parent leak must exercise the unwind path");
         std::mem::forget(payload);
-        probe.assert_delivered();
+        fixture.announce_close(&probe);
         assert!(matches!(close.as_mut().poll(&mut poll), Poll::Ready(Ok(_))));
         {
             let state = fixture
@@ -547,7 +556,11 @@ fn run_obligation_close(
         }
     }
     assert_eq!(fixture.worker.drain_heap_retirements(), 1);
-    probe.assert_delivered();
+    match drain {
+        ObligationDrain::Dispatch => fixture.announce_close(&probe),
+        // `next_task` has run the batch before the completion closed the region.
+        ObligationDrain::Completion => probe.assert_delivered(),
+    }
     let receipt = match close.as_mut().poll(&mut poll) {
         Poll::Ready(Ok(receipt)) => receipt,
         result => panic!("obligation settlement did not publish close: {result:?}"),
@@ -661,7 +674,7 @@ fn native_obligation_drain_delivers_closed_region_before_resuming_a_later_leak_p
         // The panic guard dispatched the detached heap after unlocking. Its
         // queued acknowledgement must now publish the completed child close.
         assert_eq!(fixture.worker.drain_heap_retirements(), 1);
-        probe.assert_delivered();
+        fixture.announce_close(&probe);
         assert!(matches!(close.as_mut().poll(&mut poll), Poll::Ready(Ok(_))));
         {
             let state = fixture
@@ -749,7 +762,7 @@ fn native_obligation_close_keeps_notifications_when_its_parent_walk_panics() {
                 .is_some_and(|message| message.contains("obligation"))
         );
         std::mem::forget(payload);
-        probe.assert_delivered();
+        fixture.announce_close(&probe);
         assert!(matches!(close.as_mut().poll(&mut poll), Poll::Ready(Ok(_))));
         {
             let state = fixture

@@ -20,6 +20,7 @@
 //! - **Resource accounting**: Budgets are tracked and enforced at the task level
 
 use crate::observability::metrics::MetricsProvider;
+use crate::record::region::{CancelBatchEnd, CancelBatchGate};
 use crate::types::{Budget, CancelKind, CancelReason, CapabilityBudget, RegionId, TaskId, Time};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -391,6 +392,8 @@ impl Drop for CancelObserver {
 pub struct CancelWakeEffects {
     targets: Option<smallvec::SmallVec<[Arc<CancelWaker>; 4]>>,
     observers: Option<smallvec::SmallVec<[CancelObserver; 1]>>,
+    /// Announces the closes that wait for these callbacks.
+    batch_end: CancelBatchEnd,
 }
 
 impl std::fmt::Debug for CancelWakeEffects {
@@ -425,6 +428,7 @@ impl CancelWakeEffects {
         Self {
             targets: Some(smallvec::SmallVec::new()),
             observers: Some(smallvec::SmallVec::new()),
+            batch_end: CancelBatchEnd::default(),
         }
     }
 
@@ -434,7 +438,19 @@ impl CancelWakeEffects {
         Self {
             targets: Some(targets),
             observers: Some(smallvec::SmallVec::new()),
+            batch_end: CancelBatchEnd::default(),
         }
+    }
+
+    /// What the close of a region cancelled by this batch waits for.
+    pub(crate) fn batch_gates(&mut self) -> &[Arc<CancelBatchGate>] {
+        self.batch_end.gates()
+    }
+
+    /// Lets the caller end the batch after its own bookkeeping, instead of
+    /// [`Self::dispatch`].
+    pub(crate) fn take_batch_end(&mut self) -> CancelBatchEnd {
+        std::mem::take(&mut self.batch_end)
     }
 
     /// Adds a closed task-cancellation trace event for post-lock dispatch.
@@ -519,6 +535,7 @@ impl CancelWakeEffects {
     /// implementations leak them rather than invoking user code under the
     /// caller's lock.
     pub(crate) fn merge(&mut self, mut other: Self) {
+        self.batch_end.merge(&mut other.batch_end);
         let incoming_len = other.targets.as_ref().map_or(0, |targets| targets.len());
         let incoming_observer_len = other
             .observers
@@ -574,6 +591,7 @@ impl CancelWakeEffects {
                 std::mem::forget(payload);
             }
         }
+        self.take_batch_end().finish();
     }
 
     /// Stamps the drain start of every cancelled region this token reports.
@@ -657,6 +675,7 @@ impl CancelWakeEffects {
                 std::mem::forget(payload);
             }
         }
+        self.take_batch_end().finish();
     }
 }
 

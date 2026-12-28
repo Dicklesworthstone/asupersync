@@ -1319,6 +1319,15 @@ artifacts.
   and `modify` no longer return the error themselves: the registration gets an
   error event, and the next `modify` returns the reason. Feature `io-uring` only.
   Affects 0.4.3 to 0.7.0.
+- **A closed region is quiescent when its close is announced
+  (`asupersync-bi2462.327`).** With two or more workers, `Runtime::is_quiescent()`
+  could be false for up to a few milliseconds after `block_on` had returned,
+  although the root future had awaited every close. The close was announced
+  before the callbacks of the region's cancellation had run: the
+  `cancellation_requested` metrics callback and the wakes of the cancelled tasks.
+  Now it is announced after them, also when another worker finishes the last
+  cancelled task meanwhile, so a slow metrics provider delays the announcement of
+  a close. Affects 0.7.0.
 
 ## [v0.7.0] - 2026-11-21
 

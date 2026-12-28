@@ -6,7 +6,7 @@ use crate::record::{ObligationAbortReason, ObligationKind};
 use crate::sync::ContendedMutex;
 use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::types::{
-    CancelKind, CapabilityBudget, CapabilityBudgetDimension, CapabilityBudgetRefusal,
+    CancelKind, CancelReason, CapabilityBudget, CapabilityBudgetDimension, CapabilityBudgetRefusal,
     CapabilityBudgetRequirements, Outcome, RegionId, TaskId,
 };
 use std::sync::mpsc;
@@ -878,6 +878,9 @@ fn root_drain_waits_for_worker_owned_cancellation_destructors() {
 }
 
 struct HeldRootCancellationMetrics {
+    /// The cancellation whose callback is held; the end of the runtime reports
+    /// `Shutdown` too, which a test that holds another kind lets pass.
+    held: CancelKind,
     entered: std::sync::mpsc::Sender<RegionId>,
     gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     calls: Arc<AtomicUsize>,
@@ -900,7 +903,10 @@ impl crate::observability::metrics::MetricsProvider for HeldRootCancellationMetr
     fn region_closed(&self, _: RegionId, _: Duration) {}
 
     fn cancellation_requested(&self, region: RegionId, kind: CancelKind) {
-        assert_eq!(kind, CancelKind::Shutdown);
+        if kind == CancelKind::Shutdown && self.held != kind {
+            return;
+        }
+        assert_eq!(kind, self.held);
         self.calls.fetch_add(1, Ordering::AcqRel);
         self.entered
             .send(region)
@@ -960,6 +966,7 @@ fn root_drain_waits_for_another_callers_initial_cancellation_metrics() {
         };
         let runtime = builder
             .metrics(HeldRootCancellationMetrics {
+                held: CancelKind::Shutdown,
                 entered: entered_tx,
                 gate: Arc::clone(&gate),
                 calls: Arc::clone(&calls),
@@ -1016,6 +1023,172 @@ fn root_drain_waits_for_another_callers_initial_cancellation_metrics() {
             RootDrainOutcome::Quiescent
         );
         assert_eq!(calls.load(Ordering::Acquire), 1);
+    }
+}
+
+/// Whoever awaited the close of a region may ask at once whether the runtime is
+/// quiescent. The close must not be announced while its own cancellation batch
+/// still runs a callback on a worker. With a task in the region, the other
+/// worker ends that task and closes the region during the callback.
+#[test]
+fn a_close_is_announced_after_its_cancellation_metrics() {
+    for (sharded, occupied) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(!occupied));
+        let task_ended = Arc::clone(&ended);
+        let announced = AtomicBool::new(false);
+        let runtime = RuntimeBuilder::multi_thread()
+            .worker_threads(2)
+            .with_sharded_state(sharded)
+            .metrics(HeldRootCancellationMetrics {
+                held: CancelKind::User,
+                entered: entered_tx,
+                gate: Arc::clone(&gate),
+                calls: Arc::clone(&calls),
+                completed: Arc::clone(&completed),
+            })
+            .build()
+            .expect("build native runtime with a held cancellation metric");
+
+        std::thread::scope(|threads| {
+            let release = ReleaseCancellationCallback(Arc::clone(&gate));
+            let announced = &announced;
+            let holder = threads.spawn(move || {
+                let closed = entered_rx.recv_timeout(Duration::from_secs(3));
+                wait_until(
+                    || ended.load(Ordering::Acquire),
+                    "the other worker ends the task during the callback",
+                );
+                // The callback is held: a close announced too early shows here.
+                let started = Instant::now();
+                while !announced.load(Ordering::Acquire)
+                    && started.elapsed() < Duration::from_millis(500)
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let early = announced.load(Ordering::Acquire);
+                release.release();
+                (closed, early)
+            });
+            let region = runtime.block_on(async {
+                let cx = Cx::current().expect("native root context");
+                let boundary = cx
+                    .open_child_region(crate::cx::ChildRegionSpec::inherit())
+                    .await
+                    .expect("open a region");
+                let region = boundary.cx().region_id();
+                let (parked_tx, mut parked_rx) = crate::channel::oneshot::channel();
+                let task = occupied.then(|| {
+                    boundary
+                        .cx()
+                        .spawn(move |task| async move {
+                            parked_tx.send_blocking(()).expect("report the first poll");
+                            task.cancelled().await;
+                            task_ended.store(true, Ordering::Release);
+                        })
+                        .expect("spawn a task that only a cancellation ends")
+                });
+                if occupied {
+                    parked_rx.recv(&cx).await.expect("the task runs");
+                }
+                boundary.close().await.expect("close it");
+                drop(task);
+                region
+            });
+            announced.store(true, Ordering::Release);
+            let ran = completed.load(Ordering::Acquire);
+            let quiescent = runtime.is_quiescent();
+            let (closed, early) = holder.join().expect("release the callback");
+            assert_eq!(closed, Ok(region), "the close reached its callback");
+            assert!(
+                !early && ran && quiescent,
+                "sharded={sharded} occupied={occupied}: early={early} callback_ran={ran} \
+                 quiescent={quiescent}"
+            );
+        });
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+    }
+}
+
+/// A region closes after its descendants, so a cancel batch that still names a
+/// closed child holds back the announcement of the parent's close as well. An
+/// abandoned batch holds back nothing, whether the closes wait already or not.
+#[test]
+fn a_close_waits_for_the_cancel_batch_of_a_closed_descendant() {
+    use crate::runtime::state::LifecycleObserverBatch;
+
+    for abandon_at in [
+        None,
+        Some("before the closes"),
+        Some("while the closes wait"),
+    ] {
+        let early = abandon_at == Some("before the closes");
+        let mut state = RuntimeState::new();
+        let root = state.create_root_region(Budget::INFINITE);
+        let parent = state
+            .create_child_region(root, Budget::INFINITE)
+            .expect("parent region");
+        let child = state
+            .create_child_region(parent, Budget::INFINITE)
+            .expect("child region");
+        let (task, _handle) = state
+            .create_task(child, Budget::INFINITE, async {})
+            .expect("task in the child");
+        let close_of = |region| Arc::clone(&state.region(region).expect("open").close_notify);
+        let (parent_close, child_close) = (close_of(parent), close_of(child));
+        let effects = state.cancel_request(child, &CancelReason::user("child"), None);
+        state.defer_cancel_dispatch(effects);
+        let mut child_batches = state.take_deferred_cancel_dispatches();
+        assert_eq!(child_batches.len(), 1);
+        if early {
+            child_batches.clear();
+        }
+
+        // The last task of the child ends while the batch still runs.
+        let mut observers = LifecycleObserverBatch::default();
+        assert!(state.complete_task(task, Outcome::Ok(())));
+        let completed = state.task_completed_with_obligation_observers(task, &mut observers);
+        let (_waiters, observer) = completed.into_parts();
+        assert!(state.region(child).is_none(), "the child has closed");
+        observers.dispatch();
+        observer.dispatch();
+        assert_eq!(child_close.lock().closed, early, "abandoned {abandon_at:?}");
+
+        let mut observers = LifecycleObserverBatch::default();
+        state.close_region_command_deferred(
+            parent,
+            &CancelReason::user("parent"),
+            None,
+            None,
+            None,
+            &mut observers,
+        );
+        assert!(state.region(parent).is_none(), "the parent has closed");
+        assert!(!parent_close.lock().closed, "its own batch has not run");
+        observers.dispatch();
+        for batch in state.take_deferred_cancel_dispatches() {
+            batch.into_parts().1.dispatch();
+        }
+        assert_eq!(
+            parent_close.lock().closed,
+            early,
+            "abandoned {abandon_at:?}"
+        );
+
+        if abandon_at.is_some() {
+            child_batches.clear();
+        }
+        for batch in child_batches {
+            batch.into_parts().1.dispatch();
+        }
+        assert!(child_close.lock().closed && parent_close.lock().closed);
+        assert_eq!(
+            state.has_outstanding_cancel_dispatches(),
+            abandon_at.is_some()
+        );
     }
 }
 

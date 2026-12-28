@@ -117,12 +117,17 @@ impl RegionHeapRetirement {
 pub(crate) struct RegionCloseWakes {
     waiters: Vec<std::task::Waker>,
     heap_retirement: Option<RegionHeapRetirement>,
+    /// Set if a cancel batch that names the region may still run.
+    announcement: Option<CloseAnnouncement>,
 }
 
 impl RegionCloseWakes {
     pub(crate) fn dispatch(mut self) {
         if let Some(retirement) = self.heap_retirement.take() {
             retirement.dispatch();
+        }
+        if let Some(announcement) = self.announcement.take() {
+            announcement.publish();
         }
         for waker in std::mem::take(&mut self.waiters) {
             // Waking and retiring the same handle are independent hostile
@@ -146,6 +151,130 @@ impl Drop for RegionCloseWakes {
             // Destructors require the explicit post-lock boundary. Leaving the
             // record Finalizing is safer than fabricating completed cleanup.
             std::mem::forget(retirement);
+        }
+    }
+}
+
+/// A close that nobody may see before the cancel batches that name its region
+/// have ended.
+///
+/// The runtime is not quiescent until such a batch has run its callbacks, but
+/// the region can close earlier: inside the cancel itself, or when another
+/// worker finishes its last cancelled task. Whoever awaits the close relies on
+/// that quiescence, so the end of the batch publishes the close
+/// (br-asupersync-bi2462.327).
+#[derive(Debug)]
+struct CloseAnnouncement {
+    state: Option<Arc<crate::sync::pl::Mutex<RegionCloseState>>>,
+    batches: CancelBatches,
+}
+
+impl CloseAnnouncement {
+    /// Publishes the close and wakes its waiters, or leaves both to a batch
+    /// that still runs. No runtime or table lock may be held.
+    fn publish(mut self) {
+        while let Some(batch) = self.batches.pop() {
+            let Some(released) = batch.hold(self) else {
+                return;
+            };
+            self = released;
+        }
+        let Some(state) = self.state.take() else {
+            return;
+        };
+        let waiters = {
+            let mut state = state.lock();
+            state.closed = true;
+            std::mem::take(&mut state.waiters)
+        };
+        RegionCloseWakes {
+            waiters,
+            heap_retirement: None,
+            announcement: None,
+        }
+        .dispatch();
+    }
+}
+
+impl Drop for CloseAnnouncement {
+    fn drop(&mut self) {
+        // Abandoned, perhaps beneath a runtime lock: nobody can be woken here.
+        // The close is final all the same, so whoever asks later must see it.
+        if let Some(state) = self.state.take() {
+            state.lock().closed = true;
+            // Its waiters are opaque handles too.
+            std::mem::forget(state);
+        }
+    }
+}
+
+pub(crate) type CancelBatches = smallvec::SmallVec<[Arc<CancelBatchGate>; 1]>;
+
+/// A cancel batch as the closes of the regions it names see it.
+#[derive(Debug, Default)]
+pub(crate) struct CancelBatchGate(crate::sync::pl::Mutex<WaitingCloses>);
+
+#[derive(Debug, Default)]
+struct WaitingCloses {
+    batch_ended: bool,
+    closes: Vec<CloseAnnouncement>,
+}
+
+impl CancelBatchGate {
+    fn has_ended(&self) -> bool {
+        self.0.lock().batch_ended
+    }
+
+    /// Keeps `close` until the batch ends, or returns it if the batch has.
+    fn hold(&self, close: CloseAnnouncement) -> Option<CloseAnnouncement> {
+        let mut waiting = self.0.lock();
+        if waiting.batch_ended {
+            return Some(close);
+        }
+        waiting.closes.push(close);
+        None
+    }
+
+    fn end(&self) -> Vec<CloseAnnouncement> {
+        let mut waiting = self.0.lock();
+        waiting.batch_ended = true;
+        std::mem::take(&mut waiting.closes)
+    }
+}
+
+/// The duty to end a cancel batch, carried by its callbacks. It is empty for a
+/// batch that names no region.
+#[derive(Debug, Default)]
+pub(crate) struct CancelBatchEnd(CancelBatches);
+
+impl CancelBatchEnd {
+    /// The gate of this batch for a region it names.
+    pub(crate) fn gates(&mut self) -> &[Arc<CancelBatchGate>] {
+        if self.0.is_empty() {
+            self.0.push(Arc::default());
+        }
+        &self.0
+    }
+
+    pub(crate) fn merge(&mut self, other: &mut Self) {
+        self.0.append(&mut other.0);
+    }
+
+    /// Announces the closes that waited. No runtime or table lock may be held.
+    pub(crate) fn finish(mut self) {
+        while let Some(gate) = self.0.pop() {
+            for close in gate.end() {
+                close.publish();
+            }
+        }
+    }
+}
+
+impl Drop for CancelBatchEnd {
+    fn drop(&mut self) {
+        // The callbacks were abandoned, and so are the wakes of these closes.
+        for gate in self.0.drain(..) {
+            drop(gate.end());
         }
     }
 }
@@ -621,9 +750,20 @@ struct RegionInner {
     /// Capability revocation is permanent even after the acknowledgement
     /// clears the pending barrier and before the terminal transition publishes.
     heap_retirement_started: bool,
+    /// Cancel batches that name this region or a closed descendant and may
+    /// still run. The announcement of this region's close waits for them.
+    cancel_batches: CancelBatches,
 }
 
 impl RegionInner {
+    fn unfinished_cancel_batches(&self) -> CancelBatches {
+        self.cancel_batches
+            .iter()
+            .filter(|batch| !batch.has_ended())
+            .cloned()
+            .collect()
+    }
+
     /// The obligations that count against `max_obligations`.
     fn charged_obligations(&self) -> usize {
         self.pending_obligations
@@ -1344,6 +1484,7 @@ impl RegionRecord {
             heap: RegionHeap::new(),
             heap_retirement: None,
             heap_retirement_started: false,
+            cancel_batches: CancelBatches::new(),
         }));
         let obligation_target = Arc::new(RegionObligationTarget::new(&state, &inner, id));
 
@@ -2248,11 +2389,33 @@ impl RegionRecord {
     /// Stages native heap destruction at the caller's post-lock boundary.
     /// A returned token does not imply Closed: detached payloads keep this
     /// region Finalizing until the scheduler applies their acknowledgement.
+    /// While a cancel batch that names the region runs, its end is what makes
+    /// the close visible to whoever waits for it.
     pub(crate) fn prepare_close_deferred(
         &self,
         mailbox: &Arc<crate::runtime::spawn_mailbox::RegionHeapRetirementMailbox>,
     ) -> Option<RegionCloseWakes> {
         self.complete_close_inner(Some(mailbox))
+    }
+
+    /// Lets the announcement of this region's close wait for `batches` too.
+    pub(crate) fn await_cancel_batches(&self, batches: &[Arc<CancelBatchGate>]) {
+        let mut inner = self.inner.write();
+        inner.cancel_batches.retain(|batch| !batch.has_ended());
+        for batch in batches {
+            if !inner
+                .cancel_batches
+                .iter()
+                .any(|known| Arc::ptr_eq(known, batch))
+            {
+                inner.cancel_batches.push(Arc::clone(batch));
+            }
+        }
+    }
+
+    /// The cancel batches the announcement of this region's close waits for.
+    pub(crate) fn unfinished_cancel_batches(&self) -> CancelBatches {
+        self.inner.read().unfinished_cancel_batches()
     }
 
     pub(crate) fn heap_retirement_pending(&self) -> bool {
@@ -2330,6 +2493,7 @@ impl RegionRecord {
                     payloads,
                     mailbox: Arc::clone(mailbox),
                 }),
+                announcement: None,
             });
         }
 
@@ -2360,6 +2524,10 @@ impl RegionRecord {
             // so whoever sees the close happens-after every destructor
             // (br-asupersync-fu6cr0 M2).
             let payloads = inner.heap.take_all();
+            // A manual close wakes its waiters itself and waits for nothing.
+            let batches = native_mailbox
+                .map(|_| inner.unfinished_cancel_batches())
+                .unwrap_or_default();
             drop(inner);
             if let Some(panic) = drop_region_payloads(self.id, payloads) {
                 self.record_cleanup_outcome(crate::types::Outcome::Panicked(panic));
@@ -2378,14 +2546,26 @@ impl RegionRecord {
             };
             drop(inner);
             *self.close_receipt.lock() = Some(receipt);
-            let waiters = {
-                let mut notify = self.close_notify.lock();
-                notify.closed = true;
-                std::mem::take(&mut notify.waiters)
-            };
-            let wakes = RegionCloseWakes {
-                waiters,
-                heap_retirement: None,
+            let wakes = if batches.is_empty() {
+                let waiters = {
+                    let mut notify = self.close_notify.lock();
+                    notify.closed = true;
+                    std::mem::take(&mut notify.waiters)
+                };
+                RegionCloseWakes {
+                    waiters,
+                    heap_retirement: None,
+                    announcement: None,
+                }
+            } else {
+                RegionCloseWakes {
+                    waiters: Vec::new(),
+                    heap_retirement: None,
+                    announcement: Some(CloseAnnouncement {
+                        state: Some(Arc::clone(&self.close_notify)),
+                        batches,
+                    }),
+                }
             };
             // The terminal transition is already committed. A subscriber is
             // advisory user code: publish the receipt and retain every waiter
@@ -2702,6 +2882,7 @@ impl RegionRecord {
             RegionCloseWakes {
                 waiters,
                 heap_retirement: None,
+                announcement: None,
             }
             .dispatch();
         }

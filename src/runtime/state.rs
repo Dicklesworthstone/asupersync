@@ -3223,16 +3223,22 @@ impl TrackedCancellationWakes {
         self.wakes.stamp_drains();
     }
 
-    pub(crate) fn dispatch(self) {
+    pub(crate) fn dispatch(mut self) {
+        let batch_end = self.wakes.take_batch_end();
         // dispatch() returns only after all observer callbacks, wake calls,
         // and retained target destructors have run inside their unwind guards.
         // An unexpected unwind before that boundary must retain the count.
         self.wakes.dispatch();
         self.outstanding.fetch_sub(1, Ordering::Release);
+        // Whoever sees one of these closes may ask for quiescence at once.
+        batch_end.finish();
     }
 
-    pub(crate) fn suppress(self) {
+    /// Call only after every runtime and table lock is released.
+    pub(crate) fn suppress(mut self) {
+        let batch_end = self.wakes.take_batch_end();
         self.wakes.suppress();
+        batch_end.finish();
     }
 }
 
@@ -10419,6 +10425,7 @@ impl RuntimeState {
                 .get_mut(rid.arena_index())
             {
                 if region.state() != crate::record::region::RegionState::Closed {
+                    region.await_cancel_batches(wakes.batch_gates());
                     drain_stamp = Some(region.cancel_report_stamp());
                     region_cancel_observed = true;
                     principal_cx = region.principal_cx();
@@ -13893,13 +13900,16 @@ impl RuntimeState {
                                 // A child's panic reaches its parent apart
                                 // from cleanup outcomes, so the subtree's
                                 // owner sees it (br-asupersync-b834ta).
-                                let (cleanup_outcome, descendant_panic) = regions
+                                // Its unfinished cancel batches hold back
+                                // the announcement of the parent's close too.
+                                let (cleanup_outcome, descendant_panic, cancel_batches) = regions
                                     .resolve_ref(&self.regions)
                                     .get(region_id.arena_index())
-                                    .map_or((None, None), |region| {
+                                    .map_or_else(Default::default, |region| {
                                         (
                                             region.closed_cleanup_outcome(),
                                             region.closed_descendant_panic(),
+                                            region.unfinished_cancel_batches(),
                                         )
                                     });
                                 // Remove from parent
@@ -13912,6 +13922,9 @@ impl RuntimeState {
                                     }
                                     if let Some(payload) = descendant_panic {
                                         parent_record.record_descendant_panic(payload);
+                                    }
+                                    if !cancel_batches.is_empty() {
+                                        parent_record.await_cancel_batches(&cancel_batches);
                                     }
                                     parent_record.remove_child(region_id);
                                 }

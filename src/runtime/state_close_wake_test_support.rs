@@ -160,6 +160,17 @@ impl CloseProbe {
         assert_eq!(self.heap_drops.load(Ordering::SeqCst), 1);
     }
 
+    /// The region has closed, but a cancel batch that names it still has to run
+    /// its callbacks. Until then nobody hears of the close
+    /// (br-asupersync-bi2462.327).
+    pub(crate) fn assert_unannounced(&self) {
+        assert_eq!(self.heap_drops.load(Ordering::SeqCst), 1);
+        assert!(self.receipt.lock().is_some(), "the region has closed");
+        assert_eq!(self.wakes.load(Ordering::SeqCst), 0);
+        assert_eq!(self.drops.load(Ordering::SeqCst), 0);
+        assert!(!self.notify.lock().closed);
+    }
+
     pub(crate) fn assert_pending(&self) {
         assert_eq!(self.wakes.load(Ordering::SeqCst), 0);
         assert_eq!(self.drops.load(Ordering::SeqCst), 0);
