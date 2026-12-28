@@ -2691,156 +2691,97 @@ fn conformance_rfc7541_b3_response_encoding() {
 
 // ========== RFC 7541 HPACK CONFORMANCE TESTING ==========
 
-/// Test cases from RFC 7541 Appendix C: HPACK Examples
-/// These are the reference test vectors that any compliant implementation must handle
-
-#[derive(Debug, Clone)]
-struct Rfc7541TestCase {
+/// An example of RFC 7541, Appendix C.2: the octets, the field that they stand
+/// for, and the size of the dynamic table afterwards.
+struct Rfc7541Example {
     id: &'static str,
-    description: &'static str,
-    headers: Vec<Header>,
-    expected_encoding: &'static [u8],
-    requirement_level: &'static str, // "MUST", "SHOULD", "MAY"
+    name: &'static str,
+    value: &'static str,
+    wire: &'static [u8],
+    table_size: usize,
 }
 
-fn get_rfc7541_test_cases() -> Vec<Rfc7541TestCase> {
-    vec![
-        // RFC 7541 Appendix C.2: Literal Header Field with Incremental Indexing
-        Rfc7541TestCase {
-            id: "RFC7541-C.2.1",
-            description: "Literal Header Field with Incremental Indexing — New Name",
-            headers: vec![Header {
-                name: "custom-key".to_string(),
-                value: "custom-header".to_string(),
-            }],
-            expected_encoding: &[
-                0x40, 0x0a, 0x63, 0x75, 0x73, 0x74, 0x6f, 0x6d, 0x2d, 0x6b, 0x65, 0x79, 0x0d, 0x63,
-                0x75, 0x73, 0x74, 0x6f, 0x6d, 0x2d, 0x68, 0x65, 0x61, 0x64, 0x65, 0x72,
-            ],
-            requirement_level: "MUST",
-        },
-        Rfc7541TestCase {
-            id: "RFC7541-C.2.2",
-            description: "Literal Header Field with Incremental Indexing — Indexed Name",
-            headers: vec![Header {
-                name: ":path".to_string(),
-                value: "/sample/path".to_string(),
-            }],
-            expected_encoding: &[
-                0x04, 0x0c, 0x2f, 0x73, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2f, 0x70, 0x61, 0x74, 0x68,
-            ],
-            requirement_level: "MUST",
-        },
-        // RFC 7541 Appendix C.3: Dynamic Table Size Update
-        Rfc7541TestCase {
-            id: "RFC7541-C.3.1",
-            description: "Dynamic Table Size Update",
-            headers: vec![],
-            expected_encoding: &[0x20], // Size update to 0
-            requirement_level: "MUST",
-        },
-        // RFC 7541 Appendix C.4: Literal Header Field without Indexing
-        Rfc7541TestCase {
-            id: "RFC7541-C.4.1",
-            description: "Literal Header Field without Indexing — New Name",
-            headers: vec![Header {
-                name: "custom-key".to_string(),
-                value: "custom-header".to_string(),
-            }],
-            expected_encoding: &[
-                0x00, 0x0a, 0x63, 0x75, 0x73, 0x74, 0x6f, 0x6d, 0x2d, 0x6b, 0x65, 0x79, 0x0d, 0x63,
-                0x75, 0x73, 0x74, 0x6f, 0x6d, 0x2d, 0x68, 0x65, 0x61, 0x64, 0x65, 0x72,
-            ],
-            requirement_level: "MUST",
-        },
-    ]
-}
+const RFC7541_C2_EXAMPLES: [Rfc7541Example; 4] = [
+    Rfc7541Example {
+        id: "C.2.1 literal with indexing",
+        name: "custom-key",
+        value: "custom-header",
+        wire: b"\x40\x0acustom-key\x0dcustom-header",
+        table_size: 55,
+    },
+    Rfc7541Example {
+        id: "C.2.2 literal without indexing",
+        name: ":path",
+        value: "/sample/path",
+        wire: b"\x04\x0c/sample/path",
+        table_size: 0,
+    },
+    Rfc7541Example {
+        id: "C.2.3 literal never indexed",
+        name: "password",
+        value: "secret",
+        wire: b"\x10\x08password\x06secret",
+        table_size: 0,
+    },
+    Rfc7541Example {
+        id: "C.2.4 indexed",
+        name: ":method",
+        value: "GET",
+        wire: b"\x82",
+        table_size: 0,
+    },
+];
 
 #[test]
 fn hpack_rfc7541_appendix_c_conformance() {
-    let all_test_cases = get_rfc7541_test_cases();
+    for example in &RFC7541_C2_EXAMPLES {
+        let headers = vec![Header::new(example.name, example.value)];
 
-    let mut encoder = Encoder::new();
-    let mut decoder = Decoder::new();
+        let mut decoder = Decoder::new();
+        let mut src = Bytes::from_static(example.wire);
+        let decoded = decoder.decode(&mut src).expect(example.id);
+        assert_eq!(decoded, headers, "{}", example.id);
+        assert!(src.is_empty(), "{}: octets left over", example.id);
+        assert_eq!(
+            decoder.dynamic_table_size(),
+            example.table_size,
+            "{}: decoder table",
+            example.id
+        );
 
-    let mut pass_count = 0;
-    let mut fail_count = 0;
-
-    for test_case in all_test_cases {
-        // Test encoding conformance
-        let mut output = BytesMut::new();
-
-        if test_case.headers.is_empty() {
-            // Special case for dynamic table size updates
-            if test_case.id == "RFC7541-C.3.1" {
-                encoder.set_max_table_size(0);
-                encoder.encode(&[], &mut output);
-            }
-        } else {
-            encoder.encode(&test_case.headers, &mut output);
+        // An encoder may choose another representation. Ours adds the field of
+        // C.2.2 to the table, so its octets differ from the example there.
+        if example.id.starts_with("C.2.2") {
+            continue;
         }
-
-        let encoded = output.freeze();
-        let exact_encoding_match = encoded.as_ref() == test_case.expected_encoding;
-
-        // For now, we verify round-trip correctness rather than exact byte matching
-        // since our implementation may make different but valid encoding choices
-        if !test_case.headers.is_empty() {
-            let mut decoder_bytes = encoded.clone();
-            match decoder.decode(&mut decoder_bytes) {
-                Ok(decoded_headers) => {
-                    if decoded_headers == test_case.headers {
-                        pass_count += 1;
-                        eprintln!(
-                            "✓ {} [{}]: {} (exact_encoding_match={})",
-                            test_case.id,
-                            test_case.requirement_level,
-                            test_case.description,
-                            exact_encoding_match
-                        );
-                    } else {
-                        fail_count += 1;
-                        eprintln!(
-                            "✗ {} [{}]: Header mismatch\n  Expected: {:?}\n  Got: {:?}\n  Exact encoding match: {}",
-                            test_case.id,
-                            test_case.requirement_level,
-                            test_case.headers,
-                            decoded_headers,
-                            exact_encoding_match
-                        );
-                    }
-                }
-                Err(e) => {
-                    fail_count += 1;
-                    eprintln!(
-                        "✗ {} [{}]: Decode error: {}",
-                        test_case.id, test_case.requirement_level, e
-                    );
-                }
-            }
+        let mut encoder = Encoder::new();
+        encoder.set_use_huffman(false);
+        let mut encoded = BytesMut::new();
+        if example.id.starts_with("C.2.3") {
+            encoder.encode_sensitive(&headers, &mut encoded);
         } else {
-            // For table size updates, just verify no error occurred
-            pass_count += 1;
-            eprintln!(
-                "✓ {} [{}]: {} (exact_encoding_match={})",
-                test_case.id,
-                test_case.requirement_level,
-                test_case.description,
-                exact_encoding_match
-            );
+            encoder.encode(&headers, &mut encoded);
         }
+        assert_eq!(encoded.as_ref(), example.wire, "{}", example.id);
+        assert_eq!(
+            encoder.dynamic_table_size(),
+            example.table_size,
+            "{}: encoder table",
+            example.id
+        );
     }
 
-    eprintln!(
-        "RFC 7541 Conformance: {}/{} tests passed",
-        pass_count,
-        pass_count + fail_count
-    );
-    assert_eq!(
-        fail_count, 0,
-        "{} RFC 7541 conformance tests failed",
-        fail_count
-    );
+    // RFC 7541, 6.3 and 4.3: a size update to 0 empties the table, and the
+    // block needs no field after it.
+    let mut decoder = Decoder::new();
+    let mut src = Bytes::from_static(RFC7541_C2_EXAMPLES[0].wire);
+    decoder.decode(&mut src).expect("one entry for the table");
+    assert_eq!(decoder.dynamic_table_size(), 55);
+    let mut src = Bytes::from_static(b"\x20");
+    let decoded = decoder.decode(&mut src).expect("size update to 0");
+    assert!(decoded.is_empty(), "{decoded:?}");
+    assert_eq!(decoder.dynamic_table_size(), 0);
+    assert_eq!(decoder.dynamic_table_max_size(), 0);
 }
 
 #[test]
