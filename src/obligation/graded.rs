@@ -885,10 +885,10 @@ impl<K: TokenKind> ObligationToken<K> {
     /// This method ensures the obligation is properly scoped to a region, preventing
     /// obligation leaks that could occur if tokens outlive their intended scope.
     ///
-    /// # Region Validation
+    /// # Panics
     ///
-    /// The region must be valid and active. Creating obligations outside of proper
-    /// region context violates the "no obligation leaks" invariant.
+    /// Panics with `[ASUP-E103]` for the root region. Nothing else about the
+    /// region is checked: the caller has to pass one that is still open.
     #[allow(clippy::double_must_use)]
     #[must_use = "obligation tokens must be committed or aborted"]
     pub fn reserve(description: impl Into<String>, region: RegionId) -> Self {

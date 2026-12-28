@@ -1,8 +1,14 @@
-//! Runtime obligation ledger — central registry for linear token tracking.
+//! Obligation ledger — a registry for linear token tracking.
 //!
-//! The ledger is the runtime's single source of truth for obligation lifecycle.
-//! Every acquire/commit/abort flows through here, making leaks structurally
-//! impossible when the ledger is used correctly.
+//! Whoever holds a ledger tracks the obligations acquired from it. The FABRIC
+//! messaging modules use one. The runtime does not: it tracks the obligations of
+//! its tasks and regions in its own obligation table.
+//!
+//! A ledger cannot see that a token was dropped. The obligation then stays
+//! pending, and only [`ObligationLedger::check_leaks`],
+//! [`ObligationLedger::check_region_leaks`] and the pending counts show it. No
+//! code of this crate calls the two checks outside of tests, so the holder has
+//! to, for example when a region closes.
 //!
 //! # Invariants
 //!
@@ -14,10 +20,10 @@
 //!
 //! # Integration
 //!
-//! The ledger is designed to be held by the runtime state and queried by:
-//! - The scheduler (to check quiescence conditions)
-//! - The leak oracle (to verify invariants in lab mode)
-//! - The cancellation protocol (to abort obligations during drain)
+//! The holder can ask a ledger:
+//! - whether a region is quiescent ([`ObligationLedger::is_region_clean`])
+//! - for leaks, in a test or at shutdown ([`ObligationLedger::check_leaks`])
+//! - to abort one obligation during a drain ([`ObligationLedger::abort_by_id`])
 
 use crate::record::{
     ObligationAbortReason, ObligationKind, ObligationRecord, ObligationResolution, ObligationState,
@@ -197,7 +203,8 @@ use std::sync::Arc;
 ///
 /// This token must be consumed by calling [`ObligationLedger::commit`] or
 /// [`ObligationLedger::abort`]. Dropping it without resolution is a logic
-/// error caught by the ledger's leak check.
+/// error: the obligation stays pending until the holder of the ledger aborts it
+/// by id, and only [`ObligationLedger::check_leaks`] reports it.
 ///
 /// The token is intentionally `!Clone` and `!Copy` to approximate linearity.
 #[must_use = "obligation tokens must be committed or aborted; dropping leaks the obligation"]

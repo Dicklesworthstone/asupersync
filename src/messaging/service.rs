@@ -934,8 +934,9 @@ impl ServiceObligation {
     ///
     /// The common-case `EphemeralInteractive` path stays cheap and does not
     /// allocate a ledger entry. `ObligationBacked` and stronger service classes
-    /// allocate a ledger-backed lease obligation that must later be committed,
-    /// aborted, or intentionally surfaced as a leak by the runtime.
+    /// allocate a ledger-backed lease obligation that must later be committed or
+    /// aborted. Dropping the value does neither: the obligation then stays
+    /// pending in `ledger`, and only [`ObligationLedger::check_leaks`] reports it.
     #[track_caller]
     #[allow(clippy::too_many_arguments)]
     pub fn allocate(
