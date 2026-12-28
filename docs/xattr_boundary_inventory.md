@@ -85,12 +85,21 @@ the incumbent's fd extension trait.
 
 `MetadataPolicy::preserve_extended_attributes` is public. It is false for
 `Default` and `portable()`, and true for `full_preservation()`. The ordinary
-CLI journey remains default-off. QUIC `send`, `recv`, and `serve` expose an
-explicit `--preserve-xattrs` opt-in; direct peers must opt in independently,
-while SSH bootstrap forwards the sender's option to the receiver. TCP, RQ,
-and auto transport selection reject the option rather than silently dropping
-the requested fidelity. The opt-in does not add a namespace allowlist,
-aggregate-size budget, or transactional rollback.
+CLI journey remains default-off. `send`, `recv`, and `serve` expose an
+explicit `--preserve-xattrs` opt-in for RQ and QUIC; direct peers must opt in
+independently, while SSH bootstrap forwards the sender's option to the
+receiver. TCP and auto transport selection reject the option rather than
+silently dropping the requested fidelity. The opt-in does not add an
+aggregate-size budget or transactional rollback.
+
+Since v0.6.0 a receiver applies only part of the names, whatever the policy
+says and also as root (`is_permitted_xattr_name` in `metadata.rs`): on Linux
+only `user.*`, on other Unix systems everything except `security.*`,
+`system.*` and `trusted.*`. A peer could otherwise hand a privileged receiver
+file capabilities. POSIX ACLs (`system.posix_acl_*`), SELinux labels and file
+capabilities (`security.*`) are therefore not restored on Linux. Each refused
+name is a skipped field of the `MetadataApplyReport`, which the result that the
+CLI prints does not contain.
 
 Successful capture stores attributes in `EntryMetadata::xattrs`, a
 `BTreeMap<String, Vec<u8>>`. The map provides canonical UTF-8 name ordering

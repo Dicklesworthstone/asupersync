@@ -26,6 +26,13 @@ artifacts.
     with an older one on either side everything stays as it was. Two consequences: a sender waits
     for a disk that never answers until its own `Cx` is cancelled, and the check of an unchanged
     destination is no longer cut off after the idle timeout.
+  - **Written down late: since v0.6.0 `--preserve-xattrs` restores only `user.` attributes on Linux
+    (`asupersync-rp8mnn`)**: v0.6.0 stopped a receiver from applying `security.*`, `system.*` and
+    `trusted.*` names, because a sender could hand a receiver that runs as root file capabilities
+    that way. Its notes did not say so. A mirror made as root therefore has no POSIX ACLs, SELinux
+    labels or file capabilities, and there is no option to restore them. On other Unix systems all
+    names outside these three groups are applied. The help of the option and
+    `docs/xattr_boundary_inventory.md` say it now. No behaviour changes.
   - **`#[lab_test]` works in a crate that uses `asupersync` with its default features
     (`asupersync-bi2462.324`)**: the generated test called a function that only exists with
     `test-internals`, so it did not compile there, in any release that has the macro. The same

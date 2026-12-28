@@ -543,7 +543,8 @@ struct SendArgs {
     #[arg(long)]
     rq_allow_unauthenticated_lab: bool,
     /// Capture extended attributes over RQ or QUIC. The receiver must also opt
-    /// in; SSH bootstrap forwards this option. Disabled by default.
+    /// in, and applies only `user.` names on Linux; SSH bootstrap forwards this
+    /// option. Disabled by default.
     #[arg(long)]
     preserve_xattrs: bool,
     /// Authorize RQ or QUIC FIFO recreation on the receiver. SSH bootstrap
@@ -805,7 +806,8 @@ struct RecvArgs {
     #[arg(long)]
     rq_allow_unauthenticated_lab: bool,
     /// Accept and apply extended attributes over RQ or QUIC. The sender must
-    /// also opt in. Disabled by default.
+    /// also opt in. On Linux only `user.` names are applied: no ACLs, SELinux
+    /// labels or file capabilities. Disabled by default.
     #[arg(long)]
     preserve_xattrs: bool,
     /// Allow RQ or QUIC FIFO recreation in the destination. Sockets and device
