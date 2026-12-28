@@ -11330,9 +11330,10 @@ impl ThreeLaneWorker {
             let (cancel_ack, checkpoint_wakes) =
                 Self::consume_cancel_ack_locked(&mut state, task_id).into_parts();
             cancel_wakes.merge(checkpoint_wakes);
+            // The state has told the lifecycle observer. Told again here, it
+            // would count one cancellation twice.
+            #[cfg(feature = "full-runtime")]
             if let (Some(receipt), Some(now)) = (cancel_ack.as_ref(), observed_at) {
-                self.record_lifecycle_cancel_ack(task_id, receipt, now);
-                #[cfg(feature = "full-runtime")]
                 self.capture_cancel_ack(task_id, receipt, now);
             }
             let ack_materialized = cancel_ack.is_some();
