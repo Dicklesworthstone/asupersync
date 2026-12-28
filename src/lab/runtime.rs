@@ -4354,11 +4354,14 @@ impl LabRuntime {
     }
 
     /// Enable deadline monitoring with a custom warning handler.
+    ///
+    /// The monitor measures in virtual time only, so a run gives the same
+    /// warnings on a slow machine as on a fast one.
     pub fn enable_deadline_monitoring_with_handler<F>(&mut self, config: MonitorConfig, f: F)
     where
         F: Fn(DeadlineWarning) + Send + Sync + 'static,
     {
-        let mut monitor = DeadlineMonitor::new(config);
+        let mut monitor = DeadlineMonitor::for_virtual_time(config);
         monitor.on_warning(f);
         self.deadline_monitor = Some(monitor);
     }

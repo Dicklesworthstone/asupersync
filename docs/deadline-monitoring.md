@@ -89,8 +89,9 @@ it does not stop the monitor or synchronously flush its observations.
 
 Native scans omit terminal tasks and tasks without a deadline before copying
 checkpoint histories. Histories for monitored tasks are still copied while
-holding their task-table lock. The lab monitor retains its existing explicit
-completion feed and time-source behavior.
+holding their task-table lock. The lab runtime reports completions to its
+monitor directly. Its monitor measures in virtual time only, so a run gives the
+same warnings on a slow machine as on a fast one.
 
 ## Tuning Tips
 - Start with `warning_percentile = 0.9` and `min_samples = 10`.

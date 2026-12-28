@@ -74,6 +74,11 @@ artifacts.
     mounted at the same prefix merge; before, only the first one was reachable. `nest("api", ..)`
     works like `nest("/api", ..)`; before, it never matched. A request target that does not start
     with `/`, such as the one of `OPTIONS *`, no longer reaches a route. No behaviour changes now.
+  - **Lab runs: real time no longer causes a deadline warning (`asupersync-yr34lg`)**: the monitor
+    of `LabRuntime::enable_deadline_monitoring` measured in virtual and in real time. A task was
+    reported without progress when the machine needed longer than `checkpoint_timeout` for the run,
+    so one seed could give a warning on one day and none on the next. Only virtual time counts now.
+    A test whose handler relied on real time has to call `advance_time`. Affected: v0.4.3 to v0.7.0.
   - **`#[lab_test]` works in a crate that uses `asupersync` with its default features
     (`asupersync-bi2462.324`)**: the generated test called a function that only exists with
     `test-internals`, so it did not compile there, in any release that has the macro. The same

@@ -1,14 +1,16 @@
 //! Async wrapper for blocking pool operations.
 //!
-//! This module provides `spawn_blocking` helpers that run blocking closures on a
-//! runtime blocking pool when available, or a dedicated thread as a fallback.
+//! This module provides `spawn_blocking` helpers that run blocking closures on
+//! the blocking pool of the current runtime. Outside a runtime they use a
+//! dedicated thread. A runtime without a pool runs the closure inline, on the
+//! calling thread.
 //!
 //! # Cancellation Safety
 //!
-//! When the returned future is dropped (cancelled), the blocking operation
-//! continues to run to completion on the background thread, but its result is
-//! discarded. This is the standard "soft cancellation" model for blocking
-//! operations.
+//! When the returned future is dropped (cancelled), an operation that a pool
+//! thread or a dedicated thread has already started runs to completion, and its
+//! result is discarded. An operation that still waits in the pool's queue is
+//! dropped without running.
 //!
 //! # Example
 //!
@@ -833,8 +835,10 @@ impl<T> std::future::Future for BlockingOneshotReceiver<T> {
 ///
 /// # Cancel Safety
 ///
-/// If this future is dropped before completion, the blocking operation continues
-/// to run but its result is discarded.
+/// If this future is dropped before completion, a closure that has already
+/// started runs to its end and its result is discarded. A closure that is still
+/// queued in the pool is dropped without running, so do not rely on it for work
+/// that must happen.
 ///
 /// # Panics
 ///

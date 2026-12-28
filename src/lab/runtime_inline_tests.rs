@@ -1587,6 +1587,53 @@ fn deadline_monitor_e2e_stuck_detection() {
     crate::test_complete!("deadline_monitor_e2e_stuck_detection");
 }
 
+/// A slow machine must not add a warning to a run.
+#[test]
+fn deadline_monitor_ignores_real_time() {
+    init_test("deadline_monitor_ignores_real_time");
+    let mut runtime = LabRuntime::with_seed(42);
+    // Until virtual time is first set, the state stands at one second and the
+    // monitor's clock at zero (asupersync-yr34lg).
+    runtime.advance_time(0);
+
+    let reasons: Arc<Mutex<Vec<WarningReason>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reasons);
+    let config = MonitorConfig {
+        check_interval: Duration::ZERO,
+        warning_threshold_fraction: 0.0,
+        checkpoint_timeout: Duration::from_millis(1),
+        adaptive: AdaptiveDeadlineConfig::default(),
+        enabled: true,
+    };
+    runtime.enable_deadline_monitoring_with_handler(config, move |warning| {
+        seen.lock().push(warning.reason);
+    });
+
+    let root = runtime.state.create_root_region(Budget::INFINITE);
+    let budget = Budget::new().with_deadline(Time::from_secs(10));
+    let (_task_id, _handle) = runtime
+        .state
+        .create_task(root, budget, std::future::pending::<()>())
+        .expect("create task");
+
+    // The first scan starts to watch the task. Then real time passes, five
+    // times the checkpoint timeout, while virtual time stands still.
+    runtime.check_deadline_monitor();
+    std::thread::sleep(Duration::from_millis(5));
+    runtime.check_deadline_monitor();
+    let after_real_time = reasons.lock().clone();
+    assert!(
+        after_real_time.is_empty(),
+        "real time counted: {after_real_time:?}"
+    );
+
+    runtime.advance_time(1_000_000);
+    runtime.check_deadline_monitor();
+    let after_virtual_time = reasons.lock().clone();
+    assert_eq!(after_virtual_time, [WarningReason::NoProgress]);
+    crate::test_complete!("deadline_monitor_ignores_real_time");
+}
+
 #[test]
 fn futurelock_emits_trace_event() {
     init_test("futurelock_emits_trace_event");

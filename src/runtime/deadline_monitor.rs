@@ -18,6 +18,13 @@ fn wall_clock_now() -> Instant {
     Instant::now()
 }
 
+/// A clock that never moves, for a monitor that must go by runtime time alone.
+#[cfg(feature = "full-runtime")]
+fn stopped_clock() -> Instant {
+    static READING: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *READING.get_or_init(wall_clock_now)
+}
+
 /// Maximum queued native completion observations before the monitor reports loss.
 pub const MAX_QUEUED_DEADLINE_COMPLETIONS: usize = 4096;
 
@@ -517,6 +524,14 @@ impl DeadlineMonitor {
     #[must_use]
     pub fn new(config: MonitorConfig) -> Self {
         Self::with_time_getter(config, wall_clock_now)
+    }
+
+    /// Creates the monitor of a lab runtime. Only the time passed to
+    /// [`check`](Self::check) counts there: a warning that also depended on
+    /// how long the machine took could not be replayed.
+    #[cfg(feature = "full-runtime")]
+    pub(crate) fn for_virtual_time(config: MonitorConfig) -> Self {
+        Self::with_time_getter(config, stopped_clock)
     }
 
     /// Creates a new deadline monitor with a custom time source.
