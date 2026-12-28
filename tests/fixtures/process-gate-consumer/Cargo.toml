@@ -20,7 +20,9 @@ slim = ["asupersync/slim-runtime-profile"]
 # Restore the child-process module when `slim` omitted it.
 process = ["asupersync/process"]
 # Restore HTTP/WebSocket/gRPC/server APIs in the no-default runtime graph.
-services = ["asupersync/service-protocols"]
+services = ["asupersync/service-protocols", "full-runtime"]
+# Not for direct use: `services` brings asupersync's `full-runtime`, and the repository's own tests ask for it by this name.
+full-runtime = ["asupersync/full-runtime"]
 
 # The service_consumer binary intentionally has no required-features guard.
 # --no-default-features --features slim must reject its real imports (E0432);

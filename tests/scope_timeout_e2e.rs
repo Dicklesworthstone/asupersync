@@ -342,6 +342,8 @@ fn fallible_sleep_stops_at_scope_timeout_before_running_subsequent_effects() {
                 completion.store(true, Ordering::Release);
             }));
             assert!(completed.load(Ordering::Acquire), "scenario must complete");
+            // The slim profile, where this file also runs, has no diagnostics.
+            #[cfg(feature = "full-runtime")]
             assert!(runtime.diagnostics().find_leaked_obligations().is_empty());
             assert!(runtime.shutdown_timeout(Duration::from_secs(3)));
             done_tx.send(()).expect("watchdog receiver");

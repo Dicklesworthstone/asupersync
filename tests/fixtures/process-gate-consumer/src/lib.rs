@@ -4,9 +4,10 @@
 //! runtime profile, and the slim profile with `process` restored. It never names `asupersync::process`; its sibling,
 //! `src/bin/process_consumer.rs`, is the half that needs the module.
 //!
-//! Its tests are the repository's own native tests that need the public API only. Without `services` they run on locks,
-//! queues and an epoch collector that replace parking_lot and crossbeam. `cargo test -p asupersync` never reaches those:
-//! its dev-dependency asupersync-conformance turns `full-runtime` on.
+//! Its tests are the repository's own native tests that need only what the slim profile keeps of the public API: neither
+//! `Runtime::diagnostics` nor a constructor of `test-internals`. Without `services` they run on locks, queues and an
+//! epoch collector that replace parking_lot and crossbeam. `cargo test -p asupersync` never reaches those: its
+//! dev-dependency asupersync-conformance turns `full-runtime` on.
 
 /// A budget from the core API; no host module is involved.
 #[must_use]
@@ -42,6 +43,18 @@ mod blocking_priority_scheduling;
 #[path = "../../../channel_watch_wait_for.rs"]
 mod channel_watch_wait_for;
 #[cfg(test)]
+#[path = "../../../commutativity_bug.rs"]
+mod commutativity_bug;
+#[cfg(test)]
+#[path = "../../../deadline_monitor_native_e2e.rs"]
+mod deadline_monitor_native_e2e;
+#[cfg(test)]
+#[path = "../../../e2e_reactor_optin.rs"]
+mod e2e_reactor_optin;
+#[cfg(test)]
+#[path = "../../../e2e_sched_perf_invariants.rs"]
+mod e2e_sched_perf_invariants;
+#[cfg(test)]
 #[path = "../../../hedge_factory_native.rs"]
 mod hedge_factory_native;
 #[cfg(test)]
@@ -66,6 +79,9 @@ mod nested_block_on_timer_repro;
 #[path = "../../../net_tcp_readiness.rs"]
 mod net_tcp_readiness;
 #[cfg(test)]
+#[path = "../../../notify_bug.rs"]
+mod notify_bug;
+#[cfg(test)]
 #[path = "../../../notify_lost_baton.rs"]
 mod notify_lost_baton;
 #[cfg(test)]
@@ -78,8 +94,8 @@ mod notify_spurious_wakeup;
 #[path = "../../../once_cell_set_bug.rs"]
 mod once_cell_set_bug;
 #[cfg(test)]
-#[path = "../../../race_stalled_drain_diagnostics.rs"]
-mod race_stalled_drain_diagnostics;
+#[path = "../../../runtime_resource_sampler.rs"]
+mod runtime_resource_sampler;
 #[cfg(test)]
 #[path = "../../../scope_timeout_e2e.rs"]
 mod scope_timeout_e2e;
@@ -89,6 +105,9 @@ mod soft_blocking_cancellation_native;
 #[cfg(test)]
 #[path = "../../../task_local.rs"]
 mod task_local;
+#[cfg(test)]
+#[path = "../../../tcp_socket_options.rs"]
+mod tcp_socket_options;
 #[cfg(test)]
 #[path = "../../../ucr01_runtime_host_hooks_worker_pump.rs"]
 mod ucr01_runtime_host_hooks_worker_pump;

@@ -4,6 +4,7 @@
 use asupersync::Cx;
 use asupersync::channel::oneshot;
 use asupersync::combinator::{JoinSet, QuorumError, TaskQuorumDecision, TaskQuorumPhase};
+#[cfg(feature = "full-runtime")]
 use asupersync::observability::diagnostics::BlockReason;
 use asupersync::runtime::{RootDrainOutcome, RuntimeBuilder};
 use asupersync::types::{CancelKind, CancelReason, Outcome, TaskId};
@@ -543,6 +544,9 @@ fn quorum_report_preserves_selected_values_and_records_owner_cancel_during_clean
     });
 }
 
+// `Runtime::diagnostics` exists only with `full-runtime`. The slim profile runs the other tests of this file, see
+// tests/fixtures/process-gate-consumer.
+#[cfg(feature = "full-runtime")]
 #[test]
 fn quorum_report_retains_published_extra_successes_and_original_member_indices() {
     #[derive(Debug)]
