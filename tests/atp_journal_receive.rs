@@ -126,6 +126,20 @@ async fn prepared(
     (writer, manifest)
 }
 
+/// What stands beside the journal, apart from the empty quarantine folder that a writer may create.
+fn beside_the_journal(base: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(base)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| match entry.file_name().to_str() {
+            Some("journal") => false,
+            Some(".quarantine") => std::fs::read_dir(entry.path()).unwrap().next().is_some(),
+            _ => true,
+        })
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
 #[derive(Default)]
 struct Probe {
     consumed: AtomicUsize,
@@ -607,11 +621,7 @@ fn invalid_history_pin_and_limits_refuse_before_source_or_staging() {
             assert_eq!(report.publication, Some(JournalPublication::NotAttempted));
             assert!(receiving.last_checkpoint().is_none());
             assert_eq!(writer.get_stats(&cx).await.unwrap().unwrap().chunk_count, 0);
-            assert!(
-                std::fs::read_dir(directory.path())
-                    .unwrap()
-                    .all(|entry| entry.unwrap().file_name().to_str() == Some("journal"))
-            );
+            assert_eq!(beside_the_journal(directory.path()), [""; 0]);
             assert!(!directory.path().join("destination").exists());
         });
         drained(&runtime);
@@ -672,11 +682,7 @@ fn cancelled_and_unpolled_sessions_do_not_start_a_checkpoint() {
         assert_send(&unpolled);
         drop(unpolled);
         assert_eq!(writer.get_stats(&cx).await.unwrap().unwrap().chunk_count, 0);
-        assert!(
-            std::fs::read_dir(directory.path())
-                .unwrap()
-                .all(|entry| entry.unwrap().file_name().to_str() == Some("journal"))
-        );
+        assert_eq!(beside_the_journal(directory.path()), [""; 0]);
         let region = cx
             .open_child_region(asupersync::cx::ChildRegionSpec::inherit())
             .await
@@ -704,11 +710,7 @@ fn cancelled_and_unpolled_sessions_do_not_start_a_checkpoint() {
         assert_eq!(probe.polls.load(Ordering::SeqCst), 0);
         assert!(receiving.last_checkpoint().is_none());
         assert_eq!(writer.get_stats(&cx).await.unwrap().unwrap().chunk_count, 0);
-        assert!(
-            std::fs::read_dir(directory.path())
-                .unwrap()
-                .all(|entry| entry.unwrap().file_name().to_str() == Some("journal"))
-        );
+        assert_eq!(beside_the_journal(directory.path()), [""; 0]);
         accessible(&cx, &writer).await;
         region.close().await.unwrap();
     });

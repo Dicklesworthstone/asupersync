@@ -548,7 +548,7 @@ fn resource_feature_requirements_are_checked_before_any_factory_runs() {
 }
 
 #[test]
-fn service_resource_union_is_explicit_and_legacy_accepted_shape_is_preserved() {
+fn service_resource_union_is_explicit_and_refused_without_a_catalog() {
     let mut manifest = simple_manifest();
     manifest["services"][0]["resources"] = json!(["state"]);
     manifest["services"][0]["actors"][0]["required_capabilities"] = json!({
@@ -561,11 +561,11 @@ fn service_resource_union_is_explicit_and_legacy_accepted_shape_is_preserved() {
             |_: Cx, _| async { Outcome::Ok(()) },
         )
     };
-    assert!(
-        parse(manifest.clone())
-            .bind_managed(vec![plain()], config())
-            .is_ok()
-    );
+    // Without a catalog nobody would supply the resource of the service, so the binding is refused.
+    assert!(matches!(
+        parse(manifest.clone()).bind_managed(vec![plain()], config()),
+        Err(ManagedAppBindError::Unsupported { unit, .. }) if unit == "worker.actor.run"
+    ));
     manifest["services"][0]["actors"][0]["required_capabilities"]["cx_capabilities"] =
         json!(["trace"]);
     let spec = parse(manifest.clone());

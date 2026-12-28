@@ -270,6 +270,19 @@ artifacts.
   - From v0.6.0 to v0.7.0, the `Finished` event of a managed AppSpec route or worker could
     name a task that no other event names: the provisional id from before the runtime
     admitted the task. It now has the id of the `Started` event (`asupersync-bi2462.46`).
+  - **Behavior changes of `AppSpecV1::bind_managed` and its variants (`asupersync-bi2462.46`)**:
+    - Without a resource catalog it refuses a manifest whose service names a resource, with
+      `ManagedAppBindError::Unsupported`. v0.6.0 to v0.7.0 refused that only for a resource
+      that a route, job or actor names itself, and dropped the one of the service without a
+      word. Supply the resource with `bind_managed_with_resources`, or take it out of the
+      manifest.
+    - The budget of a service limits every route, job and actor of that service, also one that
+      names a budget of its own. In v0.6.0 to v0.7.0 such a budget replaced that of the service,
+      even when it was wider. The limits count per invocation, not for the service as a whole.
+  - `ManagedAppBinding::actor` and `actor_with_resources` run an actor with a bounded mailbox
+    under a managed AppSpec application. Its receiver shows the current generation and its
+    address; an address from before a restart is not sent on to the new actor
+    (`asupersync-bi2462.46`).
   - **Agent swarm control plane: credentials did not prove who sent them
     (`asupersync-bi2462.318`)**: from v0.4.3 to v0.7.0, `admit_agent` checks the
     signature of `AgentCredentials` with the public key inside the same

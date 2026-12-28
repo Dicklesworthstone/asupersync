@@ -495,7 +495,24 @@ fn lab_cancel_state_rollback_is_reported_once_and_survives_retirement() {
                 // A Created rollback would become Running during this poll;
                 // the pre-poll sample must retain the actual earlier fault.
                 lab.scheduler.lock().schedule(task, 0);
-                lab.run_until_idle();
+                let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    lab.run_until_idle();
+                }));
+                match polled {
+                    // A build with debug assertions refuses that step itself, before any report.
+                    Err(panic) if cfg!(debug_assertions) && target == TaskStateKind::Created => {
+                        let text = panic.downcast_ref::<String>().expect("a formatted message");
+                        assert!(text.contains("CancelRequested -> Running"), "{text}");
+                        // The run ended in the middle of a poll. Its state is not fit for a drop.
+                        std::mem::forget(lab);
+                        continue;
+                    }
+                    Err(panic) => std::panic::resume_unwind(panic),
+                    Ok(()) => assert!(
+                        !cfg!(debug_assertions) || target != TaskStateKind::Created,
+                        "the debug assertion for a planted Created state is gone"
+                    ),
+                }
             }
 
             let report = lab.report();

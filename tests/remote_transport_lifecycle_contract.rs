@@ -6368,6 +6368,16 @@ fn native_remote_v4_origin_deadline_cancels_and_drains_on_its_own_clock() {
     started_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("handler should become live");
+    // The handler can run before this side has read the acceptance. An expiry in that window ends the
+    // start itself, with an error and without a remote drain. This test is about an accepted session.
+    let running_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while task.state() != RemoteTaskState::Running {
+        assert!(
+            std::time::Instant::now() < running_deadline,
+            "the origin should observe the accepted event"
+        );
+        std::thread::yield_now();
+    }
     // The receiver has ten seconds on its own clock. Advance only the origin,
     // so completion proves that the original lifetime remains live locally.
     clock.advance(10_000_000_000);
@@ -7491,7 +7501,8 @@ fn remote_tls_service_executes_only_certificate_bound_authorized_computation() {
             remote_task_id: 7003,
             code: RemoteServiceRejectionCode::AdmissionDenied,
             ref diagnostic,
-        } if diagnostic.contains("TLS peer certificate was rejected")
+        // Not why: a certificate that matches no pin must not learn which nodes have a grant.
+        } if diagnostic == "remote TLS peer identity was not admitted"
     ));
 
     let drift_request = remote_service_wire_request(drift_hello, "proof.echo", 7004);
