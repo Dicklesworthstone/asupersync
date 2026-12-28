@@ -6693,30 +6693,57 @@ mod tests {
     fn dropped_transaction_with_obligation_aborts_and_poisons() {
         // A real in-memory SQLite transaction dropped without commit must
         // abort its obligation cleanly (no leak panic) and leave the
-        // connection in NeedsRollback.
+        // connection in NeedsRollback until the rollback has run.
         let cx = Cx::for_testing();
         block_on(async {
             let conn = match SqliteConnection::open_in_memory(&cx).await {
                 Outcome::Ok(conn) => conn,
                 other => panic!("open_in_memory failed: {other:?}"),
             };
+            let tx = match conn.begin(&cx).await {
+                Outcome::Ok(tx) => tx,
+                Outcome::Err(e) => panic!("begin failed: {e}"),
+                Outcome::Cancelled(r) => panic!("begin cancelled: {r:?}"),
+                Outcome::Panicked(p) => panic!("begin panicked: {p:?}"),
+            };
+            assert!(
+                tx.obligation.is_some(),
+                "for_testing cx is non-root, so the obligation must be reserved"
+            );
+            // The drop schedules the rollback on a worker, which needs the
+            // connection. Held here, it cannot run before the first check.
             {
-                let tx = match conn.begin(&cx).await {
-                    Outcome::Ok(tx) => tx,
-                    Outcome::Err(e) => panic!("begin failed: {e}"),
-                    Outcome::Cancelled(r) => panic!("begin cancelled: {r:?}"),
-                    Outcome::Panicked(p) => panic!("begin panicked: {p:?}"),
-                };
-                assert!(
-                    tx.obligation.is_some(),
-                    "for_testing cx is non-root, so the obligation must be reserved"
+                let connection = conn.inner.lock();
+                drop(tx);
+                assert_eq!(
+                    *conn.transaction_state.lock(),
+                    TransactionState::NeedsRollback,
+                    "dropped transaction must poison the connection for rollback"
                 );
-                // tx drops here without commit.
+                assert!(
+                    !connection
+                        .get()
+                        .expect("connection is open")
+                        .is_autocommit(),
+                    "the transaction is still open in SQLite"
+                );
+            }
+
+            match conn.query(&cx, "SELECT 1 AS n", &[]).await {
+                Outcome::Ok(rows) => assert_eq!(rows.len(), 1),
+                other => panic!("query after the drop failed: {other:?}"),
             }
             assert_eq!(
                 *conn.transaction_state.lock(),
-                TransactionState::NeedsRollback,
-                "dropped transaction must poison the connection for rollback"
+                TransactionState::Autocommit,
+                "the next operation finds the transaction rolled back"
+            );
+            assert!(
+                conn.inner
+                    .lock()
+                    .get()
+                    .expect("connection is open")
+                    .is_autocommit()
             );
         });
     }
@@ -6776,10 +6803,14 @@ mod tests {
         let waker = std::task::Waker::noop();
         let mut task_cx = std::task::Context::from_waker(waker);
         let mut begin = Box::pin(conn.begin_immediate(&cx));
+        // Held, so that the worker cannot open the transaction and answer
+        // before this poll returns.
+        let connection = conn.inner.lock();
         assert!(
             std::future::Future::poll(begin.as_mut(), &mut task_cx).is_pending(),
             "BEGIN IMMEDIATE is queued on the connection's worker"
         );
+        drop(connection);
         // One worker preserves queue order: once this fence runs, BEGIN has
         // opened the transaction, but its consumer has not resumed.
         conn.pool.spawn(|| {}).wait();

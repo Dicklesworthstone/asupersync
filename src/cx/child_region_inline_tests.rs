@@ -812,23 +812,32 @@ fn independent_cancel_stops_child_body_and_parent_keeps_working() {
             .open_child_region(ChildRegionSpec::inherit())
             .await
             .expect("owned child region mints");
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let body_running = std::sync::Arc::clone(&running);
         let mut body = child
             .cx()
-            .spawn(|task_cx| async move {
+            .spawn(move |task_cx| async move {
                 loop {
                     task_cx.checkpoint()?;
+                    body_running.store(true, std::sync::atomic::Ordering::Release);
                     crate::runtime::yield_now().await;
                 }
                 #[allow(unreachable_code)]
                 Ok::<(), crate::error::Error>(())
             })
             .expect("cancellable body spawns");
+        // A cancellation before the first poll ends in the join error, one
+        // after it in what the body returns. Only the second stops a body.
+        while !running.load(std::sync::atomic::Ordering::Acquire) {
+            crate::runtime::yield_now().await;
+        }
         child
             .cancel(CancelReason::user("independent cancel"))
             .expect("cancel enqueues while the runtime is live");
+        let ended = body.join(child.cx()).await;
         assert!(
-            body.join(child.cx()).await.is_err(),
-            "the cancelled child body must not complete successfully"
+            matches!(&ended, Ok(Err(error)) if error.is_cancelled()),
+            "the body ends with the error of its cancelled checkpoint: {ended:?}"
         );
 
         // The parent context remains fully operational afterwards.

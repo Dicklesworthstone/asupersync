@@ -3005,6 +3005,21 @@ PERIODIC_LANES = (
         expected_targets=("scheduler_loom",),
         min_passed=27,
     ),
+    # Every unit test of the library with the optional protocols, codecs and databases on. `lib-all` runs them with the
+    # default features, and a batch asks only for the modules that it touches. The first run of this kind found four red
+    # tests, one of them red for a month (bi2462.336).
+    Periodic(
+        "lib-features",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "--locked", "-p", "asupersync", "--no-fail-fast", "--features",
+            "http2-streaming,http3,test-internals,tls,tracing-integration,compression,metrics,cli,atp-cli,atpd-daemon,"
+            "postgres,mysql,sqlite,trace-compression,zstd", "--lib",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=("lib",),
+        min_passed=32000,
+    ),
     # What a user of the `asupersync` program meets: a daemon and its clients, local trees, stored traces, and the
     # programs behind the README's links and in the map of the API (bi2462.233, .282, .283). No other lane runs these
     # suites, and they build the crate once for each feature set that an entry point needs.

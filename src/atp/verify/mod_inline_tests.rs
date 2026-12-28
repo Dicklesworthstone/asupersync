@@ -175,17 +175,18 @@ fn strict_replay_validation_refuses_pointers_that_cannot_be_replayed() {
             .collect();
         (result.status, failed, missing)
     };
-    for (start, end, complete, missing) in [
-        (9, 3, true, "invalid_replay_pointer"),
-        (3, 9, false, "incomplete_journal"),
+    use VerificationStatus::{Failed, Passed, PassedWithWarnings};
+    for (start, end, complete, missing, lenient) in [
+        (9, 3, true, "invalid_replay_pointer", PassedWithWarnings),
+        (3, 9, false, "incomplete_journal", Passed),
     ] {
         let refused = verify(true, pointer(start, end), complete);
-        assert_eq!(refused.0, VerificationStatus::Failed, "{missing}");
+        assert_eq!(refused.0, Failed, "{missing}");
         assert_eq!(refused.1, ["replay_capability"], "{missing}");
         assert_eq!(refused.2, [missing]);
         // Without the option the verdict is the one of v0.4.3, and the report names the gap.
         let accepted = verify(false, pointer(start, end), complete);
-        assert_eq!(accepted.0, VerificationStatus::Passed, "{missing}");
+        assert_eq!(accepted.0, lenient, "{missing}");
         assert_eq!(accepted.1, [""; 0], "{missing}");
         assert_eq!(accepted.2, [missing]);
     }

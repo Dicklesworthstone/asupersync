@@ -2415,7 +2415,7 @@ fn a_hostile_sender_is_refused_before_anything_is_committed() {
             "a bomb that declares its size",
             zstd,
             tamper(|frame| claimed_chunk(&frame, 50_000, &rle_bomb(17, Some(8 << 17), 8))),
-            "output exceeds the decode limit",
+            "content size mismatch",
         ),
         (
             "a bomb that declares the claimed size",
@@ -2445,7 +2445,7 @@ fn a_hostile_sender_is_refused_before_anything_is_committed() {
                 let chunk = parse_data_frame(&frame).expect("a data frame").2.to_vec();
                 claimed_chunk(&frame, 49_999, &chunk)
             }),
-            "output exceeds the decode limit",
+            "content size mismatch",
         ),
         (
             "a window past the negotiated one",
