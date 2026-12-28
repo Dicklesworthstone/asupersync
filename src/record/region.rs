@@ -1231,6 +1231,11 @@ pub struct RegionRecord {
     /// permitting later placement in that ancestor. Nested sealed branches
     /// inherit the refusal before any task context is published.
     spawn_fallback_permitted: AtomicBool,
+    /// Set for the private region of one ordinary race branch, and for no
+    /// other sealed region. A race cancels its branches through these
+    /// regions, so a nested race's branches below one are cancelled with the
+    /// reason itself (br-asupersync-inleqi).
+    race_branch: AtomicBool,
     /// When this region's first cancellation report was dispatched, in
     /// nanoseconds (`u64::MAX` until then). Region close reports the drain
     /// time from it. The first cancel creates it, so a region that is never
@@ -1362,6 +1367,7 @@ impl RegionRecord {
             sealed: AtomicBool::new(false),
             spawn_fallback: std::sync::OnceLock::new(),
             spawn_fallback_permitted: AtomicBool::new(true),
+            race_branch: AtomicBool::new(false),
             cancel_reported_at: None,
             principal_cx: None,
             span,
@@ -1407,6 +1413,17 @@ impl RegionRecord {
 
     pub(crate) fn permits_spawn_fallback(&self) -> bool {
         self.spawn_fallback_permitted.load(Ordering::Acquire)
+    }
+
+    /// Marks this region as the private region of one ordinary race branch.
+    /// Installed only during private admission.
+    pub(crate) fn mark_race_branch(&self) {
+        self.race_branch.store(true, Ordering::Release);
+    }
+
+    /// Whether this is the private region of one ordinary race branch.
+    pub(crate) fn is_race_branch(&self) -> bool {
+        self.race_branch.load(Ordering::Acquire)
     }
 
     /// The stamp this region's cancellation report writes when it is

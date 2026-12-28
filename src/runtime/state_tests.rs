@@ -3024,6 +3024,81 @@ fn cancel_request_propagates_to_descendants() {
     crate::test_complete!("cancel_request_propagates_to_descendants");
 }
 
+/// br-asupersync-inleqi: a race cancels a branch through the branch's private
+/// region, and the branches of a race nested in it get the reason itself. A
+/// scope of its own below a branch (a child region or an owned subtree) keeps
+/// `ParentCancelled` with its cause, and so do race branches below a region
+/// that is cancelled for itself.
+#[test]
+fn a_cancelled_race_branch_passes_its_reason_itself_only_to_nested_branches() {
+    fn branch(state: &mut RuntimeState, parent: RegionId) -> RegionId {
+        let id = state
+            .create_race_branch_region(parent, None)
+            .expect("branch region");
+        state
+            .regions
+            .get(id.arena_index())
+            .expect("the branch region was minted above")
+            .mark_race_branch();
+        id
+    }
+
+    init_test("a_cancelled_race_branch_passes_its_reason_itself_only_to_nested_branches");
+    let reason = CancelReason::user("stop the race owner").with_timestamp(Time::from_millis(42));
+    for cancel_the_branch in [true, false] {
+        let mut state = RuntimeState::new();
+        let root = state.create_root_region(Budget::INFINITE);
+        let outer = branch(&mut state, root);
+        let nested = branch(&mut state, outer);
+        let innermost = branch(&mut state, nested);
+        let child = create_child_region(&mut state, nested);
+        let below_child = branch(&mut state, child);
+        // An owned subtree is sealed as well, but it is no race branch.
+        let owned = state
+            .create_race_branch_region(outer, None)
+            .expect("owned subtree");
+        let regions = [root, outer, nested, innermost, child, below_child, owned];
+        let tasks = regions.map(|region| insert_task(&mut state, region));
+
+        let target = if cancel_the_branch { outer } else { root };
+        let (_, wakes) = state.cancel_request(target, &reason, None).into_parts();
+        wakes.dispatch();
+
+        let observed = regions.map(|region| {
+            state
+                .regions
+                .get(region.arena_index())
+                .expect("a region with a live task stays")
+                .cancel_reason()
+        });
+        // The number of reasons in the chain; one is the reason itself.
+        let depths: [Option<usize>; 7] = if cancel_the_branch {
+            [None, Some(1), Some(1), Some(1), Some(2), Some(3), Some(2)]
+        } else {
+            [1, 2, 3, 4, 4, 5, 3].map(Some)
+        };
+        for ((seen, depth), task) in observed.iter().zip(depths).zip(tasks) {
+            assert_eq!(
+                seen.as_ref().map(CancelReason::chain_depth),
+                depth,
+                "{seen:?}"
+            );
+            let in_task = match &state.task(task).expect("task missing").state {
+                TaskState::CancelRequested { reason, .. } => Some(reason.clone()),
+                _ => None,
+            };
+            assert_eq!(&in_task, seen, "a task sees the reason of its region");
+            if let Some(seen) = seen {
+                assert_eq!(seen.root_cause(), &reason);
+                assert_eq!(seen.kind == CancelKind::ParentCancelled, depth != Some(1));
+            }
+        }
+    }
+    crate::test_complete!(
+        "a_cancelled_race_branch_passes_its_reason_itself_only_to_nested_branches"
+    );
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn cancel_request_builds_cause_chains() {

@@ -6707,6 +6707,14 @@ impl RuntimeState {
                 .expect("the branch region was minted above")
                 .forbid_spawn_fallback();
         }
+        // An owned subtree is a scope of its own: its descendants keep seeing
+        // `ParentCancelled`. Only an ordinary race's branch carries the mark.
+        if !slot.owns_subtree() {
+            self.regions
+                .get(child.arena_index())
+                .expect("the branch region was minted above")
+                .mark_race_branch();
+        }
         Some((child, slot))
     }
 
@@ -10281,6 +10289,13 @@ impl RuntimeState {
         // ceiling, including Some(Budget::INFINITE).
         let mut shutdown_budgets: HashMap<RegionId, Budget> = HashMap::new();
         let mut tightened_finalizers = HashSet::new();
+        // A race cancels a branch through the branch's private region. The
+        // branches of a race nested in it lie below that region, joined to it
+        // by race-branch regions only, and get the reason itself: a caller
+        // cannot see these regions, and the nested race's own cancellation
+        // carries the same reason (br-asupersync-inleqi). Empty, without an
+        // allocation, unless the target is a race branch.
+        let mut nested_race_branches: HashSet<RegionId> = HashSet::new();
 
         // First pass: mark regions with cancellation reason and transition to Closing
         for node in &regions_to_cancel {
@@ -10304,12 +10319,21 @@ impl RuntimeState {
                 if let Some(budget) = region.shutdown_budget() {
                     shutdown_budgets.insert(rid, budget);
                 }
+                if region.is_race_branch()
+                    && (rid == region_id
+                        || node
+                            .parent
+                            .is_some_and(|parent| nested_race_branches.contains(&parent)))
+                {
+                    nested_race_branches.insert(rid);
+                }
             }
 
             // Build the cancel reason with proper cause chain:
             // - Root region gets the original reason
+            // - So do the branches of a race nested in a cancelled race branch
             // - Descendants get ParentCancelled chained to their parent's reason
-            let region_reason = if rid == region_id {
+            let region_reason = if rid == region_id || nested_race_branches.contains(&rid) {
                 reason.clone()
             } else if let Some(parent_id) = node.parent {
                 // Look up parent's reason from the map. Regions are

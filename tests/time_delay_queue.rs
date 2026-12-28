@@ -592,6 +592,11 @@ mod context_expiry {
             Budget::new().with_deadline(Time::from_millis(1)),
             |cx, clock, driver| {
                 clock.advance_to(Time::from_millis(2));
+                // The runtime arms one timer for the owner's own deadline, and
+                // it is overdue. Once it has fired, the driver holds only what
+                // the wait arms.
+                assert!(driver.process_timers() > 0);
+                assert!(driver.is_empty());
                 let mut queue = DelayQueue::new();
                 let key = queue.insert_at("kept", Time::from_millis(100));
                 let counter = Arc::new(CountingWaker::default());
