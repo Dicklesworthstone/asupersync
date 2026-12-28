@@ -490,10 +490,11 @@ fn each_guardrail_judges_the_live_state_and_names_its_sources() {
     assert_eq!(quiet["classification"], "envelope-timeout-risk");
     let longest = &quiet["quiet_phase_summary"]["longest"];
     assert_eq!(longest["to"], "observed-now");
+    // The script gives the moment of its look in whole seconds, which takes up to one off the silence.
     assert!(
         longest["seconds"]
             .as_i64()
-            .is_some_and(|seconds| seconds >= 59 * 60)
+            .is_some_and(|seconds| seconds >= 59 * 60 - 1)
     );
     assert_eq!(quiet["rch_job"]["state"], "running");
 }
