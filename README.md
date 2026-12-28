@@ -1636,6 +1636,13 @@ real TLS listener). Connection pooling (`src/http/pool.rs`) applies to that
 client; the HTTP/1.1 and HTTP/2 servers do not use it. Optional response
 compression lives in `src/http/compress.rs`.
 
+If a proxy sends the requests of several clients to your HTTP/2 server over one
+connection, call `Http2Listener::with_malformed_header_isolation(true)`. By
+default a request with a malformed header field (an uppercase name, or a NUL,
+CR or LF in a value) closes the connection, and so ends the requests of the
+other clients too. With the option only that request is reset
+(`tests/http2_malformed_header_isolation.rs`).
+
 The native `asupersync::http::h2::Http2Client` provides bounded HTTP/2 requests
 driven by their calling task. Cleartext endpoints use HTTP/2 prior knowledge;
 HTTPS endpoints require an explicit TLS connector offering `h2` ALPN.
