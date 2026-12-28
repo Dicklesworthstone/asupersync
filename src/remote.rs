@@ -1536,6 +1536,27 @@ impl MembershipLeaseManager {
         Ok(())
     }
 
+    /// Takes back a lease that was granted for `node`, for example to release it.
+    ///
+    /// The manager keeps every granted lease until its node is confirmed
+    /// dead/left. Take a lease back when its work is done: a lease that stays
+    /// is still counted, and a later death of the node reports it as a
+    /// [`RevokedLease`] although its obligation is already resolved.
+    ///
+    /// Returns `None` if the manager does not hold the lease, for example
+    /// because [`sync`](Self::sync) has revoked it.
+    pub fn take_lease(&mut self, node: &NodeId, obligation_id: ObligationId) -> Option<Lease> {
+        let leases = self.leases.get_mut(node)?;
+        let index = leases
+            .iter()
+            .position(|lease| lease.obligation_id() == obligation_id)?;
+        let lease = leases.remove(index);
+        if leases.is_empty() {
+            self.leases.remove(node);
+        }
+        Some(lease)
+    }
+
     /// Number of leases currently held for `node`.
     #[must_use]
     pub fn active_leases(&self, node: &NodeId) -> usize {

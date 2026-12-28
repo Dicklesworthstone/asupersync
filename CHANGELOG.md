@@ -52,6 +52,9 @@ artifacts.
     server replaces its response by a `413` or `408` once it has discarded 8 frames, 512 KiB or half
     a second of the rest. The new `Http1StreamingConfig::preserve_response_on_drain_failure(true)`
     sends the handler's response and closes the connection. The default is unchanged.
+  - **Leases of a live node can be given back (`asupersync-remote-service-audit-pjrlqa`)**:
+    `MembershipLeaseManager` kept every granted lease until its node died, and then reported the
+    finished ones as revoked too. The new `take_lease` removes one.
   - **Router: `prefer_specific_mounts` survives a second mount at the same prefix
     (`asupersync-vftw38`)**: with two routers at one prefix, the setting of the second was
     dropped. A `/:page` route of the first then answered `/admin` before the second router's
