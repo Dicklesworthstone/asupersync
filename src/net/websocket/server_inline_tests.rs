@@ -765,6 +765,69 @@ fn cancelled_send_after_partial_write_preserves_tail_for_later_flush() {
     });
 }
 
+// br-asupersync-fmw87f L4: a due Ping was refused while the tail of a partly
+// written frame filled the budget, and recv returned that error before the
+// flush that makes room. Every recv failed so until the Ping's deadline ended
+// the connection.
+#[test]
+fn a_due_ping_follows_the_tail_that_an_abandoned_send_retained() {
+    use crate::time::{TimerDriverHandle, VirtualClock};
+    use crate::types::{Budget, RegionId, TaskId};
+    use std::sync::Arc;
+
+    const INTERVAL: Duration = Duration::from_secs(10);
+    let clock = Arc::new(VirtualClock::new());
+    let cx = Cx::new_with_drivers(
+        RegionId::new_for_test(79, 1),
+        TaskId::new_for_test(79, 1),
+        Budget::INFINITE,
+        None,
+        None,
+        None,
+        Some(TimerDriverHandle::with_virtual_clock(Arc::clone(&clock))),
+        None,
+    );
+    let from_peer =
+        ["one", "two"].map(|text| encode_client_frame(Frame::from(Message::text(text))));
+    let data = Message::binary(vec![7; 100]);
+    let data_frame = encode_server_frame(Frame::from(data.clone()));
+    let mut ws = ServerWebSocket::from_upgraded(
+        TestIo::with_read_data(from_peer.concat()).with_partial_first_write(2),
+        WebSocketConfig::new()
+            .ping_interval(Some(INTERVAL))
+            .max_pending_write_bytes(data_frame.len()),
+        AcceptResponse {
+            accept_key: String::new(),
+            protocol: None,
+            extensions: Vec::new(),
+        },
+        &[],
+    );
+
+    let first = future::block_on(ws.recv(&cx));
+    assert!(
+        matches!(&first, Ok(Some(Message::Text(text))) if text == "one"),
+        "the first recv starts the heartbeat: {first:?}"
+    );
+    {
+        let mut send = std::pin::pin!(ws.send(&cx, data));
+        let mut poll_cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(send.as_mut().poll(&mut poll_cx).is_pending());
+    }
+    assert_eq!(ws.io.written.len(), 2);
+    assert_eq!(ws.write_buf.len(), data_frame.len() - 2, "the tail stays");
+
+    clock.advance(INTERVAL.as_nanos() as u64);
+    let second = future::block_on(ws.recv(&cx));
+    assert!(
+        matches!(&second, Ok(Some(Message::Text(text))) if text == "two"),
+        "the retained tail does not refuse the Ping: {second:?}"
+    );
+    let payload = [b"asup-hb:".as_slice(), &1_u64.to_be_bytes()].concat();
+    let ping = encode_server_frame(Frame::ping(payload));
+    assert_eq!(ws.io.written, [data_frame, ping].concat());
+}
+
 #[test]
 fn close_after_cancelled_recv_flushes_pending_echo_without_second_close() {
     future::block_on(async {

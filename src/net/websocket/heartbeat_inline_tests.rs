@@ -707,11 +707,15 @@ const READ_NS: u64 = 1_000_000;
 struct Written {
     bytes: Vec<u8>,
     first_at: Option<Time>,
+    /// How many more bytes the transport takes before a write parks.
+    /// `None`: there is no limit.
+    room: Option<usize>,
 }
 
 /// Reads and writes that are always ready, so `wait_until` never arms its
 /// timer and only `Heartbeat::update` can see a deadline pass. Each read
 /// delivers one binary frame and takes `READ_NS`; a write takes `write_ns`.
+/// Only a test that sets `Written::room` sees a write park.
 struct ReadyIo {
     clock: Arc<VirtualClock>,
     timer: TimerDriverHandle,
@@ -738,11 +742,19 @@ impl AsyncWrite for ReadyIo {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let mut written = self.written.lock().expect("written");
+        let mut taken = data.len();
+        if let Some(room) = &mut written.room {
+            if *room == 0 {
+                return Poll::Pending;
+            }
+            taken = taken.min(*room);
+            *room -= taken;
+        }
         let now = self.timer.now();
         written.first_at.get_or_insert(now);
-        written.bytes.extend_from_slice(data);
+        written.bytes.extend_from_slice(&data[..taken]);
         self.clock.advance(self.write_ns);
-        Poll::Ready(Ok(data.len()))
+        Poll::Ready(Ok(taken))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -789,22 +801,27 @@ impl Connection {
 struct Scene {
     connection: Connection,
     cx: Cx,
+    clock: Arc<VirtualClock>,
     timer: TimerDriverHandle,
     written: Arc<Mutex<Written>>,
 }
 
 fn scene(split: bool, write_ns: u64) -> Scene {
+    scene_with(split, write_ns, WebSocketConfig::new())
+}
+
+fn scene_with(split: bool, write_ns: u64, config: WebSocketConfig) -> Scene {
     let clock = Arc::new(VirtualClock::new());
     let cx = timed_cx(&clock);
     let timer = cx.timer_driver().expect("timer driver");
     let written = Arc::new(Mutex::new(Written::default()));
     let io = ReadyIo {
-        clock,
+        clock: Arc::clone(&clock),
         timer: timer.clone(),
         write_ns,
         written: Arc::clone(&written),
     };
-    let config = WebSocketConfig::new().ping_interval(Some(Duration::from_nanos(INTERVAL_NS)));
+    let config = config.ping_interval(Some(Duration::from_nanos(INTERVAL_NS)));
     let ws = WebSocket::from_upgraded(io, config);
     let connection = if split {
         let (read, write) = ws.split();
@@ -815,6 +832,7 @@ fn scene(split: bool, write_ns: u64) -> Scene {
     Scene {
         connection,
         cx,
+        clock,
         timer,
         written,
     }
@@ -882,6 +900,59 @@ fn a_scheduled_ping_goes_out_under_always_ready_reads_whole() {
 #[test]
 fn a_scheduled_ping_goes_out_under_always_ready_reads_split() {
     scheduled_ping_goes_out(true);
+}
+
+/// Polls a send that parks in its write, then drops it.
+fn abandon<F: Future>(send: F) {
+    let mut send = std::pin::pin!(send);
+    assert!(poll_once(send.as_mut()).is_pending(), "the write parks");
+}
+
+// br-asupersync-fmw87f L4: a due Ping was refused while the tail of a partly
+// written frame filled the budget, and recv returned that error before the
+// flush that makes room. Every recv failed so until the Ping's deadline ended
+// the connection.
+fn due_ping_follows_a_retained_tail(split: bool) {
+    // A masked client frame: two header bytes, the mask, the payload.
+    let frame_len = 2 + 4 + 100;
+    let config = WebSocketConfig::new().max_pending_write_bytes(frame_len);
+    let mut scene = scene_with(split, 0, config);
+    let first = scene.connection.recv(&scene.cx);
+    assert!(
+        matches!(first, Ok(Some(_))),
+        "starts the heartbeat: {first:?}"
+    );
+
+    scene.written.lock().expect("written").room = Some(2);
+    let message = Message::binary(vec![7; 100]);
+    match &mut scene.connection {
+        Connection::Whole(ws) => abandon(ws.send(&scene.cx, message)),
+        Connection::Split(_, write) => abandon(write.send(&scene.cx, message)),
+    }
+    {
+        let mut written = scene.written.lock().expect("written");
+        assert_eq!(written.bytes.len(), 2, "the rest of the frame is retained");
+        written.room = None;
+    }
+
+    scene.clock.advance(INTERVAL_NS);
+    let received = scene.connection.recv(&scene.cx);
+    assert!(matches!(received, Ok(Some(_))), "{received:?}");
+    let written = scene.written.lock().expect("written");
+    let (data, ping) = written.bytes.split_at(frame_len);
+    assert_eq!(data[..2], [0x82, 0x80 | 0x64], "the whole data frame first");
+    assert_eq!(ping[..2], [0x89, 0x80 | 0x10], "then the Ping");
+    assert_eq!(ping.len(), 2 + 4 + 16, "and nothing else");
+}
+
+#[test]
+fn a_due_ping_follows_the_tail_that_an_abandoned_send_retained_whole() {
+    due_ping_follows_a_retained_tail(false);
+}
+
+#[test]
+fn a_due_ping_follows_the_tail_that_an_abandoned_send_retained_split() {
+    due_ping_follows_a_retained_tail(true);
 }
 
 fn ready_write_cannot_skip_a_failed_heartbeat(split: bool) {

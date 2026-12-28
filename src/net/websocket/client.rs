@@ -721,8 +721,10 @@ where
                 Ok(Some(payload)) => {
                     let frame = Frame::ping(payload);
                     let encoded = self.encode_frame_bytes_with_entropy(&frame, cx.entropy())?;
-                    self.config
-                        .check_outbound_write_budget(self.write_buf.len(), encoded.len())?;
+                    // Like a Pong or a Close, the Ping does not count the bytes
+                    // that an interrupted write retained: the flush below sends
+                    // both. Refusing it here would skip that flush every time.
+                    self.config.check_outbound_write_budget(0, encoded.len())?;
                     self.write_buf.extend_from_slice(&encoded);
                     self.heartbeat.ping_queued();
                 }

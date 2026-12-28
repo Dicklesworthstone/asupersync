@@ -37,6 +37,12 @@ artifacts.
     prepared-statement cache (`asupersync-i5e6x9`)**: after `SET@@sql_mode = ''`, or a `USE` whose
     name follows a `#` or `--` comment, a vertical tab or a double quote, `prepare` could return a
     statement that was still bound to the previous database or mode. Affected: v0.7.0 and earlier.
+  - **WebSocket: a nearly full write buffer no longer ends the connection at the next automatic
+    Ping (`asupersync-fmw87f`)**: if a dropped `send` or `recv` left bytes in the write buffer and
+    the Ping did not fit in `max_pending_write_bytes` beside them, `recv` returned
+    `OutboundBufferFull` before it sent those bytes. Every further `recv` did the same, and one
+    `ping_interval` later the connection was closed. The Ping now goes out behind them, as a Pong
+    and a Close do. Affected: v0.6.0 to v0.7.0.
   - **`#[lab_test]` works in a crate that uses `asupersync` with its default features
     (`asupersync-bi2462.324`)**: the generated test called a function that only exists with
     `test-internals`, so it did not compile there, in any release that has the macro. The same

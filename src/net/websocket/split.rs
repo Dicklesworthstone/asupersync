@@ -1165,10 +1165,13 @@ where
                                     &mut encoded,
                                     cx.entropy(),
                                 )?;
-                                shared.config.check_outbound_write_budget(
-                                    shared.write_buf.len(),
-                                    encoded.len(),
-                                )?;
+                                // Like a Pong or a Close, the Ping does not
+                                // count the bytes that an interrupted write
+                                // retained: the flush below sends both, and
+                                // refusing it here would skip that flush.
+                                shared
+                                    .config
+                                    .check_outbound_write_budget(0, encoded.len())?;
                                 shared.write_buf.extend_from_slice(&encoded);
                                 shared.heartbeat.ping_queued();
                                 shared.pending_pong_flush = true;
