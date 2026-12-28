@@ -682,7 +682,9 @@ impl TransportParameters {
     /// Decode transport parameters from TLV bytes.
     pub fn decode(input: &[u8]) -> Result<Self, QuicCoreError> {
         let mut tp = Self::default();
-        let mut seen_ids: Vec<u64> = Vec::new();
+        // Ordered, not scanned: a stranger's first packets can carry about
+        // twenty thousand distinct ids.
+        let mut seen_ids = std::collections::BTreeSet::new();
         let mut pos = 0usize;
         while pos < input.len() {
             let (id, id_len) = decode_varint(&input[pos..])?;
@@ -695,10 +697,9 @@ impl TransportParameters {
             }
             let value = &input[pos..pos + len];
             pos += len;
-            if seen_ids.contains(&id) {
+            if !seen_ids.insert(id) {
                 return Err(QuicCoreError::DuplicateTransportParameter(id));
             }
-            seen_ids.push(id);
 
             match id {
                 TP_MAX_IDLE_TIMEOUT => set_unique_u64(&mut tp.max_idle_timeout, id, value)?,

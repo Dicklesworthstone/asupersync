@@ -420,6 +420,24 @@ fn transport_params_reject_duplicate_unknown() {
     assert_eq!(err, QuicCoreError::DuplicateTransportParameter(0x1337));
 }
 
+/// As many distinct parameters as one TLS extension (65,535 bytes) has room
+/// for. A repeated one is still found, however far back the first is.
+#[test]
+fn transport_params_find_a_duplicate_among_as_many_as_fit() {
+    let mut encoded = Vec::new();
+    let mut ids = 0x40_u64..;
+    while encoded.len() < 65_500 {
+        let id = ids.next().expect("ids are left");
+        encode_parameter(&mut encoded, id, &[]).expect("encode");
+    }
+    let decoded = TransportParameters::decode(&encoded).expect("all are distinct");
+    assert_eq!(decoded.unknown.len() as u64, ids.start - 0x40);
+
+    encode_parameter(&mut encoded, 0x40, &[]).expect("encode");
+    let err = TransportParameters::decode(&encoded).expect_err("the first one again");
+    assert_eq!(err, QuicCoreError::DuplicateTransportParameter(0x40));
+}
+
 #[test]
 fn transport_params_reject_small_udp_payload() {
     let mut encoded = Vec::new();

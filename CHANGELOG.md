@@ -88,6 +88,9 @@ artifacts.
     not take it (macOS refuses `/dev/null` and directories), its number stayed blocked. The next
     socket that got this number failed with `AlreadyExists`, for as long as the runtime lived.
     Affected: v0.4.3 to v0.7.0.
+  - **QUIC: a ClientHello full of tiny transport parameters costs less (`asupersync-2eqmd2`)**: the
+    search for repeated parameters compared each with all earlier ones, some 190 million comparisons
+    for the largest TLS extension, and the server did this before it knew the client.
   - **`#[lab_test]` works in a crate that uses `asupersync` with its default features
     (`asupersync-bi2462.324`)**: the generated test called a function that only exists with
     `test-internals`, so it did not compile there, in any release that has the macro. The same
