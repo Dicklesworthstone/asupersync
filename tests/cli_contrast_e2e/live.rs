@@ -85,12 +85,19 @@ fn server(place: &Place, words: &str) -> String {
     address.expect("a server")
 }
 
-/// A server that runs, and a client called `name` that knows its address.
-fn server_for(place: &Place, name: &str, words: &str) {
+/// A server that runs, and a client called `name` that knows its address, which is returned.
+fn server_for(place: &Place, name: &str, words: &str) -> String {
     people(place);
     server_settings(place, "127.0.0.1:0", "inbox");
     let address = server(place, words);
     client_settings(place, name, &address);
+    address
+}
+
+/// The server's next start uses the address that the system gave it, where its client looks.
+fn keep_address(place: &Place, address: &str) {
+    let settings = std::fs::read_to_string(place.path("server.json")).expect("the settings");
+    place.write("server.json", settings.replace("127.0.0.1:0", address));
 }
 
 /// A server that runs, and a client: in the broken place the one that the server does not know.
@@ -261,9 +268,10 @@ fn receive_once(place: &Place) -> Answer {
 
 fn resume_receiver(place: &Place) -> Answer {
     let words = receive_journaled(place, 8);
-    server_for(place, "allowed", &words);
+    let address = server_for(place, "allowed", &words);
     place.first("send-resumable", ONCE);
     place.service_ends();
+    keep_address(place, &address);
     if place.broken {
         flip_last_byte(place, "inbox/film.mkv");
     }
@@ -319,8 +327,7 @@ fn recover_proof(place: &Place) -> Answer {
         server_settings(place, &address, "other-inbox");
         ledger(place, "other-state")
     } else {
-        let settings = std::fs::read_to_string(place.path("server.json")).expect("the settings");
-        place.write("server.json", settings.replace("127.0.0.1:0", &address));
+        keep_address(place, &address);
         words
     };
     server(place, &words);

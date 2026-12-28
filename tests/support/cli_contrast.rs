@@ -499,6 +499,14 @@ impl Answer {
                     members.values_mut().for_each(clean);
                 }
                 Value::Array(items) => items.iter_mut().for_each(clean),
+                // `atp doctor --platform` tries out a socket. The system chooses its port.
+                Value::String(text) => {
+                    if let Some((before, port)) = text.rsplit_once(" socket at [::1]:")
+                        && port.parse::<u16>().is_ok()
+                    {
+                        *text = format!("{before} socket at [::1]:PORT");
+                    }
+                }
                 _ => {}
             }
         }

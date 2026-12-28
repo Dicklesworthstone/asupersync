@@ -487,13 +487,18 @@ pub const fn local(commands: [&'static str; 4]) -> [Row; 4] {
             "/has_destructive_actions",
             ["false", "true"],
         ),
+        // A review: it tells the digest of what is there now. The receipt holds none to compare it
+        // with, and docs/atp_cli_architecture.md says so.
         row(
             recover,
             "one byte of the retained file is another one",
             Ask::Steps(local_recover),
-            [0, 1],
-            "!/type",
-            ["-", "atp_local_operation_refused"],
+            [0, 0],
+            "/entries/0/quarantined/content_id",
+            [
+                "sha256:6ddc48e4f033d36ed329c3d4a95c5f0fc0b9efb234ef35e20307215631351c02",
+                "sha256:53d196c2405d930becd1b86397192b9ad945bfcb314b2897744f01ae91032c52",
+            ],
         ),
         // The second event, behind the one that tells of the start.
         row(

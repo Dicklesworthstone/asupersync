@@ -339,9 +339,9 @@ pub const DOCTOR: &[Row] = &[
         "doctor scan-workspace",
         "the manifest is no TOML",
         Ask::Files(unreadable_package, "--root ."),
-        [0, 2],
-        "!/type",
-        ["-", "doctor_scan_error"],
+        [0, 0],
+        "/warnings",
+        ["[]", "*"],
     ),
     row(
         "doctor analyze-invariants",
