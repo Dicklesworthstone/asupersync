@@ -4,13 +4,13 @@
 //! 1. **Capability plumbing** (`bd-133q8`): the registry is not a global singleton;
 //!    it is carried as an explicit capability on [`Cx`](crate::cx::Cx).
 //! 2. **Name ownership as lease obligations** (`bd-25f52`): registering a name
-//!    acquires a [`NameLease`] backed by the graded obligation system. The lease
-//!    must be released (committed) or will be aborted on task/region cleanup.
+//!    acquires a [`NameLease`] backed by the graded obligation system. The holder
+//!    must release (commit) or abort it; nothing does that in its place.
 //!
 //! # Name Lease Lifecycle
 //!
 //! ```text
-//! reserve_name() → NameLease (Active)
+//! NameRegistry::register() → NameLease (Active)
 //!                        │
 //!                        ├─ release() ──► Released (obligation committed)
 //!                        │
@@ -19,13 +19,20 @@
 //!                        └─ (drop)    ──► PANIC (obligation leaked — drop bomb)
 //! ```
 //!
-//! The two-phase design prevents stale names: a region cannot close until all
-//! name leases held by tasks in that region are resolved.
+//! The runtime does not know these leases: a region closes even if one is
+//! unresolved, and the name stays registered. Start with
+//! [`TrackedNameRegistry`](crate::cx::TrackedNameRegistry), whose leases are
+//! runtime obligations and take their name back when they are dropped.
+//!
+//! The holder must belong to a child region. The root region, where `main` and
+//! the tasks that it spawns directly run, cannot hold a lease (`ASUP-E103`).
 //!
 //! # Determinism
 //!
-//! All operations are trace-visible via [`RegistryEvent`]. In the lab runtime
-//! the registry enforces deterministic ordering on simultaneous registrations.
+//! A free name goes to the first caller. A name that is given back goes to the
+//! first waiter whose deadline has not passed, except after
+//! [`NameRegistry::unregister`] and [`NameRegistry::force_unregister`], which
+//! leave the waiters in the queue.
 //!
 //! # Bead
 //!
@@ -626,17 +633,16 @@ impl std::error::Error for BoundedNameRegistrationError {
 // NameRegistry
 // ============================================================================
 
-/// In-memory name registry tracking active name leases.
-///
 /// Resource limits for name watchers (br-asupersync-ad716k).
 const MAX_WATCHERS_PER_REGION: usize = 1000;
 const MAX_WATCHERS_PER_NAME: usize = 100;
 const MAX_TOTAL_WATCHERS: usize = 10000;
 
-/// Uses deterministic hash maps for O(1) average lookup behavior.
+/// In-memory name registry tracking active name leases.
 ///
-/// Public outputs remain deterministic through explicit sorting where needed,
-/// and all mutations emit [`RegistryEvent`]s for trace visibility.
+/// Uses deterministic hash maps for O(1) average lookup behavior. Public
+/// outputs remain deterministic through explicit sorting where needed. To
+/// observe changes of ownership, use [`watch_name`](Self::watch_name).
 #[derive(Debug)]
 pub struct NameRegistry {
     /// Active leases keyed by name.
@@ -933,6 +939,11 @@ impl NameRegistry {
     /// # Errors
     ///
     /// Returns `NameLeaseError::NameTaken` if the name is already registered.
+    ///
+    /// # Panics
+    ///
+    /// Panics with `ASUP-E103` if `region` is the root region. The registry is
+    /// unchanged then.
     pub fn register(
         &mut self,
         name: impl Into<String>,
@@ -981,6 +992,11 @@ impl NameRegistry {
     ///
     /// Returns `NameLeaseError::NameTaken` if the name is already registered
     /// or already reserved by a pending permit.
+    ///
+    /// # Panics
+    ///
+    /// Panics with `ASUP-E103` if `region` is the root region. The registry is
+    /// unchanged then.
     pub fn reserve(
         &mut self,
         name: impl Into<String>,
@@ -1182,6 +1198,11 @@ impl NameRegistry {
     ///   When the name is freed (via [`unregister_and_grant`](Self::unregister_and_grant)
     ///   or cleanup), the first eligible waiter is granted a lease.
     ///   Use [`take_granted`](Self::take_granted) to retrieve granted leases.
+    ///
+    /// # Panics
+    ///
+    /// Panics with `ASUP-E103` if `region` is the root region and the request
+    /// would get the name or wait for it. The registry is unchanged then.
     pub fn register_with_policy(
         &mut self,
         name: impl Into<String>,
@@ -1956,10 +1977,10 @@ impl<T: RegistryCap> RegistryCap for crate::sync::pl::Mutex<T> {}
 // Registry Events (trace visibility)
 // ============================================================================
 
-/// Trace-visible events emitted by registry operations.
+/// Descriptions of registry operations.
 ///
-/// These events make name ownership observable in traces, enabling
-/// deterministic replay and debugging of registry-related behaviors.
+/// No registry in this crate emits these events: the type is a vocabulary for
+/// your own traces. [`NameRegistry::watch_name`] reports changes of ownership.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistryEvent {
     /// A name was successfully registered.
