@@ -1616,9 +1616,11 @@ fn ucr03_captured_events_are_those_of_the_main_runtime() {
             std::thread::yield_now();
         }
     };
+    // The abort never waits for the capture. If the worker writes an event at that moment, the request
+    // is counted as lost and not recorded. So both tasks have to be at rest before it.
+    wait_for(&yielding, Complete);
     wait_for(&cancelled, Yield);
     cancelled.abort_with_reason(CancelReason::user("stop"));
-    wait_for(&yielding, Complete);
     let snapshot = wait_for(&cancelled, Complete);
     // There, a spawned task comes from a mailbox, and its admission is an event of its own.
     let mut with_admission = yielding_kinds;
