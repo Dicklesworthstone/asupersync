@@ -998,7 +998,10 @@ fn revocation_does_not_relabel_an_uncollected_success_as_cancellation() {
         run(2, async move {
             let cx = Cx::current().unwrap();
             let scope = cx.scope();
-            let own = running_tasks();
+            // `run` spawns this task before its thread enters `block_on`, and that
+            // registers the caller as a task too. Count from both of them.
+            let own = 2;
+            witness(&cx, || running_tasks() == own).await;
             let receiver = receiver();
             let mut service = receiver
                 .bind_resumable_service::<Sink>(&cx, "127.0.0.1:0".parse().unwrap(), limits())
@@ -1029,7 +1032,8 @@ fn revocation_does_not_relabel_an_uncollected_success_as_cancellation() {
             )
             .await;
             let (key, probe) = store.client(id("allowed")).unwrap();
-            assert_eq!(running_tasks(), own + 2, "the worker and the sender");
+            // The worker and the sender. The task of the handshake has ended.
+            witness(&cx, || running_tasks() == own + 2).await;
             probe.release();
             // Do not poll service.next while the worker finishes: the service still
             // owns the uncollected server result and its admission reservation.
