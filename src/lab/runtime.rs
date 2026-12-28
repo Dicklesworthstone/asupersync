@@ -6683,12 +6683,18 @@ fn failure_outcome_from_join_error(error: &crate::runtime::JoinError) -> Failure
 
 /// Read the replay seed override consumed by generated lab-test harnesses.
 ///
+/// Every harness calls this first. With `test-internals` it therefore also starts the
+/// process-wide test log. The harness cannot do that itself: it is compiled in the caller's
+/// crate, which may not have that feature.
+///
 /// # Panics
 ///
 /// Panics when the variable is present but is not a valid `u64`.
 #[doc(hidden)]
 #[must_use]
 pub fn lab_test_seed_override() -> Option<u64> {
+    #[cfg(any(test, feature = "test-internals"))]
+    crate::test_utils::init_test_logging();
     let value = lab_test_env_value(LAB_TEST_SEED_ENV)?;
     Some(value.parse::<u64>().unwrap_or_else(|error| {
         panic!("{LAB_TEST_SEED_ENV} must be a u64, got {value:?}: {error}")

@@ -160,7 +160,8 @@ fn expand_entry(args: &EntryArgs, mut function: ItemFn, kind: EntryKind) -> Resu
             let #ident = &__asupersync_entry_cx;
         }
     });
-    let test_attr = (kind == EntryKind::Test).then(|| quote!(#[test]));
+    // In a file with `use asupersync::test;` a plain `#[test]` would be this macro again.
+    let test_attr = (kind == EntryKind::Test).then(|| quote!(#[::core::prelude::v1::test]));
     // Root-region drain: tasks that outlive the entry future are
     // protocol-cancelled and given `drain_ms` to finish cleanup before
     // teardown. `drain_ms = 0` restores drop-at-teardown.
@@ -609,7 +610,7 @@ mod tests {
         let tokens = expand_entry(&EntryArgs::default(), input, EntryKind::Test)
             .unwrap()
             .to_string();
-        assert!(tokens.contains("# [test]"));
+        assert!(tokens.contains("# [:: core :: prelude :: v1 :: test]"));
         assert!(tokens.contains("Cx :: current"));
         assert!(!tokens.contains("async fn works"));
     }

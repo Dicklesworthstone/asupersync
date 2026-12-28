@@ -18,6 +18,14 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **`#[lab_test]` works in a crate that uses `asupersync` with its default features
+    (`asupersync-bi2462.324`)**: the generated test called a function that only exists with
+    `test-internals`, so it did not compile there, in any release that has the macro. The same
+    holds for `#[explore_seeds]` of `asupersync-macros`.
+  - **`use asupersync::test;` and then `#[test]` on an async function compiles
+    (`asupersync-bi2462.324`)**: the generated function carried a plain `#[test]`, which was the
+    imported macro again. Only the full path `#[asupersync::test]` worked. `#[lab_test]` in a file
+    with that import failed in the same way.
   - **The crates below this one are at their current releases (`asupersync-bi2462.321`)**:
     both lock files are refreshed, and seven crates move to a new line: `rusqlite` 0.44 (with
     SQLite 3.55.0), `rdkafka` 0.40 (with librdkafka 2.16.0), `lz4_flex` 1.0, `nix` 0.32,

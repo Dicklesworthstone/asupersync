@@ -222,12 +222,12 @@ Use `#[asupersync::lab_test]` for deterministic lab tests that fit one of the
 two blessed signatures. The macro creates the lab runtime for each seed, drives
 the lab to quiescence, and reports the failing seed plus a rerun command.
 
-The macro still enters the transitional legacy global logging initializer. That
-initializer now honors a valid `RUST_LOG`, otherwise uses
-`warn,asupersync=debug`, and never installs `LogTracer`; however, global
-installation remains process-wide and first-wins. Use the direct runtime
-helpers when a test needs per-thread filter or subscriber isolation until the
-macro migration is complete.
+With the feature `test-internals` the generated test also starts the
+process-wide test log. It honors a valid `RUST_LOG`, otherwise uses
+`warn,asupersync=debug`, and never installs `LogTracer`; the first installation
+in a process wins. Use the direct runtime helpers when a test needs its own
+filter or subscriber. Without that feature the macro starts no log, so a crate
+that uses `asupersync` with its default features can install its own.
 
 ```rust
 use asupersync::{lab::LabRuntime, lab_test};

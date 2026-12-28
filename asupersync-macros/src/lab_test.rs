@@ -224,9 +224,8 @@ fn expand_lab_test(args: LabTestArgs, mut item: ItemFn) -> Result<proc_macro2::T
 
     Ok(quote! {
         #(#wrapper_attrs)*
-        #[test]
+        #[::core::prelude::v1::test]
         fn #test_name() {
-            ::asupersync::test_utils::init_test_logging();
             let __asupersync_full_test_name =
                 concat!(module_path!(), "::", #test_name_text);
             let __asupersync_test_name =
@@ -314,9 +313,8 @@ fn expand_explore_seeds(
 
     Ok(quote! {
         #(#wrapper_attrs)*
-        #[test]
+        #[::core::prelude::v1::test]
         fn #test_name() {
-            ::asupersync::test_utils::init_test_logging();
             let __asupersync_full_test_name =
                 concat!(module_path!(), "::", #test_name_text);
             let __asupersync_test_name =
@@ -885,6 +883,7 @@ mod tests {
         let expanded = expand_lab_test(LabTestArgs::default(), item).unwrap();
         let expanded = quote!(#expanded).to_string();
         assert!(expanded.contains("run_until_quiescent_with_report"));
+        assert_compiles_in_the_callers_crate(&expanded);
     }
 
     #[test]
@@ -899,5 +898,15 @@ mod tests {
         let expanded = quote!(#expanded).to_string();
         assert!(expanded.contains("trace_fingerprint"));
         assert!(expanded.contains("coverage"));
+        assert_compiles_in_the_callers_crate(&expanded);
+    }
+
+    fn assert_compiles_in_the_callers_crate(expanded: &str) {
+        // In a file with `use asupersync::test;` a plain `#[test]` would be that macro.
+        assert!(expanded.contains("# [:: core :: prelude :: v1 :: test]"));
+        // `asupersync` has these modules only with the feature `test-internals`.
+        for gated in ["test_utils", "test_logging", "test_ndjson"] {
+            assert!(!expanded.contains(gated), "the expansion names `{gated}`");
+        }
     }
 }

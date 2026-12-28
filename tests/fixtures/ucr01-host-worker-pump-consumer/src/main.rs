@@ -471,3 +471,34 @@ fn main() -> ExitCode {
 
     ExitCode::SUCCESS
 }
+
+#[cfg(test)]
+mod lab_tests {
+    use asupersync::{Cx, lab::LabRuntime, lab_test};
+
+    #[lab_test(seeds = 1..3)]
+    fn runtime_form(lab: &mut LabRuntime) {
+        assert!(lab.config().seed < 3);
+    }
+
+    #[lab_test(seeds = 1..3)]
+    async fn task_form(cx: &Cx) {
+        cx.checkpoint().expect("nobody cancels this task");
+    }
+}
+
+#[cfg(test)]
+mod imported_tests {
+    use asupersync::{lab::LabRuntime, lab_test, test};
+
+    // The entry macros drop the argument's type, so an import of `Cx` for it alone would be reported as unused.
+    #[test]
+    async fn entry_form(cx: &asupersync::Cx) {
+        cx.checkpoint().expect("nobody cancels this task");
+    }
+
+    #[lab_test]
+    fn lab_form(lab: &mut LabRuntime) {
+        assert_eq!(lab.config().seed, 0);
+    }
+}
