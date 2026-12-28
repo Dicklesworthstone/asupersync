@@ -13,6 +13,9 @@ server is unaffected (asupersync-0ex6x0).
 
 - A test fixture used the root `RegionId` for obligation-bearing code.
 - Runtime setup skipped child-region allocation before creating a permit.
+- `NameRegistry::register` was given the root region's id, as in a program that
+  registers a name directly in `main`. `TrackedNameRegistry` returns
+  `TrackedNameError::UnscopedRegion` instead of panicking.
 - A GenServer call was issued from a root-region task (`block_on`,
   `RuntimeHandle::spawn`, or a `LabRuntime` task created directly under the
   root region).
@@ -20,6 +23,8 @@ server is unaffected (asupersync-0ex6x0).
 ## Fix
 
 - Move the fixture or runtime path into a non-root region.
+- Register names in a task of a child region: see the complete program in
+  [the integration guide](../integration.md).
 - Issue GenServer calls from a child region (a `Scope` region or a task
   spawned inside one); casts carry no reply obligation and are unaffected.
 - Preserve the guard because root-region obligations hide leaks and break quiescence.

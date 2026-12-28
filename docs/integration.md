@@ -1960,25 +1960,40 @@ fn main() -> Result<(), SupervisorCompileError> {
 }
 ```
 
-Use lease-backed registry naming (no ambient globals, no stale-name ambiguity):
+Give a service a name (no ambient globals, no stale-name ambiguity):
 
 ```rust
-use asupersync::cx::{NameLeaseError, NameRegistry};
+use asupersync::cx::{ChildRegionSpec, TrackedNameError, TrackedNameRegistry};
+
+async fn serve(cx: &asupersync::Cx, names: &TrackedNameRegistry) -> Result<(), TrackedNameError> {
+    let lease = names.register(cx, "counter")?;
+    assert_eq!(names.whereis("counter"), Some(cx.task_id()));
+
+    // Serve requests here. Releasing the lease takes the name back. So does dropping it.
+    lease.release()
+}
 
 #[asupersync::main]
-async fn main(cx: &asupersync::Cx) -> Result<(), NameLeaseError> {
-    let mut registry = NameRegistry::new();
-    let mut lease = registry.register("counter", cx.task_id(), cx.region_id(), cx.now())?;
-    assert_eq!(registry.whereis("counter"), Some(cx.task_id()));
+async fn main(cx: &asupersync::Cx) -> Result<(), Box<dyn std::error::Error>> {
+    let names = TrackedNameRegistry::new();
 
-    // On graceful stop: resolve the obligation and remove discoverability.
-    // Only the task that holds the name may unregister it.
-    lease.release()?;
-    registry.unregister("counter", cx.task_id())?;
-    assert_eq!(registry.whereis("counter"), None);
+    // Only a task in a child region can hold a name. `main` and the tasks that it spawns
+    // directly are in the root region, which refuses names.
+    let services = cx.open_child_region(ChildRegionSpec::inherit()).await?;
+    let shared = names.clone();
+    let mut service = services
+        .cx()
+        .spawn(move |cx| async move { serve(&cx, &shared).await })?;
+    service.join(cx).await??;
+    services.close().await?;
+
+    assert_eq!(names.whereis("counter"), None);
     Ok(())
 }
 ```
+
+[tracked_names.md](tracked_names.md) has the rest: names that are reserved before
+they are visible, waiting for a name, and handing it to another task.
 
 Runnable minimal end-to-end example:
 

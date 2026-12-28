@@ -24,6 +24,10 @@ async fn serve(cx: &asupersync::Cx, names: &TrackedNameRegistry) -> Result<(), T
 }
 ```
 
+`cx` must belong to a task in a child region. `main`, `block_on` and the tasks that
+they spawn directly are in the root region and get `UnscopedRegion`;
+[integration.md](integration.md) has a complete program.
+
 `register(cx, name)` provides immediate publication. `reserve(cx, name)` keeps
 the name invisible until `TrackedNamePermit::commit`. Both obtain one credit
 from the same region quota used by checked channel permits and other checked
