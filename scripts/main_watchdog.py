@@ -2785,6 +2785,9 @@ PERIODIC_LANES = (
     # Whether the benchmarks became slower than the recorded commit, on a host that recorded them (bi2462.243).
     # Without such a host the lane is partial: it compared nothing.
     Periodic("suite[sched-perf]", ("scripts/run_all_e2e.sh", "--suite", "sched-perf"), dt.timedelta(days=7)),
+    # Each command of the four programs and each guardrail script answers a healthy and a broken subject differently,
+    # and a new command without such a pair is red (bi2462.262).
+    Periodic("suite[cli-contrast]", ("scripts/run_all_e2e.sh", "--suite", "cli-contrast"), dt.timedelta(days=7)),
     # The suites of scripts/ci/lanes/run_lane.sh that test ATP itself: real processes with kills, resumes and
     # refused peers, and the frame decoder. Its other suites test models of their own (bi2462.234).
     Periodic(

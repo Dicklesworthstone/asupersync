@@ -2194,6 +2194,11 @@ name = "cli_journeys_e2e"
 path = "tests/cli_journeys_e2e.rs"
 required-features = ["cli"]
 
+[[test]]
+name = "cli_contrast_e2e"
+path = "tests/cli_contrast_e2e.rs"
+required-features = ["remote-service", "atp-local", "atpd-daemon"]
+
 [[example]]
 name = "spork_minimal_supervised_app"
 required-features = ["test-internals"]

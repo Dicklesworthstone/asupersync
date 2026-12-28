@@ -473,6 +473,20 @@ nothing about a commit and closes no bead. Suites that still call plain
 `bash scripts/run_all_e2e.sh --suite gate-controls` checks these rules with
 planted suites (E2E-GATE-03).
 
+### Commands: a healthy and a broken subject
+
+A new subcommand of `asupersync`, `atp`, `atpd` or `frankenlab` needs a row in
+`tests/cli_contrast_e2e/` or `frankenlab/tests/cli_contrast.rs`. The test reads the
+list of commands from the help texts, so a command without a row is red. A row asks
+the command about two subjects that differ in one planted defect, and names both exit
+codes and the field that has to differ. When only something else differs, such as a
+digest or a size, the row is red, too: the command noticed that its input changed and
+not what is wrong with it. A command that prints the same for every input is declared
+so, and one with made-up data has to say `data_source: "fixture"`.
+
+`bash scripts/run_all_e2e.sh --suite cli-contrast` runs all rows and keeps both
+answers of each row and their difference.
+
 CI privacy constraints (release blocking):
 - CI redaction modes are restricted to `metadata_only` or `strict`
 - `none` is local-only and treated as policy violation in CI
