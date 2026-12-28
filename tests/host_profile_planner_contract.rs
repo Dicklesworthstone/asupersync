@@ -1003,6 +1003,25 @@ fn host_profile_planner_runner_executes_rch_without_local_shell_wrapper() {
     }
 }
 
+/// The test below checks one scenario, and by default always the same one.
+#[test]
+fn every_scenario_gives_its_recorded_projection() {
+    let contract = load_contract();
+    let mut different = Vec::new();
+    for scenario in &contract.smoke_scenarios {
+        let request = build_request(scenario);
+        let report = build_report(&contract.contract_version, scenario, &request);
+        let recorded = scenario.expected_report_projection.as_ref();
+        let name = &scenario.scenario_id;
+        let recorded = recorded.unwrap_or_else(|| panic!("{name} records no projection"));
+        let actual = &report["report_projection"];
+        if actual != recorded {
+            different.push(format!("{name}\n  gives   {actual}\n  records {recorded}"));
+        }
+    }
+    assert!(different.is_empty(), "{}", different.join("\n"));
+}
+
 #[test]
 fn host_profile_planner_smoke_contract_emits_report() {
     let contract = load_contract();

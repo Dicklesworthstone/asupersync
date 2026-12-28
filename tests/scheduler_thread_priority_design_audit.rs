@@ -307,10 +307,20 @@ fn on_thread_start_callback_exists_as_user_extension_point() {
     );
 
     // The callback IS invoked at worker start (not just
-    // declared).
+    // declared). `run_thread_hook` calls it and contains its
+    // panic. That it runs once per worker is shown by
+    // `assert_native_thread_hook_panic_is_contained` in
+    // src/runtime/builder_inline_tests.rs.
+    let invocations: Vec<&str> = source
+        .split("if let Some(callback) = on_start.as_ref() {")
+        .skip(1)
+        .map(|rest| rest.split('}').next().unwrap_or_default().trim())
+        .collect();
     assert!(
-        source.contains("if let Some(callback) = on_start.as_ref() {")
-            && source.contains("callback();"),
+        !invocations.is_empty()
+            && invocations
+                .iter()
+                .all(|body| *body == "Self::run_thread_hook(callback.as_ref());"),
         "REGRESSION: on_thread_start callback is no longer \
          invoked at worker startup. The extension point is \
          silently dead — users who set the callback see no \
