@@ -282,6 +282,61 @@ fn relative_origin_deadline_ignores_ambient_cancellation_and_expires_before_disp
     );
 }
 
+/// asupersync-bi2462.328: the listener labels an expired lease and an expired
+/// request alike. Only the origin's own deadline tells them apart.
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+#[test]
+fn a_time_exceeded_answer_means_the_lease_until_the_origins_own_deadline_has_passed() {
+    use crate::time::{TimerDriverHandle, VirtualClock};
+
+    let clock = Arc::new(VirtualClock::starting_at(Time::from_secs(5)));
+    let cx = Cx::new_with_drivers(
+        RegionId::new_for_test(13, 14),
+        TaskId::new_for_test(15, 16),
+        Budget::INFINITE,
+        None,
+        None,
+        None,
+        Some(TimerDriverHandle::with_virtual_clock(Arc::clone(&clock))),
+        None,
+    );
+    let origin = |budget| {
+        let (_, request) = deadline_wire_fixture(RemoteProtocolVersion::V4, Some(budget));
+        RemoteRequestOrigin::new(&cx, &request)
+    };
+    let unbounded = origin(Budget::INFINITE);
+    let bounded = origin(Budget::INFINITE.with_deadline(Time::from_secs(10)));
+    let answer = |outcome| RemoteServiceWireResponse::Outcome {
+        remote_task_id: 7,
+        outcome,
+    };
+    for (now, expired) in [(9, false), (10, true)] {
+        clock.advance_to(Time::from_secs(now));
+        for kind in [CancelKind::Deadline, CancelKind::Timeout] {
+            let cancelled = || answer(RemoteServiceWireOutcome::Cancelled(CancelReason::new(kind)));
+            for lease_only in [None, Some(&unbounded)] {
+                assert!(matches!(
+                    map_native_remote_terminal(lease_only, cancelled()),
+                    Err(RemoteError::LeaseExpired)
+                ));
+            }
+            match map_native_remote_terminal(Some(&bounded), cancelled()) {
+                Ok(RemoteOutcome::Cancelled(reason)) if expired => assert_eq!(reason.kind(), kind),
+                Err(RemoteError::LeaseExpired) if !expired => {}
+                other => panic!("at {now} s: {other:?}"),
+            }
+        }
+        // A result that the peer published before it was cancelled stands.
+        assert!(matches!(
+            map_native_remote_terminal(
+                Some(&bounded),
+                answer(RemoteServiceWireOutcome::Success(b"done".to_vec())),
+            ),
+            Ok(RemoteOutcome::Success(bytes)) if bytes == b"done"
+        ));
+    }
+}
+
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 #[test]
 fn driverless_origin_keeps_wall_deadline_under_a_foreign_virtual_clock() {

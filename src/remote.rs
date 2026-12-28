@@ -2285,7 +2285,8 @@ impl RemoteProtocolVersion {
     /// receiver's clock. V1–V3 retain their original absolute-clock encoding.
     /// Transit time cannot be measured between independent monotonic clocks;
     /// the origin must retain its own deadline and cancel or close the session
-    /// when it expires. V4 is negotiated by exact version match.
+    /// when it expires. The caller then sees a cancellation of kind `Deadline`,
+    /// not an expired lease. V4 is negotiated by exact version match.
     pub const V4: Self = Self::new(4, 0);
 
     #[cfg(feature = "tls")]
@@ -7236,16 +7237,20 @@ impl RemoteRequestOrigin {
             .with_message("remote origin deadline expired")
     }
 
+    /// Whether this origin's own deadline has passed on its own clock.
+    fn deadline_expired(&self) -> bool {
+        let _current = self.cx.clone().set_current_restricted();
+        self.deadline()
+            .is_some_and(|deadline| self.cx.now() >= deadline)
+    }
+
     fn is_cancelled(&self) -> bool {
         self.cancellation_reason().is_some()
     }
 
     fn cancellation_reason(&self) -> Option<CancelReason> {
         let _current = self.cx.clone().set_current_restricted();
-        if self
-            .deadline()
-            .is_some_and(|deadline| self.cx.now() >= deadline)
-        {
+        if self.deadline_expired() {
             return Some(self.deadline_reason());
         }
         self.cx.checkpoint().err().map(|_| {
@@ -9160,7 +9165,7 @@ async fn drive_native_remote_session(
             session
         }
         RemoteComputationSessionStart::Terminal(response) => {
-            return map_native_remote_response(response);
+            return map_native_remote_terminal(origin, response);
         }
     };
     // V3 Accepted carries no lease field. Apply the same existing service cap
@@ -9213,7 +9218,7 @@ async fn drive_native_remote_session(
         match race {
             NativeRemoteSessionRace::Event(Ok(RemoteServiceSessionEvent::Terminal {
                 response,
-            })) => return map_native_remote_response(response),
+            })) => return map_native_remote_terminal(origin, response),
             NativeRemoteSessionRace::Event(Ok(_)) => {
                 return Err(RemoteError::TransportError(
                     "native remote session received an unsolicited non-terminal event".to_owned(),
@@ -9251,7 +9256,7 @@ async fn drive_native_remote_session(
                     .map_err(|error| {
                         map_native_remote_session_error(cx, Some(reason.clone()), error)
                     })?;
-                    return map_native_remote_response(response);
+                    return map_native_remote_terminal(origin, response);
                 }
                 let requested_renewal = control.take_renewal().or_else(|| {
                     (shared.automatic_lease_renewal && cx.now() >= renewal_at).then_some(lease)
@@ -9305,7 +9310,7 @@ async fn drive_native_remote_session(
                             cx.trace(trace_events::LEASE_RENEWAL_RECEIVED);
                         }
                         RemoteServiceSessionEvent::Terminal { response } => {
-                            return map_native_remote_response(response);
+                            return map_native_remote_terminal(origin, response);
                         }
                         RemoteServiceSessionEvent::CommandRejected { diagnostic, .. } => {
                             return Err(RemoteError::TransportError(format!(
@@ -9369,6 +9374,26 @@ fn map_native_remote_session_error(
         );
     }
     RemoteError::TransportError(error.to_string())
+}
+
+/// Maps the terminal answer of a session. The listener labels an expired lease
+/// `Deadline`, and a request whose own deadline passed as well. Only a V4 origin
+/// can tell the two apart: once its deadline has passed on its own clock, the
+/// answer is about that, whichever side noticed it first.
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+fn map_native_remote_terminal(
+    origin: Option<&RemoteRequestOrigin>,
+    response: RemoteServiceWireResponse,
+) -> Result<RemoteOutcome, RemoteError> {
+    match response {
+        RemoteServiceWireResponse::Outcome {
+            outcome: RemoteServiceWireOutcome::Cancelled(reason),
+            ..
+        } if origin.is_some_and(RemoteRequestOrigin::deadline_expired) => {
+            Ok(RemoteOutcome::Cancelled(reason))
+        }
+        response => map_native_remote_response(response),
+    }
 }
 
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]

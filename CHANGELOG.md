@@ -1328,6 +1328,13 @@ artifacts.
   Now it is announced after them, also when another worker finishes the last
   cancelled task meanwhile, so a slow metrics provider delays the announcement of
   a close. Affects 0.7.0.
+- **A remote call that runs out of its own time says so
+  (`asupersync-bi2462.328`).** With protocol V4, a call whose own deadline passed
+  after the peer had accepted it ended with `RemoteError::LeaseExpired` and the
+  state `LeaseExpired`, although the lease was valid and the peer had confirmed
+  the drain. It now ends with `RemoteOutcome::Cancelled` of kind `Deadline` and
+  the state `Cancelled`. A lease that runs out first is still `LeaseExpired`, and
+  V3 is unchanged. Affects 0.7.0.
 
 ## [v0.7.0] - 2026-11-21
 

@@ -224,6 +224,9 @@ fn release(probe: &Probe) {
 
 async fn park(cx: &Cx, receive: &mut ScopedJournalReceive<Source>, probe: &Probe) {
     let mut wait = Box::pin(receive.wait());
+    // When the wait was polled, and how many bytes the source had given by then. A slow disk shows many
+    // polls that move on, a lost wake-up one long gap before the last.
+    let mut trail = Vec::new();
     asupersync::time::timeout(
         cx.now(),
         Duration::from_secs(5),
@@ -232,6 +235,7 @@ async fn park(cx: &Cx, receive: &mut ScopedJournalReceive<Source>, probe: &Probe
                 wait.as_mut().poll(task).is_pending(),
                 "receive ended before source witness"
             );
+            trail.push((cx.now(), probe.consumed.load(Ordering::SeqCst)));
             if probe.parked.load(Ordering::SeqCst) {
                 Poll::Ready(())
             } else {
@@ -240,7 +244,9 @@ async fn park(cx: &Cx, receive: &mut ScopedJournalReceive<Source>, probe: &Probe
         }),
     )
     .await
-    .expect("source did not reach its parked boundary");
+    .unwrap_or_else(|error| {
+        panic!("source did not reach its parked boundary: {error:?}; {trail:?}")
+    });
     // This borrowing wait is intentionally dropped; the session keeps work.
 }
 
