@@ -1791,6 +1791,7 @@ const THREAD_SPAWN_CENSUS: &[(&str, usize, &str)] = &[
         "watcher joined by Drop or by the watcher after it; when it drops the reactor \
              itself, it detaches itself",
     ),
+    ("runtime/reactor/io_uring.rs", 1, "joined"),
     (
         "runtime/resource_monitor.rs",
         1,

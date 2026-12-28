@@ -18,14 +18,11 @@
 //! `<prefix>backend_available` row whose verdict is `Skip`; it never
 //! contributes a `Pass`.
 //!
-//! One io_uring divergence is tracked (`known_gap`): asupersync-2mc31r
-//! (`register` waits for a blocked `poll`). Its io_uring row and differential
-//! report `TestVerdict::ExpectedGap` only when the observation matches the gap
-//! exactly and conforms in every other check; a conforming backend passes and
-//! is remarked as having closed the gap, and any other observation fails.
-//! Every other row is strict, including the edge-triggered rows: io_uring
-//! serves `EDGE_TRIGGERED` with a multishot poll since asupersync-ubwvb0, so
-//! a new edge after a drain must arrive there as it does on epoll.
+//! Every row is strict: no divergence of io_uring is tolerated. It serves
+//! `EDGE_TRIGGERED` with a multishot poll since asupersync-ubwvb0, so a new
+//! edge after a drain must arrive there as it does on epoll, and since
+//! asupersync-2mc31r `register` does not wait for a blocked `poll`, which
+//! itself reports the source that became ready.
 //!
 //! Contracts (documentation under `src/runtime/reactor/`):
 //!
@@ -97,19 +94,6 @@ const CHURN_ROUNDS: usize = 16;
 const CHURN_KEPT: usize = 4;
 /// First token of the churn contract.
 const CHURN_TOKEN_BASE: usize = 5_000;
-
-/// Tracked io_uring divergences. A row reports one as `ExpectedGap` only when
-/// its observation matches the gap exactly and conforms in every other check.
-const GAP_REGISTER_WHILE_POLLING: &str = "asupersync-2mc31r: io_uring poll holds the ring lock \
-     across submit_and_wait, so register waits for the poll";
-
-/// The tracked gap a backend may show for a contract, if any.
-fn known_gap(contract: Contract, kind: RowKind) -> Option<&'static str> {
-    match (contract, kind) {
-        (Contract::RegisterWhilePollBlocked, RowKind::IoUring) => Some(GAP_REGISTER_WHILE_POLLING),
-        _ => None,
-    }
-}
 
 #[cfg(not(target_os = "linux"))]
 const EPOLL_ABSENT: &str = "EpollReactor is compiled only for Linux/Android \
@@ -310,9 +294,8 @@ reactor_contracts! {
         lab: false,
         spec: "src/runtime/reactor/mod.rs:918-922 (all methods callable concurrently)",
         code: "epoll.rs:575-594 (the wait holds only the event-buffer lock) and 345 (register \
-               takes the state lock); io_uring.rs:1697-1701 (ring lock held across \
-               submit_and_wait) and 1343-1350 (register needs the ring lock); callers work \
-               around it in src/runtime/io_driver.rs:626-630 (wake before register)",
+               takes the state lock); io_uring.rs request_poll (leaves the poll for the thread \
+               that waits and wakes it) and poll (submits it and looks once more)",
     }
     OneshotDefaultRequiresRearm {
         slug: "oneshot_default_requires_rearm",
@@ -347,36 +330,11 @@ struct Observation {
     /// Set when the backend declined an optional mode the documentation lets
     /// it decline; the row is then skipped rather than passed.
     declined: Option<String>,
-    /// The tracked gap this observation matched, if it matched one.
-    gap: Option<&'static str>,
-    /// Indices of the `trace` entries that the matched gap explains.
-    gap_lines: Vec<usize>,
-    /// Remarks that are reported but never compared, such as a tracked gap
-    /// that no longer reproduces.
-    remarks: Vec<String>,
 }
 
 impl Observation {
     fn note(&mut self, entry: impl Into<String>) {
         self.trace.push(entry.into());
-    }
-
-    /// Records a trace entry that deviates from the contract exactly as the
-    /// tracked `gap` describes.
-    fn gap_note(&mut self, gap: &'static str, entry: impl Into<String>) {
-        self.gap_lines.push(self.trace.len());
-        self.trace.push(entry.into());
-        self.gap = Some(gap);
-    }
-
-    /// Notes that a tracked gap did not reproduce in this run.
-    fn gap_closed_remark(&mut self, gap: Option<&'static str>, evidence: &str) {
-        if let Some(gap) = gap {
-            if self.gap.is_none() && self.violations.is_empty() {
-                self.remarks
-                    .push(format!("known gap appears closed ({evidence}): {gap}"));
-            }
-        }
     }
 
     fn violation(&mut self, message: impl Into<String>) {
@@ -395,8 +353,6 @@ impl Observation {
     fn verdict(&self) -> TestVerdict {
         if !self.violations.is_empty() {
             TestVerdict::Fail(self.violations.join("; "))
-        } else if let Some(gap) = self.gap {
-            TestVerdict::ExpectedGap(gap.to_owned())
         } else if let Some(reason) = &self.declined {
             TestVerdict::Skip(reason.clone())
         } else {
@@ -895,10 +851,8 @@ where
 
 /// Verdict of an `io_uring_vs_epoll` row.
 ///
-/// Pass when io_uring observed exactly what epoll observed. ExpectedGap only
-/// when io_uring's own observation matched the contract's tracked gap with no
-/// other violation, and every trace line that differs from epoll's is a line
-/// that gap explains. Anything else fails, naming both behaviours.
+/// Pass when io_uring observed exactly what epoll observed. Anything else
+/// fails, naming both behaviours.
 fn differential_verdict(
     contract: Contract,
     epoll: Option<&Observation>,
@@ -912,19 +866,6 @@ fn differential_verdict(
     };
     if epoll.trace == uring.trace {
         return TestVerdict::Pass;
-    }
-    if let Some(gap) = uring.gap {
-        let explained = known_gap(contract, RowKind::IoUring) == Some(gap)
-            && uring.violations.is_empty()
-            && epoll.trace.len() == uring.trace.len()
-            && epoll.trace.iter().zip(&uring.trace).enumerate().all(
-                |(line, (seen_by_epoll, seen_by_uring))| {
-                    seen_by_epoll == seen_by_uring || uring.gap_lines.contains(&line)
-                },
-            );
-        if explained {
-            return TestVerdict::ExpectedGap(gap.to_owned());
-        }
     }
     TestVerdict::Fail(format!(
         "backends diverge: epoll observed [{}]; io_uring observed [{}]; implementing code: {}",
@@ -1032,7 +973,7 @@ impl ReactorConformanceHarness {
                 .run_test(
                     || {
                         let observation = match make() {
-                            Ok(reactor) => kernel_checks::run(contract, kind, &reactor),
+                            Ok(reactor) => kernel_checks::run(contract, &reactor),
                             Err(err) => {
                                 let mut failed = Observation::default();
                                 failed.violation(format!("reactor construction failed: {err}"));
@@ -1041,11 +982,6 @@ impl ReactorConformanceHarness {
                                 failed
                             }
                         };
-                        // Remarks never change a verdict; they surface in the
-                        // test output so a closed gap gets noticed.
-                        for remark in &observation.remarks {
-                            eprintln!("{}: {remark}", contract.row_name(kind));
-                        }
                         let verdict = observation.verdict();
                         kept = Some(observation);
                         verdict
@@ -1137,14 +1073,7 @@ mod kernel_checks {
         Ok(reactor)
     }
 
-    pub(super) fn run(
-        contract: Contract,
-        kind: RowKind,
-        reactor: &Arc<dyn Reactor>,
-    ) -> Observation {
-        // Only the tracked io_uring gap can turn a deviation into an
-        // ExpectedGap; on every other row and backend `gap` is None.
-        let gap = known_gap(contract, kind);
+    pub(super) fn run(contract: Contract, reactor: &Arc<dyn Reactor>) -> Observation {
         observe(|obs| match contract {
             Contract::ReadableAfterPeerWrite => readable_after_peer_write(reactor, obs),
             Contract::WritableOnConnectedSocket => writable_on_connected_socket(reactor, obs),
@@ -1157,7 +1086,7 @@ mod kernel_checks {
             Contract::PeerCloseReportsHangup => peer_close_reports_hangup(reactor, obs),
             Contract::BatchDeliversEachTokenOnce => batch_delivers_each_token_once(reactor, obs),
             Contract::ConcurrentRegistrationChurn => concurrent_registration_churn(reactor, obs),
-            Contract::RegisterWhilePollBlocked => register_while_poll_blocked(reactor, gap, obs),
+            Contract::RegisterWhilePollBlocked => register_while_poll_blocked(reactor, obs),
             Contract::OneshotDefaultRequiresRearm => oneshot_default_requires_rearm(reactor, obs),
             Contract::EdgeTriggeredRedeliversAfterDrain => {
                 edge_triggered_redelivers_after_drain(reactor, obs)
@@ -1771,7 +1700,6 @@ mod kernel_checks {
 
     fn register_while_poll_blocked(
         reactor: &Arc<dyn Reactor>,
-        gap: Option<&'static str>,
         obs: &mut Observation,
     ) -> io::Result<()> {
         let r: &dyn Reactor = &**reactor;
@@ -1823,7 +1751,6 @@ mod kernel_checks {
         // Exactly one trace line describes the register, so the trace stays
         // line-aligned with a backend whose register never stalls.
         let mut registered = false;
-        let mut stall_gap = None;
         let mut poller_message = None;
         match registered_rx.recv_timeout(EVENT_DEADLINE) {
             Ok(outcome) => {
@@ -1837,8 +1764,6 @@ mod kernel_checks {
                 }
             }
             Err(_) => {
-                // The stall is the tracked gap only while the poll is still
-                // blocked; a poll that already returned explains nothing.
                 let poll_still_blocked = match from_poller.try_recv() {
                     Ok(message) => {
                         poller_message = Some(message);
@@ -1862,41 +1787,29 @@ mod kernel_checks {
                                and still stalled after wake()"
                         .to_owned(),
                 };
-                match gap {
-                    Some(gap) if poll_still_blocked && woke.is_ok() && registered => {
-                        stall_gap = Some(gap);
-                        obs.gap_note(gap, line);
+                obs.note(line);
+                obs.violation(format!(
+                    "register did not return within {EVENT_DEADLINE:?} while another \
+                     thread was blocked in poll(None)"
+                ));
+                if !poll_still_blocked {
+                    obs.violation("register stalled although poll(None) had already returned");
+                }
+                if let Err(err) = &woke {
+                    obs.violation(format!("wake() failed: {err}"));
+                }
+                match &after_wake {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        obs.violation(format!("register failed after wake(): {err}"));
                     }
-                    _ => {
-                        obs.note(line);
-                        obs.violation(format!(
-                            "register did not return within {EVENT_DEADLINE:?} while another \
-                             thread was blocked in poll(None)"
-                        ));
-                        if !poll_still_blocked {
-                            obs.violation(
-                                "register stalled although poll(None) had already returned",
-                            );
-                        }
-                        if let Err(err) = &woke {
-                            obs.violation(format!("wake() failed: {err}"));
-                        }
-                        match &after_wake {
-                            Ok(Ok(())) => {}
-                            Ok(Err(err)) => {
-                                obs.violation(format!("register failed after wake(): {err}"));
-                            }
-                            Err(_) => obs.violation("register was still stalled after wake()"),
-                        }
-                    }
+                    Err(_) => obs.violation("register was still stalled after wake()"),
                 }
             }
         }
 
         // Whether the already-blocked poll sees the new source is recorded for
         // the differential; the contract only needs its readiness delivered.
-        // After a gap stall the poll was released by wake() before the
-        // register ran, so its answer is part of the same gap.
         let poller_message = match poller_message {
             Some(message) => Ok(message),
             None => from_poller.recv_timeout(EVENT_DEADLINE),
@@ -1905,14 +1818,10 @@ mod kernel_checks {
         match poller_message {
             Ok(PollerMessage::Returned(Ok(seen))) => {
                 let observed = readiness_of(&seen, token).is_some_and(|ready| ready.is_readable());
-                let line = format!(
+                obs.note(format!(
                     "the blocked poll observed the new source: {}",
                     yes_no(observed)
-                );
-                match stall_gap {
-                    Some(gap) => obs.gap_note(gap, line),
-                    None => obs.note(line),
-                }
+                ));
                 readiness_delivered = observed;
             }
             Ok(PollerMessage::Returned(Err(err))) => {
@@ -1951,7 +1860,6 @@ mod kernel_checks {
             "readiness delivered: {}",
             yes_no(readiness_delivered)
         ));
-        obs.gap_closed_remark(gap, "register returned while poll(None) was blocked");
         if registered {
             r.deregister(token).map_err(during("deregister"))?;
         }
@@ -2040,8 +1948,8 @@ mod kernel_checks {
                     format!("the new edge lacks read readiness ({})", flags(ready))
                 });
             }
-            // Every backend that accepts the flag must deliver this edge; on
-            // io_uring this was the tracked gap asupersync-ubwvb0.
+            // Every backend that accepts the flag must deliver this edge
+            // (asupersync-ubwvb0).
             None => {
                 obs.note("new edge without modify: none");
                 obs.violation(format!(
@@ -2060,14 +1968,6 @@ mod kernel_checks {
     #[cfg(test)]
     pub(super) fn invalid_descriptor_judge_controls() {
         let contract = Contract::InvalidDescriptorRejected;
-        for kind in [RowKind::Epoll, RowKind::IoUring, RowKind::Lab] {
-            assert_eq!(
-                known_gap(contract, kind),
-                None,
-                "invalid-descriptor rejection carries no tracked gap on {kind:?}"
-            );
-        }
-
         let judged = |outcome: io::Result<()>| {
             let mut observation = Observation::default();
             judge_invalid_descriptor(&mut observation, "descriptor", &outcome);
@@ -2085,7 +1985,6 @@ mod kernel_checks {
         for conforming in [&invalid_input, &einval, &ebadf] {
             assert_eq!(conforming.verdict(), TestVerdict::Pass);
             assert_eq!(conforming.trace, vec![class_line.clone()]);
-            assert!(conforming.gap.is_none() && conforming.remarks.is_empty());
         }
         // epoll's InvalidInput and io_uring's EBADF agree in the differential.
         assert_eq!(
@@ -2580,27 +2479,6 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    /// Every ExpectedGap row must be one of the tracked io_uring gaps, under
-    /// that contract's io_uring row or its differential, with the text verbatim.
-    fn assert_gaps_are_tracked(rows: &[ConformanceTestResult]) {
-        for row in rows {
-            if let TestVerdict::ExpectedGap(message) = &row.verdict {
-                let tracked = Contract::ALL.iter().any(|contract| {
-                    known_gap(*contract, RowKind::IoUring).is_some_and(|gap| {
-                        gap == message.as_str()
-                            && (row.test_name == contract.row_name(RowKind::IoUring)
-                                || row.test_name == contract.row_name(RowKind::IoUringVsEpoll))
-                    })
-                });
-                assert!(
-                    tracked,
-                    "{} reports an untracked gap: {message}",
-                    row.test_name
-                );
-            }
-        }
-    }
-
     #[test]
     fn full_suite_covers_required_categories_without_hard_failures() {
         let results = ReactorConformanceHarness::new().run_full_suite();
@@ -2625,12 +2503,12 @@ mod tests {
         }
         let names: HashSet<&str> = results.iter().map(|row| row.test_name).collect();
         assert_eq!(names.len(), results.len(), "row names must be unique");
-        // ExpectedGap counts as successful in CoverageStats and is not a hard
-        // failure, so only the tracked gaps may use it.
-        assert_gaps_are_tracked(&results);
+        // ExpectedGap is not a hard failure, but no gap is tracked here.
         let failures: Vec<(&str, &TestVerdict)> = results
             .iter()
-            .filter(|row| row.is_hard_failure())
+            .filter(|row| {
+                row.is_hard_failure() || matches!(row.verdict, TestVerdict::ExpectedGap(_))
+            })
             .map(|row| (row.test_name, &row.verdict))
             .collect();
         assert!(
@@ -2716,10 +2594,11 @@ mod tests {
                     );
                 }
             }
-            assert_gaps_are_tracked(&rows);
             let failures: Vec<(&str, &TestVerdict)> = rows
                 .iter()
-                .filter(|row| row.is_hard_failure())
+                .filter(|row| {
+                    row.is_hard_failure() || matches!(row.verdict, TestVerdict::ExpectedGap(_))
+                })
                 .map(|row| (row.test_name, &row.verdict))
                 .collect();
             assert!(
@@ -2766,110 +2645,54 @@ mod tests {
     }
 
     #[test]
-    fn probe_and_gap_controls_fail_when_they_must() {
-        // asupersync-ubwvb0 is closed: the edge-triggered contract tolerates
-        // no gap on any backend, so its io_uring rows are strict.
-        for kind in [
-            RowKind::Epoll,
-            RowKind::IoUring,
-            RowKind::IoUringVsEpoll,
-            RowKind::Lab,
-        ] {
-            assert_eq!(
-                known_gap(Contract::EdgeTriggeredRedeliversAfterDrain, kind),
-                None,
-                "the edge-triggered contract must not tolerate a gap on {kind:?}"
-            );
-        }
-
-        // The differential reports a tracked gap only for differences that
-        // the gap explains, on its own contract, with no other violation.
+    fn probe_and_differential_controls_fail_when_they_must() {
         let contract = Contract::RegisterWhilePollBlocked;
-        let gap = known_gap(contract, RowKind::IoUring).expect("the register gap is tracked");
-        assert_eq!(known_gap(contract, RowKind::Epoll), None);
-        assert_eq!(known_gap(contract, RowKind::Lab), None);
         let registered = "register while another thread is blocked in poll(None): Ok";
-        let stalled = "register while another thread is blocked in poll(None): stalled until \
-                       wake(), then Ok";
-        let conforming = || {
+        let observed = |lines: &[&str]| {
             let mut observation = Observation::default();
-            observation.note(registered);
-            observation.note("readiness delivered: yes");
+            for line in lines {
+                observation.note(*line);
+            }
             observation
         };
-        let epoll = conforming();
+        let epoll = observed(&[registered, "the blocked poll observed the new source: yes"]);
         assert_eq!(
-            differential_verdict(contract, Some(&epoll), &conforming()),
+            differential_verdict(contract, Some(&epoll), &epoll),
             TestVerdict::Pass
         );
-
-        let mut gapped = Observation::default();
-        gapped.gap_note(gap, stalled);
-        gapped.note("readiness delivered: yes");
-        assert_eq!(gapped.verdict(), TestVerdict::ExpectedGap(gap.to_owned()));
-        assert_eq!(
-            differential_verdict(contract, Some(&epoll), &gapped),
-            TestVerdict::ExpectedGap(gap.to_owned())
-        );
-        assert!(
-            matches!(
-                differential_verdict(Contract::ReadableAfterPeerWrite, Some(&epoll), &gapped),
-                TestVerdict::Fail(_)
+        for (uring, reason) in [
+            (
+                observed(&[registered, "the blocked poll observed the new source: no"]),
+                "another answer",
             ),
-            "a gap is tracked only for its own contract"
-        );
+            (observed(&[registered]), "one line less"),
+            (
+                observed(&[
+                    registered,
+                    "the blocked poll observed the new source: yes",
+                    "one line more",
+                ]),
+                "one line more",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    differential_verdict(contract, Some(&epoll), &uring),
+                    TestVerdict::Fail(_)
+                ),
+                "{reason} than epoll must fail"
+            );
+        }
         assert!(
             matches!(
-                differential_verdict(contract, None, &gapped),
+                differential_verdict(contract, None, &epoll),
                 TestVerdict::Fail(_)
             ),
             "a differential without an epoll observation must fail"
         );
-
-        let mut unexplained = Observation::default();
-        unexplained.gap_note(gap, stalled);
-        unexplained.note("readiness delivered: no");
-        assert!(
-            matches!(
-                differential_verdict(contract, Some(&epoll), &unexplained),
-                TestVerdict::Fail(_)
-            ),
-            "a difference outside the gap lines must fail"
-        );
-
-        let mut misaligned = Observation::default();
-        misaligned.gap_note(gap, stalled);
-        misaligned.note("readiness delivered: yes");
-        misaligned.note("one line more than epoll");
-        assert!(
-            matches!(
-                differential_verdict(contract, Some(&epoll), &misaligned),
-                TestVerdict::Fail(_)
-            ),
-            "traces of different length must fail"
-        );
-
-        let mut gapped_and_broken = Observation::default();
-        gapped_and_broken.gap_note(gap, stalled);
-        gapped_and_broken.note("readiness delivered: yes");
-        gapped_and_broken.violation("an unrelated deviation");
-        assert!(matches!(gapped_and_broken.verdict(), TestVerdict::Fail(_)));
-        assert!(
-            matches!(
-                differential_verdict(contract, Some(&epoll), &gapped_and_broken),
-                TestVerdict::Fail(_)
-            ),
-            "the gap plus any other violation is not the tracked gap"
-        );
-
-        let mut closed = conforming();
-        closed.gap_closed_remark(Some(gap), "control");
-        assert_eq!(closed.verdict(), TestVerdict::Pass);
-        assert_eq!(
-            closed.remarks.len(),
-            1,
-            "a gap that no longer reproduces is remarked"
-        );
+        let mut broken = observed(&[registered]);
+        broken.violation("a deviation");
+        assert!(matches!(broken.verdict(), TestVerdict::Fail(_)));
 
         #[cfg(any(unix, windows))]
         {

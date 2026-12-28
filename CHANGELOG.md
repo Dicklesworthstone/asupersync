@@ -1305,6 +1305,20 @@ artifacts.
   (`asupersync-bi2462.306`).** It ended with
   `QuicTransportError::Quic("quic handshake: ...")`, like a handshake that
   failed. It now returns `QuicTransportError::Cancelled`.
+- **The io_uring reactor no longer interrupts threads that only use a runtime
+  (`asupersync-2mc31r`).** Linux hands a finished poll to the thread that
+  submitted it and interrupts the system call that thread waits in. Building a
+  runtime and registering or re-arming a socket submitted polls from the calling
+  thread, so its own blocking reads with a timeout could end with
+  `ErrorKind::Interrupted`. So could a thread that had built a runtime which ended
+  later. Now only a thread that runs `Reactor::poll` submits polls, and a helper
+  thread that ends at once opens the ring. On a current-thread runtime the caller
+  of `block_on` polls, and can still be interrupted. `register` no longer waits
+  for a poll that blocks on another thread, and that poll itself reports a source
+  that is ready already, as with epoll. If the kernel refuses a poll, `register`
+  and `modify` no longer return the error themselves: the registration gets an
+  error event, and the next `modify` returns the reason. Feature `io-uring` only.
+  Affects 0.4.3 to 0.7.0.
 
 ## [v0.7.0] - 2026-11-21
 

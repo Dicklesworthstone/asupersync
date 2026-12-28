@@ -29,7 +29,7 @@ mod imp {
     use crate::sync::pl::Mutex;
     use io_uring::{IoUring, Probe, cqueue, opcode, squeue, types};
     use smallvec::SmallVec;
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{BTreeMap, HashMap, VecDeque};
     use std::io::{self, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -40,6 +40,28 @@ mod imp {
     use std::time::Duration;
 
     const DEFAULT_ENTRIES: u32 = 256;
+
+    /// Runs `work`, which opens a ring, on a thread that ends before this
+    /// returns, or on this one if the system refuses another thread.
+    ///
+    /// The kernel attaches a thread to every ring it opens or submits to. Some
+    /// time after a ring is closed, it interrupts the attached threads that
+    /// still run. A thread that only builds a runtime, or whose registration
+    /// makes the reactor probe the kernel, must not get that interruption in a
+    /// blocking read of its own (asupersync-2mc31r). A thread that has ended is
+    /// attached to no ring.
+    fn on_passing_thread<T: Send + 'static>(work: fn() -> T) -> T {
+        std::thread::Builder::new()
+            .name("asupersync-ring".to_owned())
+            .spawn(work)
+            .map_or_else(
+                |_| work(),
+                |thread| match thread.join() {
+                    Ok(result) => result,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                },
+            )
+    }
 
     fn classify_probe_error(error: &io::Error) -> IoUringProbeOutcome {
         match error.raw_os_error() {
@@ -981,6 +1003,16 @@ mod imp {
         interest: Interest,
         active_poll_user_data: Option<u64>,
         fd_identity: FdIdentity,
+        /// Why the polling thread could not submit the last poll, for the next `modify`.
+        refusal: Option<i32>,
+    }
+
+    /// A poll that waits for the thread that runs `Reactor::poll`: see `request_poll`.
+    #[derive(Debug, Clone, Copy)]
+    struct PollRequest {
+        raw_fd: RawFd,
+        interest: Interest,
+        fd_identity: FdIdentity,
     }
 
     #[derive(Debug)]
@@ -1143,9 +1175,13 @@ mod imp {
     pub struct IoUringReactor {
         ring: Mutex<RingState>,
         state: Mutex<ReactorState>,
+        /// Polls to submit, by user_data. Taken after `state` or `ring`, and
+        /// never held while one of them is acquired.
+        poll_requests: Mutex<BTreeMap<u64, PollRequest>>,
         wake_fd: OwnedFd,
         wake_pending: AtomicBool,
-        /// Set when a `rearm_wake_poll()` failed during a poll cycle that had
+        /// Set until the first poll cycle has armed the wake eventfd poll, and
+        /// when a `rearm_wake_poll()` failed during a poll cycle that had
         /// already dequeued (and had to deliver) other completions. The wake
         /// eventfd poll is left unarmed in that case; the next poll cycle
         /// retries the rearm so `Reactor::wake()` interruption is restored
@@ -1194,24 +1230,19 @@ mod imp {
     impl IoUringReactor {
         /// Creates a new io_uring reactor with a default queue size.
         pub fn new() -> io::Result<Self> {
-            let mut ring = IoUring::new(DEFAULT_ENTRIES).and_then(require_ext_arg)?;
+            let ring =
+                on_passing_thread(|| IoUring::new(DEFAULT_ENTRIES).and_then(require_ext_arg))?;
             let wake_fd = create_eventfd()?;
-
-            // Arm poll on eventfd so Reactor::wake() can interrupt poll().
-            submit_poll_entry(
-                &mut ring,
-                wake_fd.as_raw_fd(),
-                Interest::READABLE,
-                WAKE_USER_DATA,
-            )?;
-            ring.submit()?;
 
             Ok(Self {
                 ring: Mutex::new(RingState::new(ring)),
                 state: Mutex::new(ReactorState::new()),
+                poll_requests: Mutex::new(BTreeMap::new()),
                 wake_fd,
                 wake_pending: AtomicBool::new(false),
-                wake_rearm_needed: AtomicBool::new(false),
+                // The first poll() arms the eventfd. Its thread submits every
+                // poll, so that this one gets no completion: see `request_poll`.
+                wake_rearm_needed: AtomicBool::new(true),
                 #[cfg(test)]
                 before_wake_rearm: Mutex::new(None),
                 #[cfg(test)]
@@ -1230,35 +1261,37 @@ mod imp {
         fn fixed_buffer_probe_outcome(&self) -> IoUringProbeOutcome {
             *self
                 .fixed_buffer_probe
-                .get_or_init(probe_fixed_buffer_operation)
+                .get_or_init(|| on_passing_thread(probe_fixed_buffer_operation))
         }
 
         fn provided_group_probe_outcome(&self) -> IoUringProbeOutcome {
             *self
                 .provided_group_probe
-                .get_or_init(probe_provided_buffer_group_operation)
+                .get_or_init(|| on_passing_thread(probe_provided_buffer_group_operation))
         }
 
         fn mapped_buffer_ring_probe_outcome(&self) -> IoUringProbeOutcome {
             *self
                 .mapped_buffer_ring_probe
-                .get_or_init(probe_mapped_buffer_ring_operation)
+                .get_or_init(|| on_passing_thread(probe_mapped_buffer_ring_operation))
         }
 
         fn multishot_recv_probe_outcome(&self) -> IoUringProbeOutcome {
             *self
                 .multishot_recv_probe
-                .get_or_init(probe_multishot_recv_operation)
+                .get_or_init(|| on_passing_thread(probe_multishot_recv_operation))
         }
 
         fn multishot_accept_probe_outcome(&self) -> IoUringProbeOutcome {
             *self
                 .multishot_accept_probe
-                .get_or_init(probe_multishot_accept_operation)
+                .get_or_init(|| on_passing_thread(probe_multishot_accept_operation))
         }
 
         fn sqpoll_probe_outcome(&self) -> IoUringProbeOutcome {
-            *self.sqpoll_probe.get_or_init(probe_sqpoll_ring_creation)
+            *self
+                .sqpoll_probe
+                .get_or_init(|| on_passing_thread(probe_sqpoll_ring_creation))
         }
 
         pub(in crate::runtime::reactor) fn capability_probes(
@@ -1313,7 +1346,7 @@ mod imp {
             if let Some(&outcome) = self.multishot_poll_probe.get() {
                 return outcome;
             }
-            let outcome = probe_multishot_poll_operation();
+            let outcome = on_passing_thread(probe_multishot_poll_operation);
             if matches!(
                 outcome,
                 IoUringProbeOutcome::Supported | IoUringProbeOutcome::Unsupported
@@ -1348,48 +1381,57 @@ mod imp {
             }
         }
 
-        fn submit_poll_add(
+        /// Leaves a new poll to the thread that runs `poll`.
+        ///
+        /// The kernel hands a finished poll to the thread that submitted it and
+        /// interrupts the system call in which that thread waits. A thread that
+        /// only builds a runtime or opens a socket must not get that: its own
+        /// blocking reads would end with `Interrupted` (asupersync-2mc31r).
+        /// A thread that runs `poll` itself, such as the caller of `block_on`
+        /// on a current-thread runtime, still can.
+        fn request_poll(
             &self,
             raw_fd: RawFd,
             interest: Interest,
             user_data: u64,
-            expected_identity: FdIdentity,
+            fd_identity: FdIdentity,
         ) -> io::Result<()> {
             self.ensure_poll_mode_supported(interest)?;
-            let mut ring = self.lock_ring_for_mutation();
-            ring.flush_pending_poll_removes()?;
-            ring.finish_staged_poll_submission()?;
-            let descriptor = duplicate_poll_fd(raw_fd, expected_identity)?;
-            if let Err(err) =
-                submit_poll_entry(&mut ring, descriptor.as_raw_fd(), interest, user_data)
+            self.poll_requests.lock().insert(
+                user_data,
+                PollRequest {
+                    raw_fd,
+                    interest,
+                    fd_identity,
+                },
+            );
+            // Whoever locks the ring after this takes the request along. A
+            // poller that has it already must come back for the request.
+            if self.ring.try_lock().is_none()
+                && let Err(error) = self.wake()
             {
-                if err.kind() != io::ErrorKind::WouldBlock {
-                    return Err(err);
-                }
-                ring.submit()?;
-                submit_poll_entry(&mut ring, descriptor.as_raw_fd(), interest, user_data)?;
+                let _ = self.submit_poll_remove(user_data, is_multishot(interest));
+                return Err(error);
             }
-            // The SQ owns the entry from this point, even if io_uring_enter
-            // fails. Keep its descriptor alive until the kernel consumes it;
-            // the caller may close or reuse raw_fd as soon as we return Err.
-            ring.staged_poll_fd = Some(descriptor);
-            match ring.submit() {
-                Ok(_) => Ok(()),
-                Err(error) => {
-                    // register/modify/rearm will not map this failed poll.
-                    // Retain its cancellation even if the cleanup submission
-                    // also fails; poll retries anything not yet queued.
-                    ring.queue_poll_remove(user_data, is_multishot(interest));
-                    let _ = ring.flush_pending_poll_removes();
-                    Err(error)
-                }
-            }
+            Ok(())
         }
 
         /// Cancels a poll by user_data. A multishot poll is cancelled with AsyncCancel:
         /// a PollRemove that races one of its events fails with EALREADY and leaves it
         /// armed, which only a single-shot poll, completing anyway, can afford.
+        ///
+        /// Unlike a new poll, the calling thread submits this itself: a cancellation
+        /// leaves nothing behind that could complete later, and the kernel lets go of
+        /// a dropped socket at once.
         fn submit_poll_remove(&self, target_user_data: u64, multishot: bool) -> io::Result<()> {
+            if self
+                .poll_requests
+                .lock()
+                .remove(&target_user_data)
+                .is_some()
+            {
+                return Ok(());
+            }
             let mut ring = self.lock_ring_for_mutation();
             ring.queue_poll_remove(target_user_data, multishot);
             ring.flush_pending_poll_removes()
@@ -1637,7 +1679,7 @@ mod imp {
             validate_safe_fd(raw_fd)?;
             let fd_identity = fd_identity(raw_fd)?;
             let poll_user_data = state.allocate_poll_user_data()?;
-            self.submit_poll_add(raw_fd, interest, poll_user_data, fd_identity)?;
+            self.request_poll(raw_fd, interest, poll_user_data, fd_identity)?;
             state.poll_ops.insert(poll_user_data, token);
             state.fds.insert(raw_fd, token);
             state.registrations.insert(
@@ -1647,6 +1689,7 @@ mod imp {
                     interest,
                     active_poll_user_data: Some(poll_user_data),
                     fd_identity,
+                    refusal: None,
                 },
             );
             Ok(())
@@ -1679,12 +1722,21 @@ mod imp {
                 return Err(err);
             }
 
+            // The task that armed the refused poll got only an ERROR event. This
+            // call is its retry, and the place where it can learn the reason.
+            if let Some(errno) = info.refusal {
+                if let Some(info) = state.registrations.get_mut(&token) {
+                    info.refusal = None;
+                }
+                return Err(io::Error::from_raw_os_error(errno));
+            }
+
             if modify_keeps_armed_poll(&info, interest) {
                 return Ok(());
             }
 
             let new_poll_user_data = state.allocate_poll_user_data()?;
-            self.submit_poll_add(info.raw_fd, interest, new_poll_user_data, info.fd_identity)?;
+            self.request_poll(info.raw_fd, interest, new_poll_user_data, info.fd_identity)?;
             if let Some(old_poll_user_data) = info.active_poll_user_data {
                 let _ = self.submit_poll_remove(old_poll_user_data, is_multishot(info.interest));
             }
@@ -1728,68 +1780,99 @@ mod imp {
                 self.wake_rearm_needed.store(false, Ordering::Release);
             }
 
-            ring.wait(timeout)?;
-
-            let mut completions = SmallVec::<[(u64, i32, u32); 64]>::new();
-            for cqe in ring.completion() {
-                completions.push((cqe.user_data(), cqe.result(), cqe.flags()));
-            }
-
             // A wake-poll rearm failure must NOT short-circuit this batch: the
-            // completions already dequeued from the kernel CQ (above) would be
+            // completions already dequeued from the kernel CQ (below) would be
             // lost forever — their poll_ops entries would leak, their
             // active_poll_user_data would stay Some, and no Event would be
             // emitted, permanently hanging the waiting tasks. Capture any rearm
             // error and defer it until after the whole batch is processed and
             // its events are emitted (see the wake_rearm_result handling below).
             let mut wake_rearm_result: io::Result<()> = Ok(());
+            let mut refused = SmallVec::<[(u64, i32); 4]>::new();
             let mut poll_completions = SmallVec::<[(u64, i32, u32); 64]>::new();
-            for (user_data, res, flags) in completions {
-                if user_data == WAKE_USER_DATA {
-                    // Clear the coalescing flag before draining so concurrent
-                    // wake() calls during this drain window enqueue a fresh
-                    // wakeup instead of being suppressed forever.
-                    self.wake_pending.store(false, Ordering::Release);
-                    self.drain_wake_fd();
-                    #[cfg(test)]
-                    {
-                        let observe = self.before_wake_rearm.lock().take();
-                        if let Some(observe) = observe {
-                            observe();
+            let mut timeout = timeout;
+            let mut looked_again = false;
+            loop {
+                refused.extend(self.submit_requested_polls(&mut ring));
+                // Refused polls have to be reported now, so there is no wait then,
+                // and a failure of the same system call must not hide them.
+                if !refused.is_empty() {
+                    timeout = Some(Duration::ZERO);
+                }
+                if let Err(error) = ring.wait(timeout)
+                    && refused.is_empty()
+                    && poll_completions.is_empty()
+                {
+                    self.wake_rearm_needed
+                        .store(wake_rearm_result.is_err(), Ordering::Release);
+                    return Err(error);
+                }
+
+                let mut completions = SmallVec::<[(u64, i32, u32); 64]>::new();
+                for cqe in ring.completion() {
+                    completions.push((cqe.user_data(), cqe.result(), cqe.flags()));
+                }
+
+                let mut woken = false;
+                for (user_data, res, flags) in completions {
+                    if user_data == WAKE_USER_DATA {
+                        woken = true;
+                        // Clear the coalescing flag before draining so concurrent
+                        // wake() calls during this drain window enqueue a fresh
+                        // wakeup instead of being suppressed forever.
+                        self.wake_pending.store(false, Ordering::Release);
+                        self.drain_wake_fd();
+                        #[cfg(test)]
+                        {
+                            let observe = self.before_wake_rearm.lock().take();
+                            if let Some(observe) = observe {
+                                observe();
+                            }
                         }
+                        if let Err(err) = self.rearm_wake_poll(&mut ring) {
+                            wake_rearm_result = Err(err);
+                        }
+                        // br-asupersync-zft20e: a concurrent wake() between
+                        // store(false) and drain_wake_fd() succeeded (set
+                        // wake_pending=true and wrote to eventfd), but its write
+                        // was absorbed by drain. The newly-armed wake poll would
+                        // then never fire (eventfd=0) and future wake() calls
+                        // would early-return on the now-true wake_pending. If
+                        // wake_pending is observed true after rearm, re-publish
+                        // the missed write so the new poll fires.
+                        if self.wake_pending.load(Ordering::Acquire) {
+                            let value: u64 = 1;
+                            let bytes = value.to_ne_bytes();
+                            // SAFETY: wake_fd is owned for the reactor lifetime
+                            // and EFD_NONBLOCK; a buffer-overflow EAGAIN means
+                            // the eventfd already has the maximum counter, so
+                            // the next poll cycle will fire.
+                            let _ = unsafe {
+                                libc::write(
+                                    self.wake_fd.as_raw_fd(),
+                                    bytes.as_ptr().cast::<libc::c_void>(),
+                                    bytes.len(),
+                                )
+                            };
+                        }
+                        continue;
                     }
-                    if let Err(err) = self.rearm_wake_poll(&mut ring) {
-                        wake_rearm_result = Err(err);
+                    if user_data == REMOVE_USER_DATA {
+                        continue;
                     }
-                    // br-asupersync-zft20e: a concurrent wake() between
-                    // store(false) and drain_wake_fd() succeeded (set
-                    // wake_pending=true and wrote to eventfd), but its write
-                    // was absorbed by drain. The newly-armed wake poll would
-                    // then never fire (eventfd=0) and future wake() calls
-                    // would early-return on the now-true wake_pending. If
-                    // wake_pending is observed true after rearm, re-publish
-                    // the missed write so the new poll fires.
-                    if self.wake_pending.load(Ordering::Acquire) {
-                        let value: u64 = 1;
-                        let bytes = value.to_ne_bytes();
-                        // SAFETY: wake_fd is owned for the reactor lifetime
-                        // and EFD_NONBLOCK; a buffer-overflow EAGAIN means
-                        // the eventfd already has the maximum counter, so
-                        // the next poll cycle will fire.
-                        let _ = unsafe {
-                            libc::write(
-                                self.wake_fd.as_raw_fd(),
-                                bytes.as_ptr().cast::<libc::c_void>(),
-                                bytes.len(),
-                            )
-                        };
-                    }
-                    continue;
+                    poll_completions.push((user_data, res, flags));
                 }
-                if user_data == REMOVE_USER_DATA {
-                    continue;
+
+                // The wait may have ended for a poll that another thread requested
+                // meanwhile. Submit it and look once more without waiting: a source
+                // that is ready already is then reported by this call, as epoll
+                // does. Only once, so that a stream of requests cannot hold the
+                // events back.
+                if looked_again || !woken || self.poll_requests.lock().is_empty() {
+                    break;
                 }
-                poll_completions.push((user_data, res, flags));
+                looked_again = true;
+                timeout = Some(Duration::ZERO);
             }
 
             // Publish a failed rearm before releasing the ring. A competing
@@ -1800,11 +1883,15 @@ mod imp {
 
             let mut emitted_events = SmallVec::<[Event; 64]>::new();
             let mut deferred_poll_removes = SmallVec::<[u64; 16]>::new();
-            if !poll_completions.is_empty() {
+            if !refused.is_empty() || !poll_completions.is_empty() {
                 let mut state = self.state.lock();
+                state.note_refused_polls(&refused);
+                let refused = refused
+                    .into_iter()
+                    .map(|(user_data, errno)| (user_data, -errno, 0));
                 self.complete_poll_batch_locked(
                     &mut state,
-                    poll_completions,
+                    refused.chain(poll_completions),
                     &mut emitted_events,
                     &mut deferred_poll_removes,
                 );
@@ -3048,13 +3135,16 @@ mod imp {
                 .register(&left, live, Interest::READABLE)
                 .expect("register live token should succeed");
 
+            let raw_fd = reactor.wake_fd.as_raw_fd();
+            let unknown = PollRequest {
+                raw_fd,
+                interest: Interest::READABLE,
+                fd_identity: fd_identity(raw_fd).expect("wake descriptor identity"),
+            };
             reactor
-                .submit_poll_add(
-                    reactor.wake_fd.as_raw_fd(),
-                    Interest::READABLE,
-                    4242,
-                    fd_identity(reactor.wake_fd.as_raw_fd()).expect("wake descriptor identity"),
-                )
+                .ring
+                .lock()
+                .submit_poll_add(4242, &unknown)
                 .expect("unknown poll add should succeed");
             reactor.wake().expect("wake should succeed");
 
@@ -3436,6 +3526,7 @@ mod imp {
             reactor
                 .register(&left, token, Interest::READABLE)
                 .expect("register read");
+            submit_registered(&reactor);
             std::io::Write::write_all(&mut right, b"ready").expect("publish readable data");
             reactor.wake().expect("queue wake completion");
             {
@@ -3486,6 +3577,7 @@ mod imp {
                 return;
             };
 
+            submit_registered(&reactor);
             for _ in 0..32 {
                 reactor.wake().expect("wake should succeed");
             }
@@ -3573,13 +3665,15 @@ mod imp {
             }
 
             let (left, mut right) = UnixStream::pair().expect("unix stream pair");
+            let request = PollRequest {
+                raw_fd: left.as_raw_fd(),
+                interest: Interest::READABLE,
+                fd_identity: fd_identity(left.as_raw_fd()).expect("poll descriptor identity"),
+            };
             reactor
-                .submit_poll_add(
-                    left.as_raw_fd(),
-                    Interest::READABLE,
-                    77_777,
-                    fd_identity(left.as_raw_fd()).expect("poll descriptor identity"),
-                )
+                .ring
+                .lock()
+                .submit_poll_add(77_777, &request)
                 .expect("poll add should flush and retry when the SQ is full");
             std::io::Write::write_all(&mut right, b"x").expect("write should succeed");
 
@@ -3708,6 +3802,36 @@ mod imp {
             seen
         }
 
+        /// One poll cycle without a wait: this thread arms the wake poll and
+        /// submits what was registered. Nothing may be ready yet.
+        fn submit_registered(reactor: &IoUringReactor) {
+            let mut events = Events::with_capacity(4);
+            reactor
+                .poll(&mut events, Some(Duration::ZERO))
+                .expect("submit the requested polls");
+            assert!(events.is_empty(), "nothing is ready yet: {events:?}");
+            assert!(reactor.poll_requests.lock().is_empty());
+        }
+
+        /// One poll cycle in which the kernel refuses the poll of `token`: the
+        /// task gets one ERROR event, and its next `modify` the reason.
+        fn assert_refused(reactor: &IoUringReactor, token: Token) {
+            let mut events = Events::with_capacity(4);
+            reactor
+                .poll(&mut events, Some(Duration::ZERO))
+                .expect("a refused poll is reported, not lost in an error");
+            assert_eq!(events.len(), 1, "{events:?}");
+            let event = events.iter().next().expect("one event");
+            assert_eq!(event.token, token);
+            assert!(event.is_error());
+            assert_eq!(active_poll_user_data_for_token(reactor, token), None);
+            let error = reactor
+                .modify(token, edge_interest())
+                .expect_err("the retry learns why");
+            assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
+            assert_eq!(active_poll_user_data_for_token(reactor, token), None);
+        }
+
         /// Reads completions straight off the ring, bypassing `poll`, until the
         /// first one for `user_data` (with `last_only`, the first one without
         /// `IORING_CQE_F_MORE`) or until `EDGE_WAIT` passes. Completions of
@@ -3784,6 +3908,7 @@ mod imp {
                 "a one-shot registration never runs the multishot probe"
             );
             let oneshot = active_poll_user_data_for_token(&reactor, key).expect("armed poll");
+            submit_registered(&reactor);
 
             std::io::Write::write_all(&mut right, b"x").expect("write should succeed");
             let (result, flags) = raw_cqe_for(&reactor, oneshot, false)
@@ -3906,6 +4031,7 @@ mod imp {
                 .register(&left, key, edge_interest())
                 .expect("an edge registration should be accepted");
             let multishot = active_poll_user_data_for_token(&reactor, key).expect("multishot");
+            submit_registered(&reactor);
 
             reactor
                 .modify(key, Interest::READABLE)
@@ -3951,6 +4077,7 @@ mod imp {
                 .register(&left, key, edge_interest())
                 .expect("an edge registration should be accepted");
             let multishot = active_poll_user_data_for_token(&reactor, key).expect("multishot");
+            submit_registered(&reactor);
 
             reactor.deregister(key).expect("deregister should succeed");
             assert_eq!(tracked_poll_op_count(&reactor), 0);
@@ -3980,6 +4107,7 @@ mod imp {
                 .register(&left, key, edge_interest())
                 .expect("an edge registration should be accepted");
             let original = active_poll_user_data_for_token(&reactor, key).expect("multishot");
+            submit_registered(&reactor);
 
             // Stand in for the kernel ending the multishot poll with readiness,
             // as it does when it cannot post a completion with F_MORE.
@@ -4033,6 +4161,7 @@ mod imp {
                 .register(&left, key, interest)
                 .expect("registration should be accepted");
             let original = active_poll_user_data_for_token(reactor, key).expect("armed poll");
+            submit_registered(reactor);
 
             // Cancel the real kernel request without retiring its registration.
             // Its final ECANCELED is equivalent to an external cancellation.
@@ -4226,6 +4355,7 @@ mod imp {
                     interest,
                     active_poll_user_data: Some(user_data),
                     fd_identity: FdIdentity::synthetic(),
+                    refusal: None,
                 },
             );
             state
@@ -4433,12 +4563,15 @@ mod imp {
             let original_fd = source.as_raw_fd();
             let identity = fd_identity(original_fd).expect("original identity");
             let token = Token::new(8_201);
+            submit_registered(&reactor);
             reactor.ring.lock().fail_submissions = true;
 
-            let error = reactor
+            reactor
                 .register(&source, token, edge_interest())
-                .expect_err("inject failure after PollAdd enters the SQ");
-            assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
+                .expect("the polling thread submits this");
+            // Inject the failure after PollAdd enters the SQ.
+            assert_refused(&reactor, token);
+            reactor.deregister(token).expect("give up the failed poll");
             assert_eq!(reactor.registration_count(), 0);
             assert_eq!(tracked_poll_op_count(&reactor), 0);
             {
@@ -4453,7 +4586,7 @@ mod imp {
                 );
             }
             assert_eq!(fd_identity(original_fd).unwrap(), identity);
-            nix::unistd::write(&source, b"x").expect("failed register must not close original");
+            nix::unistd::write(&source, b"x").expect("a failed poll must not close original");
             old_peer
                 .set_read_timeout(Some(EDGE_WAIT))
                 .expect("bounded read");
@@ -4494,12 +4627,15 @@ mod imp {
             };
             let (local, mut peer) = nonblocking_pair();
             let token = Token::new(8_205);
+            submit_registered(&reactor);
             reactor.ring.lock().fail_after_next_submit = true;
 
-            let error = reactor
+            reactor
                 .register(&local, token, edge_interest())
-                .expect_err("report failure after the kernel actually consumed PollAdd");
-            assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
+                .expect("the polling thread submits this");
+            // Report the failure after the kernel actually consumed PollAdd.
+            assert_refused(&reactor, token);
+            reactor.deregister(token).expect("give up the failed poll");
             assert_eq!(reactor.registration_count(), 0);
             assert_eq!(tracked_poll_op_count(&reactor), 0);
             {
@@ -4540,7 +4676,7 @@ mod imp {
         }
 
         #[test]
-        fn failed_poll_replacement_preserves_original_readiness_and_cleans_new_poll() {
+        fn failed_poll_replacement_reports_once_and_loses_no_readiness() {
             let Some(reactor) = edge_reactor_or_skip() else {
                 return;
             };
@@ -4550,29 +4686,32 @@ mod imp {
                 .register(&local, token, edge_interest())
                 .expect("register");
             let original = active_poll_user_data_for_token(&reactor, token).unwrap();
+            submit_registered(&reactor);
             reactor.ring.lock().fail_submissions = true;
 
-            let error = reactor
+            reactor
                 .modify(token, edge_interest())
-                .expect_err("replacement submission fails after its SQ push");
-            assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
-            assert_eq!(
-                active_poll_user_data_for_token(&reactor, token),
-                Some(original)
-            );
-            assert_eq!(tracked_poll_op_count(&reactor), 1);
+                .expect("the polling thread submits the replacement");
+            let failed = active_poll_user_data_for_token(&reactor, token).unwrap();
+            assert_ne!(failed, original);
+            assert_refused(&reactor, token);
+            assert_eq!(reactor.registration_count(), 1);
             {
                 let mut ring = reactor.ring.lock();
                 assert_eq!(
                     ring.submission().len(),
-                    2,
-                    "failed replacement and cleanup queued"
+                    3,
+                    "the end of the original, the failed replacement and its cleanup"
                 );
                 assert!(ring.staged_poll_fd.is_some());
             }
 
+            // This byte arrives while neither poll is armed.
+            std::io::Write::write_all(&mut peer, b"x").expect("make the socket readable");
             reactor.ring.lock().fail_submissions = false;
-            std::io::Write::write_all(&mut peer, b"x").expect("make original readable");
+            reactor
+                .modify(token, edge_interest())
+                .expect("the reason is reported only once");
             let seen = readiness_for(&reactor, token, EDGE_WAIT, true);
             assert_eq!(
                 seen.len(),
@@ -4581,13 +4720,12 @@ mod imp {
             );
             assert!(seen[0].is_readable() && !seen[0].is_error());
             assert_eq!(drain_readable(&local), 1);
-            assert_eq!(
-                active_poll_user_data_for_token(&reactor, token),
-                Some(original)
-            );
+            let quiet = readiness_for(&reactor, token, EDGE_QUIET, false);
+            assert!(quiet.is_empty(), "both ended polls stay silent: {quiet:?}");
+            assert_eq!(tracked_poll_op_count(&reactor), 1);
             assert!(reactor.ring.lock().staged_poll_fd.is_none());
 
-            reactor.deregister(token).expect("release original poll");
+            reactor.deregister(token).expect("release the last poll");
             drop(local);
             assert_peer_eof_after_cleanup(&reactor, &mut peer);
             assert_eq!(tracked_poll_op_count(&reactor), 0);
@@ -4604,6 +4742,7 @@ mod imp {
                 .register(&local, token, edge_interest())
                 .expect("register");
             let original = active_poll_user_data_for_token(&reactor, token).unwrap();
+            submit_registered(&reactor);
             reactor
                 .submit_poll_remove(original, true)
                 .expect("end the original poll");
@@ -4631,10 +4770,8 @@ mod imp {
                 let mut state = reactor.state.lock();
                 reactor.rearm_poll_locked(&mut state, token, &mut emitted, &mut removes);
             }
-            assert_eq!(emitted.len(), 1);
-            assert_eq!(emitted[0].token, token);
-            assert!(emitted[0].is_error());
-            assert_eq!(active_poll_user_data_for_token(&reactor, token), None);
+            assert!(emitted.is_empty(), "the next poll cycle submits it");
+            assert_refused(&reactor, token);
             assert_eq!(tracked_poll_op_count(&reactor), 0);
             {
                 let mut ring = reactor.ring.lock();
@@ -4673,6 +4810,7 @@ mod imp {
                 reactor
                     .register(&local, token, edge_interest())
                     .expect("register");
+                submit_registered(&reactor);
                 {
                     let mut ring = reactor.ring.lock();
                     if full_queue {
@@ -4711,6 +4849,7 @@ mod imp {
             let Some(reactor) = new_or_skip() else {
                 return;
             };
+            submit_registered(&reactor);
             reactor.wake().expect("complete the initial wake poll");
             let (result, flags) = raw_cqe_for(&reactor, WAKE_USER_DATA, true).expect("wake CQE");
             assert!(result >= 0 && !cqueue::more(flags));
@@ -4809,6 +4948,20 @@ mod imp {
                 self.poll_ops.get(&user_data).copied()
             } else {
                 self.poll_ops.remove(&user_data)
+            }
+        }
+
+        /// Keeps the errors of polls that could not be submitted for `modify`.
+        /// A descriptor that is gone needs none: its registration is dropped.
+        fn note_refused_polls(&mut self, refused: &[(u64, i32)]) {
+            for &(user_data, errno) in refused {
+                if let Some(token) = self.poll_ops.get(&user_data)
+                    && let Some(info) = self.registrations.get_mut(token)
+                    && info.active_poll_user_data == Some(user_data)
+                    && !is_terminal_fd_errno(errno)
+                {
+                    info.refusal = Some(errno);
+                }
             }
         }
     }
@@ -4916,6 +5069,7 @@ mod imp {
                     interest,
                     active_poll_user_data: Some(active_poll_user_data),
                     fd_identity: FdIdentity::synthetic(),
+                    refusal: None,
                 },
             );
         }
@@ -5009,7 +5163,7 @@ mod imp {
                 return;
             }
             let armed = state.allocate_poll_user_data().and_then(|user_data| {
-                self.submit_poll_add(info.raw_fd, info.interest, user_data, info.fd_identity)
+                self.request_poll(info.raw_fd, info.interest, user_data, info.fd_identity)
                     .map(|()| user_data)
             });
             match armed {
@@ -5120,6 +5274,36 @@ mod imp {
             Ok(())
         }
 
+        /// Submits one poll. Only the thread that runs `poll` calls this.
+        fn submit_poll_add(&mut self, user_data: u64, request: &PollRequest) -> io::Result<()> {
+            self.flush_pending_poll_removes()?;
+            self.finish_staged_poll_submission()?;
+            let descriptor = duplicate_poll_fd(request.raw_fd, request.fd_identity)?;
+            let raw_fd = descriptor.as_raw_fd();
+            if let Err(err) = submit_poll_entry(self, raw_fd, request.interest, user_data) {
+                if err.kind() != io::ErrorKind::WouldBlock {
+                    return Err(err);
+                }
+                self.submit()?;
+                submit_poll_entry(self, raw_fd, request.interest, user_data)?;
+            }
+            // The SQ owns the entry from this point, even if io_uring_enter
+            // fails. Keep its descriptor alive until the kernel consumes it;
+            // the owner may close or reuse request.raw_fd at any time.
+            self.staged_poll_fd = Some(descriptor);
+            match self.submit() {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    // The registration will not keep this failed poll. Retain
+                    // its cancellation even if the cleanup submission also
+                    // fails; poll retries anything not yet queued.
+                    self.queue_poll_remove(user_data, is_multishot(request.interest));
+                    let _ = self.flush_pending_poll_removes();
+                    Err(error)
+                }
+            }
+        }
+
         fn queue_poll_remove(&mut self, user_data: u64, multishot: bool) {
             for pending in &mut self.pending_poll_removes {
                 if pending.0 == user_data {
@@ -5219,6 +5403,20 @@ mod imp {
     }
 
     impl IoUringReactor {
+        /// Submits what `request_poll` has left here, with the ring held, and
+        /// returns the polls that failed as `(user_data, errno)`. An error
+        /// without a number means that the queue is still full.
+        fn submit_requested_polls(&self, ring: &mut RingState) -> SmallVec<[(u64, i32); 4]> {
+            let requests = std::mem::take(&mut *self.poll_requests.lock());
+            let mut refused = SmallVec::new();
+            for (user_data, request) in requests {
+                if let Err(error) = ring.submit_poll_add(user_data, &request) {
+                    refused.push((user_data, error.raw_os_error().unwrap_or(libc::EAGAIN)));
+                }
+            }
+            refused
+        }
+
         /// Interrupts a blocking poll before waiting for its ring lock.
         ///
         /// Direct backend callers need the same progress guarantee as callers
@@ -5291,8 +5489,8 @@ mod imp {
                     }
                     completed
                 });
-                // Keep the submitting thread alive for the subsequent
-                // readiness assertions: thread exit can cancel its PollAdds.
+                // The next poll cycle, on this thread, submits what the
+                // mutation requests. The poller's exit can cancel its PollAdds.
                 let result = mutate();
                 let _ = mutated_tx.send(());
                 let mutated = watchdog.join().expect("watchdog panicked");
@@ -5347,6 +5545,40 @@ mod imp {
 
             right.write_all(b"ready").expect("publish readable data");
             expect_readiness(&reactor, events, token, Interest::READABLE);
+            reactor.deregister(token).expect("deregister source");
+        }
+
+        /// As epoll does. The poll must not return empty for the wake-up that
+        /// the registration needed, and leave the event to the next call.
+        #[test]
+        fn a_blocked_poll_reports_a_ready_source_registered_meanwhile() {
+            let Some(reactor) = tests::new_or_skip() else {
+                return;
+            };
+            let reactor = std::sync::Arc::new(reactor);
+            let (left, mut right) = UnixStream::pair().expect("unix stream pair");
+            right.write_all(b"ready").expect("publish readable data");
+            let left = std::sync::Arc::new(left);
+            let token = Token::new(804);
+            // Runs while the poll handles its wake-up. Its first look at the
+            // requests is over by then, so only a second one finds the source.
+            let (registrar, source) = (reactor.clone(), left.clone());
+            *reactor.before_wake_rearm.lock() = Some(Box::new(move || {
+                registrar
+                    .register(&*source, token, Interest::READABLE)
+                    .expect("register during the poll");
+            }));
+            reactor.wake().expect("wake the poll");
+            let mut events = Events::with_capacity(4);
+            reactor
+                .poll(&mut events, Some(Duration::from_secs(10)))
+                .expect("poll");
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.token == token && event.ready.is_readable()),
+                "the blocked poll returned without the source: {events:?}"
+            );
             reactor.deregister(token).expect("deregister source");
         }
 

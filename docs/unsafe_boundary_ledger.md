@@ -221,7 +221,10 @@ support nor cleanup behavior.
 The same row covers the runtime poll submission repair for
 `asupersync-46kfli`. Its narrow `F_DUPFD_CLOEXEC` helper receives a raw descriptor
 from `Source`, creates one owned duplicate without closing the original, and
-checks the duplicate against the registration's captured file identity. A queued
+checks the duplicate against the registration's captured file identity. The thread
+that runs `poll` does this, not the one that registers (`asupersync-2mc31r`): a
+request waits by descriptor number and identity until then, and a request withdrawn
+before that never reaches the kernel. A queued
 poll keeps that duplicate even if submission fails. The runtime ring has no
 SQPOLL and uses plain PollAdd without ASYNC, LINK or DRAIN flags: after a submit
 syscall returns with an empty SQ, the kernel has resolved every submitted file
@@ -234,7 +237,7 @@ then belongs to the SQ across syscall failures. Plain PollAdd installs a live
 poll in the kernel cancellation hash before a following cancellation is issued;
 future changes to submission flags must re-establish this ordering. Native
 regressions must show that failed registration tolerates exact descriptor reuse,
-failed replacement preserves the old registration, rearm and deregistration
+failed replacement keeps the registration and loses no readiness, rearm and deregistration
 failures eventually release kernel-held socket references, and a queued wake
 poll is not duplicated. Source review and locator checks do not execute these
 proofs. This repair adds duplication, identity `fstat`, and close work per arm;

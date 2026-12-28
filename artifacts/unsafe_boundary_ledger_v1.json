@@ -4102,147 +4102,147 @@
         },
         {
           "kind": "unsafe_block",
-          "line": 95,
+          "line": 117,
           "pattern": "if unsafe { ring.submission().push(entry) }.is_err() {"
         },
         {
           "kind": "unsafe_block",
-          "line": 126,
+          "line": 148,
           "pattern": "Ok(unsafe { OwnedFd::from_raw_fd(result) })"
         },
         {
           "kind": "unsafe_block",
-          "line": 148,
+          "line": 170,
           "pattern": "let mapping = unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 163,
+          "line": 185,
           "pattern": "let _ = unsafe { libc::munmap(mapping, allocation_len) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 191,
+          "line": 213,
           "pattern": "unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 210,
+          "line": 232,
           "pattern": "let _ = unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 279,
+          "line": 301,
           "pattern": "if let Err(error) = unsafe { ring.submitter().register_buffers(&[io_vec]) } {"
         },
         {
           "kind": "unsafe_block",
-          "line": 474,
+          "line": 496,
           "pattern": "if let Err(error) = unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 848,
+          "line": 870,
           "pattern": "if unsafe { libc::fcntl(raw_fd, libc::F_GETFD) } == -1 {"
         },
         {
           "kind": "unsafe_block",
-          "line": 853,
+          "line": 875,
           "pattern": "let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };"
-        },
-        {
-          "kind": "unsafe_block",
-          "line": 854,
-          "pattern": "if unsafe { libc::fstat(raw_fd, &mut stat_buf) } != 0 {"
         },
         {
           "kind": "unsafe_block",
           "line": 876,
+          "pattern": "if unsafe { libc::fstat(raw_fd, &mut stat_buf) } != 0 {"
+        },
+        {
+          "kind": "unsafe_block",
+          "line": 898,
           "pattern": "let link_len = unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 967,
+          "line": 989,
           "pattern": "let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };"
         },
         {
           "kind": "unsafe_block",
-          "line": 968,
+          "line": 990,
           "pattern": "if unsafe { libc::fstat(raw_fd, &raw mut stat_buf) } != 0 {"
         },
         {
           "kind": "unsafe_block",
-          "line": 1403,
+          "line": 1445,
           "pattern": "unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 1497,
+          "line": 1539,
           "pattern": "match unsafe { ring.submitter().register_buffers(&io_vecs) } {"
         },
         {
           "kind": "unsafe_block",
-          "line": 1779,
+          "line": 1850,
           "pattern": "let _ = unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 1850,
+          "line": 1937,
           "pattern": "unsafe { libc::write(fd, bytes.as_ptr().cast::<libc::c_void>(), bytes.len()) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 1900,
+          "line": 1987,
           "pattern": "unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 1960,
+          "line": 2047,
           "pattern": "unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 2029,
+          "line": 2116,
           "pattern": "let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 2034,
+          "line": 2121,
           "pattern": "let owned = unsafe { OwnedFd::from_raw_fd(fd) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 2739,
+          "line": 2826,
           "pattern": "let pushed = unsafe { ring.submission().push(&entry) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 2834,
+          "line": 2921,
           "pattern": "let stale_fd = unsafe { libc::dup(old_sock.as_raw_fd()) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 2847,
+          "line": 2934,
           "pattern": "unsafe { libc::dup2(new_sock.as_raw_fd(), stale_fd) },"
         },
         {
           "kind": "unsafe_block",
-          "line": 2868,
+          "line": 2955,
           "pattern": "let _ = unsafe { libc::close(stale_fd) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 3494,
+          "line": 3586,
           "pattern": "let n = unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 3521,
+          "line": 3613,
           "pattern": "let n = unsafe {"
         },
         {
           "kind": "unsafe_block",
-          "line": 5181,
+          "line": 5365,
           "pattern": "let descriptor = unsafe {"
         }
       ]

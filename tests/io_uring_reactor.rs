@@ -775,3 +775,149 @@ fn events_fire_again_after_explicit_rearm() {
 
     reactor.deregister(token).unwrap();
 }
+
+// =========================================================================
+// Threads that only use the runtime
+// =========================================================================
+
+/// Waits until the thread behind `/proc/<path>/syscall` sleeps in a read. The
+/// standard library reads a socket with `recvfrom`.
+fn wait_until_parked_in_read(syscall: &std::path::Path) {
+    let read = [libc::SYS_read, libc::SYS_recvfrom].map(|number| format!("{number} "));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = std::fs::read_to_string(syscall).unwrap();
+        if read.iter().any(|number| now.starts_with(number.as_str())) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reader never parked in read: {now}"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The kernel interrupts the thread that submitted a poll when that poll
+/// completes. The thread that builds a multi-thread runtime and waits for its
+/// sockets in `block_on` is no worker, so its own blocking reads must not end
+/// with `Interrupted` (asupersync-2mc31r).
+#[test]
+fn a_blocking_read_outside_the_workers_is_not_interrupted() {
+    let runtime = asupersync::runtime::RuntimeBuilder::multi_thread()
+        .worker_threads(2)
+        .with_reactor(Arc::new(IoUringReactor::new().unwrap()))
+        .build()
+        .unwrap();
+    let listener = runtime
+        .block_on(asupersync::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let this_thread = std::fs::read_link("/proc/thread-self").unwrap();
+    let syscall = std::path::Path::new("/proc")
+        .join(this_thread)
+        .join("syscall");
+
+    for round in 0..20 {
+        // This thread, not a worker, asks for the listener's readiness.
+        runtime.block_on(std::future::poll_fn(|cx| {
+            assert!(listener.poll_accept(cx).is_pending());
+            std::task::Poll::Ready(())
+        }));
+
+        let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        // With a timeout the kernel does not restart an interrupted read.
+        reader
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let syscall = syscall.clone();
+        let client = thread::spawn(move || {
+            wait_until_parked_in_read(&syscall);
+            let client = TcpStream::connect(addr).unwrap();
+            thread::sleep(Duration::from_millis(20));
+            writer.write_all(b"x").unwrap();
+            client
+        });
+
+        let mut byte = [0_u8; 1];
+        let read = reader.read(&mut byte);
+        let client = client.join().unwrap();
+        assert_eq!(read.map_err(|error| error.kind()), Ok(1), "round {round}");
+        assert_eq!(&byte, b"x");
+
+        let (_accepted, peer) = runtime.block_on(listener.accept()).unwrap();
+        assert_eq!(peer, client.local_addr().unwrap());
+    }
+}
+
+/// Reads one byte on this thread with a time limit, so that the kernel does
+/// not restart the read if it interrupts it. The byte comes 300 ms after the
+/// thread has parked: a closed ring interrupts its threads only when the
+/// kernel's worker gets to it.
+fn assert_this_thread_reads_in_peace(after: &str) {
+    let this_thread = std::fs::read_link("/proc/thread-self").unwrap();
+    let syscall = std::path::Path::new("/proc")
+        .join(this_thread)
+        .join("syscall");
+    let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    reader
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let writing = thread::spawn(move || {
+        wait_until_parked_in_read(&syscall);
+        thread::sleep(Duration::from_millis(300));
+        writer.write_all(b"x").unwrap();
+    });
+    let mut byte = [0_u8; 1];
+    let read = reader.read(&mut byte);
+    writing.join().unwrap();
+    assert_eq!(read.map_err(|error| error.kind()), Ok(1), "after {after}");
+    assert_eq!(&byte, b"x");
+}
+
+/// A thread is attached to a ring by opening it, and closing the ring
+/// interrupts it. So the thread that builds a runtime, lets its workers do all
+/// the work and drops it must not have opened the ring (asupersync-2mc31r).
+#[test]
+fn a_finished_runtime_does_not_interrupt_the_thread_that_built_it() {
+    for round in 0..5 {
+        let runtime = asupersync::runtime::RuntimeBuilder::multi_thread()
+            .worker_threads(2)
+            .with_reactor(Arc::new(IoUringReactor::new().unwrap()))
+            .build()
+            .unwrap();
+        let (address, bound) = std::sync::mpsc::channel();
+        let served = runtime.handle().spawn(async move {
+            let listener = asupersync::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap();
+            address.send(listener.local_addr().unwrap()).unwrap();
+            listener.accept().await.unwrap().1
+        });
+        let client = TcpStream::connect(bound.recv().unwrap()).unwrap();
+        assert_eq!(runtime.block_on(served), client.local_addr().unwrap());
+        assert!(runtime.shutdown_timeout(Duration::from_secs(10)));
+        assert_this_thread_reads_in_peace(&format!("the end of runtime {round}"));
+    }
+}
+
+/// The first persistent edge-triggered registration probes the kernel with a
+/// ring of its own and closes it. The registering thread must not have opened
+/// that ring either.
+#[test]
+fn a_probe_of_the_kernel_does_not_interrupt_the_registering_thread() {
+    for round in 0..5 {
+        let reactor = IoUringReactor::new().unwrap();
+        let (local, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let token = Token::new(round);
+        reactor
+            .register(
+                &FdSource::from_raw(local.as_raw_fd()),
+                token,
+                Interest::READABLE | Interest::EDGE_TRIGGERED,
+            )
+            .unwrap();
+        assert_this_thread_reads_in_peace(&format!("the probe of round {round}"));
+        reactor.deregister(token).unwrap();
+    }
+}
