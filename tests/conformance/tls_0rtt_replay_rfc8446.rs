@@ -839,8 +839,8 @@ Xg9lOuhkQdFEb9ak2cOw
     /// Client ticket store: rustls's `ClientSessionMemoryCache`, plus a note
     /// of each ticket's max_early_data_size. The stale-ticket study moves each
     /// ticket's receipt time back with rustls's public `rewind_epoch`; the
-    /// HelloRetryRequest study answers `kx_hint` with secp384r1, so the client
-    /// sends its only key share for a group the server does not pick first.
+    /// HelloRetryRequest study answers `kx_hint` with X25519, so the client
+    /// sends its only key share for a group that rustls ranks behind secp384r1.
     #[derive(Debug)]
     struct TicketLedger {
         tickets: ClientSessionMemoryCache,
@@ -1094,7 +1094,7 @@ Xg9lOuhkQdFEb9ak2cOw
             ..Self::ZERO_RTT
         };
         const RETRY: Self = Self {
-            retry_group: Some(NamedGroup::secp384r1),
+            retry_group: Some(NamedGroup::X25519),
             ..Self::ZERO_RTT
         };
     }
@@ -2531,9 +2531,9 @@ Xg9lOuhkQdFEb9ak2cOw
             ));
         }
         let initial_shares = key_share_groups(initial, "ClientHello1")?;
-        if initial_shares != [wire::GROUP_SECP384R1] {
+        if initial_shares != [wire::GROUP_X25519] {
             return Err(format!(
-                "ClientHello1 key shares {initial_shares:#06x?}, expected only secp384r1 (the ClientSessionStore kx_hint)"
+                "ClientHello1 key shares {initial_shares:#06x?}, expected only x25519 (the ClientSessionStore kx_hint)"
             ));
         }
         if retried.has(wire::EXT_EARLY_DATA) {
@@ -2543,14 +2543,14 @@ Xg9lOuhkQdFEb9ak2cOw
             ));
         }
         let retried_shares = key_share_groups(retried, "ClientHello2")?;
-        if retried_shares != [wire::GROUP_X25519] {
+        if retried_shares != [wire::GROUP_SECP384R1] {
             return Err(format!(
-                "ClientHello2 key shares {retried_shares:#06x?}, expected one share for the requested group x25519"
+                "ClientHello2 key shares {retried_shares:#06x?}, expected one share for the requested group secp384r1"
             ));
         }
         Ok(format!(
-            "ClientHello1 offered early_data with one secp384r1 share; ClientHello2 dropped \
-             early_data, sent one x25519 share{}",
+            "ClientHello1 offered early_data with one x25519 share; ClientHello2 dropped \
+             early_data, sent one secp384r1 share{}",
             if retried.has(wire::EXT_PRE_SHARED_KEY) {
                 " and kept pre_shared_key"
             } else {

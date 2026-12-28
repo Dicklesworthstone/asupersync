@@ -29,6 +29,24 @@
 //! consumer that must not link ring use a different provider, for example a
 //! pure-Rust one.
 //!
+//! # Key Exchange
+//!
+//! Since version 0.23.49 a rustls server takes the strongest group that both
+//! sides support, whatever the client prefers: a post-quantum group first, then
+//! secp384r1, then X25519 and secp256r1. ring has no post-quantum group, so a
+//! server with the ring provider takes secp384r1. A TLS 1.3 client that knows
+//! secp384r1 but sent its key share for X25519, as OpenSSL does by default, then
+//! has to send a second ClientHello. That costs a round trip, and the server
+//! accepts no early data after it.
+//!
+//! Another provider for the acceptor avoids the second ClientHello:
+//!
+//! - one with X25519MLKEM768, for clients that offer it, as OpenSSL does since
+//!   3.5;
+//! - [`ring_crypto_provider`] with secp384r1 taken out of its `kx_groups`. That
+//!   gives up the strongest group that ring has, and a client that knows no
+//!   other is refused.
+//!
 //! # Client Example
 //!
 //! ```ignore

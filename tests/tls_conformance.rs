@@ -422,6 +422,110 @@ RLNNF5SAMOuWaoMVh8hVa/V8Fg==
         assert_eq!(server.sni_hostname(), Some("localhost"));
     }
 
+    /// Completes a TLS 1.3 handshake in memory and returns what the server reports about it.
+    fn key_exchange(
+        client: std::sync::Arc<rustls::ClientConfig>,
+        server: std::sync::Arc<rustls::ServerConfig>,
+    ) -> (rustls::HandshakeKind, rustls::NamedGroup) {
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut client = rustls::ClientConnection::new(client, name).unwrap();
+        let mut server = rustls::ServerConnection::new(server).unwrap();
+        for _ in 0..8 {
+            let mut flight = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut flight).unwrap();
+            }
+            let mut unread = flight.as_slice();
+            while !unread.is_empty() {
+                server.read_tls(&mut unread).unwrap();
+                server.process_new_packets().unwrap();
+            }
+            let mut flight = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut flight).unwrap();
+            }
+            let mut unread = flight.as_slice();
+            while !unread.is_empty() {
+                client.read_tls(&mut unread).unwrap();
+                client.process_new_packets().unwrap();
+            }
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        let kind = server.handshake_kind().unwrap();
+        assert_eq!(client.handshake_kind(), Some(kind));
+        let group = server.negotiated_key_exchange_group().unwrap().name();
+        (kind, group)
+    }
+
+    #[test]
+    fn our_client_reaches_our_server_without_a_retry() {
+        let (kind, _) = key_exchange(
+            make_connector().config().clone(),
+            make_acceptor().config().clone(),
+        );
+        assert_eq!(kind, rustls::HandshakeKind::Full);
+    }
+
+    /// A client that sends its key share for X25519 and knows secp384r1 too, as OpenSSL does.
+    fn client_with_an_x25519_share() -> std::sync::Arc<rustls::ClientConfig> {
+        use rustls::NamedGroup::{X25519, secp256r1, secp384r1};
+
+        let mut provider = asupersync::tls::ring_crypto_provider();
+        let order = [X25519, secp256r1, secp384r1];
+        provider
+            .kx_groups
+            .sort_by_key(|group| order.iter().position(|name| *name == group.name()));
+        let offered: Vec<_> = provider
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(offered, order);
+        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAnyCert))
+            .with_no_client_auth();
+        std::sync::Arc::new(config)
+    }
+
+    /// rustls takes the strongest common group since 0.23.49. If this test turns red, the section
+    /// on the key exchange in `asupersync::tls` is out of date as well.
+    #[test]
+    fn a_client_with_an_x25519_share_needs_a_second_hello() {
+        assert_eq!(
+            key_exchange(
+                client_with_an_x25519_share(),
+                make_acceptor().config().clone()
+            ),
+            (
+                rustls::HandshakeKind::FullWithHelloRetryRequest,
+                rustls::NamedGroup::secp384r1
+            )
+        );
+    }
+
+    /// The way around it that the documentation of `asupersync::tls` names.
+    #[test]
+    fn an_acceptor_without_secp384r1_takes_the_x25519_share() {
+        let mut provider = asupersync::tls::ring_crypto_provider();
+        provider
+            .kx_groups
+            .retain(|group| group.name() != rustls::NamedGroup::secp384r1);
+        let acceptor = TlsAcceptorBuilder::new(
+            CertificateChain::from_pem(TEST_CERT_PEM).unwrap(),
+            PrivateKey::from_pem(TEST_KEY_PEM).unwrap(),
+        )
+        .crypto_provider(std::sync::Arc::new(provider))
+        .build()
+        .unwrap();
+        assert_eq!(
+            key_exchange(client_with_an_x25519_share(), acceptor.config().clone()),
+            (rustls::HandshakeKind::Full, rustls::NamedGroup::X25519)
+        );
+    }
+
     #[test]
     fn handshake_client_sni_is_none() {
         let (client, _server) = handshake_pair(make_connector(), make_acceptor(), 6030);

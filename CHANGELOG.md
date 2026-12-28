@@ -121,6 +121,14 @@ artifacts.
     of the `tls` feature, whose own function `rustls` deprecates since 0.23.48. `smallvec` 2,
     `parking_lot` 0.13, `opentelemetry` 0.33 and `nkeys` 0.6 are not taken, because their
     types are part of this crate's public signatures.
+  - **TLS servers take the strongest key exchange group, which costs some clients a round trip
+    (`asupersync-bi2462.330`)**: `rustls` 0.23.49 chooses secp384r1 before X25519 and secp256r1,
+    whatever the client prefers. A TLS 1.3 client that sent its key share for X25519 and knows
+    secp384r1 too has to send a second ClientHello, and loses its early data. `openssl s_client`
+    3.5 with its default settings is one. Clients of this crate up to v0.7.0 are too, unless their
+    lock file has `rustls` 0.23.48 or later. The same goes for servers on older releases of this
+    crate as soon as their lock file has `rustls` 0.23.49. The documentation of `asupersync::tls`
+    names two ways to avoid it.
   - **The pinned toolchain is `nightly-2026-12-12` (`asupersync-bi2462.321`)**: `rust-toolchain.toml`, the
     documented install command and the workflow files name it. The stable subset is unchanged.
     `nkeys` 0.5 came in earlier in this cycle and brings `curve25519-dalek` 5.1.0. Every release up
