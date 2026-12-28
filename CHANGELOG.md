@@ -60,6 +60,12 @@ artifacts.
   - **Leases of a live node can be given back (`asupersync-remote-service-audit-pjrlqa`)**:
     `MembershipLeaseManager` kept every granted lease until its node died, and then reported the
     finished ones as revoked too. The new `take_lease` removes one.
+  - **ATP crashpacks: a changed replay script is no longer called ready (`asupersync-m9685y`)**:
+    `AtpReplayCoordinator::validate_replay_artifacts` reported `replay_ready: true` for every
+    `replay_command.sh` that contained the right command, whatever else the script would run. It is
+    now `true` only if the script sets the emitted `ATP_SEED_*` and `ATP_ORACLE_*` variables and
+    runs `asupersync atp replay` once. A changed script is still no error, and
+    `asupersync atp replay` accepts it as before. Affected: v0.4.3 to v0.7.0.
   - **Router: `prefer_specific_mounts` survives a second mount at the same prefix
     (`asupersync-vftw38`)**: with two routers at one prefix, the setting of the second was
     dropped. A `/:page` route of the first then answered `/admin` before the second router's

@@ -1012,6 +1012,65 @@ fn test_atp_replay_artifacts_reject_replay_command_detached_from_log_artifact()
 }
 
 #[test]
+fn test_atp_replay_is_ready_only_if_the_script_just_replays()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new()?;
+    let mut trace = TraceBuffer::new(4);
+    trace.push(TraceEvent::user_trace(
+        1,
+        Time::from_nanos(1),
+        "ATP violation: manifest corruption",
+    ));
+    let crashpack = CrashpackBuilder::new()
+        .with_oracle_result(violation_result("manifest integrity's check"))
+        .with_trace(trace)
+        .with_seed("lab seed", 7)
+        .build()
+        .expect("crashpack builds");
+    crashpack.emit_atp_trace(temp_dir.path())?;
+
+    let script_path = temp_dir.path().join("replay_command.sh");
+    let emitted = std::fs::read_to_string(&script_path)?;
+    let rendered = AtpReplayCoordinator::new(crashpack).generate_replay_command(temp_dir.path())?;
+    assert!(rendered.contains("export ATP_ORACLE_"));
+
+    // A changed script stays readable for the validator; it is only no longer ready.
+    let ready = |script: &str| -> Result<bool, Box<dyn std::error::Error>> {
+        std::fs::write(&script_path, script)?;
+        Ok(AtpReplayCoordinator::validate_replay_artifacts(temp_dir.path())?.replay_ready)
+    };
+    assert!(ready(&emitted)?, "the emitted script:\n{emitted}");
+    assert!(ready(&rendered)?, "the coordinator's script:\n{rendered}");
+
+    let command = emitted.trim_end();
+    let seed = "export ATP_SEED_LAB_SEED=7";
+    assert!(emitted.contains(seed));
+    for changed in [
+        format!("{command}\ntouch planted\n"),
+        format!("{command}; touch planted\n"),
+        format!("{command} && touch planted\n"),
+        format!("{command} > planted\n"),
+        format!("{command} --oracle \"$(touch planted)\"\n"),
+        format!("{command} --oracle \"`touch planted`\"\n"),
+        format!("{emitted}{emitted}"),
+        emitted.replace(seed, "export ATP_SEED_LAB_SEED=7; touch planted"),
+        emitted.replace(seed, "export ATP_SEED_LAB_SEED=$(touch planted)"),
+        emitted.replace(seed, "export PATH=planted"),
+        emitted.replace(seed, "\u{a0}# not a comment for the shell; touch planted"),
+        emitted.replace(
+            "asupersync atp replay",
+            "touch planted; asupersync atp replay",
+        ),
+        emitted.replace("#!/bin/bash", "#!planted"),
+    ] {
+        assert_ne!(changed, emitted);
+        assert!(!ready(&changed)?, "called ready:\n{changed}");
+    }
+
+    Ok(())
+}
+
+#[test]
 fn test_atp_replay_artifacts_reject_specialized_log_projection_drift()
 -> Result<(), Box<dyn std::error::Error>> {
     for artifact in ["pathlog", "quiclog", "repairlog"] {
