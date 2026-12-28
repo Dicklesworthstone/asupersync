@@ -204,7 +204,7 @@ static STATIC_NAME_INDEX: LazyLock<HashMap<&'static str, usize>> = LazyLock::new
 });
 
 /// Maximum allowed HPACK table size to prevent DoS (1MB).
-const MAX_ALLOWED_TABLE_SIZE: usize = 1024 * 1024;
+const MAX_ALLOWED_TABLE_SIZE: usize = super::settings::MAX_HEADER_TABLE_SIZE as usize;
 
 /// Maximum size of the dynamic table (default: 4096 bytes).
 pub const DEFAULT_MAX_TABLE_SIZE: usize = 4096;
@@ -1337,15 +1337,15 @@ const BIT_MASKS: [u64; 65] = build_bit_masks();
 
 /// Calculate the size of Huffman-encoded data without actually encoding it.
 pub(crate) fn huffman_encoded_size(src: &[u8]) -> usize {
-    let mut total_bits: u32 = 0;
+    let mut total_bits: usize = 0;
 
     for &byte in src {
         let (_, code_bits) = HUFFMAN_TABLE[byte as usize];
-        total_bits += u32::from(code_bits);
+        total_bits += usize::from(code_bits);
     }
 
     // Convert bits to bytes (round up)
-    ((total_bits + 7) / 8) as usize
+    total_bits.div_ceil(8)
 }
 
 /// Huffman-encode a byte slice directly into a BytesMut buffer per RFC 7541 Appendix B.

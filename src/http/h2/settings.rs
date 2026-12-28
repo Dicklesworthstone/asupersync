@@ -8,6 +8,9 @@ use super::frame::Setting;
 /// Default header table size (4 KB).
 pub const DEFAULT_HEADER_TABLE_SIZE: u32 = 4096;
 
+/// Largest header table that the decoder keeps for a peer (1 MB).
+pub(super) const MAX_HEADER_TABLE_SIZE: u32 = 1024 * 1024;
+
 /// Default enable push (true for servers, false for clients).
 pub const DEFAULT_ENABLE_PUSH: bool = true;
 
@@ -49,6 +52,9 @@ pub const MIN_MAX_FRAME_SIZE: u32 = 16384;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// Maximum size of the header compression table.
+    ///
+    /// A larger value than 1 MB is announced to the peer as 1 MB, the most
+    /// that the decoder accepts.
     pub header_table_size: u32,
     /// Whether server push is enabled.
     pub enable_push: bool,
@@ -156,6 +162,12 @@ impl Settings {
         }
     }
 
+    /// The table size to announce. A peer may use all of it, so it must not
+    /// exceed what the decoder accepts (br-asupersync-dycth8).
+    fn announced_header_table_size(&self) -> u32 {
+        self.header_table_size.min(MAX_HEADER_TABLE_SIZE)
+    }
+
     /// Convert settings to a list of Setting values for encoding.
     #[must_use]
     pub fn to_settings(&self) -> Vec<Setting> {
@@ -169,7 +181,7 @@ impl Settings {
     #[must_use]
     pub fn to_settings_for_role(&self, is_client: bool) -> Vec<Setting> {
         let mut settings = Vec::with_capacity(if is_client { 6 } else { 5 });
-        settings.push(Setting::HeaderTableSize(self.header_table_size));
+        settings.push(Setting::HeaderTableSize(self.announced_header_table_size()));
         if is_client {
             settings.push(Setting::EnablePush(self.enable_push));
         }
@@ -195,7 +207,7 @@ impl Settings {
         let mut settings = Vec::new();
 
         if self.header_table_size != 4096 {
-            settings.push(Setting::HeaderTableSize(self.header_table_size));
+            settings.push(Setting::HeaderTableSize(self.announced_header_table_size()));
         }
         if is_client && !self.enable_push {
             settings.push(Setting::EnablePush(self.enable_push));

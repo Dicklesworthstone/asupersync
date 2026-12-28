@@ -5416,6 +5416,69 @@ fn decoder_allowed_table_size_follows_local_settings() {
     assert_eq!(client.hpack_decoder.allowed_table_size(), 8192);
 }
 
+/// A peer may choose any table size up to the one that we announce
+/// (RFC 7541 section 4.2). The decoder keeps at most 1 MB.
+#[test]
+fn a_peer_can_use_all_of_the_header_table_that_we_announce() {
+    for (configured, expected) in [
+        (1024 * 1024 - 1, 1024 * 1024 - 1),
+        (1024 * 1024, 1024 * 1024),
+        (1024 * 1024 + 1, 1024 * 1024),
+        (u32::MAX, 1024 * 1024),
+    ] {
+        let mut server = Connection::server(Settings {
+            header_table_size: configured,
+            ..Settings::default()
+        });
+        server.queue_initial_settings();
+        let Some(Frame::Settings(sent)) = server.next_frame() else {
+            panic!("the settings are the first frame");
+        };
+        let announced = sent
+            .settings
+            .iter()
+            .find_map(|setting| match setting {
+                Setting::HeaderTableSize(size) => Some(*size),
+                _ => None,
+            })
+            .expect("the size is not the default");
+        server
+            .process_frame(Frame::Settings(SettingsFrame::new(Vec::new())))
+            .unwrap();
+        server
+            .process_frame(Frame::Settings(SettingsFrame::ack()))
+            .unwrap();
+
+        // The size update is written by hand: our own encoder never asks for
+        // more than 1 MB, so it would hide the difference.
+        let mut block = vec![0x3f_u8];
+        let mut rest = announced - 31;
+        while rest >= 0x80 {
+            block.push((rest & 0x7f) as u8 | 0x80);
+            rest >>= 7;
+        }
+        block.push(rest as u8);
+        block.extend_from_slice(&test_request_headers("/whole-table"));
+        let received = server
+            .process_frame(Frame::Headers(HeadersFrame::new(
+                1,
+                Bytes::from(block),
+                true,
+                true,
+            )))
+            .unwrap_or_else(|error| panic!("configured {configured}: {error:?}"));
+        assert!(
+            matches!(received, Some(ReceivedFrame::Headers { stream_id: 1, .. })),
+            "configured {configured}: {received:?}"
+        );
+        assert_eq!(announced, expected);
+        assert_eq!(
+            server.hpack_decoder.dynamic_table_max_size(),
+            expected as usize
+        );
+    }
+}
+
 #[test]
 fn initial_hpack_reduction_waits_for_settings_acknowledgment() {
     let settings = Settings {

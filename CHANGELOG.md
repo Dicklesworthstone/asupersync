@@ -43,6 +43,10 @@ artifacts.
     `OutboundBufferFull` before it sent those bytes. Every further `recv` did the same, and one
     `ping_interval` later the connection was closed. The Ping now goes out behind them, as a Pong
     and a Close do. Affected: v0.6.0 to v0.7.0.
+  - **HTTP/2: a `header_table_size` above 1 MB no longer breaks connections
+    (`asupersync-dycth8`)**: it was announced to the peer as configured, but the decoder keeps at
+    most 1 MB. A peer that used the whole table got `COMPRESSION_ERROR`, which closes the
+    connection. Such a value is now announced as 1 MB. Affected: v0.4.3 to v0.7.0.
   - **`#[lab_test]` works in a crate that uses `asupersync` with its default features
     (`asupersync-bi2462.324`)**: the generated test called a function that only exists with
     `test-internals`, so it did not compile there, in any release that has the macro. The same
