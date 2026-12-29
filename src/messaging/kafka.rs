@@ -2782,7 +2782,7 @@ impl KafkaProducer {
 
         // Mark as closed to block new sends. We use swap to ensure it's
         // always closed before we start flushing.
-        self.closed.store(true, Ordering::Release);
+        self.closed.store(true, Ordering::SeqCst);
 
         // Always flush. If a previous close was cancelled, this ensures
         // the remaining messages are still flushed upon retry.
@@ -2813,7 +2813,7 @@ impl KafkaProducer {
             let mut remaining = timeout;
             loop {
                 cx.checkpoint().map_err(|_| KafkaError::Cancelled)?;
-                if self.active_ops.load(Ordering::Acquire) == 0
+                if self.active_ops.load(Ordering::SeqCst) == 0
                     && self.producer.in_flight_count() == 0
                 {
                     break;
@@ -2838,7 +2838,7 @@ impl KafkaProducer {
         #[cfg(not(feature = "kafka"))]
         {
             let mut remaining = timeout;
-            while self.active_ops.load(Ordering::Acquire) != 0 {
+            while self.active_ops.load(Ordering::SeqCst) != 0 {
                 cx.checkpoint().map_err(|_| KafkaError::Cancelled)?;
                 if remaining.is_zero() {
                     return Err(KafkaError::Broker("flush timeout elapsed".to_string()));
@@ -2861,8 +2861,8 @@ impl KafkaProducer {
                 return Err(KafkaError::Config("producer is closed".to_string()));
             }
 
-            self.active_ops.fetch_add(1, Ordering::AcqRel);
-            if !self.closed.load(Ordering::Acquire) {
+            self.active_ops.fetch_add(1, Ordering::SeqCst);
+            if !self.closed.load(Ordering::SeqCst) {
                 return Ok(KafkaProducerOperationGuard { producer: self });
             }
 
