@@ -298,6 +298,53 @@ fn exact_cli_exports_a_complete_run_and_replays_its_saved_seed_in_a_new_process(
     assert!(!missing_schedule.status.success());
 }
 
+/// Runs the scenario and the commands that the guide shows for `--exact`.
+#[test]
+fn the_exact_scenario_of_the_guide_has_no_schedule_left_and_replays_its_first_one() {
+    let guide = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/adoption/getting_started.md");
+    let guide = fs::read_to_string(guide).expect("read the guide");
+    let (_, section) = guide
+        .split_once("### Run every schedule of a small scenario\n")
+        .expect("the guide has the section");
+    let (section, _) = section
+        .split_once("\n## ")
+        .expect("another section follows");
+    let (_, yaml) = section.split_once("```yaml\n").expect("a scenario");
+    let (yaml, _) = yaml.split_once("```").expect("the scenario ends");
+    let dir = directory("guide_exact");
+    write(&dir, "two-senders.yaml", yaml);
+
+    let mut reports = Vec::new();
+    for command in section
+        .lines()
+        .filter(|line| line.starts_with("frankenlab "))
+    {
+        let arguments: Vec<_> = command.split_whitespace().skip(1).collect();
+        let output = frankenlab(&dir, &arguments);
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        println!("{command}\n{text}");
+        assert!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        reports.push(text);
+    }
+    assert_eq!(reports.len(), 2, "one search and one replay");
+
+    let shown: Vec<_> = section
+        .lines()
+        .skip_while(|line| !line.starts_with("Exact schedule exploration:"))
+        .take_while(|line| *line != "...")
+        .filter(|line| !line.contains('<'))
+        .collect();
+    assert_eq!(shown.len(), 3, "{shown:?}");
+    for line in shown.into_iter().chain(["Pending prefixes: 0"]) {
+        let printed = reports[0].lines().any(|printed| printed == line);
+        assert!(printed, "the search does not print `{line}`");
+    }
+}
+
 #[test]
 fn exact_cli_saved_failure_is_executed_again_and_returns_a_fresh_failed_verdict() {
     let dir = directory("portable_failure");

@@ -189,6 +189,60 @@ If a seed fails, FrankenLab reports the first failing seed. Replay the exact
 scenario with the same binary before treating the result as reproducible
 evidence.
 
+### Run every schedule of a small scenario
+
+Different seeds can lead to the same order of tasks, and an order that no seed
+picks stays untested. `--exact` forces each order instead. It takes a scenario
+with `worker_count: 1` and no chaos, faults or `cancellation` section, in which
+every participant has a bound role. None of the three example files qualifies;
+this one does:
+
+```yaml
+id: two-senders-one-slot
+lab: { seed: 17, worker_count: 1 }
+chaos: { preset: "off" }
+participants:
+  - name: first
+    role: sender
+    properties: { messages: 1 }
+  - name: second
+    role: sender
+    properties: { messages: 1 }
+  - name: sink
+    role: receiver
+    properties: { capacity: 1 }
+```
+
+```bash
+frankenlab explore two-senders.yaml --exact --schedule-out first.schedule
+```
+
+Output shape:
+
+```
+Exact schedule exploration: two-senders-one-slot [PASS]
+Seed: 17
+Termination: SearchExhausted
+Fresh executions: <N>
+...
+```
+
+`SearchExhausted` means that no order is left for this scenario and seed. After
+100 executions the search stops with `RunLimit` and the command fails, because
+orders are still waiting. Raise `--max-runs`, or save them with
+`--checkpoint-out FILE` and go on with `--resume FILE`. A resumed search still
+exits with an error when nothing is left, because it does not run the orders of
+the first part again.
+
+`--schedule-out` writes the first complete run that failed, or the first
+complete run if none did. This command runs that order again:
+
+```bash
+frankenlab replay two-senders.yaml --schedule first.schedule
+```
+
+It refuses a changed scenario and a different build of FrankenLab.
+
 ## 4. Check scoped replay determinism
 
 Replay runs the loaded scenario twice and compares its event and schedule

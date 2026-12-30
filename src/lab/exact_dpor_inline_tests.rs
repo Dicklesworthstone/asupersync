@@ -436,6 +436,74 @@ fn moving_a_tasks_next_poll_does_not_claim_to_reverse_its_later_effect() {
 }
 
 #[test]
+fn a_parked_conflicting_task_is_reached_through_the_task_that_wakes_it() {
+    let observations = RefCell::new(Vec::new());
+    let report = ExactDporExplorer::new(LabConfig::new(2), limits())
+        .explore(|runtime| {
+            let output = Arc::new(Mutex::new(Vec::new()));
+            let region = runtime.state.create_root_region(Budget::INFINITE);
+            let gate = Arc::new(Mutex::new((false, None::<Waker>)));
+            // Task 0 parks until task 2 opens the gate. Tasks 0 and 1 conflict.
+            for label in 0..3 {
+                let output = Arc::clone(&output);
+                let gate = Arc::clone(&gate);
+                let (task, _join) = runtime
+                    .state
+                    .create_task(
+                        region,
+                        Budget::INFINITE,
+                        std::future::poll_fn(move |task_cx| {
+                            let mut gate = gate.lock();
+                            if label == 2 {
+                                gate.0 = true;
+                                if let Some(waker) = gate.1.take() {
+                                    waker.wake();
+                                }
+                                return Poll::Ready(());
+                            }
+                            if label == 0 && !gate.0 {
+                                gate.1 = Some(task_cx.waker().clone());
+                                return Poll::Pending;
+                            }
+                            model_shared_write(&crate::Cx::current().unwrap());
+                            output.lock().push(label);
+                            Poll::Ready(())
+                        }),
+                    )
+                    .unwrap();
+                runtime.scheduler.lock().schedule(task, 0);
+            }
+            observations.borrow_mut().push(output);
+        })
+        .unwrap();
+    assert_eq!(report.termination, ExactDporTermination::GuidanceQueueEmpty);
+    assert_eq!(report.runs.len(), 3);
+    assert!(report.statistics.unavailable > 0);
+
+    // Task 0 cannot take the place of task 1, so task 2 does.
+    let led = report.runs[1].backtrack.as_ref().unwrap();
+    assert!(!led.selected_later_task);
+    assert_eq!((led.earlier_decision, led.later_decision), (1, 3));
+    let selected = report.runs[1].execution.execution.decisions()[1]
+        .selected()
+        .task();
+    assert_ne!(selected, led.earlier_task.into());
+    assert_ne!(selected, led.later_task.into());
+    // With the gate open both writers can run, so the later one is selected itself.
+    let direct = report.runs[2].backtrack.as_ref().unwrap();
+    assert!(direct.selected_later_task);
+    assert_eq!(direct.source_run, 1);
+    let orders: Vec<_> = observations
+        .borrow()
+        .iter()
+        .map(|order| order.lock().clone())
+        .collect();
+    // After its forced choices a run takes the lowest task that can run. Run 1
+    // therefore writes 0 before 1, and run 2 reverses that again.
+    assert_eq!(orders, [vec![1, 0], vec![0, 1], vec![1, 0]]);
+}
+
+#[test]
 fn incomplete_cancellation_cleanup_never_generates_guidance() {
     let mut bounded = limits();
     bounded.execution.max_dispatches_per_run = 3;

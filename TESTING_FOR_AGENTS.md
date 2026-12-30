@@ -24,6 +24,7 @@ and still reports the sample as passed.
 | Native worker wakeup, parked primitive, `TaskHandle` result, spawn wrapper | Native parked-task integration contract | `tests/runtime_abort_vs_cancel_semantics_audit.rs` |
 | Same invariant across seed/config matrix | `#[asupersync::lab_test(seeds = A..B)]` | Fixed seeds, deterministic lab runtime, seed in failure output |
 | Schedule sensitivity, DPOR, seed search, replay equivalence | Exploration test | `src/lab/explorer.rs`, `src/lab/replay.rs` |
+| Every interleaving of two or three small tasks | Exact exploration test | `src/lab/exact_explorer.rs`, `src/lab/exact_dpor.rs` |
 | User-visible workflow across modules | Scenario YAML or e2e script | `examples/scenarios/*.yaml`, `scripts/run_all_e2e.sh` |
 
 If a bead changes production behavior, add the narrowest unit or lab proof first.
@@ -338,6 +339,62 @@ rch exec -- env CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target
 
 If exploration finds a failure, preserve the smallest seed, the scenario hash,
 and the normalized trace fingerprint in the bead notes.
+
+Seeds can miss an interleaving. For two or three small tasks, run all of them:
+
+```rust,test_harness
+use asupersync::lab::{
+    ExactScheduleExplorer, ExactScheduleLimits, ExactScheduleSearchTermination, LabConfig,
+};
+use asupersync::runtime::yield_now;
+use asupersync::types::Budget;
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+#[test]
+fn a_read_and_a_later_write_lose_updates_in_four_of_six_schedules() {
+    let counters = RefCell::new(Vec::new());
+    // Runs, steps per run, polls per run, waiting prefixes, scheduler entries.
+    let limits = ExactScheduleLimits::new(64, 256, 64, 256, 64);
+    let report = ExactScheduleExplorer::new(LabConfig::new(7), limits)
+        .explore(|lab| {
+            // Every run needs fresh state.
+            let counter = Arc::new(AtomicU32::new(0));
+            let root = lab.state.create_root_region(Budget::INFINITE);
+            for _ in 0..2 {
+                let counter = Arc::clone(&counter);
+                let (task, _handle) = lab
+                    .state
+                    .create_task(root, Budget::INFINITE, async move {
+                        let read = counter.load(Ordering::SeqCst);
+                        yield_now().await;
+                        counter.store(read + 1, Ordering::SeqCst);
+                    })
+                    .expect("create a task");
+                lab.scheduler.lock().schedule(task, 0);
+            }
+            counters.borrow_mut().push(counter);
+        })
+        .expect("one worker and no chaos");
+
+    // Without this check, a limit that was too small would look like a pass.
+    assert_eq!(report.termination, ExactScheduleSearchTermination::SearchExhausted);
+    let mut results: Vec<u32> = counters
+        .borrow()
+        .iter()
+        .map(|counter| counter.load(Ordering::SeqCst))
+        .collect();
+    results.sort_unstable();
+    assert_eq!(results, [1, 1, 1, 1, 2, 2]);
+}
+```
+
+The number of schedules grows quickly. `ExactDporExplorer` runs only those that
+can reverse a conflict, but it sees only effects that are in the trace; its
+module documentation says which ones the runtime records. Each complete run
+carries a receipt in `schedule`, and `LabRuntime::run_forced_schedule` runs it
+again.
 
 ## Recipe 5: Scenario YAML E2E
 

@@ -2,15 +2,18 @@
 //!
 //! This joins the task-causal race detector to the exact-prefix execution
 //! engine. A candidate retains the complete enabled sets before a conflicting
-//! dispatch and selects the later task only if it was eligible there. Every
-//! subsequent run validates that prefix against a fresh workload.
+//! dispatch and selects the later task there. If that task was not eligible,
+//! because it was parked or not yet spawned, the candidate selects a task that
+//! runs before it by the causal evidence, and without such evidence there is a
+//! candidate for each other eligible task. Every subsequent run validates its
+//! prefix against a fresh workload.
 //!
-//! Guidance is deliberately incomplete: uninstrumented effects, races without
-//! an attributable task dispatch, and tasks not enabled at the earlier choice
-//! cannot generate a candidate. Selecting a task earlier does not guarantee
-//! that it reaches the same later effect; it can have intervening polls or take
-//! a different path. No sleep-set, trace hash, or equivalence-class estimate is
-//! used to discard an execution. An empty guidance queue is neither exhaustive
+//! Guidance is deliberately incomplete: uninstrumented effects and races without
+//! an attributable task dispatch cannot generate a candidate. Selecting a task
+//! earlier does not guarantee that it reaches the same later effect; it can have
+//! intervening polls or take a different path. No sleep-set, trace hash, or
+//! equivalence-class estimate is used to discard an execution, so equivalent
+//! schedules can run more than once. An empty guidance queue is neither exhaustive
 //! schedule coverage nor an optimal-DPOR certificate. Use
 //! [`super::exact_explorer::ExactScheduleExplorer`] to enumerate the admitted
 //! schedule tree without race-guided pruning.
@@ -86,7 +89,7 @@ use super::exact_explorer::{
 };
 use super::runtime::LabRuntime;
 use crate::trace::distributed::{LogicalTime, vclock::NodeId};
-use crate::trace::dpor::RaceDetector;
+use crate::trace::dpor::{HappensBeforeGraph, Race, RaceDetector};
 use crate::trace::event::{TraceData, TraceEvent, TraceEventKind};
 use crate::types::TaskId;
 use std::collections::VecDeque;
@@ -162,8 +165,12 @@ pub struct ExactDporBacktrack {
     pub later_decision: usize,
     /// Task actually dispatched at the earlier decision.
     pub earlier_task: TaskId,
-    /// Task selected instead by the candidate.
+    /// Task of the later endpoint. The candidate selects it instead, if it was
+    /// eligible there.
     pub later_task: TaskId,
+    /// Whether the candidate selects `later_task` itself. If that task was not
+    /// eligible, the candidate selects one that may have to run before it.
+    pub selected_later_task: bool,
     /// Polls of the later task between the source conflict's two dispatches.
     /// A nonzero count makes especially clear that moving its next poll does
     /// not directly move the later resource event.
@@ -204,7 +211,8 @@ pub struct ExactDporStatistics {
     pub races: usize,
     /// Conflicts that did not map to two distinct matching task dispatches.
     pub unmappable: usize,
-    /// Conflicts whose later task was not eligible at the earlier decision.
+    /// Conflicts whose later task was not eligible at the earlier decision, so
+    /// that tasks which may lead to it were considered in its place.
     pub unavailable: usize,
     /// Pure scheduler-lifecycle pairs excluded from effect guidance.
     pub scheduler_only: usize,
@@ -608,59 +616,103 @@ impl ExactDporExplorer {
                 statistics.unmappable += 1;
                 continue;
             }
-            let Some(alternative) = run.execution.decisions[earlier]
-                .enabled()
-                .iter()
-                .position(|dispatch| dispatch.task() == later_task.into())
-            else {
-                statistics.unavailable += 1;
-                continue;
-            };
-            let Some(prefix) = run.alternative_prefix(earlier, alternative) else {
-                statistics.unmappable += 1;
-                continue;
-            };
-            if pending.iter().any(|candidate| candidate.prefix == prefix)
-                || executed_prefix(&prefix, run)
-                || previous
-                    .iter()
-                    .any(|prior| executed_prefix(&prefix, &prior.execution))
-            {
-                statistics.duplicates += 1;
-                continue;
-            }
-            let decisions = prefix.decisions.len();
-            let choices = prefix_choices(&prefix);
-            if pending.len() >= self.limits.execution.max_pending_prefixes
-                || decisions > self.limits.max_pending_decisions - frontier.decisions
-                || choices > self.limits.max_pending_choices - frontier.choices
-            {
-                statistics.omitted += 1;
-                continue;
-            }
-            frontier.decisions += decisions;
-            frontier.choices += choices;
             let intervening_later_task_polls = run.execution.decisions[earlier + 1..later]
                 .iter()
                 .filter(|decision| decision.selected().task() == later_task.into())
                 .count();
-            pending.push_back(Candidate {
-                prefix,
-                backtrack: Some(ExactDporBacktrack {
-                    source_run: previous.len(),
-                    earlier_event_sequence: events[race.race.earlier].seq,
-                    later_event_sequence: events[race.race.later].seq,
-                    earlier_decision: earlier,
-                    later_decision: later,
-                    earlier_task,
-                    later_task,
-                    intervening_later_task_polls,
-                }),
-            });
-            statistics.queued += 1;
+            let direct = run.execution.decisions[earlier]
+                .enabled()
+                .iter()
+                .position(|dispatch| dispatch.task() == later_task.into());
+            let alternatives = direct.map_or_else(
+                || {
+                    statistics.unavailable += 1;
+                    leading_alternatives(run, &dispatches, detector.hb_graph(), &race.race, earlier)
+                },
+                |direct| vec![direct],
+            );
+            for alternative in alternatives {
+                let Some(prefix) = run.alternative_prefix(earlier, alternative) else {
+                    statistics.unmappable += 1;
+                    continue;
+                };
+                if pending.iter().any(|candidate| candidate.prefix == prefix)
+                    || executed_prefix(&prefix, run)
+                    || previous
+                        .iter()
+                        .any(|prior| executed_prefix(&prefix, &prior.execution))
+                {
+                    statistics.duplicates += 1;
+                    continue;
+                }
+                let decisions = prefix.decisions.len();
+                let choices = prefix_choices(&prefix);
+                if pending.len() >= self.limits.execution.max_pending_prefixes
+                    || decisions > self.limits.max_pending_decisions - frontier.decisions
+                    || choices > self.limits.max_pending_choices - frontier.choices
+                {
+                    statistics.omitted += 1;
+                    continue;
+                }
+                frontier.decisions += decisions;
+                frontier.choices += choices;
+                pending.push_back(Candidate {
+                    prefix,
+                    backtrack: Some(ExactDporBacktrack {
+                        source_run: previous.len(),
+                        earlier_event_sequence: events[race.race.earlier].seq,
+                        later_event_sequence: events[race.race.later].seq,
+                        earlier_decision: earlier,
+                        later_decision: later,
+                        earlier_task,
+                        later_task,
+                        selected_later_task: direct.is_some(),
+                        intervening_later_task_polls,
+                    }),
+                });
+                statistics.queued += 1;
+            }
         }
         ExactDporAnalysis::Analyzed
     }
+}
+
+/// The choices that can lead to a conflict whose later task was not eligible
+/// at the earlier dispatch, because it was parked or did not exist yet.
+///
+/// A task with an event that happens before the later endpoint has to run
+/// first in any case, so the earliest such task that was eligible is enough
+/// (Flanagan and Godefroid, POPL 2005). Without that evidence every other
+/// eligible task may be the one that lets the later task run.
+fn leading_alternatives(
+    run: &ExactScheduleRun,
+    dispatches: &[Option<usize>],
+    happens_before: &HappensBeforeGraph,
+    race: &Race,
+    earlier: usize,
+) -> Vec<usize> {
+    let witnessed = &run.execution.decisions[earlier];
+    let not_selected = |choice: &usize| *choice != witnessed.selected;
+    (race.earlier + 1..race.later)
+        .filter(|&event| happens_before.happens_before(event, race.later))
+        .find_map(|event| {
+            let task = run.execution.decisions[dispatches[event]?]
+                .selected()
+                .task();
+            witnessed
+                .enabled()
+                .iter()
+                .position(|dispatch| dispatch.task() == task)
+                .filter(not_selected)
+        })
+        .map_or_else(
+            || {
+                (0..witnessed.enabled().len())
+                    .filter(not_selected)
+                    .collect()
+            },
+            |choice| vec![choice],
+        )
 }
 
 fn event_pairs(count: usize) -> Option<usize> {

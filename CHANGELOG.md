@@ -18,6 +18,18 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Lab: `ExactDporExplorer` runs only the orders that can reverse a conflict
+    (`asupersync-bi2462.97`)**: it is the guided counterpart of `ExactScheduleExplorer`, for models
+    with one virtual worker and no chaos. If you used it from `main` before: it dropped a conflict
+    whose second task was parked when the first one ran, and could report `GuidanceQueueEmpty`
+    although an order with another result had never run. It now schedules a task that leads to the
+    parked one, so such models need more runs, and `ExactDporBacktrack::selected_later_task` tells
+    the two cases apart.
+  - **FrankenLab saves and repeats one exact order (`asupersync-bi2462.97`)**: `frankenlab explore
+    SCENARIO --exact --schedule-out FILE` saves an order, `frankenlab replay SCENARIO --schedule
+    FILE` runs it again, and `frankenlab minimize SCENARIO --schedule FILE --reproducer-out FILE`
+    shrinks one that fails. The getting-started guide now describes `--exact`, which v0.7.0 already
+    had.
   - **A TCP sender no longer gives up on a receiver whose disk is slow
     (`asupersync-bi2462.326`)**: a receiver said nothing while it hashed the destination, and
     while it assembled, synced and published the files. If that took longer than the idle timeout
