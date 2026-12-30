@@ -652,9 +652,10 @@ fn bracket_balance(line: &str) -> i32 {
 
 /// Files reached from `roots` (path, whether it resolves children like a `mod.rs`), as
 /// rustc resolves them: column-0 `mod NAME;` declarations, a `#[path]` among the
-/// attributes stacked above one, and `include!`. An indented declaration (inside an
-/// inline module) is not followed, so its file counts as unreached: the census then
-/// fails loudly rather than passing blind.
+/// attributes stacked above one, and `include!`. In an inline module at column 0 the
+/// declarations one level in are followed too, from the module's own directory or the one
+/// that a path attribute gives it. A deeper declaration is not followed, so its file counts
+/// as unreached: the census then fails loudly rather than passing blind.
 fn reachable_sources(
     roots: &[(String, bool)],
     sources: &BTreeMap<String, String>,
@@ -675,6 +676,8 @@ fn reachable_sources(
             path.trim_end_matches(".rs").to_owned()
         };
         let mut explicit_path: Option<String> = None;
+        let mut test_path: Option<String> = None;
+        let mut inline_dir: Option<String> = None;
         let mut attr_depth = 0;
         for line in text.lines() {
             let trimmed = line.trim();
@@ -689,32 +692,62 @@ fn reachable_sources(
                 if let Some(value) = quoted_after(trimmed, "#[path = \"").into_iter().next() {
                     explicit_path = Some(value);
                 }
+                if let Some(value) = quoted_after(trimmed, "#[cfg_attr(test, path = \"").pop() {
+                    test_path = Some(value);
+                }
                 attr_depth = bracket_balance(trimmed);
                 if attr_depth > 0 {
                     continue;
                 }
             }
             let column_zero = !line.starts_with(char::is_whitespace);
-            let declared = if column_zero {
-                declared_file_modules(line)
+            let one_level_in = line
+                .strip_prefix("    ")
+                .is_some_and(|rest| !rest.starts_with(char::is_whitespace));
+            // Where a declaration on this line has its file: beside it, and with a path attribute.
+            let bases = if column_zero {
+                Some((child_dir.clone(), dir.clone()))
             } else {
-                BTreeSet::new()
+                inline_dir
+                    .clone()
+                    .filter(|_| one_level_in)
+                    .map(|inline| (inline.clone(), inline))
             };
-            if let Some(name) = declared.into_iter().next() {
+            let declared = bases.and_then(|bases| {
+                let name = declared_file_modules(line).into_iter().next()?;
+                Some((name, bases))
+            });
+            if let Some((name, (beside, explicit_base))) = declared {
                 let child = explicit_path.take().map_or_else(
                     || {
-                        let flat = format!("{child_dir}/{name}.rs");
+                        let flat = format!("{beside}/{name}.rs");
                         if sources.contains_key(&flat) {
                             (flat, false)
                         } else {
-                            (format!("{child_dir}/{name}/mod.rs"), true)
+                            (format!("{beside}/{name}/mod.rs"), true)
                         }
                     },
-                    |target| (join_relative(&dir, &target), true),
+                    |target| (join_relative(&explicit_base, &target), true),
                 );
                 stack.push(child);
             } else if !trimmed.starts_with("#[") {
+                if column_zero {
+                    // `mod NAME {` opens an inline module, any other line at column 0 ends one.
+                    let opened = trimmed
+                        .strip_suffix('{')
+                        .and_then(|head| declared_file_modules(&format!("{head};")).pop_first());
+                    inline_dir = opened.map(|name| {
+                        explicit_path
+                            .take()
+                            .or_else(|| test_path.take())
+                            .map_or_else(
+                                || format!("{child_dir}/{name}"),
+                                |target| join_relative(&dir, &target),
+                            )
+                    });
+                }
                 explicit_path = None;
+                test_path = None;
             }
         }
         for target in quoted_after(text, "include!(\"") {
@@ -792,8 +825,20 @@ fn nested_orphan_walk_follows_path_and_include_on_planted_tree() {
             "pub mod plain;\n#[cfg(all(\n    unix,\n    feature = \"x\"\n))]\n\
              #[path = \"io_backend.rs\"]\npub mod backend;\n\
              #[cfg(test)] #[path = \"lib_tests.rs\"] mod lib_tests;\n\
-             pub mod nested;\n// mod commented;\nmod inline {\n    mod indented;\n}\n",
+             pub mod nested;\n// mod commented;\nmod inline {\n    mod indented;\n    \
+             // mod out;\n    mod deep {\n        mod deeper;\n    }\n}\n    mod after;\n",
         ),
+        // An inline module with a directory of its own, in a file that is not a `mod.rs`.
+        (
+            "src/nested/leaf.rs",
+            "#[cfg_attr(test, path = \"leaf/store\")]\nmod sink {\n    use super::*;\n\n    \
+             #[cfg(test)]\n    #[rustfmt::skip]\n    mod restore_tests;\n}\n\n\
+             mod plain {\n    #[path = \"other.rs\"]\n    mod renamed;\n}\n",
+        ),
+        ("src/nested/leaf/store/restore_tests.rs", ""),
+        ("src/nested/leaf/sink/restore_tests.rs", ""),
+        ("src/nested/leaf/plain/other.rs", ""),
+        ("src/nested/leaf/plain/renamed.rs", ""),
         (
             "src/plain.rs",
             "mod child;\ninclude!(\"plain_tests.rs\");\n",
@@ -805,20 +850,26 @@ fn nested_orphan_walk_follows_path_and_include_on_planted_tree() {
         ("src/backend.rs", ""),
         ("src/lib_tests.rs", ""),
         ("src/nested/mod.rs", "pub mod leaf;\n"),
-        ("src/nested/leaf.rs", ""),
         ("src/nested/stale.rs", ""),
         ("src/commented.rs", ""),
         ("src/inline/indented.rs", ""),
+        ("src/inline/out.rs", ""),
+        // Two levels in: compiled, but the walk does not follow it.
+        ("src/inline/deep/deeper.rs", ""),
+        ("src/inline/after.rs", ""),
     ]
     .into_iter()
     .map(|(path, text)| (path.to_owned(), text.to_owned()))
     .collect();
     let reached = reachable_sources(&[("src/lib.rs".to_owned(), true)], &planted);
     let expected: BTreeSet<String> = [
+        "src/inline/indented.rs",
         "src/io_backend.rs",
         "src/lib.rs",
         "src/lib_tests.rs",
         "src/nested/leaf.rs",
+        "src/nested/leaf/plain/other.rs",
+        "src/nested/leaf/store/restore_tests.rs",
         "src/nested/mod.rs",
         "src/plain.rs",
         "src/plain/child.rs",
