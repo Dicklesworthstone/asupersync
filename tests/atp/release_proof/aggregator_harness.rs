@@ -2,7 +2,10 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+#[path = "../../support/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
 
 const SCRIPT_PATH: &str = "scripts/atp_release_proof/enumerator.py";
 const GENERATED_AT: &str = "2026-05-24T22:20:00Z";
@@ -11,18 +14,8 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn unique_fixture_root(name: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock after epoch")
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "asupersync_atp_release_proof_{name}_{}_{}",
-        std::process::id(),
-        nanos
-    ));
-    fs::create_dir_all(&root).expect("create release proof fixture root");
-    root
+fn unique_fixture_root(name: &str) -> TestDir {
+    TestDir::new(&format!("asupersync_atp_release_proof_{name}_"))
 }
 
 fn write_json(path: &Path, value: &Value) {

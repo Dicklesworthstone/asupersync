@@ -13,21 +13,20 @@ use std::process::Command;
 #[cfg(unix)]
 use std::process::Stdio;
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn unique_tmp(label: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!(
-        "arq_quic_scripts_{label}_{}_{}",
-        std::process::id(),
-        nanos
-    ))
+fn unique_tmp(label: &str) -> TestDir {
+    TestDir::new(&format!("arq_quic_scripts_{label}_"))
 }
 
+/// This folder stays, on purpose: it holds the logs and the proof of a real transfer, and a failing
+/// test names it. Git ignores it.
 fn unique_artifact_dir(label: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -900,7 +899,8 @@ fn fleet_script_structure_validation_is_no_claim_and_deterministic() {
 #[test]
 fn a_changed_resync_cell_is_labeled_after_the_report_of_its_sender() {
     let label_after = |label: &str, sender_log: &str| {
-        let log = unique_tmp(label).join("atp_send.log");
+        let folder = unique_tmp(label);
+        let log = folder.join("atp_send.log");
         write_file(&log, sender_log);
         let output = Command::new("bash")
             .arg("-c")
@@ -1533,17 +1533,18 @@ is_finite_decimal_at_least_one 1.0
         String::from_utf8_lossy(&numeric_probe.stderr)
     );
 
-    let safe_ssh_config = unique_tmp("ssh safe proxyjump config");
+    let ssh_files = unique_tmp("ssh");
+    let safe_ssh_config = ssh_files.join("ssh safe proxyjump config");
     write_file(
         &safe_ssh_config,
         "Host fixture-bastion\n    HostName bastion.example\n    User fixture\n\
          Host fixture-safe\n    HostName receiver.example\n    User fixture\n\
              IdentityFile %d/.ssh/id_ed25519\n    ProxyJump fixture-bastion\n",
     );
-    let spaced_stdin_alias = unique_tmp("ssh stdin alias with spaces");
+    let spaced_stdin_alias = ssh_files.join("ssh stdin alias with spaces");
     std::os::unix::fs::symlink("/dev/stdin", &spaced_stdin_alias)
         .expect("create spaced protected-stdin alias");
-    let spaced_identity_config = unique_tmp("ssh spaced identity config");
+    let spaced_identity_config = ssh_files.join("ssh spaced identity config");
     write_file(
         &spaced_identity_config,
         &format!(
@@ -1551,7 +1552,7 @@ is_finite_decimal_at_least_one 1.0
             spaced_stdin_alias.display()
         ),
     );
-    let spaced_known_hosts_config = unique_tmp("ssh spaced known hosts config");
+    let spaced_known_hosts_config = ssh_files.join("ssh spaced known hosts config");
     write_file(
         &spaced_known_hosts_config,
         &format!(
@@ -1559,10 +1560,10 @@ is_finite_decimal_at_least_one 1.0
             spaced_stdin_alias.display()
         ),
     );
-    let ambiguous_stdin_alias = unique_tmp("ssh stdin  alias with  repeated spaces");
+    let ambiguous_stdin_alias = ssh_files.join("ssh stdin  alias with  repeated spaces");
     std::os::unix::fs::symlink("/dev/stdin", &ambiguous_stdin_alias)
         .expect("create ambiguous protected-stdin alias");
-    let ambiguous_known_hosts_config = unique_tmp("ssh ambiguous known hosts config");
+    let ambiguous_known_hosts_config = ssh_files.join("ssh ambiguous known hosts config");
     write_file(
         &ambiguous_known_hosts_config,
         &format!(
@@ -1570,12 +1571,12 @@ is_finite_decimal_at_least_one 1.0
             ambiguous_stdin_alias.display()
         ),
     );
-    let leading_path_dir = unique_tmp("ssh leading path cwd");
+    let leading_path_dir = ssh_files.join("ssh leading path cwd");
     std::fs::create_dir_all(&leading_path_dir).expect("create leading-path fixture directory");
     let leading_stdin_alias = leading_path_dir.join(" fd0-alias");
     std::os::unix::fs::symlink("/dev/stdin", &leading_stdin_alias)
         .expect("create leading-space protected-stdin alias");
-    let leading_identity_config = unique_tmp("ssh leading identity config");
+    let leading_identity_config = ssh_files.join("ssh leading identity config");
     write_file(
         &leading_identity_config,
         "Host *\n    IdentityFile \" fd0-alias\"\n",
@@ -1726,13 +1727,14 @@ expect_reject "stdin canary" INCLUDE_OPTS unused-include.invalid "printf ready"
         "run_one echoed the protected stdin line"
     );
 
-    let legacy_resume_fixture = unique_tmp("auth_posture_resume_legacy").with_extension("jsonl");
+    let posture_files = unique_tmp("auth_posture");
+    let legacy_resume_fixture = posture_files.join("resume_legacy.jsonl");
     write_file(
         &legacy_resume_fixture,
         r#"{"workload":"500K","regime":"perfect","crypto_tier":"encrypted","method":"atp-quic-tls13","rep":1,"status":"ok"}
 "#,
     );
-    let current_resume_fixture = unique_tmp("auth_posture_resume_current").with_extension("jsonl");
+    let current_resume_fixture = posture_files.join("resume_current.jsonl");
     write_file(
         &current_resume_fixture,
         r#"{"cell_profile":"whole-object-scorecard-v1","case_id":"whole-object-scorecard-v1:500K:perfect:encrypted:atp-quic-tls13:s1:r1","git_head":"fixture-git","workload":"500K","regime":"perfect","crypto_tier":"encrypted","method":"atp-quic-tls13","auth_posture":"quic-tls13-transport-aead-v1","delta_control_auth_posture":"none","rep":1,"sha_ok":true,"status":"ok"}
@@ -1776,7 +1778,7 @@ cell_done 500K perfect encrypted atp-quic-tls13 1 1 \
         String::from_utf8_lossy(&current_resume_probe.stderr)
     );
 
-    let mixed_score_fixture = unique_tmp("auth_posture_mixed_score").with_extension("jsonl");
+    let mixed_score_fixture = posture_files.join("mixed_score.jsonl");
     write_file(
         &mixed_score_fixture,
         concat!(

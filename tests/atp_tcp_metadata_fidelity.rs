@@ -22,6 +22,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
+
 use asupersync::atp::object::MetadataPolicy;
 use asupersync::cx::Cx;
 use asupersync::net::TcpListener;
@@ -30,14 +34,8 @@ use asupersync::net::atp::transport_tcp::{
 };
 use asupersync::runtime::RuntimeBuilder;
 
-fn unique_tmp(label: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!(
-        "atp_tcp_meta_{label}_{}_{nanos}",
-        std::process::id()
-    ))
+fn unique_tmp(label: &str) -> TestDir {
+    TestDir::new(&format!("atp_tcp_meta_{label}_"))
 }
 
 fn config_with_policy(policy: MetadataPolicy) -> TransferConfig {

@@ -8,9 +8,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
+#[path = "support/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PathDecision {
@@ -45,7 +46,7 @@ struct DirectoryTransferProof {
 #[test]
 fn directory_object_graph_matrix_transfers_real_tree_with_proof_logs()
 -> Result<(), Box<dyn std::error::Error>> {
-    let run_root = unique_run_root("directory_matrix");
+    let run_root = TestDir::new("asupersync_vk4kcf8_directory_matrix_");
     let source_root = build_directory_fixture(&run_root)?;
     let receive_root = run_root.join("received");
     let journal_path = run_root.join("journal").join("directory_journal.jsonl");
@@ -220,15 +221,6 @@ fn transfer_directory_object_graph(
         source_hash,
         receive_hash,
     })
-}
-
-fn unique_run_root(name: &str) -> PathBuf {
-    let sequence = RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "asupersync_vk4kcf8_{name}_{}_{}",
-        std::process::id(),
-        sequence
-    ))
 }
 
 fn build_directory_fixture(run_root: &Path) -> std::io::Result<PathBuf> {

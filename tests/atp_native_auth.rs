@@ -36,11 +36,14 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObjec
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+
+#[path = "support/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
 
 #[derive(Deserialize)]
 struct PemIdentity {
@@ -153,18 +156,8 @@ fn anonymous_sender() -> NativeTransferClient {
     sdk().native_transfers(config).unwrap()
 }
 
-fn fixture(label: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "asupersync-native-auth-{label}-{}-{stamp}-{sequence}",
-        std::process::id(),
-    ));
-    std::fs::create_dir(&root).unwrap();
+fn fixture(label: &str) -> TestDir {
+    let root = TestDir::new(&format!("asupersync-native-auth-{label}-"));
     std::fs::write(root.join("keep"), b"unrelated").unwrap();
     root
 }
@@ -273,20 +266,20 @@ fn assert_tls_refused(results: TransferResults, destination: &Path) {
 fn native_mtls_allowed_client_delivers_on_both_native_backends() {
     for workers in [1, 2] {
         let root = fixture("allowed");
-        let inspect = root.clone();
+        let work = root.to_path_buf();
         run(workers, async move {
             let cx = Cx::current().unwrap();
             let bytes: Vec<u8> = (0u8..=255).cycle().take(128 * 1024 + 17).collect();
-            let source = root.join("payload.bin");
+            let source = work.join("payload.bin");
             std::fs::write(&source, &bytes).unwrap();
             let send = sender("allowed");
             let receive = receiver(authorization(&["allowed"]));
             assert_delivered(
-                transfer(&cx, &send, &receive, &source, &root.join("received")).await,
+                transfer(&cx, &send, &receive, &source, &work.join("received")).await,
                 &bytes,
             );
         });
-        assert_eq!(std::fs::read(inspect.join("keep")).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read(root.join("keep")).unwrap(), b"unrelated");
     }
 }
 
@@ -427,7 +420,7 @@ fn native_mtls_writer_uses_authorized_transport_and_retains_peer_receipt() {
                 &cx,
                 &scope,
                 bound.local_addr(),
-                NativeUploadOptions::new(&root, "object.bin"),
+                NativeUploadOptions::new(&*root, "object.bin"),
             )
             .unwrap();
         writer
@@ -481,7 +474,7 @@ fn native_mtls_checkpoint_retry_reauthenticates_instead_of_trusting_local_journa
             .prepare_buffer(
                 &cx,
                 remote,
-                NativeUploadOptions::new(&root, "data.bin"),
+                NativeUploadOptions::new(&*root, "data.bin"),
                 b"retained and authenticated",
             )
             .await
@@ -570,7 +563,7 @@ fn native_mtls_configuration_is_role_restricted_and_rejects_bad_identity() {
             send.bind_receiver(
                 &cx,
                 "127.0.0.1:0".parse().unwrap(),
-                &root,
+                root.to_path_buf(),
                 QuicReceiveOptions::default()
             )
             .await,

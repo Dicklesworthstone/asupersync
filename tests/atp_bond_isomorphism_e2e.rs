@@ -37,6 +37,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
+
 use asupersync::atp::object::MetadataPolicy;
 use asupersync::cx::Cx;
 use asupersync::net::TcpListener;
@@ -53,14 +57,8 @@ use asupersync::runtime::RuntimeBuilder;
 const MAX_BLOCK_SIZE: usize = 64 * 1024;
 const MAX_TRANSFER_BYTES: u64 = 8 * 1024 * 1024;
 
-fn unique_tmp(label: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!(
-        "atp_bond_iso_{label}_{}_{nanos}",
-        std::process::id()
-    ))
+fn unique_tmp(label: &str) -> TestDir {
+    TestDir::new(&format!("atp_bond_iso_{label}_"))
 }
 
 fn payload(len: usize) -> Vec<u8> {

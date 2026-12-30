@@ -34,6 +34,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
 fn fixtures() -> serde_json::Value {
     serde_json::from_str(include_str!("fixtures/atp_native_auth_identities.json")).unwrap()
 }
@@ -867,23 +871,10 @@ fn pull_publishes_verified_files_and_refuses_to_replace_an_existing_destination(
     use asupersync::net::atp::sdk::native_auth::live::commit::file::{
         LiveFileSink, LiveFileState,
     };
-    use std::os::unix::fs::DirBuilderExt;
-    use std::time::{SystemTime, UNIX_EPOCH};
     for workers in [1, 2] {
         run(workers, async move {
             let cx = Cx::current().unwrap();
-            let stamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let directory = std::env::temp_dir().join(format!(
-                "atp-live-pull-{}-{stamp}-{workers}",
-                std::process::id(),
-            ));
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&directory)
-                .unwrap();
+            let directory = test_dir::TestDir::new("atp-live-pull-");
             let server = server(config(4, 100));
             let client = client(config(4, 100));
             for attempt in 0..2 {
@@ -893,7 +884,7 @@ fn pull_publishes_verified_files_and_refuses_to_replace_an_existing_destination(
                     .unwrap();
                 let address = listener.local_addr().unwrap();
                 let mut sink =
-                    LiveFileSink::create(&cx, directory.clone(), "download.bin".into(), 100)
+                    LiveFileSink::create(&cx, directory.to_path_buf(), "download.bin".into(), 100)
                         .await
                         .unwrap();
                 let publication = sink.publication();

@@ -17,6 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
+
 use asupersync::cx::Cx;
 use asupersync::net::atp::transport_quic::native_link::{
     QuicClientTls, QuicServerTls, bind_server_endpoint, receive_on_endpoint,
@@ -67,14 +71,8 @@ RwAwRAIgFLcs0Qdsy190QfKzpvLj28srfpw6wZ2PURF20N+twm8CIFZMWnG65VsE\n\
 WkX8ykcdUfalGtZ1XFOTo+aaWs+3gyI1\n\
 -----END CERTIFICATE-----\n";
 
-fn unique_tmp(label: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!(
-        "atp_quic_mem_{label}_{}_{nanos}",
-        std::process::id()
-    ))
+fn unique_tmp(label: &str) -> TestDir {
+    TestDir::new(&format!("atp_quic_mem_{label}_"))
 }
 
 fn parse_one_cert(pem: &str) -> CertificateDer<'static> {

@@ -12,6 +12,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
+
 use asupersync::cx::Cx;
 use asupersync::net::TcpListener;
 use asupersync::net::atp::transport_rq::{RqConfig, serve};
@@ -23,15 +27,8 @@ const LIMIT: Duration = Duration::from_secs(20);
 
 #[test]
 fn serve_cancelled_while_waiting_for_a_connection_returns_ok() {
-    let dest = std::env::temp_dir().join(format!(
-        "atp_rq_serve_cancel_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos())
-    ));
-    std::fs::create_dir_all(&dest).expect("create destination dir");
-    let dest = dest.canonicalize().expect("canonicalize destination dir");
+    let folder = TestDir::new("atp_rq_serve_cancel_");
+    let dest = folder.to_path_buf();
 
     let (bound_tx, bound_rx) = mpsc::channel();
     let (served_tx, served_rx) = mpsc::channel();

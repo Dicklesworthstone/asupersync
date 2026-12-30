@@ -14,10 +14,13 @@
 #![allow(missing_docs)]
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+
+#[path = "support/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
 
 use asupersync::cx::Cx;
 use asupersync::net::TcpListener;
@@ -26,17 +29,13 @@ use asupersync::net::atp::transport_tcp::{
 };
 use asupersync::runtime::RuntimeBuilder;
 
-fn unique_tmp(label: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!("atp_dos_{label}_{}_{nanos}", std::process::id()))
+fn unique_tmp(label: &str) -> TestDir {
+    TestDir::new(&format!("atp_dos_{label}_"))
 }
 
 #[test]
 fn stalled_peer_is_timed_out_not_blocked_forever() {
     let dest_dir = unique_tmp("stalled_peer");
-    std::fs::create_dir_all(&dest_dir).expect("create dest dir");
 
     let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
     let receiver: thread::JoinHandle<Result<ReceiveReport, TransportError>> =

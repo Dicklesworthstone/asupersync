@@ -33,6 +33,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
 fn fixtures() -> serde_json::Value {
     serde_json::from_str(include_str!("fixtures/atp_native_auth_identities.json")).unwrap()
 }
@@ -505,25 +509,13 @@ fn service_drain_keeps_committing_workers_and_their_receipts() {
 
 #[cfg(unix)]
 mod files {
+    use super::test_dir::TestDir;
     use super::*;
     use asupersync::net::atp::sdk::native_auth::live::commit::file::{LiveFileSink, LiveFileState};
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::os::unix::fs::MetadataExt;
 
-    fn directory() -> PathBuf {
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "atp-live-commit-{}-{stamp}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        dir
+    fn directory() -> TestDir {
+        TestDir::new("atp-live-commit-")
     }
 
     #[test]
@@ -541,7 +533,7 @@ mod files {
                     .unwrap();
                 let publications = Arc::new(Mutex::new(Vec::new()));
                 for attempt in 0..2 {
-                    let target = dir.clone();
+                    let target = dir.to_path_buf();
                     let observed = Arc::clone(&publications);
                     let factory = move |child: Cx, peer: asupersync::net::atp::sdk::native_auth::live::service::LiveStreamPeer| {
                         let target = target.clone(); let observed = Arc::clone(&observed);
@@ -595,7 +587,7 @@ mod files {
         run(1, async {
             let cx = Cx::current().unwrap();
             let dir = directory();
-            let mut sink = LiveFileSink::create(&cx, dir, "object.bin".into(), 4)
+            let mut sink = LiveFileSink::create(&cx, dir.to_path_buf(), "object.bin".into(), 4)
                 .await
                 .unwrap();
             let publication = sink.publication();
@@ -643,13 +635,13 @@ mod files {
                 ".atp-live-reserved",
             ] {
                 assert!(
-                    LiveFileSink::create(&cx, dir.clone(), name.into(), 4)
+                    LiveFileSink::create(&cx, dir.to_path_buf(), name.into(), 4)
                         .await
                         .is_err()
                 );
                 assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
             }
-            let mut sink = LiveFileSink::create(&cx, dir, "object.bin".into(), 4)
+            let mut sink = LiveFileSink::create(&cx, dir.to_path_buf(), "object.bin".into(), 4)
                 .await
                 .unwrap();
             let publication = sink.publication();

@@ -24,6 +24,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
+
 use asupersync::cx::Cx;
 use asupersync::net::TcpListener;
 use asupersync::net::atp::transport_tcp::{
@@ -42,14 +46,8 @@ const TRANSFER_BYTES: usize = 64 * 1024 * 1024;
 /// buffered without being flaky.
 const PEAK_RSS_GROWTH_CEILING: u64 = 24 * 1024 * 1024;
 
-fn unique_tmp(label: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!(
-        "atp_tcp_mem_{label}_{}_{nanos}",
-        std::process::id()
-    ))
+fn unique_tmp(label: &str) -> TestDir {
+    TestDir::new(&format!("atp_tcp_mem_{label}_"))
 }
 
 /// Read the process peak resident set size (`VmHWM`) in bytes on Linux. Returns

@@ -20,6 +20,10 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
+
 use asupersync::cx::Cx;
 use asupersync::net::TcpListener;
 use asupersync::net::atp::transport_rq::{
@@ -27,14 +31,8 @@ use asupersync::net::atp::transport_rq::{
 };
 use asupersync::runtime::RuntimeBuilder;
 
-fn unique_tmp(label: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!(
-        "atp_rq_largek_{label}_{}_{nanos}",
-        std::process::id()
-    ))
+fn unique_tmp(label: &str) -> TestDir {
+    TestDir::new(&format!("atp_rq_largek_{label}_"))
 }
 
 const K512_SOURCE_SYMBOLS: usize = 512;

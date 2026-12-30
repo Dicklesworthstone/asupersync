@@ -6,6 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
+
 const BASE: &str = r"
 pub mod pool {
     #[derive(Debug, Clone)]
@@ -149,10 +153,8 @@ pub mod pool {
 }
 ";
 
-fn scratch() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("public_api_diff_contract_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
+fn scratch() -> TestDir {
+    TestDir::new("public_api_diff_contract_")
 }
 
 /// The toolchain's own rustdoc: `$RUSTDOC`, else the one beside the cargo that built this

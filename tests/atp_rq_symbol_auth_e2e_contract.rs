@@ -46,6 +46,10 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
+
 use asupersync::cx::Cx;
 use asupersync::net::TcpListener;
 use asupersync::net::atp::transport_rq::{
@@ -59,14 +63,8 @@ use asupersync::security::SecurityContext;
 /// sender's per-symbol tags verify on the receiver.
 const AUTH_SEED: u64 = 880_088;
 
-fn unique_tmp(label: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!(
-        "atp_rq_auth_{label}_{}_{nanos}",
-        std::process::id()
-    ))
+fn unique_tmp(label: &str) -> TestDir {
+    TestDir::new(&format!("atp_rq_auth_{label}_"))
 }
 
 /// Authenticated transport config with a SMALL source-block size so the debug
@@ -146,7 +144,6 @@ fn default_config_sender_fails_closed_before_any_network_io() {
     );
 
     let root = unique_tmp("failclosed");
-    std::fs::create_dir_all(&root).unwrap();
     let src_file = root.join("payload.bin");
     std::fs::write(&src_file, b"this transfer must never leave the host").unwrap();
 
