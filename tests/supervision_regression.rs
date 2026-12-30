@@ -1730,3 +1730,72 @@ mod managed_public {
         );
     }
 }
+
+/// br-asupersync-bi2462.325: the binding is all that a managed child needs. The
+/// report is the one of a child with a start function, which is never called.
+#[test]
+fn a_managed_child_without_a_start_function_runs_and_restarts_once() {
+    use asupersync::runtime::{RuntimeBuilder, RuntimeState, SpawnError};
+    use asupersync::supervision::{
+        ChildSpec, ManagedChildBinding, ManagedGeneration, ManagedRestartMode, SupervisionConfig,
+        SupervisorBuilder,
+    };
+    use asupersync::{Outcome, Scope, TaskId};
+
+    fn never_called(
+        _: &Scope<'static, FailFast>,
+        _: &mut RuntimeState,
+        _: &Cx,
+    ) -> Result<TaskId, SpawnError> {
+        panic!("a managed supervisor starts its children through their bindings")
+    }
+
+    fn run(builder: RuntimeBuilder, spec: ChildSpec) -> (Vec<u64>, u64, u64, u64) {
+        let runs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&runs);
+        let worker = move |_cx: Cx, generation: ManagedGeneration| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.lock().unwrap().push(generation.number);
+                if generation.number == 1 {
+                    return Outcome::Err("the connection was lost");
+                }
+                Outcome::Ok(())
+            }
+        };
+        let supervisor = SupervisorBuilder::new("service")
+            .child(spec)
+            .compile()
+            .unwrap()
+            .bind_managed(
+                vec![ManagedChildBinding::new(
+                    "worker",
+                    ManagedRestartMode::Transient,
+                    worker,
+                )],
+                SupervisionConfig::new(3, Duration::from_secs(60))
+                    .with_backoff(BackoffStrategy::None),
+            )
+            .unwrap();
+        let runtime = builder.build().unwrap();
+        let report = runtime.block_on(async move {
+            let cx = Cx::current().unwrap();
+            supervisor.run(&cx).await
+        });
+        assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+        assert_eq!(report.children.len(), 1);
+        let runs = runs.lock().unwrap().clone();
+        (runs, report.started, report.joined, report.restart_batches)
+    }
+
+    for workers in [0, 2] {
+        let builder = || match workers {
+            0 => RuntimeBuilder::current_thread(),
+            _ => RuntimeBuilder::multi_thread().worker_threads(workers),
+        };
+        let managed = run(builder(), ChildSpec::managed("worker"));
+        assert_eq!(managed, (vec![1, 2], 2, 2, 1), "workers={workers}");
+        let with_start = run(builder(), ChildSpec::new("worker", never_called));
+        assert_eq!(managed, with_start, "workers={workers}");
+    }
+}

@@ -10,14 +10,13 @@ use super::super::{
 };
 use super::WorkerDependencies;
 use super::{DependencyError, DependencyScopeConfig, DependencyScopeError, DependencyScopeReport};
-use crate::cx::{Cx, Scope};
-use crate::runtime::{RuntimeState, SpawnError};
+use crate::cx::Cx;
 use crate::supervision::{
-    ChildName, ChildSpec, ChildStart, CompiledSupervisor, ManagedChildBinding, ManagedChildFactory,
+    ChildName, ChildSpec, CompiledSupervisor, ManagedChildBinding, ManagedChildFactory,
     ManagedGeneration, ManagedRestartMode, ManagedSupervisor, ManagedSupervisorBindError,
     SupervisionConfig, SupervisorBuilder,
 };
-use crate::types::{Budget, Outcome, TaskId, policy::FailFast};
+use crate::types::{Budget, Outcome};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
@@ -73,21 +72,6 @@ impl<E> fmt::Debug for InitializedChildBinding<E> {
         f.debug_struct("InitializedChildBinding")
             .field("name", &self.name)
             .finish_non_exhaustive()
-    }
-}
-
-// A declarative spec must carry the incumbent legacy slot, but this path never
-// uses it. Refuse mistaken legacy execution; never manufacture a successful ID.
-struct InitializedOnly;
-
-impl ChildStart for InitializedOnly {
-    fn start(
-        &mut self,
-        _: &Scope<'static, FailFast>,
-        _: &mut RuntimeState,
-        _: &Cx,
-    ) -> Result<TaskId, SpawnError> {
-        Err(SpawnError::RuntimeUnavailable)
     }
 }
 
@@ -220,7 +204,7 @@ impl<E: Send + 'static> InitializedChildBinding<E> {
     /// refuses the legacy `ChildStart` path instead of creating a dummy task.
     #[must_use]
     pub fn spec(&self) -> ChildSpec {
-        ChildSpec::new(self.name.clone(), InitializedOnly)
+        ChildSpec::managed(self.name.clone())
     }
 }
 

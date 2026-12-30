@@ -595,6 +595,32 @@ pub trait ChildStart: Send {
         state: &mut RuntimeState,
         cx: &crate::cx::Cx,
     ) -> Result<TaskId, SpawnError>;
+
+    /// Whether this stands in for a start function that the child does not have.
+    #[doc(hidden)]
+    fn is_managed_only(&self) -> bool {
+        false
+    }
+}
+
+/// The start of a child from [`ChildSpec::managed`]. It starts nothing.
+struct ManagedOnlyStart;
+
+impl ChildStart for ManagedOnlyStart {
+    fn start(
+        &mut self,
+        _scope: &crate::cx::Scope<'static, crate::types::policy::FailFast>,
+        _state: &mut RuntimeState,
+        _cx: &crate::cx::Cx,
+    ) -> Result<TaskId, SpawnError> {
+        // `CompiledSupervisor::spawn` refuses the child before it gets here. A
+        // caller that takes the public field and starts it gets the same error.
+        Err(SpawnError::RuntimeUnavailable)
+    }
+
+    fn is_managed_only(&self) -> bool {
+        true
+    }
 }
 
 impl<F> ChildStart for F
@@ -655,9 +681,25 @@ impl std::fmt::Debug for ChildSpec {
 }
 
 impl ChildSpec {
+    /// Create a spec for a child of a managed supervisor.
+    ///
+    /// [`CompiledSupervisor::bind_managed`] starts such a child through its
+    /// [`ManagedChildBinding`], so the spec has no start function. The defaults
+    /// are those of [`Self::new`].
+    ///
+    /// [`CompiledSupervisor::spawn`] cannot start it. It refuses the whole
+    /// supervisor with [`SupervisorSpawnError::ChildStartFailed`], which names the
+    /// child, and starts none of its siblings.
+    #[must_use]
+    pub fn managed(name: impl Into<ChildName>) -> Self {
+        Self::new(name, ManagedOnlyStart)
+    }
+
     /// Create a new child spec.
     ///
-    /// The child is `required` and `start_immediately` by default.
+    /// The child is `required` and `start_immediately` by default. Only
+    /// [`CompiledSupervisor::spawn`] calls `start`. For a supervisor that is run
+    /// through [`CompiledSupervisor::bind_managed`] use [`Self::managed`].
     pub fn new<F>(name: impl Into<ChildName>, start: F) -> Self
     where
         F: ChildStart + 'static,
@@ -846,6 +888,18 @@ impl std::fmt::Display for SupervisorSpawnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::RegionCreate(e) => write!(f, "supervisor region create failed: {e}"),
+            // The runtime is at hand during a boot, so this is nearly always the
+            // child without a start function.
+            Self::ChildStartFailed {
+                child,
+                err: err @ SpawnError::RuntimeUnavailable,
+                region,
+            } => write!(
+                f,
+                "child start failed: child={child} region={region:?} err={err}; a child from \
+                 `ChildSpec::managed` has no start function: run its supervisor through \
+                 `CompiledSupervisor::bind_managed`"
+            ),
             Self::ChildStartFailed {
                 child, err, region, ..
             } => {
@@ -1695,6 +1749,25 @@ impl CompiledSupervisor {
                 r.begin_close(None);
             }
             state.advance_region_state(region);
+        }
+
+        // A child made with `ChildSpec::managed` has nothing that could be started
+        // here. Refuse it before any sibling runs, also when it is optional or
+        // deferred: skipping it would look like a supervisor that works.
+        if let Some(child) = self
+            .start_order
+            .iter()
+            .map(|&idx| &self.children[idx])
+            .find(|child| child.start.is_managed_only())
+        {
+            let child = child.name.clone();
+            cx.trace("supervisor_child_without_start_function");
+            abort_supervisor_boot(state, region);
+            return Err(SupervisorSpawnError::ChildStartFailed {
+                child,
+                err: SpawnError::RuntimeUnavailable,
+                region,
+            });
         }
 
         let child_index_by_name = self

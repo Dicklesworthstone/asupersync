@@ -3592,6 +3592,94 @@ mod tests {
         crate::test_complete!("conformance_spawn_required_vs_optional_child_failure");
     }
 
+    /// br-asupersync-bi2462.325
+    #[test]
+    fn a_managed_spec_has_the_defaults_of_new() {
+        init_test("a_managed_spec_has_the_defaults_of_new");
+
+        let managed = ChildSpec::managed("worker");
+        let with_start = ChildSpec::new("worker", noop_start);
+        assert!(managed.spec_eq(&with_start));
+        assert_eq!(managed.spec_fingerprint(), with_start.spec_fingerprint());
+        assert!(managed.required && managed.start_immediately);
+        assert!(managed.depends_on.is_empty());
+
+        let compile = |first: ChildSpec, second: ChildSpec| {
+            SupervisorBuilder::new("sup")
+                .child(second.depends_on("first"))
+                .child(first)
+                .compile()
+                .expect("compile")
+                .start_order
+        };
+        assert_eq!(
+            compile(ChildSpec::managed("first"), ChildSpec::managed("second")),
+            compile(
+                ChildSpec::new("first", noop_start),
+                ChildSpec::new("second", noop_start)
+            )
+        );
+
+        crate::test_complete!("a_managed_spec_has_the_defaults_of_new");
+    }
+
+    /// The child is last in the start order, so a refusal at its turn would come
+    /// after its sibling has started.
+    #[test]
+    fn spawn_refuses_a_managed_child_before_it_starts_a_sibling() {
+        init_test("spawn_refuses_a_managed_child_before_it_starts_a_sibling");
+
+        for (required, start_immediately) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let case = format!("required={required} start_immediately={start_immediately}");
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let compiled = SupervisorBuilder::new("sup")
+                .child(ChildSpec::new(
+                    "sibling",
+                    LoggingStart {
+                        name: "sibling",
+                        log: Arc::clone(&log),
+                    },
+                ))
+                .child(
+                    ChildSpec::managed("worker")
+                        .depends_on("sibling")
+                        .with_required(required)
+                        .with_start_immediately(start_immediately),
+                )
+                .compile()
+                .expect("compile");
+            let mut state = RuntimeState::new();
+            let parent = state.create_root_region(Budget::INFINITE);
+            let cx: crate::cx::Cx = crate::cx::Cx::for_testing();
+
+            let error = compiled
+                .spawn(&mut state, &cx, parent, Budget::INFINITE)
+                .expect_err(&case);
+            assert!(
+                error.to_string().contains("bind_managed"),
+                "{case}: {error}"
+            );
+            let SupervisorSpawnError::ChildStartFailed { child, err, region } = error else {
+                panic!("{case}: {error}");
+            };
+            assert_eq!(child, "worker", "{case}");
+            assert_eq!(err, SpawnError::RuntimeUnavailable, "{case}");
+            assert_eq!(*log.lock(), Vec::<String>::new(), "{case}: started");
+            if let Some(record) = state.region(region) {
+                assert!(record.task_ids().is_empty(), "{case}: a task is left");
+                assert_ne!(
+                    record.state(),
+                    crate::record::region::RegionState::Open,
+                    "{case}: the region is still open"
+                );
+            }
+        }
+
+        crate::test_complete!("spawn_refuses_a_managed_child_before_it_starts_a_sibling");
+    }
+
     #[test]
     fn optional_dependency_failure_skips_eager_dependents() {
         #[allow(clippy::unnecessary_wraps)]

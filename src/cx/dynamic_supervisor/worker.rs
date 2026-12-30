@@ -1,13 +1,11 @@
 //! Direct worker factories over the existing executing managed controller.
 
 use super::{DynamicChildId, DynamicSupervisor, DynamicSupervisorError};
-use crate::cx::{Cx, Scope};
-use crate::runtime::{RuntimeState, SpawnError};
 use crate::supervision::{
-    ChildName, ChildSpec, ChildStart, ManagedChildBinding, ManagedChildFactory, ManagedRestartMode,
+    ChildName, ChildSpec, ManagedChildBinding, ManagedChildFactory, ManagedRestartMode,
     ManagedSupervisor, ManagedSupervisorBindError, SupervisionConfig, SupervisorBuilder,
 };
-use crate::types::{Budget, TaskId, policy::FailFast};
+use crate::types::Budget;
 
 /// Explicit restart and budget policy for one dynamically admitted worker.
 ///
@@ -67,23 +65,6 @@ impl DynamicWorkerConfig {
     }
 }
 
-// ChildSpec's legacy slot is required by the topology compiler. This private
-// specification is immediately consumed by bind_managed, which owns the actual
-// factory separately and never calls ChildStart. It cannot escape via this API.
-// Refuse a mistaken legacy invocation instead of inventing a successful TaskId.
-struct ManagedOnly;
-
-impl ChildStart for ManagedOnly {
-    fn start(
-        &mut self,
-        _scope: &Scope<'static, FailFast>,
-        _state: &mut RuntimeState,
-        _cx: &Cx,
-    ) -> Result<TaskId, SpawnError> {
-        Err(SpawnError::RuntimeUnavailable)
-    }
-}
-
 impl<E: Send + 'static> DynamicSupervisor<E> {
     /// Admit a directly supplied worker factory with real generation restarts.
     ///
@@ -110,10 +91,7 @@ impl<E: Send + 'static> DynamicSupervisor<E> {
     ) -> Result<ManagedSupervisor<E>, DynamicSupervisorError> {
         let mut builder = SupervisorBuilder::new(name.clone())
             .with_restart_policy(config.supervision.restart_policy)
-            .child(
-                ChildSpec::new(name.clone(), ManagedOnly)
-                    .with_shutdown_budget(config.shutdown_budget),
-            );
+            .child(ChildSpec::managed(name.clone()).with_shutdown_budget(config.shutdown_budget));
         if let Some(budget) = config.budget {
             builder = builder.with_budget(budget);
         }

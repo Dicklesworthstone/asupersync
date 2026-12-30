@@ -18,6 +18,14 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **`ChildSpec::managed(name)`: a child of a managed supervisor needs no start function
+    (`asupersync-bi2462.325`)**: `ChildSpec::new` asks for one, but a supervisor that is run through
+    `CompiledSupervisor::bind_managed` starts its children through their `ManagedChildBinding` and
+    never calls it. Work that somebody put there was never done, without an error. The new
+    constructor takes only the name and has the same defaults. `CompiledSupervisor::spawn`, which
+    does call the start functions, refuses a supervisor with such a child before it starts any of
+    them: `SupervisorSpawnError::ChildStartFailed` names the child, and its text says to use
+    `bind_managed`. `ChildSpec::new` is unchanged.
   - **A stopping `atpd` lets the running transfers finish (`asupersync-fas2rq`)**: `atpd` used to
     abort every running receive at the first SIGINT or SIGTERM, which is also what `atpd stop`
     sends. Now it takes no new transfer from then on, and the running ones may go on for most of

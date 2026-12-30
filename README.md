@@ -2901,23 +2901,11 @@ deterministic lab runtime.
 A supervisor that restarts its worker once:
 
 ```rust
-use asupersync::runtime::{RuntimeState, SpawnError};
 use asupersync::supervision::{
     ChildSpec, ManagedChildBinding, ManagedGeneration, ManagedRestartMode, SupervisionConfig,
     SupervisorBuilder,
 };
-use asupersync::types::policy::FailFast;
-use asupersync::{Cx, Outcome, Scope, TaskId, main};
-
-// A `ChildSpec` asks for a start function. A managed supervisor starts its children through
-// their bindings and never calls it.
-fn not_used(
-    _: &Scope<'static, FailFast>,
-    _: &mut RuntimeState,
-    _: &Cx,
-) -> Result<TaskId, SpawnError> {
-    unreachable!("a managed child starts through its binding")
-}
+use asupersync::{Cx, Outcome, main};
 
 async fn worker(_cx: Cx, generation: ManagedGeneration) -> Outcome<(), &'static str> {
     if generation.number == 1 {
@@ -2931,7 +2919,7 @@ async fn main(cx: &Cx) -> Result<(), Box<dyn std::error::Error>> {
     // `Transient`: again after an error or a panic, not after success or cancellation.
     let binding = ManagedChildBinding::new("worker", ManagedRestartMode::Transient, worker);
     let supervisor = SupervisorBuilder::new("service")
-        .child(ChildSpec::new("worker", not_used))
+        .child(ChildSpec::managed("worker")) // Started through its binding.
         .compile()? // A `CompiledSupervisor`: names, start order and dependencies are checked.
         .bind_managed(vec![binding], SupervisionConfig::default())?;
 
