@@ -54,6 +54,7 @@ struct EntryArgs {
     blocking: Option<usize>,
     drain_ms: Option<u64>,
     drain_report: bool,
+    drain_timeout_exit_code: Option<u8>,
 }
 
 impl Parse for EntryArgs {
@@ -80,6 +81,18 @@ impl Parse for EntryArgs {
                 "drain_report" => {
                     input.parse::<Token![=]>()?;
                     args.drain_report = input.parse::<LitBool>()?.value;
+                }
+                "drain_timeout_exit_code" => {
+                    input.parse::<Token![=]>()?;
+                    let value: LitInt = input.parse()?;
+                    let code = value.base10_parse::<u8>()?;
+                    if code == 0 {
+                        return Err(Error::new(
+                            value.span(),
+                            "drain_timeout_exit_code must be between 1 and 255",
+                        ));
+                    }
+                    args.drain_timeout_exit_code = Some(code);
                 }
                 "workers" => {
                     input.parse::<Token![=]>()?;
@@ -137,8 +150,50 @@ enum EntryKind {
     Test,
 }
 
+fn validate_drain_timeout_exit_code(args: &EntryArgs, name: &Ident, kind: EntryKind) -> Result<()> {
+    if args.drain_timeout_exit_code.is_none() {
+        return Ok(());
+    }
+    let problem = match kind {
+        EntryKind::Test => {
+            "`drain_timeout_exit_code` is only for `#[asupersync::main]`: \
+             it would end the process of the other tests"
+        }
+        EntryKind::Main if args.drain_ms == Some(0) => {
+            "`drain_timeout_exit_code` needs a drain, and `drain_ms = 0` skips it"
+        }
+        EntryKind::Main => return Ok(()),
+    };
+    Err(Error::new(name.span(), problem))
+}
+
+/// The match arm for a drain that did not panic. With an exit code, the drain
+/// step says whether it timed out.
+fn drained_arm_tokens(args: &EntryArgs, returns: &ReturnType) -> TokenStream2 {
+    let Some(code) = args.drain_timeout_exit_code else {
+        return quote!(::core::result::Result::Ok(()) => output,);
+    };
+    let literal = Literal::i32_unsuffixed(i32::from(code));
+    // An `Err` of the entry function is reported and exits non-zero anyway.
+    let condition = match returns {
+        ReturnType::Default => quote!(__asupersync_entry_timed_out),
+        ReturnType::Type(..) => quote!(__asupersync_entry_timed_out && output.is_ok()),
+    };
+    quote! {
+        ::core::result::Result::Ok(__asupersync_entry_timed_out) => {
+            if #condition {
+                // `exit` runs no destructor: tear down first, as a return does.
+                ::core::mem::drop(__asupersync_entry_runtime);
+                ::std::process::exit(#literal);
+            }
+            output
+        }
+    }
+}
+
 fn expand_entry(args: &EntryArgs, mut function: ItemFn, kind: EntryKind) -> Result<TokenStream2> {
     validate_entry_signature(&function, kind)?;
+    validate_drain_timeout_exit_code(args, &function.sig.ident, kind)?;
     let cx_ident = take_optional_cx_arg(&mut function)?;
 
     // syn 3.0 added the non-exhaustive `modifiers` field. Entry functions are
@@ -168,8 +223,10 @@ fn expand_entry(args: &EntryArgs, mut function: ItemFn, kind: EntryKind) -> Resu
     // Published 0.4.x runtimes accept newer macro versions. For an omitted
     // bound, let runtimes without the drain API retain their old teardown;
     // an inherent method takes precedence when the runtime provides it.
-    // Explicit positive bounds must require that API instead of falling back.
-    let legacy_drain_fallback = args.drain_ms.is_none().then(|| {
+    // Explicit positive bounds and an exit code for a timeout must require that
+    // API instead of falling back.
+    let api_required = args.drain_ms.is_some() || args.drain_timeout_exit_code.is_some();
+    let legacy_drain_fallback = (!api_required).then(|| {
         quote! {
             trait __AsupersyncEntryDrainFallback {
                 fn drain_root_region(&self, _bound: ::core::time::Duration) {}
@@ -191,16 +248,24 @@ fn expand_entry(args: &EntryArgs, mut function: ItemFn, kind: EntryKind) -> Resu
                     ::core::format_args!("asupersync root drain: {:?}\n", __asupersync_entry_drain),
                 );
             });
+            let timed_out = args.drain_timeout_exit_code.map(|_| {
+                quote! {
+                    __asupersync_entry_drain
+                        == ::asupersync::runtime::RootDrainOutcome::TimedOut
+                }
+            });
             Some(quote! {
                 {
                     #legacy_drain_fallback
                     let __asupersync_entry_drain = __asupersync_entry_runtime
                         .drain_root_region(::core::time::Duration::from_millis(#literal));
                     #report
+                    #timed_out
                 }
             })
         }
     };
+    let drained_arm = drained_arm_tokens(args, &sig.output);
 
     Ok(quote! {
         #(#attrs)*
@@ -228,7 +293,7 @@ fn expand_entry(args: &EntryArgs, mut function: ItemFn, kind: EntryKind) -> Resu
             );
             match __asupersync_entry_output {
                 ::core::result::Result::Ok((output,)) => match __asupersync_drain_output {
-                    ::core::result::Result::Ok(()) => output,
+                    #drained_arm
                     ::core::result::Result::Err(panic) => ::std::panic::resume_unwind(panic),
                 },
                 ::core::result::Result::Err(panic) => {
@@ -413,10 +478,11 @@ fn unsupported_entry_arg(key: &Ident) -> Error {
         "poll_budget" | "task_budget" => Some("budget"),
         "blocking_threads" | "max_blocking" | "blocking_pool" => Some("blocking"),
         "drain" | "drain_timeout" | "drain_millis" | "shutdown_ms" => Some("drain_ms"),
+        "exit_code" | "drain_exit_code" => Some("drain_timeout_exit_code"),
         _ => None,
     };
     let mut message = format!(
-        "unsupported asupersync entry argument `{key_name}`; valid arguments are `flavor`, `workers`, `budget`, `blocking`, `drain_ms`, and `drain_report`"
+        "unsupported asupersync entry argument `{key_name}`; valid arguments are `flavor`, `workers`, `budget`, `blocking`, `drain_ms`, `drain_report`, and `drain_timeout_exit_code`"
     );
     if let Some(suggestion) = suggestion {
         message.push_str("; did you mean `");
@@ -523,7 +589,7 @@ mod tests {
         let err = syn::parse2::<EntryArgs>(quote!(blocking_threads = 4)).unwrap_err();
         let message = err.to_string();
         assert!(message.contains(
-            "valid arguments are `flavor`, `workers`, `budget`, `blocking`, `drain_ms`, and `drain_report`"
+            "valid arguments are `flavor`, `workers`, `budget`, `blocking`, `drain_ms`, `drain_report`, and `drain_timeout_exit_code`"
         ));
         assert!(message.contains("did you mean `blocking`"));
     }
@@ -597,6 +663,50 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(!skipped.contains("asupersync root drain:"));
+    }
+
+    #[test]
+    fn a_timed_out_drain_sets_the_exit_code_of_main_only_on_request() {
+        let main: ItemFn = syn::parse2(quote! { async fn main() {} }).unwrap();
+        let default = expand_entry(&EntryArgs::default(), main.clone(), EntryKind::Main)
+            .unwrap()
+            .to_string();
+        assert!(!default.contains("process :: exit"));
+
+        let args: EntryArgs = syn::parse2(quote!(drain_timeout_exit_code = 75)).unwrap();
+        let requested = expand_entry(&args, main.clone(), EntryKind::Main)
+            .unwrap()
+            .to_string();
+        assert!(requested.contains("process :: exit (75)"));
+        assert!(
+            !requested.contains("__AsupersyncEntryDrainFallback"),
+            "a runtime without the drain API cannot honor the request"
+        );
+        assert!(!requested.contains("is_ok"));
+        let fallible: ItemFn =
+            syn::parse2(quote! { async fn main() -> Result<(), String> { Ok(()) } }).unwrap();
+        let fallible = expand_entry(&args, fallible, EntryKind::Main)
+            .unwrap()
+            .to_string();
+        assert!(fallible.contains("output . is_ok ()"));
+
+        for code in [quote!(0), quote!(256), quote!("75")] {
+            let args = syn::parse2::<EntryArgs>(quote!(drain_timeout_exit_code = #code));
+            assert!(args.is_err(), "{code}");
+        }
+        let near_miss = syn::parse2::<EntryArgs>(quote!(exit_code = 75)).unwrap_err();
+        assert!(
+            near_miss
+                .to_string()
+                .contains("did you mean `drain_timeout_exit_code`?")
+        );
+        let skipped: EntryArgs =
+            syn::parse2(quote!(drain_ms = 0, drain_timeout_exit_code = 75)).unwrap();
+        let skipped = expand_entry(&skipped, main, EntryKind::Main).unwrap_err();
+        assert!(skipped.to_string().contains("needs a drain"));
+        let test: ItemFn = syn::parse2(quote! { async fn works() {} }).unwrap();
+        let test = expand_entry(&args, test, EntryKind::Test).unwrap_err();
+        assert!(test.to_string().contains("only for `#[asupersync::main]`"));
     }
 
     #[test]

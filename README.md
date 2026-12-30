@@ -85,8 +85,9 @@ scheduler with the host-independent default worker count plus an on-demand
 blocking pool; `#[main(flavor = "current_thread")]` and `blocking = N` adjust
 both) and, when the entry future returns, drains the root region: tasks that
 outlived `main` are protocol-cancelled and given `drain_ms` (default 2000) to
-finish their cleanup before teardown. The first program needs no runtime
-concepts:
+finish their cleanup before teardown. What is still running then is dropped;
+`drain_timeout_exit_code = N` makes the program exit with `N` in that case. The
+first program needs no runtime concepts:
 
 ```rust
 use asupersync::main;
@@ -1215,7 +1216,8 @@ its `Try` traits still match. `Cargo.toml` does not declare `rust-version`, so
 
 Updated entry macros also support older `0.4.x` runtimes. When the runtime
 lacks `Runtime::drain_root_region`, omitting `drain_ms` preserves its legacy
-teardown. An explicit positive `drain_ms` requires that runtime API.
+teardown. An explicit positive `drain_ms` or a `drain_timeout_exit_code`
+requires that runtime API.
 
 The standalone downstream fixture now commits its own direct-minimal lock. The
 pinned-nightly `downstream-consumer-direct-minimal-check` lane verifies that

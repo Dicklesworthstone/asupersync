@@ -448,6 +448,91 @@ fn root_drain_timeout_retains_pending_finalizer_until_a_later_drain() {
     }
 }
 
+/// `drain_root_region` returns no counts, so the entry macros and other callers
+/// learn only from this event what teardown is about to drop.
+#[cfg(feature = "tracing-integration")]
+#[test]
+fn a_root_drain_that_times_out_is_one_warning_with_its_counts() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+    struct Fields<'a>(&'a mut String);
+
+    impl tracing::field::Visit for Fields<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!("{field}={value:?};"));
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut text = String::new();
+            event.record(&mut Fields(&mut text));
+            if *event.metadata().level() == tracing::Level::WARN && text.contains("root region") {
+                self.0.lock().unwrap().push(text);
+            }
+        }
+    }
+
+    let drain = |runtime: &Runtime, bound: Duration| {
+        let warnings = Warnings::default();
+        let subscriber = tracing_subscriber::registry().with(warnings.clone());
+        let outcome =
+            tracing::subscriber::with_default(subscriber, || runtime.drain_root_region(bound));
+        let texts = std::mem::take(&mut *warnings.0.lock().unwrap());
+        (outcome, texts)
+    };
+
+    for case in 0..4 {
+        let runtime = runtime_for(case);
+        let gate = Arc::new(ReleaseGate::default());
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        assert!(
+            runtime
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .register_async_finalizer(
+                    runtime.inner.root_region,
+                    RootFinalizer {
+                        gate: Arc::clone(&gate),
+                        parked: Some(parked_tx),
+                        completed: Arc::new(AtomicBool::new(false)),
+                        drops: Arc::new(AtomicUsize::new(0)),
+                    }
+                )
+        );
+        let (outcome, warnings) = drain(&runtime, Duration::from_millis(100));
+        let task = parked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("root finalizer was polled");
+        wait_parked(&runtime, task);
+        assert_eq!(outcome, RootDrainOutcome::TimedOut);
+        assert_eq!(warnings.len(), 1, "case {case}: {warnings:?}");
+        for field in [
+            "bound_ms=100;",
+            "live_tasks=1;",
+            "pending_obligations=0;",
+            "live_regions=1;",
+            "queued_finalizers=0;",
+            "pending_spawns=0;",
+        ] {
+            assert!(warnings[0].contains(field), "case {case}: {warnings:?}");
+        }
+        gate.release();
+        let (outcome, warnings) = drain(&runtime, Duration::from_secs(2));
+        assert_eq!(outcome, RootDrainOutcome::Quiescent);
+        assert!(warnings.is_empty(), "case {case}: {warnings:?}");
+    }
+}
+
 #[test]
 fn handle_drain_of_an_already_closed_root_preserves_bounded_teardown() {
     for case in 0..4 {

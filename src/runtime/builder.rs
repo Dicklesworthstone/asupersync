@@ -6774,8 +6774,22 @@ impl Runtime {
     /// A timeout leaves unfinished work alive; ordinary runtime teardown still
     /// has its established abort-by-drop semantics. Use
     /// [`Self::shutdown_drained`] to receive counts and a terminal trace record.
+    /// This method does not return the counts, so with the feature
+    /// `tracing-integration` a timeout is also one warning event with them.
     pub fn drain_root_region(&self, bound: Duration) -> RootDrainOutcome {
-        self.shutdown_drained(bound).outcome
+        let report = self.shutdown_drained(bound);
+        if report.outcome == RootDrainOutcome::TimedOut {
+            crate::tracing_compat::warn!(
+                bound_ms = bound.as_millis(),
+                live_tasks = report.live_tasks,
+                pending_obligations = report.pending_obligations,
+                live_regions = report.live_regions,
+                queued_finalizers = report.queued_finalizers,
+                pending_spawns = report.pending_spawns,
+                "the root region did not drain within its bound"
+            );
+        }
+        report.outcome
     }
 
     /// Requests a structured shutdown of the root and reports its actual drain.

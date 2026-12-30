@@ -60,8 +60,9 @@ Up to and including v0.7.0, `#[lab_test]` compiles only with the feature
 `#[main]` and `#[test]` are production-runtime entry attributes. They build an
 `asupersync::runtime::Runtime`, call `block_on`, and allow an optional
 `cx: &Cx` parameter that is bound from the root context installed by `block_on`.
-They accept `flavor`, `workers`, `budget`, `blocking`, and `drain_ms` arguments
-and reject unsupported signatures at macro expansion time.
+They accept `flavor`, `workers`, `budget`, `blocking`, `drain_ms`, and
+`drain_report` arguments (`#[main]` also `drain_timeout_exit_code`) and reject
+unsupported signatures at macro expansion time.
 
 The attribute writes the root context into the function in place of the parameter,
 so the compiler reports an import of `Cx` that only this signature uses as unused.
@@ -73,9 +74,16 @@ outlived the entry future is protocol-cancelled with `CancelKind::Shutdown`
 and given `drain_ms` (default 2000) to run its cleanup before teardown drops
 whatever is still running. `drain_ms = 0` restores drop-at-teardown.
 
+A drain that times out does not change the exit status of the program.
+`#[main(drain_timeout_exit_code = 75)]` makes it 75, unless `main` panicked or
+returned an `Err`. `drain_report = true` prints the outcome of every drain to
+stderr. With the feature `tracing-integration`, `Runtime::drain_root_region`
+also emits one warning event on a timeout, with the number of tasks,
+obligations, regions and finalizers that are left.
+
 A runtime from before that API, such as `0.4.3`, keeps its drop-at-teardown
-behavior when `drain_ms` is omitted. An explicit positive `drain_ms` needs the
-API and does not compile without it.
+behavior when `drain_ms` is omitted. An explicit positive `drain_ms` and a
+`drain_timeout_exit_code` need the API and do not compile without it.
 
 Defaults differ by attribute, mirroring tokio: `#[main]` builds
 `RuntimeBuilder::multi_thread()` (the host-independent default worker count,

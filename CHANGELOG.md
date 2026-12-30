@@ -18,6 +18,12 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A root drain that times out can be noticed (`asupersync-bi2462.190`)**:
+    `#[asupersync::main]` drops the tasks that are left when its drain times out, and the program
+    exits as if all had finished. `#[asupersync::main(drain_timeout_exit_code = N)]` makes it exit
+    with `N` in that case; a panic or an `Err` of `main` keeps its own status. With the feature
+    `tracing-integration`, `Runtime::drain_root_region` emits one warning with the number of tasks,
+    obligations, regions and finalizers that are left. The default exit status is unchanged.
   - **The HTTP/3 listener says why it closes a connection (`asupersync-nbixp2`)**:
     `NativeH3Listener` removed a connection that it could not initialize, or had no place for,
     without a word, and the client waited for its idle timeout. The client now gets a close at once:

@@ -1,25 +1,45 @@
-//! Compile unchanged entry annotations against the published compatibility floor.
+//! The entry macros of this tree on the oldest runtime whose compatibility is
+//! promised, 0.4.3. That runtime has no `Runtime::drain_root_region`.
 //!
-//! The published runtime accepts newer 0.4.x macros through its dependency
-//! requirement. Checking all targets covers both entry attributes without
-//! replacing the runtime with the current workspace source.
+//! Without arguments the macros keep its teardown:
+//!
+//! ```
+//! #[asupersync_macros::main]
+//! async fn main() {}
+//! ```
+//!
+//! What only the drain can do must not compile, instead of being ignored:
+//!
+//! ```compile_fail,E0599
+//! #[asupersync_macros::main(drain_ms = 1)]
+//! async fn main() {}
+//! ```
+//!
+//! ```compile_fail,E0599,test_harness
+//! #[asupersync_macros::test(drain_ms = 1)]
+//! async fn works() {}
+//! ```
+//!
+//! ```compile_fail,E0599
+//! #[asupersync_macros::main(drain_timeout_exit_code = 75)]
+//! async fn main() {}
+//! ```
 
 #![forbid(dead_code)]
 
-/// An unconfigured entry point must remain compatible with runtime 0.4.3.
-#[asupersync::main]
+/// An entry point of a library, called like any function.
+#[asupersync_macros::main]
 pub async fn main() {}
 
-#[asupersync::test]
-async fn unconfigured_test() {}
+#[cfg(test)]
+mod tests {
+    #[asupersync_macros::test]
+    async fn an_unconfigured_test_runs() {
+        assert!(asupersync::Cx::current().is_some());
+    }
 
-/// Explicit draining must fail to compile when the runtime lacks that API.
-#[cfg(feature = "explicit-drain")]
-pub mod explicit_drain {
-    /// This request must not silently use the legacy teardown fallback.
-    #[asupersync::main(drain_ms = 1)]
-    pub async fn main() {}
-
-    #[asupersync::test(drain_ms = 1)]
-    async fn explicit_test() {}
+    #[test]
+    fn an_unconfigured_main_returns() {
+        super::main();
+    }
 }

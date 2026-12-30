@@ -3028,6 +3028,19 @@ PERIODIC_LANES = (
         expected_targets=("lib",),
         min_passed=32000,
     ),
+    # This tree's entry macros on the published runtime 0.4.3, which accepts them (bi2462.190). The library's test
+    # program runs them; the examples show that an explicit drain does not compile there.
+    Periodic(
+        "entry-macro-v043",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "--manifest-path",
+            "tests/fixtures/entry-macro-compat-v043/Cargo.toml", "--", "--nocapture",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=("lib", "doc"),
+        min_passed=6,
+    ),
     # What a user of the `asupersync` program meets: a daemon and its clients, local trees, stored traces, and the
     # programs behind the README's links and in the map of the API (bi2462.233, .282, .283). No other lane runs these
     # suites, and they build the crate once for each feature set that an entry point needs.

@@ -96,6 +96,12 @@ pub fn derive_proto_oneof(input: TokenStream) -> TokenStream {
 /// drain. `drain_report = true` prints the drain outcome to stderr; reporting
 /// is disabled by default and does not change the function's return type.
 ///
+/// A drain that times out leaves work behind, and the program still exits with
+/// the status that `main` returned. With `drain_timeout_exit_code = N` (1 to
+/// 255) it exits with `N` instead. A panic or an `Err` of `main` keeps its own
+/// status. With the runtime's feature `tracing-integration`, a timeout is also
+/// one warning event with the number of tasks left.
+///
 /// Supported signatures:
 ///
 /// ```ignore
@@ -118,7 +124,8 @@ pub fn main(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// uses the production runtime, while `#[lab_test]` uses deterministic lab
 /// runtime seed matrices.
 /// The `drain_ms` and `drain_report` options, including panic-path cleanup,
-/// are the same as for [`#[main]`](macro@main).
+/// are the same as for [`#[main]`](macro@main). `drain_timeout_exit_code` is
+/// not available here: it would end the process of the other tests.
 #[proc_macro_attribute]
 pub fn test(attr: TokenStream, item: TokenStream) -> TokenStream {
     entry::test_impl(attr, item)

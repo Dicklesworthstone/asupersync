@@ -165,6 +165,163 @@ fn panicking_entry_drains_children_and_reports_before_resuming_panic() {
     }
 }
 
+/// Leaves a running task behind that ignores its cancellation, so that the
+/// drain times out.
+async fn leave_a_straggler(cx: &Cx) {
+    let started = Arc::new(AtomicBool::new(false));
+    let started_for_task = Arc::clone(&started);
+    let _ = cx
+        .spawn(move |_task_cx| async move {
+            started_for_task.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        })
+        .expect("spawn the straggler");
+    wait_started(&started).await;
+}
+
+mod exit_code_not_requested {
+    use super::*;
+
+    #[asupersync::main(drain_ms = 100)]
+    pub(super) async fn main(cx: &Cx) {
+        leave_a_straggler(cx).await;
+    }
+}
+
+mod exit_code_requested {
+    use super::*;
+
+    #[asupersync::main(drain_ms = 100, drain_timeout_exit_code = 75)]
+    pub(super) async fn main(cx: &Cx) {
+        leave_a_straggler(cx).await;
+    }
+}
+
+mod exit_code_after_ok {
+    use super::*;
+
+    #[asupersync::main(
+        flavor = "current_thread",
+        drain_ms = 100,
+        drain_timeout_exit_code = 75
+    )]
+    pub(super) async fn main(cx: &Cx) -> Result<(), String> {
+        leave_a_straggler(cx).await;
+        Ok(())
+    }
+}
+
+mod exit_code_after_err {
+    use super::*;
+
+    #[asupersync::main(drain_ms = 100, drain_timeout_exit_code = 75)]
+    pub(super) async fn main(cx: &Cx) -> Result<(), String> {
+        leave_a_straggler(cx).await;
+        Err("the error of main".to_owned())
+    }
+}
+
+mod exit_code_after_panic {
+    use super::*;
+
+    #[asupersync::main(drain_ms = 100, drain_timeout_exit_code = 75)]
+    pub(super) async fn main(cx: &Cx) {
+        leave_a_straggler(cx).await;
+        panic!("the panic of main");
+    }
+}
+
+mod exit_code_after_a_clean_drain {
+    use super::*;
+
+    #[asupersync::main(drain_timeout_exit_code = 75)]
+    pub(super) async fn main(cx: &Cx) {
+        let started = spawn_outliving_worker(cx, Arc::new(AtomicUsize::new(0)));
+        wait_started(&started).await;
+    }
+}
+
+/// A drain that times out changes the exit status only when `main` asks for it,
+/// and never hides an error or a panic of `main`.
+#[test]
+fn a_timed_out_drain_sets_the_exit_status_only_on_request() {
+    const CASE: &str = "ASUPERSYNC_ENTRY_EXIT_CODE_CASE";
+    if let Ok(case) = std::env::var(CASE) {
+        let result = match case.as_str() {
+            "not_requested" => {
+                exit_code_not_requested::main();
+                Ok(())
+            }
+            "requested" => {
+                exit_code_requested::main();
+                Ok(())
+            }
+            "after_ok" => exit_code_after_ok::main(),
+            "after_err" => exit_code_after_err::main(),
+            "after_panic" => {
+                exit_code_after_panic::main();
+                Ok(())
+            }
+            "clean" => {
+                exit_code_after_a_clean_drain::main();
+                Ok(())
+            }
+            _ => panic!("unknown case"),
+        };
+        eprintln!("MAIN_RETURNED {result:?}");
+        return;
+    }
+    // 101 is the status of a failed test program, here the panic of `main`.
+    for (case, status, returned) in [
+        ("not_requested", 0, Some("MAIN_RETURNED Ok(())")),
+        ("requested", 75, None),
+        ("after_ok", 75, None),
+        (
+            "after_err",
+            0,
+            Some("MAIN_RETURNED Err(\"the error of main\")"),
+        ),
+        ("after_panic", 101, None),
+        ("clean", 0, Some("MAIN_RETURNED Ok(())")),
+    ] {
+        let started = Instant::now();
+        let mut child =
+            std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "a_timed_out_drain_sets_the_exit_status_only_on_request",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CASE, case)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn the entry program");
+        while child.try_wait().expect("status of the program").is_none() {
+            if started.elapsed() > Duration::from_secs(20) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{case}: the program did not end");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let output = child.wait_with_output().expect("output of the program");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(status), "{case}: {stderr}");
+        match returned {
+            Some(line) => assert!(stderr.contains(line), "{case}: {stderr}"),
+            None => assert!(!stderr.contains("MAIN_RETURNED"), "{case}: {stderr}"),
+        }
+        assert_eq!(
+            stderr.contains("the panic of main"),
+            case == "after_panic",
+            "{case}: {stderr}"
+        );
+    }
+}
+
 /// Spawns a task that keeps checkpointing until cancelled, then bumps
 /// `cleanup` once. The handle is deliberately dropped: the task outlives the
 /// caller and only the root-region drain can make its cleanup run.

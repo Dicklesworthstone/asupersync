@@ -6,11 +6,7 @@ publish = false
 
 [workspace]
 
-[features]
-explicit-drain = []
-
+# The macros are named directly: `asupersync` 0.4.3 accepts only macros 0.4.x, so Cargo ignores a patch with this tree's.
 [dependencies]
-asupersync = "=0.4.3"
-
-[patch.crates-io]
+asupersync = { version = "=0.4.3", default-features = false }
 asupersync-macros = { path = "../../../asupersync-macros" }
