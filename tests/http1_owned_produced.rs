@@ -127,13 +127,12 @@ impl AsyncWrite for Socket {
         task: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
+        // Held across the write: the peer can read the bytes before it returns.
+        let wire = Arc::clone(&self.wire);
+        let mut written = wire.bytes.lock().unwrap();
         let result = Pin::new(&mut self.inner).poll_write(task, bytes);
         if let Poll::Ready(Ok(count)) = &result {
-            self.wire
-                .bytes
-                .lock()
-                .unwrap()
-                .extend_from_slice(&bytes[..*count]);
+            written.extend_from_slice(&bytes[..*count]);
         }
         result
     }
@@ -826,8 +825,11 @@ async fn sse_source_and_terminal_follow_request_retirement(cx: Cx) {
             assert_ne!(source.task_id(), serving.task_id());
             assert_ne!(source.region_id(), cx.region_id());
             received = through_wire_event(&mut peer, b"data:owned event\n\n").await;
+            let request = cx.monitor(source.task_id()).await.unwrap();
             assert!(shutdown.begin_drain(Duration::from_secs(5)));
             assert!(shutdown.begin_force_close());
+            // This cancels the request and its child in one step, and the child can park first.
+            request.down(&cx).await.unwrap();
         }
         cleanup_parked.recv(&cx).await.unwrap();
         // SseEvent writes `field:value`; see the wire-format pins in
@@ -925,8 +927,11 @@ async fn router_sse_uses_request_owner_and_retires_before_terminal(cx: Cx) {
             assert_ne!(request.task_id(), serving.task_id());
             assert_ne!(request.region_id(), cx.region_id());
             received = through_wire_event(&mut peer, b"data:owned event\n\n").await;
+            let request = cx.monitor(request.task_id()).await.unwrap();
             assert!(shutdown.begin_drain(Duration::from_secs(5)));
             assert!(shutdown.begin_force_close());
+            // As above: the child can park before the request has ended.
+            request.down(&cx).await.unwrap();
         }
         cleanup_parked.recv(&cx).await.unwrap();
         let pending = wire.text();
