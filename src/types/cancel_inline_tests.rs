@@ -1478,8 +1478,8 @@ fn cancel_witness_validate_phase_regression() {
 ///
 /// Verifies that:
 /// 1. All 11 CancelKind variants map to severity levels in {0,1,2,3,4,5}.
-/// 2. The 5 canonical kinds (User, ParentCancelled, Timeout, Panicked, Shutdown)
-///    are present and map to the contract-specified severity levels.
+/// 2. The two ends of the scale, User and Shutdown, have severity 0 and 5.
+///    `tests/semantic_docs_lint.rs` compares every kind with the glossary.
 /// 3. Extension kinds (Deadline, PollQuota, CostBudget, FailFast, RaceLost,
 ///    ResourceUnavailable, LinkedExit) each map to a valid severity level.
 #[test]
@@ -1508,10 +1508,7 @@ fn canonical_5_mapping_and_extension_policy() {
         );
     }
 
-    // Canonical 5 kinds and their contract-specified severity levels
-    // Per SEM-04.2 §5.1: User=0, ParentCancelled=1, Timeout=2, Panicked=4, Shutdown=5
-    // Note: RT severity mapping differs from contract (RT groups by operational category).
-    // The contract requires each extension maps to {0..5}; the canonical 5 anchor the scale.
+    // The two ends of the scale.
     assert_eq!(CancelKind::User.severity(), 0, "User must be severity 0");
     assert_eq!(
         CancelKind::Shutdown.severity(),

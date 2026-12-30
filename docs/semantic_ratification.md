@@ -150,7 +150,7 @@ semantic concepts. Rule IDs from the drift matrix (SEM-02.6) are canonical.
 Must define:
 - 5 canonical cancel kinds with integer severity levels (0-5)
 - Extension mapping policy for RT's additional 6 kinds
-- Outcome severity lattice (4-valued: Ok < Cancelled < Err < Panicked)
+- Outcome severity lattice (4-valued: Ok < Err < Cancelled < Panicked)
 
 ### 5.3 SEM-04.3 — Transition Rules
 

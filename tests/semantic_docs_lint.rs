@@ -14,6 +14,7 @@
 //!
 //! Bead: asupersync-3cddg.12.2
 
+use asupersync::types::{CancelKind, Severity};
 use std::collections::HashSet;
 
 /// All 47 canonical rule IDs from SEM-04.1.
@@ -396,10 +397,129 @@ fn glossary_severity_order_consistent_with_fos() {
         "FOS must define outcome severity order"
     );
 
-    // Glossary should reference severity ordering
     assert!(
-        glossary.contains("severity") || glossary.contains("Severity"),
-        "Glossary must reference severity concept"
+        glossary.contains("Ok(0) < Err(1) < Cancelled(2) < Panicked(3)"),
+        "the glossary must define the same outcome severity order"
+    );
+}
+
+/// Every cancel kind, in the order of the glossary's table.
+const CANCEL_KINDS: [CancelKind; 11] = [
+    CancelKind::User,
+    CancelKind::Timeout,
+    CancelKind::Deadline,
+    CancelKind::PollQuota,
+    CancelKind::CostBudget,
+    CancelKind::FailFast,
+    CancelKind::RaceLost,
+    CancelKind::LinkedExit,
+    CancelKind::ParentCancelled,
+    CancelKind::ResourceUnavailable,
+    CancelKind::Shutdown,
+];
+
+/// The kind's name in the Lean model. A new kind does not compile here: give it a name, and add
+/// it to `CANCEL_KINDS`, to the glossary and to the model.
+fn lean_name(kind: CancelKind) -> &'static str {
+    match kind {
+        CancelKind::User => "user",
+        CancelKind::Timeout => "timeout",
+        CancelKind::Deadline => "deadline",
+        CancelKind::PollQuota => "pollQuota",
+        CancelKind::CostBudget => "costBudget",
+        CancelKind::FailFast => "failFast",
+        CancelKind::RaceLost => "raceLost",
+        CancelKind::LinkedExit => "linkedExit",
+        CancelKind::ParentCancelled => "parentCancelled",
+        CancelKind::ResourceUnavailable => "resourceUnavailable",
+        CancelKind::Shutdown => "shutdown",
+    }
+}
+
+/// The rows "| `Name` | 3 |" of the table below `header`.
+fn severity_table(document: &str, header: &str) -> Vec<(String, u8)> {
+    document
+        .lines()
+        .skip_while(|line| *line != header)
+        .skip(2)
+        .take_while(|line| line.starts_with('|'))
+        .map(|row| {
+            let cells: Vec<&str> = row.trim_matches('|').split('|').map(str::trim).collect();
+            let [name, severity] = cells[..] else {
+                panic!("a row has a name and a severity: {row}");
+            };
+            let severity = severity
+                .parse()
+                .unwrap_or_else(|error| panic!("{row}: {error}"));
+            (name.trim_matches('`').to_string(), severity)
+        })
+        .collect()
+}
+
+#[test]
+fn glossary_severities_are_those_of_the_code() {
+    let glossary = load_glossary();
+
+    let kinds: Vec<(String, u8)> = CANCEL_KINDS
+        .iter()
+        .map(|kind| (format!("{kind:?}"), kind.severity()))
+        .collect();
+    assert_eq!(
+        severity_table(&glossary, "| Cancel kind | Severity |"),
+        kinds,
+        "docs/semantic_contract_glossary.md, section 6.2, against CancelKind::severity"
+    );
+
+    let outcomes: Vec<(String, u8)> = [
+        Severity::Ok,
+        Severity::Err,
+        Severity::Cancelled,
+        Severity::Panicked,
+    ]
+    .iter()
+    .map(|severity| (format!("{severity:?}"), severity.as_u8()))
+    .collect();
+    assert_eq!(
+        severity_table(&glossary, "| Outcome | Severity |"),
+        outcomes,
+        "docs/semantic_contract_glossary.md, section 6.1, against Outcome::severity"
+    );
+}
+
+/// The arms "| CancelKind.timeout | CancelKind.deadline => 1" of `def CancelKind.rank`.
+fn lean_cancel_ranks(model: &str) -> Vec<(String, u8)> {
+    model
+        .lines()
+        .skip_while(|line| !line.starts_with("def CancelKind.rank"))
+        .skip(1)
+        .map_while(|line| line.trim_start().strip_prefix("| ")?.split_once(" => "))
+        .flat_map(|(kinds, rank)| {
+            let rank: u8 = rank
+                .trim()
+                .parse()
+                .unwrap_or_else(|error| panic!("{kinds} => {rank}: {error}"));
+            kinds.split(" | ").map(move |kind| {
+                let name = kind.trim().trim_start_matches("CancelKind.");
+                (name.to_string(), rank)
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn lean_cancel_ranks_are_the_severities_of_the_code() {
+    let model = std::fs::read_to_string("formal/lean/Asupersync.lean")
+        .expect("failed to load the Lean model");
+    let mut ranks = lean_cancel_ranks(&model);
+    ranks.sort();
+    let mut severities: Vec<(String, u8)> = CANCEL_KINDS
+        .iter()
+        .map(|kind| (lean_name(*kind).to_string(), kind.severity()))
+        .collect();
+    severities.sort();
+    assert_eq!(
+        ranks, severities,
+        "CancelKind.rank in formal/lean/Asupersync.lean against CancelKind::severity"
     );
 }
 

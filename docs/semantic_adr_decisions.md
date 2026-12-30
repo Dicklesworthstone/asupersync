@@ -60,6 +60,10 @@ kinds (Deadline, PollQuota, CostBudget, RaceLost, ResourceUnavailable,
 LinkedExit) are implementation extensions that must map to canonical severity
 levels.
 
+**Correction (2026-12-27, `asupersync-bi2462.248`)**: RT and Lean have 11 kinds and no
+`panicked`: a panic is an outcome. The additional kinds are seven, with FailFast. The
+glossary, section 6.2, has the severities, which are those of the code.
+
 **Rationale**: The 5 DOC/LEAN kinds capture fundamental cancel semantics.
 RT extensions refine behavior within the existing severity lattice.
 

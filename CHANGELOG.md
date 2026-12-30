@@ -1449,6 +1449,11 @@ artifacts.
   the drain. It now ends with `RemoteOutcome::Cancelled` of kind `Deadline` and
   the state `Cancelled`. A lease that runs out first is still `LeaseExpired`, and
   V3 is unchanged. Affects 0.7.0.
+- **The semantic contract lists the severities that the code has
+  (`asupersync-bi2462.248`).** The glossary ranked `Cancelled` below `Err` and
+  `ParentCancelled` below `Timeout`, and it called a panic a cancel kind. The code
+  is unchanged: `Ok < Err < Cancelled < Panicked`, and `ParentCancelled` ranks
+  above `Timeout`. A test now compares the tables with the code and the Lean model.
 
 ## [v0.7.0] - 2026-11-21
 

@@ -45,8 +45,8 @@ a region cancels all children and waits for quiescence before completing.
 
 ### 2.3 Outcome
 
-The terminal result of a task. Four-valued: Ok, Cancelled, Err, Panicked.
-Ordered by severity (Ok < Cancelled < Err < Panicked).
+The terminal result of a task. Four-valued: Ok, Err, Cancelled, Panicked.
+Ordered by severity (Ok < Err < Cancelled < Panicked).
 
 **Rule IDs**: #29 (`def.outcome.four_valued`), #30 (`def.outcome.severity_lattice`)
 **RT term**: `Outcome<T>` (`src/types/outcome.rs`)
@@ -136,17 +136,19 @@ when all children and obligations are resolved.
 
 Per ADR-002, the contract defines 5 canonical cancel kinds:
 
-| Kind | Severity | Definition |
-|------|:--------:|-----------|
-| **Explicit** | 0 | Programmatic cancel via `cancel()` call |
-| **ParentCancelled** | 1 | Inherited from parent region's cancellation |
-| **Timeout** | 2 | Deadline expired |
-| **Panicked** | 4 | Task panicked during execution |
-| **Shutdown** | 5 | Runtime shutdown signal |
+| Kind | Code | Definition |
+|------|------|-----------|
+| **Explicit** | `User` | Programmatic cancel via `cancel()` call |
+| **Timeout** | `Timeout` | Deadline expired |
+| **ParentCancelled** | `ParentCancelled` | Inherited from parent region's cancellation |
+| **Shutdown** | `Shutdown` | Runtime shutdown signal |
+| **Panicked** | none | Not a cancel kind in the code or in Lean. A panic ends its own task with the outcome `Panicked`; what it does to other tasks is up to the region's policy, which cancels them with `FailFast` when it fails fast. |
+
+Section 6.2 has the severity of every kind.
 
 ### 5.2 Extension Policy
 
-RT may define additional cancel kinds (e.g., Deadline, PollQuota, CostBudget,
+RT may define additional cancel kinds (Deadline, PollQuota, CostBudget, FailFast,
 RaceLost, ResourceUnavailable, LinkedExit) provided:
 
 1. Each extension kind maps to an integer severity level from {0, 1, 2, 3, 4, 5}.
@@ -156,7 +158,7 @@ RaceLost, ResourceUnavailable, LinkedExit) provided:
 
 **Rule IDs**: #7 (`def.cancel.reason_kinds`), #8 (`def.cancel.severity_ordering`),
 #32 (`def.cancel.reason_ordering`)
-**RT source**: `src/types/cancel.rs:340-380`
+**RT source**: `CancelKind::severity` in `src/types/cancel.rs`
 
 ### 5.3 Masking
 
@@ -181,8 +183,15 @@ the mask. When mask reaches 0, the cancel is acknowledged.
 ### 6.1 Outcome Severity
 
 ```
-Ok(0) < Cancelled(1) < Err(2) < Panicked(3)
+Ok(0) < Err(1) < Cancelled(2) < Panicked(3)
 ```
+
+| Outcome | Severity |
+|---------|:--------:|
+| `Ok` | 0 |
+| `Err` | 1 |
+| `Cancelled` | 2 |
+| `Panicked` | 3 |
 
 Total order. The `join` operation on Outcomes selects the higher severity:
 `join(a, b) = max_severity(a, b)`. On equal severity, left argument wins
@@ -192,15 +201,27 @@ Total order. The `join` operation on Outcomes selects the higher severity:
 
 ### 6.2 Cancel Severity
 
-```
-Explicit(0) < ParentCancelled(1) < Timeout(2) < (reserved:3) < Panicked(4) < Shutdown(5)
-```
+| Cancel kind | Severity |
+|-------------|:--------:|
+| `User` | 0 |
+| `Timeout` | 1 |
+| `Deadline` | 1 |
+| `PollQuota` | 2 |
+| `CostBudget` | 2 |
+| `FailFast` | 3 |
+| `RaceLost` | 3 |
+| `LinkedExit` | 3 |
+| `ParentCancelled` | 4 |
+| `ResourceUnavailable` | 4 |
+| `Shutdown` | 5 |
 
-Total order over 6 integer levels. The `strengthen` operation selects
-the higher severity: `strengthen(a, b) = max_severity(a, b)`.
+The 6 integer levels are totally ordered; kinds of one level are equal in severity.
+The `strengthen` operation selects the higher severity:
+`strengthen(a, b) = max_severity(a, b)`. Extension kinds must map to one of these levels.
 
-Severity level 3 is reserved for future use. Extension kinds must map
-to an existing level.
+`tests/semantic_docs_lint.rs` compares the two tables of this section with
+`CancelKind::severity`, `Outcome::severity` and `CancelKind.rank` in
+`formal/lean/Asupersync.lean`.
 
 **Rule ID**: #8 (`def.cancel.severity_ordering`)
 
