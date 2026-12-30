@@ -64,7 +64,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::time::Duration;
 use zeroize::ZeroizeOnDrop;
 
@@ -2780,9 +2780,16 @@ impl KafkaProducer {
     pub async fn close(&self, cx: &Cx, timeout: Duration) -> Result<(), KafkaError> {
         cx.checkpoint().map_err(|_| KafkaError::Cancelled)?;
 
-        // Mark as closed to block new sends. We use swap to ensure it's
-        // always closed before we start flushing.
+        // Mark as closed to block new sends before flushing.
         self.closed.store(true, Ordering::Release);
+        // Pairs with the fence in `begin_operation`. Release and acquire alone
+        // let this close read `active_ops` before its store of `closed` is
+        // visible, while an operation reads `closed` before its increment is
+        // visible: both read the old value, close returns, and the operation
+        // runs on a closed producer. With a SeqCst fence on each side, either
+        // close sees the increment and waits for it, or the operation sees
+        // `closed` and backs out.
+        fence(Ordering::SeqCst);
 
         // Always flush. If a previous close was cancelled, this ensures
         // the remaining messages are still flushed upon retry.
@@ -2862,6 +2869,8 @@ impl KafkaProducer {
             }
 
             self.active_ops.fetch_add(1, Ordering::AcqRel);
+            // Pairs with the fence in `close`.
+            fence(Ordering::SeqCst);
             if !self.closed.load(Ordering::Acquire) {
                 return Ok(KafkaProducerOperationGuard { producer: self });
             }

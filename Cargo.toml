@@ -1776,6 +1776,11 @@ path = "tests/scheduler_loom.rs"
 required-features = ["loom-tests"]
 
 [[test]]
+name = "kafka_close_loom"
+path = "tests/kafka_close_loom.rs"
+required-features = ["loom-tests"]
+
+[[test]]
 name = "scope_panic_orphan_reap_e2e"
 path = "tests/scope_panic_orphan_reap_e2e.rs"
 required-features = ["test-internals"]
