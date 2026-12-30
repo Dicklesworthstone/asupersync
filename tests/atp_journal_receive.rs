@@ -31,8 +31,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::task::Poll;
-use std::task::{Context, Waker};
-use std::time::Duration;
+use std::task::{Context, Wake, Waker};
+use std::time::{Duration, Instant};
 
 fn runtime(workers: usize) -> Runtime {
     let builder = if workers == 1 {
@@ -222,32 +222,70 @@ fn release(probe: &Probe) {
     }
 }
 
-async fn park(cx: &Cx, receive: &mut ScopedJournalReceive<Source>, probe: &Probe) {
-    let mut wait = Box::pin(receive.wait());
-    // When the wait was polled, and how many bytes the source had given by then. A slow disk shows many
-    // polls that move on, a lost wake-up one long gap before the last.
-    let mut trail = Vec::new();
-    asupersync::time::timeout(
-        cx.now(),
-        Duration::from_secs(5),
-        poll_fn(|task| {
+/// Remembers that the receive was woken since its last poll.
+struct Woken(AtomicBool);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Moves the receive on until it waits for its source.
+///
+/// It is polled only when it was woken. While the blocking pool has work, a slow disk may take its time and no
+/// limit applies. When the pool has nothing to do and nobody wakes the receive, a wake-up was lost.
+async fn park(
+    cx: &Cx,
+    runtime: &Runtime,
+    receive: &mut ScopedJournalReceive<Source>,
+    probe: &Probe,
+) {
+    const LOOK: Duration = Duration::from_millis(5);
+    // The result of a file operation comes back through a task of its own, after the pool is done with it. So
+    // one idle look proves nothing; these are at least five seconds of them, with no other look in between.
+    const IDLE_LOOKS: usize = 1_000;
+    // Only against a disk that never answers.
+    const HANG: Duration = Duration::from_mins(5);
+
+    let pool = runtime.blocking_handle().unwrap();
+    let woken = Arc::new(Woken(AtomicBool::new(true)));
+    let waker = Waker::from(Arc::clone(&woken));
+    let started = Instant::now();
+    let mut wait = std::pin::pin!(receive.wait());
+    let mut polls = 0;
+    let mut idle_looks = 0;
+    loop {
+        if woken.0.swap(false, Ordering::SeqCst) {
+            polls += 1;
+            idle_looks = 0;
             assert!(
-                wait.as_mut().poll(task).is_pending(),
+                wait.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending(),
                 "receive ended before source witness"
             );
-            trail.push((cx.now(), probe.consumed.load(Ordering::SeqCst)));
             if probe.parked.load(Ordering::SeqCst) {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
+                // This borrowing wait is intentionally dropped; the session keeps work.
+                return;
             }
-        }),
-    )
-    .await
-    .unwrap_or_else(|error| {
-        panic!("source did not reach its parked boundary: {error:?}; {trail:?}")
-    });
-    // This borrowing wait is intentionally dropped; the session keeps work.
+        } else if pool.pending_count() == 0 && pool.busy_threads() == 0 {
+            idle_looks += 1;
+            assert!(
+                idle_looks < IDLE_LOOKS,
+                "a wake-up was lost: the pool is idle and nobody woke the receive after poll {polls}; \
+                 the source gave {} bytes",
+                probe.consumed.load(Ordering::SeqCst)
+            );
+        } else {
+            idle_looks = 0;
+        }
+        assert!(
+            started.elapsed() < HANG,
+            "the pool still has work after {HANG:?} and {polls} polls"
+        );
+        asupersync::time::sleep(cx.now(), LOOK).await;
+    }
 }
 
 #[test]
@@ -460,7 +498,7 @@ fn checkpoint_failure_keeps_actual_written_bytes_but_stops_the_next_source_poll(
         let mut receiving = writer
             .receive_to_journal(&cx, source, request(journal, manifest, 2))
             .unwrap();
-        park(&cx, &mut receiving, &probe).await;
+        park(&cx, &runtime, &mut receiving, &probe).await;
         assert_eq!(
             receiving.last_checkpoint().unwrap().summary.durable_bytes,
             0
@@ -530,7 +568,7 @@ fn dropped_borrowing_wait_retains_the_checkpoint_and_excludes_competing_writer_c
             let mut receiving = writer
                 .receive_to_journal(&cx, source, request(reopen(directory.path()), manifest, 2))
                 .unwrap();
-            park(&cx, &mut receiving, &probe).await;
+            park(&cx, &runtime, &mut receiving, &probe).await;
             let snapshot = receiving.last_checkpoint().unwrap();
             assert_eq!(snapshot.summary.contiguous_prefix_bytes, 4);
             assert_eq!(receiving.accepted_bytes(), 4);
@@ -848,7 +886,7 @@ fn cancellation_at_a_witnessed_parked_source_retains_the_checkpoint_and_journal(
                     request(reopen(directory.path()), manifest, 2),
                 )
                 .unwrap();
-            park(&cx, &mut receiving, &probe).await;
+            park(&cx, &runtime, &mut receiving, &probe).await;
             assert_eq!(
                 receiving
                     .last_checkpoint()
