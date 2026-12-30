@@ -997,9 +997,10 @@ fn coalescing_driver_fires_a_window_at_its_end_and_never_early() {
     crate::test_complete!("coalescing_driver_fires_a_window_at_its_end_and_never_early");
 }
 
-// The wall-clock handle really carries its coalescing setting. A fresh
-// wall clock starts near zero, so with a one-hour window a timer 30 s out
-// belongs to the window that ends at one hour.
+// The wall-clock handle really carries its coalescing setting. With a
+// one-hour window a timer waits for the next full hour of that clock. The
+// clock counts from the start of the process, so that is not always the first
+// hour.
 #[test]
 fn wall_clock_coalescing_handle_reports_the_window_end() {
     init_test("wall_clock_coalescing_handle_reports_the_window_end");
@@ -1015,11 +1016,13 @@ fn wall_clock_coalescing_handle_reports_the_window_end() {
         deadlines.push(deadline);
     }
 
+    let hour = Time::from_secs(3600).as_nanos();
+    let window_end = Time::from_nanos(deadlines[0].as_nanos().next_multiple_of(hour));
     let next = coalesced.next_deadline();
     crate::assert_with_log!(
-        next == Some(Time::from_secs(3600)),
+        next == Some(window_end),
         "the coalescing driver waits for the window end",
-        Some(Time::from_secs(3600)),
+        Some(window_end),
         next
     );
     let next = plain.next_deadline();
