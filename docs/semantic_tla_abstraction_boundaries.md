@@ -189,22 +189,22 @@ Each abstraction is approved by a specific ADR decision and covered by an altern
 
 | TLA+ Action | Lean Step | Runtime Function | Spec Line |
 |-------------|-----------|------------------|-----------|
-| `Spawn(t, r)` | `Step.spawn` | `region.rs:spawn()` | L176-187 |
+| `Spawn(t, r)` | `Step.spawn` | `region.rs:add_task()` | L176-187 |
 | `TaskRun(t)` | `Step.run` | (scheduler dispatch) | L189-195 |
-| `CancelRequest(t)` | `Step.cancelRequest` | `cancel.rs:request_cancel()` | `CancelRequest` |
+| `CancelRequest(t)` | `Step.cancelRequest` | `task.rs:request_cancel()` | `CancelRequest` |
 | `MaskSection(t, polls)` | `Step.maskSection` | `bracket.rs:commit_section()`, `cx.rs:masked()` | `MaskSection` |
 | `CancelMasked(t)` | `Step.cancelMasked` | `cx.rs:masked_poll()` | `CancelMasked` |
 | `CancelAcknowledge(t)` | `Step.cancelAcknowledge` | `cx.rs:checkpoint()` | `CancelAcknowledge` |
-| `CancelFinalize(t)` | `Step.cancelFinalize` | `cancel.rs:finalize()` | L246-256 |
+| `CancelFinalize(t)` | `Step.cancelFinalize` | `task.rs:cleanup_done()` | L246-256 |
 | `TaskComplete(t)` | `Step.complete` | `task.rs:complete()` | L258-263 |
-| `CloseBegin(r)` | `Step.closeBegin` | `region.rs:close()` | L263-270 |
-| `CloseCancelChildren(r)` | `Step.closeCancelChildren` | `region.rs:cancel_children()` | L272-287 |
-| `CloseChildrenDone(r)` | `Step.closeChildrenDone` | `region.rs:check_quiescence()` | L289-301 |
+| `CloseBegin(r)` | `Step.closeBegin` | `region.rs:begin_close()` | L263-270 |
+| `CloseCancelChildren(r)` | `Step.closeCancelChildren` | `state.rs:cancel_request()` | L272-287 |
+| `CloseChildrenDone(r)` | `Step.closeChildrenDone` | `state.rs:can_region_finalize()` | L289-301 |
 | `CloseRunFinalizer(r)` | `Step.closeRunFinalizer` | (finalizer execution) | L303-315 |
-| `Close(r)` | `Step.close` | `region.rs:complete()` | L317-325 |
-| `ReserveObligation(o,t,r)` | `Step.reserve` | `obligation.rs:reserve()` | L306-319 |
-| `CommitObligation(o)` | `Step.commit` | `obligation.rs:commit()` | L321-330 |
-| `AbortObligation(o)` | `Step.abort` | `obligation.rs:abort()` | L332-341 |
+| `Close(r)` | `Step.close` | `region.rs:complete_close()` | L317-325 |
+| `ReserveObligation(o,t,r)` | `Step.reserve` | `obligation_table.rs:create()` | L306-319 |
+| `CommitObligation(o)` | `Step.commit` | `obligation_table.rs:commit()` | L321-330 |
+| `AbortObligation(o)` | `Step.abort` | `obligation_table.rs:abort()` | L332-341 |
 | `LeakObligation(o)` | `Step.leak` | (leak detection during close) | L343-353 |
 
 ---
@@ -273,7 +273,7 @@ The TLA+ model includes two Spork-specific invariants that independently validat
 
 **Lean correspondence**: `reply_linearity` theorem proves that `Step.close` requires empty ledger.
 
-**Runtime correspondence**: `obligation.rs:check_close_gate()` enforces ledger-empty precondition.
+**Runtime correspondence**: `region.rs:complete_close()` refuses while the region still has pending obligations.
 
 ### 8.2 RegistryLeaseInvariant (SINV-3)
 
@@ -283,7 +283,7 @@ The TLA+ model includes two Spork-specific invariants that independently validat
 
 **Lean correspondence**: `registry_lease` theorem proves single-owner via `ObligationEntry.region` uniqueness.
 
-**Runtime correspondence**: `obligation.rs:reserve()` enforces exclusive registration.
+**Runtime correspondence**: `obligation_table.rs:create()` gives each obligation one record, and the record names one region.
 
 ---
 

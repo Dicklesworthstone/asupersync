@@ -66,9 +66,9 @@ missing evidence represents an assurance gap.
 | 12 | `inv.cancel.mask_monotone` | MED | Y | — | — | — | — | Y | — | UT+DOC |
 
 **Evidence sources (SEM-12.5 update)**:
-- #5 PT: `algebraic_laws.rs:strengthen_idempotent` (proptest)
+- #5 PT: `algebraic_laws.rs:cancel_reason_strengthen_idempotent` (proptest)
 - #6 OC: `semantic_conformance_harness.rs:conformance_cancel_propagates_down`
-- #7 UT: `cancel.rs:canonical_5_mapping_and_extension_policy` (SEM-08.5) + `semantic_adr_regression.rs:adr_002_*` (SEM-08.6)
+- #7 UT: `cancel_inline_tests.rs:canonical_5_mapping_and_extension_policy` (SEM-08.5) + `semantic_adr_regression.rs:adr_002_*` (SEM-08.6)
 - #8 UT: `semantic_adr_regression.rs:adr_002_strengthen_monotonicity` (SEM-08.6)
 - #9 UT: `cancellation_conformance.rs` (20+ tests covering drain termination)
 - #10-12 DOC: `cx.rs` annotations (SEM-08.3)
@@ -90,7 +90,7 @@ missing evidence represents an assurance gap.
 | 21 | `prog.obligation.resolves` | HIGH | Y | — | Y | — | — | — | — | UT+OC |
 
 **Evidence sources (SEM-12.5 update)**:
-- #19 UT: `region.rs:obligation_bounded_by_region_limit` (SEM-08.5)
+- #19 UT: `region_inline_tests.rs:obligation_bounded_by_region_limit` (SEM-08.5)
 - #21 UT: `obligation_lifecycle_e2e.rs` (20+ tests covering obligation resolution)
 
 **Remaining**: #16,17 need PT+E2E+LOG+DOC. #18 needs PT+OC+E2E+LOG. #19 needs OC+LOG+DOC. #20,21 need DOC+LOG.
@@ -125,7 +125,7 @@ missing evidence represents an assurance gap.
 **Evidence sources (SEM-12.5 update)**:
 - #29 UT: `semantic_adr_regression.rs:adr_008_severity_total_order` (SEM-08.6)
 - #30 UT: `semantic_adr_regression.rs:adr_008_severity_total_order` (SEM-08.6)
-- #31 PT: `algebraic_laws.rs:join_outcomes_commutative_severity` (proptest) + `semantic_adr_regression.rs:adr_005_join_associative_severity` (exhaustive)
+- #31 PT: `algebraic_laws.rs:join2_outcomes_commutative_severity` (proptest) + `semantic_adr_regression.rs:adr_005_join_associative_severity` (exhaustive)
 
 **Remaining**: #31 needs OC+E2E+LOG. #29,30,32 need DOC.
 
@@ -139,7 +139,7 @@ missing evidence represents an assurance gap.
 | 36 | `rule.ownership.spawn` | MED | Y | — | — | Y | — | — | — | UT+E2E |
 
 **Evidence sources (SEM-12.5 update)**:
-- #33,34 OC: `semantic_conformance_harness.rs:conformance_task_leak_*` (task leak oracle)
+- #33,34 OC: `semantic_conformance_harness.rs:conformance_full_suite_integrated` (task leak oracle)
 
 **Remaining**: #33,34 need LOG+DOC. #35,36 need DOC.
 
@@ -196,25 +196,42 @@ missing evidence represents an assurance gap.
 
 ## 5. Coverage Summary (Updated SEM-12.5)
 
+The tables of this section are counted from the rows of section 4. "Required" is the
+number of rules whose tier requires the evidence class (section 3), "Present" the number
+of those rules that have it.
+
+Two limits of the evidence that the letters do not show:
+
+- `semantic_conformance_harness.rs` and `close_quiescence_regression.rs` hand written
+  events to the oracles. Such a scenario tests the oracle and the rule as written, not
+  the runtime.
+- GitHub Actions is disabled for this repository, so no CI job runs the CI gates.
+
 ### 5.1 By Evidence Class
 
 | Evidence | Present | Required | Coverage |
 |----------|:-------:|:--------:|:--------:|
-| UT | 43 | 43 | **100%** |
-| PT | 6 | 14 | 43% |
-| OC | 15 | 22 | 68% |
-| E2E | 9 | 14 | 64% |
-| LOG | 0 | 22 | 0% |
-| DOC | 14 | 45 | 31% |
+| UT | 45 | 45 | **100%** |
+| PT | 6 | 17 | 35% |
+| OC | 18 | 39 | 46% |
+| E2E | 2 | 17 | 11% |
+| LOG | 0 | 39 | 0% |
+| DOC | 9 | 45 | 20% |
 | CI | 2 | 2 | 100% |
+
+Seven MEDIUM rules also have E2E evidence, which their tier does not require.
+
+PT and E2E are below the global thresholds of the coverage gate (40% and 60%,
+`semantic_verification_log_schema.md` section 11), so the gate is red. An earlier version
+of this table counted those seven rules against 14 required ones and showed 64% for E2E.
 
 ### 5.2 By Tier
 
 | Tier | Rules | Fully Covered | Coverage |
 |------|:-----:|:------------:|:--------:|
-| HIGH | 14 | 0 | PARTIAL (all have ≥ UT+OC or UT+PT) |
-| MEDIUM | 21 | 0 | PARTIAL (all have UT) |
-| LOW | 8 | 0 | PARTIAL (all have UT) |
+| HIGH | 17 | 0 | PARTIAL (#20 has only UT; all others have two or three classes) |
+| MEDIUM | 22 | 0 | PARTIAL (all have UT) |
+| LOW | 6 | 0 | PARTIAL (all have UT) |
 | SCOPE-OUT | 2 | 2 | 100% |
 
 ### 5.3 Critical Gaps (HIGH tier, ordered by remaining evidence needed)
@@ -241,8 +258,8 @@ missing evidence represents an assurance gap.
 
 ### 5.4 Phase 1 Gate Status
 
-**All HIGH rules are now at ≥ PARTIAL.** Phase 1 gate criteria met:
-- ✅ All 14 HIGH rules have ≥ 2 evidence classes
+**All HIGH rules are at ≥ PARTIAL**, which is what Phase 1 requires (section 7.2):
+- 16 of the 17 HIGH rules have ≥ 2 evidence classes; #20 has one
 - ✅ Zero CODE-GAPs (SEM-08.1)
 - ✅ All Phase 1 targets from §6.1 completed (SEM-08.5 + SEM-08.6)
 

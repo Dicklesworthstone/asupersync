@@ -35,10 +35,10 @@ gap classification, and required action.
 
 | # | Rule ID | RT Status | Source | Tests | Gap | Action |
 |---|---------|-----------|--------|-------|-----|--------|
-| 1 | `rule.cancel.request` | ALIGNED | `cancel.rs:request_cancel()` | unit + oracle | ALIGNED | None |
-| 2 | `rule.cancel.acknowledge` | ALIGNED | `cancel.rs:acknowledge()` | unit + oracle | ALIGNED | None |
-| 3 | `rule.cancel.drain` | ALIGNED | `cancel.rs:drain_complete()` | unit + oracle | ALIGNED | None |
-| 4 | `rule.cancel.finalize` | ALIGNED | `cancel.rs:finalize()` | unit + oracle | ALIGNED | None |
+| 1 | `rule.cancel.request` | ALIGNED | `record/task.rs:request_cancel()` | unit + oracle | ALIGNED | None |
+| 2 | `rule.cancel.acknowledge` | ALIGNED | `record/task.rs:acknowledge_cancel()` | unit + oracle | ALIGNED | None |
+| 3 | `rule.cancel.drain` | ALIGNED | `record/task.rs:cleanup_done()` | unit + oracle | ALIGNED | None |
+| 4 | `rule.cancel.finalize` | ALIGNED | `record/task.rs:finalize_done()` | unit + oracle | ALIGNED | None |
 | 5 | `inv.cancel.idempotence` | ALIGNED | `cancel.rs:strengthen()` | unit | ALIGNED | SEM-08.3 |
 | 6 | `inv.cancel.propagates_down` | ALIGNED | `state.rs:cancel_sibling_tasks()` | unit | ALIGNED | SEM-08.3 |
 | 7 | `def.cancel.reason_kinds` | ALIGNED | `cancel.rs:CancelKind` enum | unit | ALIGNED | SEM-08.5 |
@@ -56,10 +56,10 @@ gap classification, and required action.
 
 | # | Rule ID | RT Status | Source | Tests | Gap | Action |
 |---|---------|-----------|--------|-------|-----|--------|
-| 13 | `rule.obligation.reserve` | ALIGNED | `obligation.rs:reserve()` | unit | ALIGNED | None |
-| 14 | `rule.obligation.commit` | ALIGNED | `obligation.rs:commit()` | unit | ALIGNED | None |
-| 15 | `rule.obligation.abort` | ALIGNED | `obligation.rs:abort()` | unit | ALIGNED | None |
-| 16 | `rule.obligation.leak` | ALIGNED | `obligation.rs:leak detection` | unit + oracle | ALIGNED | None |
+| 13 | `rule.obligation.reserve` | ALIGNED | `runtime/obligation_table.rs:create()` | unit | ALIGNED | None |
+| 14 | `rule.obligation.commit` | ALIGNED | `runtime/obligation_table.rs:commit()` | unit | ALIGNED | None |
+| 15 | `rule.obligation.abort` | ALIGNED | `runtime/obligation_table.rs:abort()` | unit | ALIGNED | None |
+| 16 | `rule.obligation.leak` | ALIGNED | `runtime/obligation_table.rs:mark_leaked()` | unit + oracle | ALIGNED | None |
 | 17 | `inv.obligation.no_leak` | ALIGNED | region close check | unit + oracle | ALIGNED | None |
 | 18 | `inv.obligation.linear` | ALIGNED | `obligation.rs:ObligationState` | unit | ALIGNED | SEM-08.3 |
 | 19 | `inv.obligation.bounded` | ALIGNED | `region.rs:max_obligations` | unit | ALIGNED | SEM-08.5 |
@@ -74,11 +74,11 @@ gap classification, and required action.
 
 | # | Rule ID | RT Status | Source | Tests | Gap | Action |
 |---|---------|-----------|--------|-------|-----|--------|
-| 22 | `rule.region.close_begin` | ALIGNED | `region.rs:close()` | unit + e2e | ALIGNED | None |
-| 23 | `rule.region.close_cancel_children` | ALIGNED | `region.rs:cancel_children()` | unit + e2e | ALIGNED | None |
-| 24 | `rule.region.close_children_done` | ALIGNED | `region.rs:check_quiescence()` | unit | ALIGNED | None |
+| 22 | `rule.region.close_begin` | ALIGNED | `record/region.rs:begin_close()` | unit + e2e | ALIGNED | None |
+| 23 | `rule.region.close_cancel_children` | ALIGNED | `runtime/state.rs:cancel_request()` | unit + e2e | ALIGNED | None |
+| 24 | `rule.region.close_children_done` | ALIGNED | `runtime/state.rs:can_region_finalize()` | unit | ALIGNED | None |
 | 25 | `rule.region.close_run_finalizer` | ALIGNED | `region.rs:Finalizing` + ADR-004 | unit | ALIGNED | SEM-08.3 |
-| 26 | `rule.region.close_complete` | ALIGNED | `region.rs:complete()` | unit + e2e | ALIGNED | None |
+| 26 | `rule.region.close_complete` | ALIGNED | `record/region.rs:complete_close()` | unit + e2e | ALIGNED | None |
 | 27 | `inv.region.quiescence` | ALIGNED | `region.rs:is_quiescent()` | unit + oracle | ALIGNED | None |
 | 28 | `prog.region.close_terminates` | ALIGNED | bounded by cancel drain | oracle | ALIGNED | None |
 
@@ -103,10 +103,10 @@ gap classification, and required action.
 
 | # | Rule ID | RT Status | Source | Tests | Gap | Action |
 |---|---------|-----------|--------|-------|-----|--------|
-| 33 | `inv.ownership.single_owner` | ALIGNED | `region.rs:TaskEntry.region_id` | unit | ALIGNED | None |
+| 33 | `inv.ownership.single_owner` | ALIGNED | `record/task.rs:TaskRecord::owner` | unit | ALIGNED | None |
 | 34 | `inv.ownership.task_owned` | ALIGNED | spawn requires RegionHandle | unit | ALIGNED | None |
-| 35 | `def.ownership.region_tree` | ALIGNED | `region.rs:RegionTree` | unit | ALIGNED | None |
-| 36 | `rule.ownership.spawn` | ALIGNED | `region.rs:spawn()` | unit + e2e | ALIGNED | None |
+| 35 | `def.ownership.region_tree` | ALIGNED | `record/region.rs:RegionRecord::parent` | unit | ALIGNED | None |
+| 36 | `rule.ownership.spawn` | ALIGNED | `record/region.rs:add_task()` | unit + e2e | ALIGNED | None |
 
 **Summary**: 4/4 implemented. 0 gaps.
 
@@ -163,8 +163,22 @@ gap classification, and required action.
 
 ### Key Finding
 
-**All 45 RT-applicable rules are fully ALIGNED.** Zero code gaps, zero doc gaps,
-zero test gaps. The remaining 2 rules (#44, #45) are SCOPE-OUT (Rust type system).
+For each of the 45 RT-applicable rules, the runtime does what the contract says, as far
+as reading the code and the named tests showed. The other 2 rules (#44, #45) are
+SCOPE-OUT (Rust type system).
+
+`ALIGNED` is not a statement about evidence. `semantic_verification_matrix.md` lists
+what each risk tier requires, and no HIGH, MEDIUM or LOW rule has all of it (its
+section 5.2). Structured rule-ID logs, for example, are listed for no rule.
+
+Correction of 2026-12-28 (`asupersync-bi2462.248`): the entries of March 2026 for
+#6, #8, #10, #11, #12, #23, #30 and #32 were wrong. The contract described masks that
+end at a checkpoint, other severity orders and other reasons for child tasks than the
+runtime has. The runtime was right and the contract text was changed, so the rows say
+`ALIGNED` with the contract as it reads now. The review that filled this table did not
+notice the difference. The source column named 12 functions or types that do not
+exist; it now names the code that implements the rule.
+
 - DOC-GAPs resolved by SEM-08.3 (2026-03-02): #5, #6, #10, #12, #18, #25, #31.
 - TEST-GAPs resolved by SEM-08.5 (2026-03-02): #7, #19, #41.
 - TEST-GAPs pre-existing: #40 (metamorphic), #42 (proptest), #43 (proptest).
@@ -188,14 +202,14 @@ zero test gaps. The remaining 2 rules (#44, #45) are SCOPE-OUT (Rust type system
 ### ~~Priority 1: Test Gaps for ADR-001/005~~ (RESOLVED)
 
 - #40: Pre-existing metamorphic tests in `lab/meta/mutation.rs`
-- #42: Pre-existing proptest in `tests/algebraic_laws.rs:480`
-- #43: Pre-existing proptest in `tests/algebraic_laws.rs:529`
+- #42: Pre-existing proptest `join2_outcomes_associative_severity` in `tests/algebraic_laws.rs`
+- #43: Pre-existing proptest `race_commutative_severity` in `tests/algebraic_laws.rs`
 - #41: Property + exhaustive tests added by SEM-08.5 in `tests/algebraic_laws.rs`
 
 ### ~~Priority 2: Test Gaps~~ (RESOLVED)
 
-- #7: Unit test added by SEM-08.5 in `types/cancel.rs:canonical_5_mapping_and_extension_policy`
-- #19: Unit test added by SEM-08.5 in `record/region.rs:obligation_bounded_by_region_limit`
+- #7: Unit test added by SEM-08.5 in `types/cancel_inline_tests.rs:canonical_5_mapping_and_extension_policy`
+- #19: Unit test added by SEM-08.5 in `record/region_inline_tests.rs:obligation_bounded_by_region_limit`
 
 ### ~~Priority 3: Documentation Annotations~~ (RESOLVED)
 
