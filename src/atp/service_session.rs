@@ -1127,10 +1127,26 @@ impl OwnRuntime {
         Ok((Self { running }, started))
     }
 
-    /// Waits for `task`, one of the service.
-    pub(crate) fn wait<T: Send + 'static>(&self, task: &mut TaskHandle<T>) -> Option<T> {
-        let (runtime, _) = self.running.as_ref()?;
-        runtime.block_on(async { task.join(&root_context()).await.ok() })
+    /// Waits for `stop`, and ends `task`, one of the service. If the task ends by itself before,
+    /// this fails with what it has left.
+    pub(crate) fn wait_until<T: Send + 'static>(
+        &self,
+        stop: impl Future<Output = ()>,
+        task: &mut TaskHandle<T>,
+    ) -> Result<(), Option<T>> {
+        let (runtime, _) = self.running.as_ref().ok_or(None)?;
+        runtime.block_on(async {
+            let context = root_context();
+            let mut stop = std::pin::pin!(stop);
+            let mut ended = std::pin::pin!(task.join(&context));
+            poll_fn(|cx| {
+                if stop.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Ok(()));
+                }
+                ended.as_mut().poll(cx).map(|ended| Err(ended.ok()))
+            })
+            .await
+        })
     }
 
     /// Ends every task of the service, waits for them and stops the runtime.

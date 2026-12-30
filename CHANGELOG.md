@@ -1032,9 +1032,32 @@ artifacts.
 - **ATP peer discovery and durable transfers as services (GitHub #107, #109;
   experimental).** `asupersync atp get`, `share`, `pair` and `seed` are clients
   of `atp::discovery_service`; `atp inbox`, `resume`, `cancel` and
-  `transfer-status` are clients of `atp::transfer_service`. No command starts
-  either of them yet (`asupersync-bi2462.231.1`): a program has to host it, and
-  the error of the commands says how.
+  `transfer-status` are clients of `atp::transfer_service`. `atpd` does not run
+  them yet (`asupersync-bi2462.231.1`).
+- **`asupersync atp serve` runs both services if it is asked to
+  (`asupersync-bi2462.231.1.1`; experimental).** `--discovery-listen` starts the
+  discovery service, and `--control-listen` with `--transfer-listen` the transfer
+  service. `--accounts` names a file with the accounts of everybody who may use
+  them, and `--owner` says which of these is the owner of the machine. Without
+  these options the command opens the same port as before and no other.
+  `docs/atp_two_machines.md` shows the commands for two machines.
+  - `asupersync atp send FILE PEER@HOST:PORT` gives a file to the transfer
+    service of this machine, which sends it to the inbox of `PEER`.
+  - The secret of an administrator is never used at another machine. The service
+    of a sender logged in to the service of the recipient with the name and
+    secret of the sender. The other machine therefore had to know them, and if
+    the sender was an administrator, it could have had any file sent to itself.
+    `TransferServiceConfig::accounts_at_peers` names an account for each peer
+    instead, and `asupersync atp keygen --existing-token-file` creates one from
+    a token that both machines have. None of this was in a release.
+  - Only the recipient of a file can accept it from the inbox. The sender could
+    do that too, and then the recipient could not take it out any more. The
+    sender can still withdraw it.
+  - `pair confirm`, `get` and `share --revoke` read a token, phrase or code from
+    standard input where the command line has a `-`, so that it does not show
+    up in the list of processes.
+  - `atp relay serve` and `atp swarm donor` close their port and exit with 0
+    after Ctrl-C or SIGTERM, and print a last line with the status `stopped`.
 - **One session protocol for the ATP services (`asupersync-bi2462.231`).** The
   two services above, the relay and the swarm donor now share it. Each
   connection proves on both sides that the other end has the caller's token,

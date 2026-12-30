@@ -3092,13 +3092,16 @@ impl RpcServer {
         })
     }
 
-    /// Block until the service ends by itself, and say why.
-    fn wait(&mut self) -> RemoteTransferError {
-        let detail = self.runtime.wait(&mut self.accepting).map_or_else(
-            || "the service has ended".to_owned(),
-            |err| format!("the listener was lost: {err}"),
-        );
-        RemoteTransferError::Io { detail }
+    /// Block until `stop` is ready. If the service ends by itself before, say why.
+    fn wait_until(&mut self, stop: impl Future<Output = ()>) -> Result<(), RemoteTransferError> {
+        let ended = self.runtime.wait_until(stop, &mut self.accepting);
+        ended.map_err(|lost| {
+            let detail = lost.map_or_else(
+                || "the service has ended".to_owned(),
+                |err| format!("the listener was lost: {err}"),
+            );
+            RemoteTransferError::Io { detail }
+        })
     }
 }
 
@@ -3182,10 +3185,13 @@ impl LiveRelayMailboxService {
         drop(self);
     }
 
-    /// Block until the service ends by itself, which it does only when it loses its listener.
-    #[must_use]
-    pub fn wait(mut self) -> RemoteTransferError {
-        self.server.wait()
+    /// Block until `stop` is ready, and then [`stop`](Self::stop).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the service ends by itself, which it does only when it loses its listener.
+    pub fn run_until(mut self, stop: impl Future<Output = ()>) -> Result<(), RemoteTransferError> {
+        self.server.wait_until(stop)
     }
 }
 
@@ -3622,10 +3628,13 @@ impl LiveSwarmDonorService {
         drop(self);
     }
 
-    /// Block until the donor ends by itself, which it does only when it loses its listener.
-    #[must_use]
-    pub fn wait(mut self) -> RemoteTransferError {
-        self.server.wait()
+    /// Block until `stop` is ready, and then [`stop`](Self::stop).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the donor ends by itself, which it does only when it loses its listener.
+    pub fn run_until(mut self, stop: impl Future<Output = ()>) -> Result<(), RemoteTransferError> {
+        self.server.wait_until(stop)
     }
 }
 
@@ -5369,6 +5378,37 @@ pub fn create_account(
     peer_id: &str,
     token_file: &Path,
 ) -> Result<(), RemoteTransferError> {
+    let mut created = false;
+    let added = add_account(accounts_file, peer_id, || {
+        let token = create_random_file(token_file)?;
+        created = true;
+        Ok(token)
+    });
+    if added.is_err() && created {
+        let _ = fs::remove_file(token_file);
+    }
+    added
+}
+
+/// Give `peer_id` the authentication token in `token_file` for the services in `accounts_file`,
+/// which is created if there is none and gets mode 0600 on Unix.
+///
+/// Two machines that send files to each other share one token: one of them creates it with
+/// [`create_account`], and the other one adopts it. A peer that has an account is refused.
+pub fn adopt_account(
+    accounts_file: &Path,
+    peer_id: &str,
+    token_file: &Path,
+) -> Result<(), RemoteTransferError> {
+    add_account(accounts_file, peer_id, || load_token_file(token_file))
+}
+
+/// Add an account for `peer_id` with what `token` gives, which is asked only if all else is well.
+fn add_account(
+    accounts_file: &Path,
+    peer_id: &str,
+    token: impl FnOnce() -> Result<String, RemoteTransferError>,
+) -> Result<(), RemoteTransferError> {
     if peer_id.is_empty() || peer_id.contains(char::is_control) {
         return Err(RemoteTransferError::InvalidArgument {
             detail: format!("{peer_id:?} is no name for a peer"),
@@ -5393,13 +5433,9 @@ pub fn create_account(
     }
     accounts.push(RemotePeerAccount {
         peer_id: peer_id.to_owned(),
-        auth_token: create_random_file(token_file)?,
+        auth_token: token()?,
     });
-    let written = write_state_json(&accounts_file, &accounts);
-    if written.is_err() {
-        let _ = fs::remove_file(token_file);
-    }
-    written
+    write_state_json(&accounts_file, &accounts)
 }
 
 #[cfg(test)]

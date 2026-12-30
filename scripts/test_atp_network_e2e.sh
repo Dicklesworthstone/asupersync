@@ -2,9 +2,10 @@
 # The ATP services between processes (bi2462.294.10)
 #
 # Runs the suites that start the relay, the swarm donor, the discovery and the
-# transfer service, and then the scenarios against them: somebody in the middle who
-# repeats and alters what callers and services say, callers who want more than they
-# may have, and connections that only take up room.
+# transfer service, and then the scenarios against them: two machines that follow
+# docs/atp_two_machines.md, somebody in the middle who repeats and alters what callers
+# and services say, callers who want more than they may have, connections that only take
+# up room, and SIGTERM in the middle of everything.
 #
 # Usage:
 #   ./scripts/test_atp_network_e2e.sh [--dry-run] [test_filter]
@@ -32,7 +33,7 @@ TEST_TARGETS=(audit106_atp_relay_mailbox_swarm audit107_atp_cli_durable_state
     audit109_atp_peer_discovery_share_pair_seed atp_network_e2e)
 FEATURES="cli"                    # the features of the released asupersync program
 # suite_judge in scripts/e2e_suite_lib.sh says how the rows and these lists decide.
-SCENARIOS=(E2E-ATPNET-03 E2E-ATPNET-04 E2E-ATPNET-05)
+SCENARIOS=(E2E-ATPNET-02 E2E-ATPNET-03 E2E-ATPNET-04 E2E-ATPNET-05 E2E-ATPNET-12 E2E-ATPNET-16)
 EXPECTED_RED=()                   # ("SCENARIO|BEAD|TEXT of the failure")
 NOT_RUN=()                        # ("SCENARIO|REASON|WHAT IT WAITS FOR")
 

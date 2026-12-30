@@ -25,7 +25,7 @@ fn secret(label: &str) -> String {
 }
 
 /// Alice and Bob have directories of their own. The operator is an administrator, and the clerk may
-/// only look at the inbox.
+/// only look at the inbox. What goes to Carol goes under Alice's account, whoever sends it.
 fn callers(dir: &Path) -> Vec<CallerCredential> {
     let standard = |label: &str| {
         CallerCredential::standard(label, secret(label))
@@ -51,7 +51,16 @@ fn config(dir: &Path, name: &str) -> TransferServiceConfig {
     for caller in callers {
         config.add_caller(caller);
     }
+    let alice = account("alice", secret("alice"));
+    config.accounts_at_peers.insert("carol".to_owned(), alice);
     config
+}
+
+fn account(caller_id: &str, secret: String) -> AccountAtPeer {
+    AccountAtPeer {
+        caller_id: caller_id.to_owned(),
+        secret,
+    }
 }
 
 fn client(addr: SocketAddr, label: &str) -> AtpTransferClient {
@@ -1069,6 +1078,89 @@ fn a_caller_has_a_limited_number_of_requests_under_way() {
 }
 
 // ---------------------------------------------------------------------------
+// Accounts of one service at another
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_secret_of_an_administrator_stays_on_its_machine() {
+    let pair = Pair::new();
+    let source = pair.file("report.bin", b"content");
+    // The receiver has the operator's account as well, so it would take the file.
+    let request = ControlRequest::StartTransfer(pair.start_request("report", &source));
+    let operator = client(pair.sender.control_addr(), "operator");
+    let refused = operator.call("start", &request).expect_err("no account");
+    assert_eq!(refused.cli_error_type(), "invalid_argument");
+    let shown = refused.to_string();
+    assert!(
+        shown.contains("no account at the service of \"bob\""),
+        "{shown}"
+    );
+    assert!(pair.sender.inspect_transfer("report").is_none());
+    assert!(pair.receiver.inspect_transfer("report").is_none());
+}
+
+/// Two machines, each with its own administrator, that share one secret.
+#[test]
+fn what_the_recipient_knows_opens_nothing_of_the_administrator() {
+    let dir = directory();
+    let shared = "between the two machines";
+    let machine = |name: &str, administrator: &str, other: &str| {
+        let own = secret(administrator);
+        let own = CallerCredential::with_scopes(administrator, own, [CallerScope::Admin]);
+        let mut config = TransferServiceConfig::loopback_with_caller(dir.path().join(name), own);
+        config.add_caller(CallerCredential::standard(other, shared));
+        let here = account(administrator, shared.to_owned());
+        config.accounts_at_peers.insert(other.to_owned(), here);
+        AtpTransferService::start(config).expect("start")
+    };
+    let sender = machine("sender", "alice", "bob");
+    let receiver = machine("receiver", "bob", "alice");
+    let content = content(100 * KIB);
+    let source = dir.path().join("alice/out/report.bin");
+    fs::write(&source, &content).expect("write");
+
+    let alice = client(sender.control_addr(), "alice");
+    let mut request = start_request("report", &source, receiver.data_addr());
+    request.stop_after_chunks = Some(2);
+    let stopped = alice.call("start", &ControlRequest::StartTransfer(request));
+    assert!(!operation(stopped.expect("stopped")).published);
+    let resume = ControlRequest::Resume {
+        transfer_id: "report".to_owned(),
+        force: false,
+        verbose: false,
+        remote_data_addr: None,
+    };
+    let sent = operation(alice.call("resume", &resume).expect("sent"));
+    assert_eq!(
+        (sent.resumed_from_bytes, sent.published),
+        (32 * KIB as u64, true)
+    );
+    let received = receiver.inspect_transfer("report").expect("received");
+    assert_eq!((&*received.owner, &*received.recipient), ("alice", "bob"));
+    let path = received.published_path.expect("published");
+    assert_eq!(fs::read(path).expect("read"), content);
+
+    // Bob's machine has two secrets. Neither makes it Alice on her machine.
+    let everything = ControlRequest::TransferStatus {
+        transfer_id: None,
+        explain: false,
+    };
+    for known in [secret("bob"), shared.to_owned()] {
+        let as_alice = AtpTransferClient::new(sender.control_addr().to_string(), "alice", known);
+        assert_eq!(
+            error_type(as_alice.call("look", &everything)),
+            "atp_unauthenticated"
+        );
+    }
+    // As itself it may ask, and names no file of hers.
+    let bob = AtpTransferClient::new(sender.control_addr().to_string(), "bob", shared);
+    bob.call("look", &everything).expect("known");
+    let request = start_request("theft", &source, receiver.data_addr());
+    let theft = bob.call("theft", &ControlRequest::StartTransfer(request));
+    assert_eq!(error_type(theft), "atp_forbidden_hidden");
+}
+
+// ---------------------------------------------------------------------------
 // Paths
 // ---------------------------------------------------------------------------
 
@@ -1083,7 +1175,11 @@ fn a_caller_sends_only_what_is_below_its_directory() {
     fs::write(dir.join("alice/out/below/inner"), b"inner").expect("write");
 
     let start = |label: &str, id: &str, path: &Path| {
-        let request = ControlRequest::StartTransfer(pair.start_request(id, path));
+        let mut request = pair.start_request(id, path);
+        if label == "operator" {
+            request.recipient = "carol".to_owned();
+        }
+        let request = ControlRequest::StartTransfer(request);
         let answer = client(pair.sender.control_addr(), label).call(id, &request);
         answer.map(operation)
     };
@@ -1193,6 +1289,25 @@ fn with_inbox(ids: &[&str]) -> Pair {
             .expect("sent");
     }
     pair
+}
+
+#[test]
+fn a_sender_can_withdraw_a_file_but_not_accept_it() {
+    let pair = with_inbox(&["one", "two"]);
+    let at_receiver = |label: &str| client(pair.receiver.control_addr(), label);
+    let accepted = at_receiver("alice").call("hers", &accept_request("one", None));
+    assert_eq!(error_type(accepted), "atp_forbidden_hidden");
+    let accepted = at_receiver("bob").call("his", &accept_request("one", None));
+    accepted.expect("the recipient still decides");
+
+    let withdraw = ControlRequest::InboxReject {
+        transfer_id: "two".to_owned(),
+        reason: Some("the wrong file".to_owned()),
+    };
+    let withdrawn = at_receiver("alice").call("withdraw", &withdraw);
+    withdrawn.expect("withdrawn");
+    let accepted = at_receiver("bob").call("late", &accept_request("two", None));
+    assert_eq!(error_type(accepted), "atp_invalid_state_transition");
 }
 
 #[test]
@@ -1384,6 +1499,16 @@ fn a_service_starts_only_where_it_is_safe() {
     );
     let root = changed(&|config| alice(config, &|alice| alice.source_root = Some("out".into())));
     assert!(root.contains("not absolute"), "{root}");
+    let at_bob = |secret: String| {
+        changed(&|config| {
+            let account = account("alice", secret.clone());
+            config.accounts_at_peers.insert("bob".to_owned(), account);
+        })
+    };
+    let empty = at_bob(String::new());
+    assert!(empty.contains("service of 'bob' is empty"), "{empty}");
+    let leaked = at_bob(self::secret("operator"));
+    assert!(leaked.contains("administrator 'operator'"), "{leaked}");
     // A service does not send in the clear over a network either.
     let service = AtpTransferService::start(config(dir.path(), "service")).expect("start");
     fs::write(dir.path().join("alice/out/report"), b"content").expect("write");

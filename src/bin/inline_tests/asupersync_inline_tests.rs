@@ -4395,6 +4395,7 @@ fn atp_send_output_format_works() {
         progress: false,
         explain: false,
         allow_plaintext: false,
+        control: AtpControlClientArgs::default(),
     };
 
     atp_send(&args, &mut output).expect("atp send should work");
@@ -4542,6 +4543,7 @@ fn atp_send_explain_fails_closed_before_touching_the_network() {
         progress: true,
         explain: true,
         allow_plaintext: false,
+        control: AtpControlClientArgs::default(),
     };
 
     // --explain now emits measured transfer telemetry only after a real
@@ -4721,6 +4723,19 @@ fn atp_data_dir_tilde_resolves_from_home_not_the_working_directory() {
     assert_eq!(err.error_type, "home_unset");
 }
 
+/// `asupersync atp serve --data-dir DATA_DIR MORE…`
+fn atp_serve_args(data_dir: &Path, more: &[&str]) -> AtpServeArgs {
+    let data_dir = data_dir.to_str().expect("temp path is UTF-8");
+    let args = ["asupersync", "atp", "serve", "--data-dir", data_dir];
+    let cli = Cli::try_parse_from(args.iter().chain(more));
+    match cli.expect("these arguments go together").command {
+        Command::Atp(AtpArgs {
+            command: AtpCommand::Serve(args),
+        }) => args,
+        _ => panic!("expected atp serve"),
+    }
+}
+
 #[test]
 fn atp_serve_does_not_report_listening_when_bind_fails() {
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve test port");
@@ -4728,13 +4743,7 @@ fn atp_serve_does_not_report_listening_when_bind_fails() {
     let temp = tempfile::tempdir().expect("tempdir");
     let capture = SharedWrite::default();
     let mut output = Output::with_writer(OutputFormat::Human, capture.clone());
-    let args = AtpServeArgs {
-        profile: "full".to_string(),
-        listen,
-        data_dir: temp.path().join("atp"),
-        daemon: false,
-        allow_plaintext: false,
-    };
+    let args = atp_serve_args(&temp.path().join("atp"), &["--listen", &listen]);
 
     let err = atp_serve(&args, &mut output).expect_err("occupied port must fail");
 
@@ -4760,12 +4769,13 @@ fn atp_serve_refuses_plaintext_off_loopback_without_the_opt_in() {
     else {
         panic!("expected atp serve");
     };
-    assert_eq!(args.listen, "0.0.0.0:8080");
+    assert_eq!(args.listen, None);
     assert!(!args.allow_plaintext);
     args.data_dir = temp.path().join("atp");
 
     let err = atp_serve(&args, &mut output).expect_err("default listen must be refused");
     assert_eq!(err.error_type, "atp_plaintext_refused");
+    assert!(err.detail.starts_with("0.0.0.0:8080: "), "{}", err.detail);
     assert!(
         capture.contents().is_empty(),
         "nothing reported as listening"
@@ -4855,13 +4865,7 @@ fn atp_serve_and_send_move_a_file_over_loopback() {
 
     let serve_capture = SharedWrite::default();
     let serve_writer = serve_capture.clone();
-    let serve_args = AtpServeArgs {
-        profile: "full".to_string(),
-        listen: "127.0.0.1:0".to_string(),
-        data_dir: data_dir.clone(),
-        daemon: false,
-        allow_plaintext: false,
-    };
+    let serve_args = atp_serve_args(&data_dir, &["--listen", "127.0.0.1:0"]);
     // The serve loop runs until the test process exits. Its own stop handle
     // keeps the CLI's SIGINT/SIGTERM handlers out of the test process
     // (br-asupersync-ylvfod).
@@ -4930,61 +4934,290 @@ fn atp_serve_and_send_move_a_file_over_loopback() {
     );
 }
 
+/// An `atp serve` of this process, which has said that it is listening.
+struct RunningAtpServe {
+    capture: SharedWrite,
+    stop: Arc<AtpServeStop>,
+    done: std::sync::mpsc::Receiver<Result<(), CliError>>,
+}
+
+impl RunningAtpServe {
+    fn start(args: AtpServeArgs) -> Self {
+        let capture = SharedWrite::default();
+        let writer = capture.clone();
+        let stop = Arc::new(AtpServeStop::default());
+        let serve_stop = Arc::clone(&stop);
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut output = Output::with_writer(OutputFormat::StreamJson, writer);
+            let _ = done_tx.send(atp_serve_with_stop(&args, &mut output, Some(serve_stop)));
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !capture.contents().ends_with('\n') {
+            if let Ok(ended) = done.try_recv() {
+                let error = ended.err().map(|error| (error.error_type, error.detail));
+                panic!("serve ended before it was listening: {error:?}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "serve did not report listening within 30 s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Self {
+            capture,
+            stop,
+            done,
+        }
+    }
+
+    /// What it has said so far.
+    fn lines(&self) -> Vec<serde_json::Value> {
+        self.capture
+            .contents()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("status line is JSON"))
+            .collect()
+    }
+
+    /// Asks it to stop, and gives all that it has said.
+    fn stop(self) -> Vec<serde_json::Value> {
+        self.stop.request();
+        let result = self
+            .done
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("serve returns within 20 s of the stop request");
+        let error = result.err().map(|error| (error.error_type, error.detail));
+        assert_eq!(error, None, "a requested stop is a clean exit");
+        self.lines()
+    }
+}
+
 /// asupersync-ylvfod: a stop request cancels the serve loop, which returns
 /// Ok and reports `stopped` after `listening`, without signals.
 #[test]
 fn atp_serve_stop_request_ends_the_loop_with_a_stopped_status() {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    let data_dir = std::env::temp_dir().join(format!(
-        "asupersync-atp-serve-stop-{}-{nanos}",
-        std::process::id()
-    ));
-    let capture = SharedWrite::default();
-    let writer = capture.clone();
-    let stop = Arc::new(AtpServeStop::default());
-    let serve_stop = Arc::clone(&stop);
-    let args = AtpServeArgs {
-        profile: "full".to_string(),
-        listen: "127.0.0.1:0".to_string(),
-        data_dir: data_dir.clone(),
-        daemon: false,
-        allow_plaintext: false,
-    };
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut output = Output::with_writer(OutputFormat::StreamJson, writer);
-        let _ = done_tx.send(atp_serve_with_stop(&args, &mut output, Some(serve_stop)));
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !capture.contents().ends_with('\n') {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "serve did not report listening within 30 s"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("atp");
+    let serve = RunningAtpServe::start(atp_serve_args(&data_dir, &["--listen", "127.0.0.1:0"]));
 
-    stop.request();
-    let result = done_rx
-        .recv_timeout(std::time::Duration::from_secs(20))
-        .expect("serve returns within 20 s of the stop request");
-    let error = result.err().map(|error| (error.error_type, error.detail));
-    assert_eq!(error, None, "a requested stop is a clean exit");
-    let lines: Vec<serde_json::Value> = capture
-        .contents()
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("status line is JSON"))
-        .collect();
+    let lines = serve.stop();
     assert_eq!(lines.len(), 2, "{lines:?}");
-    assert_eq!(lines[0]["message"], "listening", "{lines:?}");
-    assert_eq!(lines[1]["message"], "stopped", "{lines:?}");
-    assert_eq!(lines[0]["listen_address"], lines[1]["listen_address"]);
+    let address = &lines[0]["listen_address"];
+    assert!(address.is_string(), "{lines:?}");
+    // asupersync-bi2462.231.1.1: without a service, nothing about services is said or made.
+    for (line, message) in lines.iter().zip(["listening", "stopped"]) {
+        let expected = serde_json::json!({ "message": message, "listen_address": address });
+        assert_eq!(line, &expected);
+    }
+    let made: Vec<_> = std::fs::read_dir(&data_dir)
+        .expect("serve created its data directory")
+        .map(|entry| entry.expect("read an entry").file_name())
+        .collect();
+    assert_eq!(made, ["inbox"]);
     let inbox: Vec<_> = std::fs::read_dir(data_dir.join("inbox"))
         .expect("serve created its inbox")
         .collect();
     assert!(inbox.is_empty(), "an idle stop leaves the inbox empty");
+}
+
+/// An accounts file with a new token for each of `peers`, and the files of these tokens.
+fn atp_accounts(dir: &Path, peers: &[&str]) -> (PathBuf, Vec<PathBuf>) {
+    let accounts = dir.join("accounts.json");
+    let add = |peer: &&str| {
+        let token = dir.join(format!("{peer}.token"));
+        asupersync::atp::remote_transfer_service::create_account(&accounts, peer, &token)
+            .expect("add an account");
+        token
+    };
+    let tokens = peers.iter().map(add).collect();
+    (accounts, tokens)
+}
+
+/// asupersync-bi2462.231.1.1: `atp serve` hosts both services, the commands reach them with the
+/// account of the owner, and a peer's account is no administrator.
+#[test]
+fn atp_serve_hosts_the_discovery_and_the_transfer_service() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (accounts, tokens) = atp_accounts(temp.path(), &["alice", "bob"]);
+    let accounts = accounts.to_str().expect("temp path is UTF-8");
+    let services = [
+        "--discovery-listen",
+        "127.0.0.1:0",
+        "--control-listen",
+        "127.0.0.1:0",
+        "--transfer-listen",
+        "127.0.0.1:0",
+        "--accounts",
+        accounts,
+        "--owner",
+        "alice",
+    ];
+    let data_dir = temp.path().join("atp");
+    let serve = RunningAtpServe::start(atp_serve_args(&data_dir, &services));
+    let listening = serve.lines().remove(0);
+    assert_eq!(listening["message"], "listening", "{listening}");
+    // Nobody asked for the receiver of `atp send HOST:PORT`.
+    assert_eq!(listening.get("listen_address"), None, "{listening}");
+
+    let run = |command: &[&str], service: &str, caller: &str, token: &Path| {
+        let address = listening[service].as_str().expect("the address is said");
+        let token = token.to_str().expect("temp path is UTF-8");
+        let account = ["--service", address, "--caller", caller];
+        let account = account.into_iter().chain(["--auth-token-file", token]);
+        let args = ["asupersync", "atp"].into_iter();
+        let cli = Cli::parse_from(args.chain(command.iter().copied()).chain(account));
+        let capture = SharedWrite::default();
+        let mut output = Output::with_writer(OutputFormat::StreamJson, capture.clone());
+        let Command::Atp(args) = cli.command else {
+            panic!("expected an atp command");
+        };
+        run_atp(args, &mut output)
+            .map(|()| capture.contents())
+            .map_err(|error| error.error_type)
+    };
+    let (alice, bob) = (&tokens[0], &tokens[1]);
+    run(&["pair", "list"], "discovery_address", "alice", alice).expect("the owner is known there");
+    run(&["inbox", "list"], "control_address", "alice", alice).expect("the owner is known here");
+    run(&["inbox", "list"], "control_address", "bob", bob).expect("the peer has an account");
+    let error = run(&["inbox", "list"], "control_address", "alice", bob);
+    assert_eq!(error, Err("atp_unauthenticated".to_owned()));
+    // An address alone is not where a transfer service sends to.
+    let command = ["send", "Cargo.toml", "127.0.0.1:9"];
+    let error = run(&command, "control_address", "alice", alice);
+    assert_eq!(error, Err("invalid_argument".to_owned()));
+
+    let lines = serve.stop();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let mut stopped = listening;
+    stopped["message"] = "stopped".into();
+    assert_eq!(lines[1], stopped);
+    assert!(data_dir.join("discovery").is_dir());
+    assert!(data_dir.join("transfers").is_dir());
+    assert!(!data_dir.join("inbox").exists());
+}
+
+/// asupersync-bi2462.231.1.1: which options of `atp serve` need each other.
+#[test]
+fn atp_serve_services_need_their_accounts() {
+    let accounts = ["--accounts", "accounts.json", "--owner", "alice"];
+    let discovery = ["--discovery-listen", "127.0.0.1:0"];
+    let control = ["--control-listen", "127.0.0.1:0"];
+    let transfer = ["--transfer-listen", "127.0.0.1:0"];
+    let parse = |groups: &[&[&str]]| {
+        let args = ["asupersync", "atp", "serve"].into_iter();
+        let args = args.chain(groups.iter().copied().flatten().copied());
+        Cli::try_parse_from(args)
+            .map(|_| ())
+            .map_err(|error| error.kind())
+    };
+    let missing = Err(clap::error::ErrorKind::MissingRequiredArgument);
+
+    assert_eq!(parse(&[&discovery, &accounts]), Ok(()));
+    assert_eq!(parse(&[&control, &transfer, &accounts]), Ok(()));
+    assert_eq!(parse(&[&discovery, &control, &transfer, &accounts]), Ok(()));
+    assert_eq!(parse(&[&discovery]), missing);
+    assert_eq!(parse(&[&discovery, &accounts[..2]]), missing);
+    assert_eq!(parse(&[&discovery, &accounts[2..]]), missing);
+    assert_eq!(parse(&[&control, &transfer]), missing);
+    assert_eq!(parse(&[&control, &accounts]), missing);
+    assert_eq!(parse(&[&transfer, &accounts]), missing);
+    assert_eq!(parse(&[&accounts]), missing);
+}
+
+/// asupersync-bi2462.231.1.1: accounts that would make a peer the owner are refused, before
+/// anything is bound or made.
+#[test]
+fn atp_serve_refuses_accounts_that_do_not_tell_the_owner_from_a_peer() {
+    use asupersync::atp::remote_transfer_service::adopt_account;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (accounts, tokens) = atp_accounts(temp.path(), &["alice", "bob"]);
+    let data_dir = temp.path().join("atp");
+    let refusal = |owner: &str| {
+        let accounts = accounts.to_str().expect("temp path is UTF-8");
+        let services = ["--discovery-listen", "127.0.0.1:0", "--accounts", accounts];
+        let services = [&services[..], &["--owner", owner]].concat();
+        let capture = SharedWrite::default();
+        let mut output = Output::with_writer(OutputFormat::Human, capture.clone());
+        let stop = Arc::new(AtpServeStop::default());
+        let args = atp_serve_args(&data_dir, &services);
+        let error = atp_serve_with_stop(&args, &mut output, Some(stop));
+        let error = error.expect_err("these accounts are refused");
+        assert_eq!(error.error_type, "invalid_argument");
+        assert!(capture.contents().is_empty(), "nothing is listening");
+        assert!(!data_dir.exists(), "nothing was made");
+        error.detail
+    };
+
+    let detail = refusal("carol");
+    assert!(detail.contains("no account 'carol'"), "{detail}");
+    assert!(detail.contains("atp keygen --peer carol"), "{detail}");
+
+    adopt_account(&accounts, "carol", &tokens[0]).expect("carol gets the token of alice");
+    let detail = refusal("alice");
+    assert!(detail.contains("'carol' has the same token"), "{detail}");
+    let token = std::fs::read_to_string(&tokens[0]).expect("read the token");
+    assert!(!detail.contains(token.trim()), "the token is in: {detail}");
+}
+
+/// asupersync-bi2462.231.1.1: both machines of a pair have one token, each under the other's name.
+#[test]
+fn atp_keygen_adds_a_peer_with_a_token_that_exists() {
+    use asupersync::atp::remote_transfer_service::load_accounts_file;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = |name: &str| temp.path().join(name).to_str().expect("UTF-8").to_owned();
+    let keygen = |option: &str, peer: &str, accounts: &str| {
+        let (token, accounts) = (path("shared.token"), path(accounts));
+        let args = ["asupersync", "atp", "keygen", option, &token];
+        let args = args.into_iter().chain(["--peer", peer]);
+        let cli = Cli::parse_from(args.chain(["--accounts", &accounts]));
+        let Command::Atp(AtpArgs {
+            command: AtpCommand::Keygen(args),
+        }) = cli.command
+        else {
+            panic!("expected atp keygen");
+        };
+        let mut output = Output::with_writer(OutputFormat::Human, SharedWrite::default());
+        atp_keygen(&args, &mut output).map_err(|error| error.error_type)
+    };
+    keygen("--auth-token-file", "bob", "alice.json").expect("alice makes the token");
+    keygen("--existing-token-file", "alice", "bob.json").expect("bob takes it over");
+    // One name, one account.
+    keygen("--existing-token-file", "alice", "bob.json").expect_err("alice is known already");
+
+    let accounts = |name: &str| load_accounts_file(Path::new(&path(name))).expect("load accounts");
+    let (at_alice, at_bob) = (accounts("alice.json"), accounts("bob.json"));
+    assert_eq!((at_alice.len(), at_bob.len()), (1, 1));
+    assert_eq!(at_alice[0].peer_id, "bob");
+    assert_eq!(at_bob[0].peer_id, "alice");
+    assert!(at_alice[0].auth_token == at_bob[0].auth_token);
+
+    for more in [
+        ["--existing-token-file", "a", "--auth-token-file", "b"],
+        ["--existing-token-file", "a", "--secret-file", "b"],
+    ] {
+        let args = ["asupersync", "atp", "keygen", "--peer", "bob"];
+        let args = args.into_iter().chain(["--accounts", "c"]).chain(more);
+        let error = Cli::try_parse_from(args).expect_err("one of the two");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+}
+
+/// asupersync-bi2462.231.1.1: a phrase or a share code can come from standard input.
+#[test]
+fn a_dash_stands_for_a_line_of_standard_input() {
+    let mut input = io::Cursor::new("atp://pair/x\r\n  two words \n\n");
+    let mut read = |argument: &str| {
+        argument_or_line(argument, "PHRASE", &mut input).map_err(|error| error.error_type)
+    };
+    assert_eq!(read("as it is").as_deref(), Ok("as it is"));
+    assert_eq!(read("-").as_deref(), Ok("atp://pair/x"));
+    assert_eq!(read("-").as_deref(), Ok("two words"));
+    // An empty line, and the end.
+    assert_eq!(read("-"), Err("invalid_argument".to_owned()));
+    assert_eq!(read("-"), Err("invalid_argument".to_owned()));
 }
 
 #[test]

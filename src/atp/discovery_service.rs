@@ -1,5 +1,5 @@
-//! Experimental: not used by the runtime, and no shipped program starts this service.
-//! Its host is `asupersync-bi2462.231.1`.
+//! Experimental: `asupersync atp serve` runs this service if it is asked to. `atpd` does not yet
+//! (`asupersync-bi2462.231.1`), and nothing else in the runtime uses it.
 //!
 //! Live authenticated peer discovery, pairing, scoped sharing, object retrieval,
 //! and bounded donor seeding service for `asupersync atp` (`pair`, `share`,
@@ -2091,7 +2091,7 @@ impl Service for Shared {
 ///
 /// It runs on a runtime of its own until it is shut down or dropped.
 ///
-/// **Experimental:** no shipped program starts this service. See the [module](crate::atp::discovery_service).
+/// **Experimental**, see the [module](crate::atp::discovery_service).
 pub struct AtpDiscoveryService {
     listen_addr: SocketAddr,
     shared: Arc<Shared>,
@@ -2196,7 +2196,7 @@ impl Drop for AtpDiscoveryService {
 
 /// Authenticated client for [`AtpDiscoveryService`].
 ///
-/// **Experimental:** no shipped program starts this service. See the [module](crate::atp::discovery_service).
+/// **Experimental**, see the [module](crate::atp::discovery_service).
 ///
 /// Custom `Debug` redacts `auth_token`.
 #[derive(Clone)]

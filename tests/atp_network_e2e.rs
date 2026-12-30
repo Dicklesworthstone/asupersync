@@ -1,11 +1,12 @@
-//! The ATP services between processes: somebody who sees and changes every byte, callers who want
-//! more than they may have, and connections that only take up room.
+//! The ATP services between processes: two machines that follow the page about them, somebody who
+//! sees and changes every byte, callers who want more than they may have, connections that only
+//! take up room, and services that are stopped in the middle of their work.
 //!
-//! The relay and the donor are the commands of `asupersync`, and so is every client that has a
-//! command. No command starts the discovery and the transfer service yet
-//! (asupersync-bi2462.231.1), so this program starts itself again as their host. Each step prints a
-//! row behind `E2E_ROW `, one JSON object. Suite: asupersync-bi2462.294.10; its other scenarios
-//! join this file together with the repairs that they prove.
+//! Every service and every client here is a command of `asupersync`, with one exception: rows 03 to
+//! 05 need callers with directories of their own, which `atp serve` gives to nobody, so there this
+//! program starts itself again as the host of the discovery and the transfer service. Each step
+//! prints a row behind `E2E_ROW `, one JSON object. Suite: asupersync-bi2462.294.10; its other
+//! scenarios join this file together with the repairs that they prove.
 
 #![cfg(all(feature = "cli", unix))]
 
@@ -17,17 +18,19 @@ use asupersync::atp::transfer_service::{
     StageInboxEntryRequest, StartTransferRequest, TransferOperationResponse, TransferServiceConfig,
     TransferServiceError,
 };
+use nix::sys::signal::Signal;
+use nix::unistd::Pid;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -57,7 +60,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 // ---------------------------------------------------------------------------
-// The host of the services that no command starts
+// The host of services whose callers have directories of their own
 // ---------------------------------------------------------------------------
 
 fn accounts() -> [DiscoveryPeerAccount; 2] {
@@ -112,6 +115,8 @@ struct Process {
     input: Option<ChildStdin>,
     /// The line with which it reported that it listens.
     ready: Value,
+    /// Its lines after that one.
+    said: mpsc::Receiver<Value>,
 }
 
 impl Process {
@@ -119,29 +124,73 @@ impl Process {
         let command = command.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = command.spawn().expect("start a service");
         let output = BufReader::new(child.stdout.take().unwrap());
-        let mut process = Self {
-            input: child.stdin.take(),
-            child,
-            ready: Value::Null,
-        };
-        let (tell, heard) = mpsc::channel();
+        let (tell, said) = mpsc::channel();
         thread::spawn(move || {
             for line in output.lines().map_while(Result::ok) {
                 let said = line.find('{').map(|at| serde_json::from_str(&line[at..]));
-                if let Some(Ok(said @ Value::Object(_))) = said
-                    && said["status"] == "listening"
-                {
+                if let Some(Ok(said @ Value::Object(_))) = said {
                     let _ = tell.send(said);
                 }
             }
         });
-        let ready = heard.recv_timeout(Duration::from_secs(90));
-        process.ready = ready.expect("the service listens");
+        let mut process = Self {
+            input: child.stdin.take(),
+            child,
+            ready: Value::Null,
+            said,
+        };
+        while process.ready["status"] != "listening" && process.ready["message"] != "listening" {
+            let said = process.said.recv_timeout(Duration::from_secs(90));
+            process.ready = said.expect("the service listens");
+        }
         process
     }
 
     fn address(&self, field: &str) -> &str {
         self.ready[field].as_str().expect("an address")
+    }
+
+    /// The addresses in a line of a service.
+    fn addresses(line: &Value) -> Vec<String> {
+        let fields = line.as_object().unwrap().iter();
+        let addresses = fields.filter(|(field, _)| field.contains("addr"));
+        addresses
+            .map(|(_, address)| address.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Asks it to stop, as the system and Ctrl-C do.
+    fn ask_to_stop(&self) {
+        let process = Pid::from_raw(self.child.id().try_into().unwrap());
+        nix::sys::signal::kill(process, Signal::SIGTERM).unwrap();
+    }
+
+    fn end(&mut self) -> ExitStatus {
+        let asked = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(asked.elapsed() < Duration::from_secs(60), "it stays");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits for the end that it was asked for: with exit code 0, a last line that says so, and
+    /// nobody at its addresses.
+    fn has_stopped(&mut self) {
+        let status = self.end();
+        assert_eq!(status.code(), Some(0), "{status}");
+        let last = self.said.iter().last().expect("a last line");
+        assert!(
+            last["status"] == "stopped" || last["message"] == "stopped",
+            "{last}"
+        );
+        let addresses = Self::addresses(&self.ready);
+        assert_eq!(Self::addresses(&last), addresses);
+        for address in &addresses {
+            nobody_at(address);
+        }
     }
 
     fn kill(&mut self) {
@@ -156,6 +205,24 @@ impl Drop for Process {
     }
 }
 
+fn nobody_at(address: &str) {
+    let answer = TcpStream::connect(address);
+    assert!(answer.is_err(), "{address} still listens");
+}
+
+/// What every user of the computer can read about a process: its command line. Empty if it has
+/// ended.
+fn command_line(process: u32) -> String {
+    if cfg!(target_os = "linux") {
+        let line = fs::read(format!("/proc/{process}/cmdline")).unwrap_or_default();
+        return String::from_utf8_lossy(&line).replace('\0', " ");
+    }
+    let process = process.to_string();
+    let mut ps = Command::new("ps");
+    let ps = ps.args(["-ww", "-o", "command=", "-p", &process]).output();
+    String::from_utf8_lossy(&ps.expect("run ps").stdout).into_owned()
+}
+
 // ---------------------------------------------------------------------------
 // The commands
 // ---------------------------------------------------------------------------
@@ -166,6 +233,8 @@ struct Ran {
     said: Value,
     /// The type of its error.
     error: String,
+    /// The transfer that its error names.
+    transfer: String,
     /// What it wrote to stderr.
     detail: String,
     took: Duration,
@@ -180,36 +249,63 @@ impl Ran {
 }
 
 /// A command that is running.
-struct Started(Child, Instant);
+struct Started {
+    child: Child,
+    began: Instant,
+    /// Its [`command_line`].
+    line: String,
+}
 
 impl Started {
-    fn new(mut command: Command) -> Self {
-        let command = command.stdin(Stdio::null()).stdout(Stdio::piped());
+    fn new(command: Command) -> Self {
+        Self::typing(command, "")
+    }
+
+    /// `typed` is what somebody types into it.
+    fn typing(mut command: Command, typed: &str) -> Self {
+        let command = command.stdin(Stdio::piped()).stdout(Stdio::piped());
         let child = command.stderr(Stdio::piped()).spawn();
-        Self(child.expect("start asupersync"), Instant::now())
+        let mut child = child.expect("start asupersync");
+        let began = Instant::now();
+        let mut line = command_line(child.id());
+        // Right after its start a process may have none yet.
+        while line.is_empty() && child.try_wait().unwrap().is_none() {
+            line = command_line(child.id());
+        }
+        // One that reads nothing may have ended.
+        let _ = child.stdin.take().unwrap().write_all(typed.as_bytes());
+        Self { child, began, line }
+    }
+
+    /// Ends it by force.
+    fn kill(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
     }
 
     /// Its output fits into a pipe, so nobody has to read it before the end.
     fn end(mut self) -> Ran {
-        while self.0.try_wait().expect("wait for asupersync").is_none() {
-            if self.1.elapsed() > PATIENT {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+        while self.child.try_wait().expect("wait for it").is_none() {
+            if self.began.elapsed() > PATIENT {
+                self.kill();
                 panic!("a command had not ended after {PATIENT:?}");
             }
             thread::sleep(Duration::from_millis(5));
         }
-        let took = self.1.elapsed();
-        let output = self.0.wait_with_output().expect("the output of asupersync");
+        let took = self.began.elapsed();
+        let output = self.child.wait_with_output();
+        let output = output.expect("the output of asupersync");
         let detail = String::from_utf8_lossy(&output.stderr).into_owned();
         let last = detail.trim().lines().last().unwrap_or_default();
         let error: Value = serde_json::from_str(detail.trim())
             .or_else(|_| serde_json::from_str(last))
             .unwrap_or_default();
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         Ran {
             code: output.status.code(),
             said: serde_json::from_slice(&output.stdout).unwrap_or_default(),
-            error: error["type"].as_str().unwrap_or_default().to_owned(),
+            error: text(&error["type"]),
+            transfer: text(&error["context"]["transfer_id"]),
             detail,
             took,
         }
@@ -314,13 +410,7 @@ impl Scene {
         host.args(["--exact", "other_process", "--ignored", "--nocapture"])
             .env(HOST, &root);
         let host = Process::start(&mut host);
-        let mut relay = command(&root, &["relay", "serve", "--listen", "127.0.0.1:0"]);
-        relay
-            .args(["--profile", "relay-mailbox", "--data-dir"])
-            .arg(root.join("relay"))
-            .arg("--accounts")
-            .arg(&accounts);
-        let relay = Process::start(&mut relay);
+        let relay = Self::serve_relay(&root, "127.0.0.1:0");
 
         let source = root.join("sealed.bin");
         fs::write(&source, letter).unwrap();
@@ -332,20 +422,34 @@ impl Scene {
             .arg("--out")
             .arg(root.join("sealed.dataset"));
         let sealed = run(seal).done();
-        let mut donor = command(&root, &["swarm", "donor", "--listen", "127.0.0.1:0"]);
-        donor
-            .arg("--dataset")
-            .arg(root.join("sealed.dataset"))
-            .arg("--accounts")
-            .arg(&accounts);
         Self {
             host,
             relay,
-            donor: Process::start(&mut donor),
+            donor: Self::serve_donor(&root, "127.0.0.1:0"),
             sealed: sealed["transfer_id"].as_str().unwrap().to_owned(),
             root,
             _dir: dir,
         }
+    }
+
+    fn serve_relay(root: &Path, listen: &str) -> Process {
+        let mut relay = command(root, &["relay", "serve", "--listen", listen]);
+        relay
+            .args(["--profile", "relay-mailbox", "--data-dir"])
+            .arg(root.join("relay"))
+            .arg("--accounts")
+            .arg(root.join("keys/accounts.json"));
+        Process::start(&mut relay)
+    }
+
+    fn serve_donor(root: &Path, listen: &str) -> Process {
+        let mut donor = command(root, &["swarm", "donor", "--listen", listen]);
+        donor
+            .arg("--dataset")
+            .arg(root.join("sealed.dataset"))
+            .arg("--accounts")
+            .arg(root.join("keys/accounts.json"));
+        Process::start(&mut donor)
     }
 
     fn discovery(&self) -> &str {
@@ -434,36 +538,30 @@ impl Scene {
 
     /// Ends everything, and looks for what must not be left.
     fn close(mut self) {
-        let services = [self.sending(), self.receiving(), self.data()];
-        let others = [
-            self.discovery(),
-            self.relay.address("listen_addr"),
-            self.donor.address("listen_addr"),
-        ];
-        let addresses: Vec<String> = services.into_iter().chain(others).map(Into::into).collect();
         drop(self.host.input.take());
-        let asked = Instant::now();
-        let status = loop {
-            if let Some(status) = self.host.child.try_wait().unwrap() {
-                break status;
-            }
-            assert!(asked.elapsed() < Duration::from_secs(60), "the host stays");
-            thread::sleep(Duration::from_millis(10));
-        };
+        let status = self.host.end();
         assert!(status.success(), "the host of the services: {status}");
-        // Their clean end is a part of asupersync-bi2462.231.1.
-        self.relay.kill();
-        self.donor.kill();
-        for address in addresses {
-            assert!(
-                TcpStream::connect(&address).is_err(),
-                "{address} still listens"
-            );
+        for address in [
+            self.sending(),
+            self.receiving(),
+            self.data(),
+            self.discovery(),
+        ] {
+            nobody_at(address);
         }
-        for path in state_of(&self.root).keys() {
-            let name = path.file_name().unwrap().to_string_lossy();
-            assert!(!name.starts_with(".atp-staged."), "{name} is left");
+        for service in [&mut self.relay, &mut self.donor] {
+            service.ask_to_stop();
+            service.has_stopped();
         }
+        nothing_half_written(&self.root);
+    }
+}
+
+/// Looks for files that nobody will finish any more.
+fn nothing_half_written(dir: &Path) {
+    for path in state_of(dir).keys() {
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(!name.starts_with(".atp-staged."), "{name} is left");
     }
 }
 
@@ -742,16 +840,23 @@ fn connect(service: &str) -> TcpStream {
 
 /// A scenario, and which of its steps failed so far.
 struct Run {
+    /// What the steps prove.
+    bead: &'static str,
     scenario: &'static str,
     test: &'static str,
+    /// What no row may show.
+    secrets: BTreeSet<String>,
     failed: Vec<String>,
 }
 
 impl Run {
-    const fn new(scenario: &'static str, test: &'static str) -> Self {
+    fn new(scenario: &'static str, test: &'static str) -> Self {
+        let tokens = PEERS.map(|(_, token)| token).into_iter();
         Self {
+            bead: "asupersync-bi2462.231",
             scenario,
             test,
+            secrets: tokens.chain([END_TO_END]).map(str::to_owned).collect(),
             failed: Vec::new(),
         }
     }
@@ -764,7 +869,7 @@ impl Run {
         let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
         let mut row = json!({
             "schema_version": 1,
-            "bead_id": "asupersync-bi2462.231",
+            "bead_id": self.bead,
             "scenario_id": self.scenario,
             "test": self.test,
             "service": service,
@@ -788,11 +893,7 @@ impl Run {
             }
         }
         let row = row.to_string();
-        for secret in PEERS
-            .map(|(_, token)| token)
-            .into_iter()
-            .chain([END_TO_END])
-        {
+        for secret in &self.secrets {
             assert!(!row.contains(secret), "a row must not hold a secret");
         }
         println!("E2E_ROW {row}");
@@ -809,6 +910,702 @@ fn refusal(outcome: Result<TransferOperationResponse, TransferServiceError>) -> 
         Ok(done) => panic!("the transfer is {}", done.status),
         Err(error) => error.cli_error_type(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Two machines
+// ---------------------------------------------------------------------------
+
+/// How two machines are set up and used. The scenarios below run the commands of this page.
+const PAGE: &str = include_str!("../docs/atp_two_machines.md");
+/// What the services of one scenario prove that has them from `atp serve`.
+const HOSTED: &str = "asupersync-bi2462.231.1.1";
+/// Where Alice's machine sends files for Bob, on the page.
+const TO_BOB: &str = "127.0.0.1:7313";
+/// Where Bob's machine reaches Alice's discovery service, on the page.
+const TO_ALICE: &str = "127.0.0.1:7311";
+
+/// The machines of Alice and Bob: for each one a home directory and `atp serve`.
+struct Machines {
+    /// The commands of the page that nobody has run yet: on whose machine, and the words.
+    page: VecDeque<(&'static str, Vec<String>)>,
+    /// What stands here for an address or an ID in the commands for a machine.
+    real: BTreeMap<(&'static str, String), String>,
+    serving: BTreeMap<&'static str, Process>,
+    /// What only Alice and Bob may know.
+    secrets: BTreeSet<String>,
+    /// The command line of every process so far.
+    lines: Vec<String>,
+    root: PathBuf,
+    _dir: TempDir,
+}
+
+impl Machines {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for who in ["alice", "bob"] {
+            fs::create_dir(root.join(who)).unwrap();
+        }
+        let mut page = VecDeque::new();
+        for block in PAGE.split("```sh\n").skip(1) {
+            let block = block.split("```").next().unwrap().replace("\\\n", " ");
+            let mut lines = block.lines();
+            let who = match lines.next() {
+                Some("# On Alice's machine") => "alice",
+                Some("# On Bob's machine") => "bob",
+                other => panic!("a block of the page names no machine: {other:?}"),
+            };
+            let words = |line: &str| line.split_whitespace().map(str::to_owned).collect();
+            page.extend(lines.map(|line| (who, words(line))));
+        }
+        Self {
+            page,
+            real: BTreeMap::new(),
+            serving: BTreeMap::new(),
+            secrets: BTreeSet::new(),
+            lines: Vec::new(),
+            root,
+            _dir: dir,
+        }
+    }
+
+    fn home(&self, who: &str) -> PathBuf {
+        self.root.join(who)
+    }
+
+    /// Leaves a file in the home directory of `who`.
+    fn file(&self, who: &str, name: &str, content: &[u8]) {
+        fs::write(self.home(who).join(name), content).unwrap();
+    }
+
+    fn real(&self, who: &'static str, on_page: &str) -> &str {
+        &self.real[&(who, on_page.to_owned())]
+    }
+
+    fn stands_for(&mut self, who: &'static str, on_page: &str, real: &str) {
+        self.real.insert((who, on_page.to_owned()), real.to_owned());
+    }
+
+    /// The next command of the page, which has to be this one.
+    fn next(&mut self, who: &str, beginning: &str) -> Vec<String> {
+        let next = self.page.pop_front();
+        let (machine, words) = next.expect("another command on the page");
+        let line = words.join(" ");
+        assert!(
+            machine == who && line.starts_with(beginning),
+            "the page goes on with '{line}' for {machine}"
+        );
+        words
+    }
+
+    /// `words` as the user of a machine would run them.
+    fn command(&self, who: &'static str, words: &[String]) -> Command {
+        assert_eq!(words[0], "asupersync");
+        let home = self.home(who);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_asupersync"));
+        command.env_clear().env("HOME", &home).current_dir(&home);
+        for word in &words[1..] {
+            // A shell would do this.
+            let word = word.strip_prefix("~/").map_or_else(
+                || word.clone(),
+                |rest| home.join(rest).to_str().unwrap().to_owned(),
+            );
+            let real = self.real.iter().filter(|((machine, _), _)| *machine == who);
+            command.arg(real.fold(word, |word, ((_, on_page), real)| {
+                word.replace(on_page, real)
+            }));
+        }
+        command
+    }
+
+    /// `typed` is what the user types into the command.
+    fn started(&mut self, who: &'static str, words: &[String], typed: &str) -> Started {
+        let started = Started::typing(self.command(who, words), typed);
+        self.lines.push(started.line.clone());
+        started
+    }
+
+    /// Runs the next command of the page, which has to be this one.
+    fn run(&mut self, who: &'static str, beginning: &str, typed: &str) -> Ran {
+        let words = self.next(who, &format!("asupersync atp {beginning}"));
+        self.started(who, &words, typed).end()
+    }
+
+    /// Runs `atp serve`, and notes its addresses.
+    fn serve(&mut self, who: &'static str, words: &[String]) {
+        let listens = [
+            ("--discovery-listen", "discovery_address"),
+            ("--control-listen", "control_address"),
+            ("--transfer-listen", "transfer_address"),
+        ]
+        .map(|(option, field)| {
+            let option = words.iter().position(|word| word == option).unwrap();
+            ((who, words[option + 1].clone()), field)
+        });
+        for (listen, _) in &listens {
+            // Only the first time. After that it gets the same port again, as on the page.
+            let any = || "127.0.0.1:0".to_owned();
+            self.real.entry(listen.clone()).or_insert_with(any);
+        }
+        let service = Process::start(&mut self.command(who, words));
+        self.lines.push(command_line(service.child.id()));
+        for (listen, field) in listens {
+            let address = service.address(field).to_owned();
+            self.real.insert(listen, address);
+        }
+        self.serving.insert(who, service);
+    }
+
+    /// Creates the tokens, as the page says.
+    fn exchange_tokens(&mut self) {
+        self.run("alice", "keygen --peer alice", "").done();
+        self.run("alice", "keygen --peer bob", "").done();
+        let copy = self.next("bob", "scp alice-host:");
+        let from = copy[1].strip_prefix("alice-host:").unwrap();
+        fs::copy(
+            self.home("alice").join(from),
+            self.home("bob").join(&copy[2]),
+        )
+        .unwrap();
+        self.run("bob", "keygen --peer bob", "").done();
+        self.run("bob", "keygen --peer alice", "").done();
+        for token in [
+            "alice/alice.token",
+            "alice/between.token",
+            "bob/bob.token",
+            "bob/between.token",
+        ] {
+            let token = fs::read_to_string(self.root.join(token)).unwrap();
+            self.secrets.insert(token.trim().to_owned());
+        }
+        assert_eq!(self.secrets.len(), 3, "each one of its own, and one common");
+    }
+
+    /// Starts both services on both machines, as the page says. Gives the two commands.
+    fn start_services(&mut self) -> [Vec<String>; 2] {
+        let words = ["alice", "bob"].map(|who| {
+            let words = self.next(who, "asupersync atp serve");
+            self.serve(who, &words);
+            words
+        });
+        // What the tunnel does: an address here is one there.
+        let tunnel = self.next("bob", "ssh -N -L");
+        let ends = |way: &str| {
+            let (near, far) = way.split_once(":127.").expect("two addresses");
+            (near.to_owned(), format!("127.{far}"))
+        };
+        let (near, far) = ends(&tunnel[3]);
+        assert_eq!((&*near, &*tunnel[4]), (TO_ALICE, "-R"));
+        let discovery = self.real("alice", &far).to_owned();
+        self.stands_for("bob", &near, &discovery);
+        let (near, far) = ends(&tunnel[5]);
+        assert_eq!(near, TO_BOB);
+        let files = self.real("bob", &far).to_owned();
+        self.stands_for("alice", &near, &files);
+        words
+    }
+
+    fn pair(&mut self) {
+        let begun = self.run("alice", "pair initiate", "").done();
+        let [token, phrase] = ["pairing_token", "confirmation_phrase"]
+            .map(|name| begun[name].as_str().unwrap().to_owned());
+        let typed = format!("{token}\n{phrase}\n");
+        self.secrets.extend([token, phrase]);
+        let confirmed = self.run("bob", "pair confirm - -", &typed).done();
+        assert_eq!(confirmed["status"], "confirmed");
+    }
+
+    /// Alice shares `notes.txt`. Gives the code and the command with which Bob fetches it.
+    fn share(&mut self) -> (String, Vec<String>) {
+        let shared = self.run("alice", "share notes.txt", "").done();
+        let code = shared["share_code"].as_str().unwrap().to_owned();
+        self.secrets.insert(code.clone());
+        (code, self.next("bob", "asupersync atp get - ."))
+    }
+
+    /// The transfer of the file `name`, as Alice's `atp transfer-status` shows it.
+    fn status(&mut self, words: &[String], name: &str) -> Option<Value> {
+        // Without an ID it shows all.
+        let words = words.iter().filter(|word| *word != "TRANSFER_ID");
+        let words: Vec<String> = words.cloned().collect();
+        let status = self.started("alice", &words, "").end().done();
+        let mut transfers = status["transfers"].as_array().unwrap().iter();
+        transfers
+            .find(|transfer| transfer["object_name"] == name)
+            .cloned()
+    }
+
+    /// Alice begins to send the file `name` to `address`. Returns when a part of it has arrived,
+    /// and gives the ID of the transfer.
+    fn is_sending(
+        &mut self,
+        send: &[String],
+        status: &[String],
+        name: &str,
+        address: &str,
+    ) -> (Started, String) {
+        let send: Vec<String> = send
+            .iter()
+            .map(|word| word.replace("film.mkv", name).replace(TO_BOB, address))
+            .collect();
+        let sending = self.started("alice", &send, "");
+        let began = Instant::now();
+        loop {
+            if let Some(transfer) = self.status(status, name)
+                && transfer["chunks_checkpointed"].as_u64().unwrap() >= 2
+            {
+                assert_eq!(transfer["stage"], "in_progress");
+                return (
+                    sending,
+                    transfer["transfer_id"].as_str().unwrap().to_owned(),
+                );
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "nothing is on its way"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The files in Bob's inbox by name: their IDs, states and digests.
+    fn inbox(&mut self, list: &[String]) -> BTreeMap<String, Value> {
+        let list = self.started("bob", list, "").end().done();
+        let entries = list["entries"].as_array().unwrap().iter();
+        entries
+            .map(|entry| {
+                (
+                    entry["file_name"].as_str().unwrap().to_owned(),
+                    entry.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Ends both `atp serve`, and looks for what must not be left.
+    fn close(mut self) {
+        for service in self.serving.values_mut() {
+            service.ask_to_stop();
+        }
+        for service in self.serving.values_mut() {
+            service.has_stopped();
+        }
+        nothing_half_written(&self.root);
+    }
+}
+
+fn digest_of(content: &[u8]) -> String {
+    hex::encode(Sha256::digest(content))
+}
+
+/// The TCP ports on which a process listens. Only Linux tells.
+fn listening_ports(process: u32) -> BTreeSet<u16> {
+    let sockets = fs::read_dir(format!("/proc/{process}/fd")).unwrap();
+    let sockets: BTreeSet<String> = sockets
+        .filter_map(|open| fs::read_link(open.ok()?.path()).ok())
+        .filter_map(|link| {
+            let socket = link.to_str()?.strip_prefix("socket:[")?;
+            Some(socket.strip_suffix(']')?.to_owned())
+        })
+        .collect();
+    ["tcp", "tcp6"]
+        .iter()
+        .flat_map(|table| {
+            let table = fs::read_to_string(format!("/proc/{process}/net/{table}"));
+            let table = table.unwrap_or_default();
+            let rows: Vec<Vec<String>> = table
+                .lines()
+                .skip(1)
+                .map(|row| row.split_whitespace().map(str::to_owned).collect())
+                .collect();
+            rows
+        })
+        // The fields: 1 the address, 3 the state, 9 the inode.
+        .filter(|row| row[3] == "0A" && sockets.contains(&row[9]))
+        .map(|row| u16::from_str_radix(row[1].rsplit(':').next().unwrap(), 16).unwrap())
+        .collect()
+}
+
+fn port_of(address: &str) -> u16 {
+    address.rsplit(':').next().unwrap().parse().unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// E2E-ATPNET-02 and, for its commands, E2E-ATPNET-12
+// ---------------------------------------------------------------------------
+
+/// Two machines do what the page says, from the first token to the end of the services.
+#[test]
+fn e2e_atpnet_02_two_machines_follow_the_page() {
+    const TEST: &str = "e2e_atpnet_02_two_machines_follow_the_page";
+    let _alone = lock(&ONE_AT_A_TIME);
+    let mut steps = Run::new("E2E-ATPNET-02", TEST);
+    steps.bead = HOSTED;
+    let mut two = Machines::new();
+
+    steps.step("all", "without the new options no new port", || {
+        no_new_port(&two)
+    });
+    let mut serve = [Vec::new(), Vec::new()];
+    steps.step("all", "tokens and services", || {
+        two.exchange_tokens();
+        serve = two.start_services();
+        let ports = two.serving.values().map(|service| {
+            let named = Process::addresses(&service.ready);
+            assert_eq!(named.len(), 3, "{}", service.ready);
+            if cfg!(target_os = "linux") {
+                let named = named.iter().map(|address| port_of(address)).collect();
+                assert_eq!(listening_ports(service.child.id()), named);
+            }
+            named.len()
+        });
+        json!({ "listeners": ports.sum::<usize>() })
+    });
+    steps.secrets.extend(two.secrets.clone());
+    steps.step("discovery", "pair", || {
+        two.pair();
+        Value::Null
+    });
+    steps.secrets.extend(two.secrets.clone());
+    steps.step("discovery", "share and get", || a_shared_file(&mut two));
+    steps.secrets.extend(two.secrets.clone());
+    sent_files(&mut steps, &mut two, &serve[1]);
+    steps.step("all", "a token opens only what the page says", || {
+        what_the_common_token_opens(&mut two)
+    });
+
+    let mut words = Run::new("E2E-ATPNET-12", TEST);
+    words.bead = HOSTED;
+    words.secrets.clone_from(&two.secrets);
+    words.step("all", "no secret in a command line", || {
+        no_secret_in_a_command_line(&two)
+    });
+    steps.step("all", "stop", move || {
+        let left = &two.page;
+        assert!(left.is_empty(), "nobody ran these of the page: {left:?}");
+        two.close();
+        Value::Null
+    });
+    steps.end();
+    words.end();
+}
+
+/// `atp serve` as before: it receives at one address, and nothing else listens.
+fn no_new_port(two: &Machines) -> Value {
+    let words = "asupersync atp serve --listen 127.0.0.1:0 --data-dir plain";
+    let words: Vec<String> = words.split(' ').map(str::to_owned).collect();
+    let mut service = Process::start(&mut two.command("alice", &words));
+    let listens = service.address("listen_address").to_owned();
+    assert_eq!(
+        service.ready,
+        json!({ "message": "listening", "listen_address": listens })
+    );
+    if cfg!(target_os = "linux") {
+        let ports = listening_ports(service.child.id());
+        assert_eq!(ports, BTreeSet::from([port_of(&listens)]));
+    }
+    service.ask_to_stop();
+    service.has_stopped();
+    let made = fs::read_dir(two.home("alice").join("plain")).unwrap();
+    let made: Vec<_> = made.map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(made, ["inbox"]);
+    json!({ "listeners": 1 })
+}
+
+fn a_shared_file(two: &mut Machines) -> Value {
+    let notes = content(21, 3 * 64 * 1024 + 5);
+    two.file("alice", "notes.txt", &notes);
+    let (code, get) = two.share();
+    let got = two.started("bob", &get, &format!("{code}\n")).end().done();
+    assert_eq!(got["verified_sha256"], digest_of(&notes));
+    let there = two.home("bob").join("notes.txt");
+    assert!(fs::read(&there).unwrap() == notes);
+    // One download is what the page says. The file must not be the reason why there is no second.
+    fs::rename(&there, there.with_extension("first")).unwrap();
+    let again = two.started("bob", &get, &format!("{code}\n")).end();
+    assert_ne!(again.code, Some(0), "a second download");
+    assert!(!there.exists(), "a second download");
+    json!({ "sha256": digest_of(&notes), "second_download": again.error })
+}
+
+/// Send, inbox, resume and cancel. `serve` is the command that starts Bob's services.
+fn sent_files(steps: &mut Run, two: &mut Machines, serve: &[String]) {
+    let film = content(22, 5 * 64 * 1024 + 77);
+    let mut words = [Vec::new(), Vec::new(), Vec::new()];
+    steps.step("transfer", "send, and take it out of the inbox", || {
+        two.file("alice", "film.mkv", &film);
+        let send = two.next("alice", "asupersync atp send film.mkv");
+        let sent = two.started("alice", &send, "").end().done();
+        assert_eq!(sent["status"], "completed");
+        let list = two.next("bob", "asupersync atp inbox list");
+        let entry = two.inbox(&list).remove("film.mkv").expect("the film");
+        assert_eq!(entry["transfer_id"], sent["transfer_id"]);
+        assert_eq!(
+            (&entry["state"], &entry["sha256_hex"]),
+            (&json!("pending"), &json!(digest_of(&film)))
+        );
+        two.stands_for("bob", "TRANSFER_ID", entry["transfer_id"].as_str().unwrap());
+        let accept = two.next("bob", "asupersync atp inbox accept TRANSFER_ID ~/film.mkv");
+        two.started("bob", &accept, "").end().done();
+        assert!(fs::read(two.home("bob").join("film.mkv")).unwrap() == film);
+        words = [send, list, accept];
+        json!({ "transfer_id": sent["transfer_id"], "sha256": digest_of(&film) })
+    });
+    let [send, list, accept] = words;
+    let status = two.next("alice", "asupersync atp transfer-status TRANSFER_ID");
+
+    let long = content(23, 2 * 1024 * 1024 + 9);
+    steps.step("transfer", "the command ends by force", || {
+        two.file("alice", "long.bin", &long);
+        let way = SlowWay::to(two.real("alice", TO_BOB));
+        let (sending, id) = two.is_sending(&send, &status, "long.bin", &way.address);
+        sending.kill();
+        let began = Instant::now();
+        while two.status(&status, "long.bin").unwrap()["stage"] != "published" {
+            assert!(began.elapsed() < Duration::from_secs(120), "it stopped");
+            thread::sleep(Duration::from_millis(100));
+        }
+        let entry = two.inbox(&list).remove("long.bin").expect("the long file");
+        assert_eq!(entry["sha256_hex"], digest_of(&long));
+        json!({ "transfer_id": id, "sha256": entry["sha256_hex"] })
+    });
+
+    steps.step("transfer", "resume after a kill of the receiver", || {
+        two.file("alice", "big.bin", &long);
+        let way = SlowWay::to(two.real("alice", TO_BOB));
+        let (sending, id) = two.is_sending(&send, &status, "big.bin", &way.address);
+        two.serving.get_mut("bob").unwrap().kill();
+        let sent = sending.end();
+        assert_ne!(sent.code, Some(0), "nobody was there to finish it");
+        assert_eq!(sent.transfer, id, "the ID to go on with");
+        two.stands_for("alice", "TRANSFER_ID", &id);
+        // The command as it is on the page, with the ID.
+        let shown = two.started("alice", &status, "").end().done();
+        assert_eq!(shown["transfers"][0]["transfer_id"], *id);
+        assert_eq!(shown["transfers"][0]["stage"], "checkpointed");
+        two.serve("bob", serve);
+        assert_eq!(two.inbox(&list).get("big.bin"), None, "it is not complete");
+        let resumed = two.run("alice", "resume TRANSFER_ID", "").done();
+        assert_eq!(resumed["status"], "completed");
+        let from = resumed["resumed_from_bytes"].as_u64().unwrap();
+        assert!(from >= 2 * 64 * 1024, "it began again: {from}");
+        assert_eq!(two.inbox(&list)["big.bin"]["transfer_id"], *id);
+        two.stands_for("bob", "TRANSFER_ID", &id);
+        let accept: Vec<String> = accept
+            .iter()
+            .map(|word| word.replace("film.mkv", "big.bin"))
+            .collect();
+        two.started("bob", &accept, "").end().done();
+        assert!(fs::read(two.home("bob").join("big.bin")).unwrap() == long);
+        json!({ "transfer_id": id, "error_code": sent.error, "resumed_from_bytes": from,
+            "sha256": digest_of(&long) })
+    });
+
+    steps.step("transfer", "cancel", || {
+        two.file("alice", "wrong.bin", &long);
+        let way = SlowWay::to(two.real("alice", TO_BOB));
+        let (sending, id) = two.is_sending(&send, &status, "wrong.bin", &way.address);
+        two.stands_for("alice", "TRANSFER_ID", &id);
+        let cancelled = two.run("alice", "cancel TRANSFER_ID", "").done();
+        assert_eq!(cancelled["status"], "cancelled_before_publication");
+        let sent = sending.end();
+        assert_ne!(sent.code, Some(0), "it was cancelled");
+        assert_eq!(two.inbox(&list).get("wrong.bin"), None);
+        json!({ "transfer_id": id, "error_code": sent.error })
+    });
+}
+
+/// What Bob gets with the token that he shares with Alice, at her services.
+fn what_the_common_token_opens(two: &mut Machines) -> Value {
+    let own = fs::read_to_string(two.home("alice").join("alice.token")).unwrap();
+    for (path, _) in state_of(&two.home("bob")) {
+        let content = fs::read(&path).unwrap();
+        let has = String::from_utf8_lossy(&content).contains(own.trim());
+        assert!(!has, "{} has Alice's own token", path.display());
+    }
+    let control = two.real("alice", "127.0.0.1:7302").to_owned();
+    let discovery = two.real("bob", TO_ALICE).to_owned();
+    let film = two.home("alice").join("film.mkv");
+    let film = film.to_str().unwrap();
+    let hers = two.real("alice", "TRANSFER_ID").to_owned();
+    let send = format!("send {film} alice@127.0.0.1:1");
+    let mut errors = BTreeMap::new();
+    for (service, caller, words) in [
+        // A name alone changes nothing.
+        (&control, "alice", "transfer-status"),
+        (&control, "bob", &*send),
+        (&control, "bob", &*format!("resume {hers}")),
+        (&control, "bob", &*format!("cancel {hers}")),
+        (&discovery, "bob", &*format!("share {film}")),
+        (&discovery, "bob", "pair initiate --peer-hint carol"),
+    ] {
+        let line = format!(
+            "asupersync atp {words} --service {service} --caller {caller} \
+             --auth-token-file between.token"
+        );
+        let line: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        let ran = two.started("bob", &line, "").end();
+        assert_ne!(ran.code, Some(0), "Bob may {words}");
+        let what = words.split(' ').next().unwrap();
+        errors.insert(format!("{caller} {what}"), ran.error);
+    }
+    let errors = json!(errors);
+    let expected = json!({
+        "alice transfer-status": "atp_unauthenticated",
+        "bob send": "atp_forbidden_hidden",
+        "bob resume": "atp_forbidden_hidden",
+        "bob cancel": "atp_forbidden_hidden",
+        "bob share": "atp_discovery_forbidden",
+        "bob pair": "atp_discovery_forbidden",
+    });
+    assert_eq!(errors, expected);
+    json!({ "error_codes": errors })
+}
+
+fn no_secret_in_a_command_line(two: &Machines) -> Value {
+    let find = |lines: &[String]| {
+        let lines = lines.iter();
+        let lines = lines.filter(|line| two.secrets.iter().any(|secret| line.contains(secret)));
+        lines.count()
+    };
+    // First that this finds one. The confirmation waits for an answer of a service that is none.
+    let nobody = TcpListener::bind("127.0.0.1:0").unwrap();
+    let nobody = nobody.local_addr().unwrap().to_string();
+    let secret = two.secrets.iter().find(|secret| secret.contains(' '));
+    let secret = secret.expect("the phrase").as_str();
+    let mut planted = command(&two.root, &["pair", "confirm", "atp://pair/pair_0", secret]);
+    planted
+        .args(["--service", &nobody, "--caller", "bob"])
+        .arg("--auth-token-file")
+        .arg(two.home("bob").join("between.token"));
+    let planted = Started::new(planted);
+    let line = planted.line.clone();
+    planted.kill();
+    assert_eq!(find(&[line]), 1, "it does not find a secret");
+
+    let known = two.lines.iter().filter(|line| !line.is_empty()).count();
+    // A command that ended before anybody could look had its words from the page.
+    assert!(known > 20, "only {known} of {} are known", two.lines.len());
+    assert_eq!(find(&two.lines), 0, "a command line has a secret");
+    json!({ "command_lines": known })
+}
+
+// ---------------------------------------------------------------------------
+// E2E-ATPNET-16
+// ---------------------------------------------------------------------------
+
+/// SIGTERM reaches all services while a download, a transfer between two machines, a mailbox
+/// upload and a `swarm get` run. After a restart the same commands finish all four.
+#[test]
+fn e2e_atpnet_16_sigterm_in_the_middle_of_everything() {
+    let _alone = lock(&ONE_AT_A_TIME);
+    let film = content(16, 8 * 1024 * 1024 + 3);
+    let mut steps = Run::new(
+        "E2E-ATPNET-16",
+        "e2e_atpnet_16_sigterm_in_the_middle_of_everything",
+    );
+    steps.bead = HOSTED;
+    let mut scene = Scene::start(&film);
+    let mut two = Machines::new();
+    two.exchange_tokens();
+    let serve = two.start_services();
+    two.pair();
+    two.file("alice", "notes.txt", &film);
+    two.file("alice", "film.mkv", &film);
+    let (code, get) = two.share();
+    steps.secrets.extend(two.secrets.clone());
+    let typed = format!("{code}\n");
+    let send = two.next("alice", "asupersync atp send film.mkv");
+    let source = scene.file("letter.bin", &film);
+    let relay = scene.relay.address("listen_addr").to_owned();
+    let donor = scene.donor.address("listen_addr").to_owned();
+
+    let mut transfer = String::new();
+    steps.step("all", "SIGTERM while everything runs", || {
+        let download = SlowWay::to(two.real("bob", TO_ALICE));
+        let delivery = SlowWay::to(two.real("alice", TO_BOB));
+        let upload = SlowWay::to(&relay);
+        let parts = SlowWay::to(&donor);
+        let slowly = |words: &[String], on_page: &str, way: &SlowWay| -> Vec<String> {
+            let words = words.iter();
+            words
+                .map(|word| word.replace(on_page, &way.address))
+                .collect()
+        };
+        let running = [
+            two.started("bob", &slowly(&get, TO_ALICE, &download), &typed),
+            two.started("alice", &slowly(&send, TO_BOB, &delivery), ""),
+            Started::new(scene.send(&upload.address, &source)),
+            Started::new(scene.collect(&parts.address, "collected")),
+        ];
+        for way in [&download, &delivery, &upload, &parts] {
+            way.is_busy();
+        }
+        let mut services: Vec<_> = two.serving.values_mut().collect();
+        services.extend([&mut scene.relay, &mut scene.donor]);
+        let asked = Instant::now();
+        for service in &services {
+            service.ask_to_stop();
+        }
+        for service in services {
+            service.has_stopped();
+        }
+        let took = u64::try_from(asked.elapsed().as_millis()).unwrap();
+        let names = ["get", "send", "mailbox send", "swarm get"];
+        let ended = names.into_iter().zip(running.map(Started::end));
+        let ended: BTreeMap<_, _> = ended
+            .map(|(name, ran)| {
+                // None was killed, and none says that it is done.
+                assert!(matches!(ran.code, Some(1..)), "{name}: {:?}", ran.code);
+                if name == "send" {
+                    transfer.clone_from(&ran.transfer);
+                }
+                (name, json!([ran.code, ran.error]))
+            })
+            .collect();
+        assert_ne!(transfer, "", "the ID to go on with");
+        for path in ["notes.txt", "film.mkv"] {
+            assert!(!two.home("bob").join(path).exists(), "{path} is there");
+        }
+        assert!(!scene.root.join("collected/sealed.bin").exists());
+        json!({ "all_stopped_ms": took, "ended": ended })
+    });
+
+    steps.step("all", "after a restart all four are finished", || {
+        two.serve("alice", &serve[0]);
+        two.serve("bob", &serve[1]);
+        scene.relay = Scene::serve_relay(&scene.root, &relay);
+        scene.donor = Scene::serve_donor(&scene.root, &donor);
+        two.started("bob", &get, &typed).end().done();
+        assert!(fs::read(two.home("bob").join("notes.txt")).unwrap() == film);
+
+        let resume = format!(
+            "asupersync atp resume {transfer} --remote-data-addr {TO_BOB} \
+             --service 127.0.0.1:7302 --caller alice --auth-token-file alice.token \
+             --timeout-ms 60000"
+        );
+        let resume: Vec<String> = resume.split_whitespace().map(str::to_owned).collect();
+        let resumed = two.started("alice", &resume, "").end().done();
+        let from = resumed["resumed_from_bytes"].as_u64().unwrap();
+        assert!(from > 0, "it began again");
+        let list = two.next("bob", "asupersync atp inbox list");
+        assert_eq!(two.inbox(&list)["film.mkv"]["sha256_hex"], digest_of(&film));
+
+        let sent = run(scene.send(&relay, &source)).done();
+        let id = sent["transfer_id"].as_str().unwrap();
+        run(scene.receive(&relay, id, "mail")).done();
+        assert!(fs::read(scene.root.join("mail/letter.bin")).unwrap() == film);
+        run(scene.collect(&donor, "collected")).done();
+        assert!(fs::read(scene.root.join("collected/sealed.bin")).unwrap() == film);
+        json!({ "sha256": digest_of(&film), "resumed_from_bytes": from })
+    });
+    steps.step("all", "nothing is left", move || {
+        two.close();
+        scene.close();
+        Value::Null
+    });
+    steps.end();
 }
 
 // ---------------------------------------------------------------------------
@@ -1304,42 +2101,67 @@ fn paths_out_of_the_roots(steps: &mut Run, scene: &Scene) {
     });
 }
 
-/// A slow way to a service: 8 KiB each 25 ms. Returns its address.
-fn slow_way(service: &str) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    let service = service.to_owned();
-    thread::spawn(move || {
-        for caller in listener.incoming().map_while(Result::ok) {
-            let service = connect(&service);
-            let up = (caller.try_clone().unwrap(), service.try_clone().unwrap());
-            for (mut from, mut to) in [up, (service, caller)] {
-                thread::spawn(move || {
-                    let mut part = [0_u8; 8 * 1024];
-                    while let Ok(read @ 1..) = from.read(&mut part) {
-                        thread::sleep(Duration::from_millis(25));
-                        if to.write_all(&part[..read]).is_err() {
-                            break;
+/// A slow way to a service: 8 KiB each 25 ms.
+struct SlowWay {
+    address: String,
+    /// How many bytes took it, in both directions together.
+    passed: Arc<AtomicU64>,
+}
+
+impl SlowWay {
+    fn to(service: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let passed = Arc::new(AtomicU64::new(0));
+        let service = service.to_owned();
+        let count = Arc::clone(&passed);
+        thread::spawn(move || {
+            for caller in listener.incoming().map_while(Result::ok) {
+                // While the service is away, the way ends here.
+                let Ok(service) = TcpStream::connect(&service) else {
+                    continue;
+                };
+                let up = (caller.try_clone().unwrap(), service.try_clone().unwrap());
+                for (mut from, mut to) in [up, (service, caller)] {
+                    let count = Arc::clone(&count);
+                    thread::spawn(move || {
+                        let mut part = [0_u8; 8 * 1024];
+                        while let Ok(read @ 1..) = from.read(&mut part) {
+                            thread::sleep(Duration::from_millis(25));
+                            if to.write_all(&part[..read]).is_err() {
+                                break;
+                            }
+                            count.fetch_add(read as u64, Ordering::Relaxed);
                         }
-                    }
-                    let _ = to.shutdown(Shutdown::Both);
-                    let _ = from.shutdown(Shutdown::Both);
-                });
+                        let _ = to.shutdown(Shutdown::Both);
+                        let _ = from.shutdown(Shutdown::Both);
+                    });
+                }
             }
+        });
+        Self { address, passed }
+    }
+
+    /// Waits until a good part of a file is on its way.
+    fn is_busy(&self) {
+        let began = Instant::now();
+        while self.passed.load(Ordering::Relaxed) < 200 * 1024 {
+            assert!(began.elapsed() < Duration::from_secs(60), "nothing comes");
+            thread::sleep(Duration::from_millis(10));
         }
-    });
-    address
+    }
 }
 
 fn a_cancel_while_it_runs(steps: &mut Run, scene: &Scene) {
     const SOON: Duration = Duration::from_secs(1);
     let source = scene.file("long.bin", &content(7, 4 * 1024 * 1024));
-    let way = slow_way(scene.data());
+    let way = SlowWay::to(scene.data()).address;
     let (peer, token) = PEERS[0];
-    let client = AtpTransferClient::new(scene.sending(), peer, token);
+    let service = scene.sending();
+    let client = AtpTransferClient::new(service, peer, token);
     steps.step("transfer-control", "a cancel while the file runs", || {
         let (answer, took, outcome, chunks) = thread::scope(|scope| {
-            let sending = scope.spawn(|| start_transfer(scene.sending(), "long", &source, &way));
+            let sending = scope.spawn(|| start_transfer(service, "long", &source, &way));
             // It has to be on its way. That the service says so in time is a part of the test.
             let began = Instant::now();
             let chunks = loop {

@@ -1,4 +1,5 @@
-//! Experimental: not used by the runtime, and no shipped program starts this service.
+//! Experimental: `asupersync atp serve` runs this service if it is asked to. `atpd` does not yet
+//! (`asupersync-bi2462.231.1`), and nothing else in the runtime uses it.
 //!
 //! Durable ATP transfers and the inbox, for the `asupersync atp` commands `resume`, `cancel`,
 //! `transfer-status` and `inbox {list, accept, reject, clear}`.
@@ -14,6 +15,11 @@
 //!   sees and changes only transfers and inbox entries that it owns or receives, unless it has
 //!   [`CallerScope::Admin`]. Other addresses than loopback need TLS, see
 //!   [`ServiceCarrier`](crate::atp::service_session::ServiceCarrier).
+//! - **Services know each other by accounts of their own.** To hand over a file, the service of the
+//!   sender needs an account at the service of the recipient. It is best one that the two machines
+//!   share and that nobody else uses, see
+//!   [`accounts_at_peers`](TransferServiceConfig::accounts_at_peers). The secret of an administrator
+//!   is never used for it.
 //! - **Paths stay where they belong.** A request can name a file to send and a place to put one.
 //!   An administrator on the machine of the service may name any. Everybody else stays below the
 //!   [`source_root`](CallerCredential::source_root) and
@@ -225,6 +231,27 @@ impl CallerCredential {
     }
 }
 
+/// The account under which the service of a recipient knows this one.
+///
+/// Its secret is between the two services. Whoever runs the other one can read it, so it should
+/// open nothing here that they may not do.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccountAtPeer {
+    /// The caller as which this service introduces itself there.
+    pub caller_id: String,
+    /// The secret of that caller.
+    pub secret: String,
+}
+
+impl fmt::Debug for AccountAtPeer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountAtPeer")
+            .field("caller_id", &self.caller_id)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Configuration for starting an [`AtpTransferService`].
 #[derive(Debug, Clone)]
 pub struct TransferServiceConfig {
@@ -236,6 +263,12 @@ pub struct TransferServiceConfig {
     pub data_listen: SocketAddr,
     /// Authorized callers keyed by `caller_id`.
     pub callers: BTreeMap<String, CallerCredential>,
+    /// The accounts of this service at the services of recipients, by recipient.
+    ///
+    /// For a recipient without one, the sending caller introduces itself with its own name and
+    /// secret, and needs the same account there. An administrator cannot do that, because the
+    /// recipient would be an administrator here with it.
+    pub accounts_at_peers: BTreeMap<String, AccountAtPeer>,
     /// Chunk size used when streaming outbound transfers.
     pub chunk_size: usize,
     /// Default inbox entry TTL in seconds.
@@ -262,6 +295,7 @@ impl TransferServiceConfig {
             control_listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             data_listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             callers,
+            accounts_at_peers: BTreeMap::new(),
             chunk_size: DEFAULT_RESUMABLE_CHUNK_SIZE,
             default_inbox_ttl_secs: DEFAULT_INBOX_TTL_SECS,
             staged_inbox: false,
@@ -531,6 +565,9 @@ impl InboxEntryRecord {
     }
 
     /// Return true if `caller` is allowed to mutate (accept/reject/clear) this entry.
+    ///
+    /// The sender may withdraw it (reject/clear). To accept it takes the recipient or an
+    /// administrator.
     #[must_use]
     pub fn operable_by(&self, caller: &CallerCredential) -> bool {
         caller.is_admin()
@@ -1601,6 +1638,7 @@ impl Drop for Attempt {
 struct Shared {
     data_dir: PathBuf,
     callers: BTreeMap<String, CallerCredential>,
+    accounts_at_peers: BTreeMap<String, AccountAtPeer>,
     chunk_size: usize,
     default_inbox_ttl_secs: u64,
     staged_inbox: bool,
@@ -1691,6 +1729,25 @@ impl Shared {
                 }
             }
         }
+        for (recipient, account) in &config.accounts_at_peers {
+            check_label(recipient, "recipient")?;
+            check_label(&account.caller_id, "caller_id")?;
+            let secret = &account.secret;
+            let administrator =
+                |caller: &&CallerCredential| caller.is_admin() && caller.secret == *secret;
+            if secret.is_empty() {
+                return Err(invalid(format!(
+                    "the secret of the account at the service of '{recipient}' is empty"
+                )));
+            }
+            if let Some(caller) = config.callers.values().find(administrator) {
+                let caller = &caller.caller_id;
+                return Err(invalid(format!(
+                    "the account at the service of '{recipient}' has the secret of the \
+                     administrator '{caller}'"
+                )));
+            }
+        }
         let data_dir = std::path::absolute(&config.data_dir)
             .map_err(|error| internal(format!("find the data directory: {error}")))?;
         for name in [
@@ -1730,6 +1787,7 @@ impl Shared {
         let shared = Self {
             data_dir,
             callers: config.callers.clone(),
+            accounts_at_peers: config.accounts_at_peers.clone(),
             chunk_size: config.chunk_size,
             default_inbox_ttl_secs: config.default_inbox_ttl_secs.max(1),
             staged_inbox: config.staged_inbox,
@@ -2114,11 +2172,12 @@ impl Shared {
         let file_name =
             file_name.ok_or_else(|| invalid("source path has no valid UTF-8 filename"))?;
         check_file_name(file_name)?;
+        let owner = &caller.credential.caller_id;
+        let account = self.account_at_peer(&request.recipient, owner)?;
         let source =
             Source::open(&named).map_err(|error| named.unusable("cannot read source", &error))?;
 
         let writer = self.writer();
-        let owner = &caller.credential.caller_id;
         let record = if let Some(existing) = self.transfer(&transfer_id) {
             if existing.owner != *owner {
                 return Err(hidden("transfer_id is owned by another caller"));
@@ -2153,7 +2212,7 @@ impl Shared {
                 source_path: None,
                 source_root: None,
                 remote_data_addr: None,
-                remote_caller_id: Some(owner.clone()),
+                remote_caller_id: None,
                 file_name: file_name.to_owned(),
                 total_bytes: source.len,
                 expected_sha256: source.sha256.clone(),
@@ -2187,6 +2246,7 @@ impl Shared {
             source_path: Some(named.path),
             source_root: named.root,
             remote_data_addr: Some(request.remote_data_addr),
+            remote_caller_id: Some(account.caller_id),
             ..record
         };
         self.take_up(&writer, record, source)
@@ -2258,6 +2318,30 @@ impl Shared {
             ..record
         };
         self.take_up(&writer, record, source)
+    }
+
+    /// As whom this service goes to the service of `recipient` when `owner` sends something.
+    fn account_at_peer(
+        &self,
+        recipient: &str,
+        owner: &str,
+    ) -> Result<AccountAtPeer, TransferServiceError> {
+        let owner = self.callers.get(owner);
+        let owner = owner
+            .ok_or_else(|| hidden("the owner of the transfer is no caller of this service"))?;
+        if let Some(account) = self.accounts_at_peers.get(recipient) {
+            return Ok(account.clone());
+        }
+        if owner.is_admin() {
+            return Err(invalid(format!(
+                "this service has no account at the service of {recipient:?}, and the secret of an \
+                 administrator stays here"
+            )));
+        }
+        Ok(AccountAtPeer {
+            caller_id: owner.caller_id.clone(),
+            secret: owner.secret.clone(),
+        })
     }
 
     /// The source of a transfer, if its owner may still name it.
@@ -2504,15 +2588,12 @@ impl Shared {
         let endpoint = record.remote_data_addr.clone();
         let endpoint =
             endpoint.ok_or_else(|| invalid("transfer record has no remote_data_addr"))?;
-        let owner = self.callers.get(&record.owner);
-        let owner = owner
-            .ok_or_else(|| hidden("the owner of the transfer is no caller of this service"))?;
-        let caller = record.remote_caller_id.clone();
+        let account = self.account_at_peer(&record.recipient, &record.owner)?;
         let target = ServiceTarget {
             service: DATA_SERVICE,
             endpoint,
-            caller: caller.unwrap_or_else(|| record.owner.clone()),
-            token: Zeroizing::new(owner.secret.clone()),
+            caller: account.caller_id,
+            token: Zeroizing::new(account.secret),
             carrier: self.outbound.clone(),
         };
         let mut session = target
@@ -3855,6 +3936,11 @@ impl Writer<'_> {
         transfer_id: &str,
     ) -> Result<InboxEntryRecord, TransferServiceError> {
         let entry = self.entry_of(caller, transfer_id, "accept")?;
+        // Otherwise a sender could decide for the recipient, who could then not take the file out.
+        let credential = &caller.credential;
+        if !credential.is_admin() && entry.recipient != credential.caller_id {
+            return Err(hidden("only its recipient may accept this inbox entry"));
+        }
         match entry.state {
             InboxEntryState::Rejected => Err(wrong_state(
                 transfer_id,
@@ -4082,7 +4168,7 @@ impl Service for DataPlane {
 ///
 /// It runs on a runtime of its own until it is shut down or dropped.
 ///
-/// **Experimental:** no shipped program starts this service. See the [module](crate::atp::transfer_service).
+/// **Experimental**, see the [module](crate::atp::transfer_service).
 pub struct AtpTransferService {
     control_addr: SocketAddr,
     data_addr: SocketAddr,
@@ -4194,7 +4280,7 @@ impl AtpTransferService {
 
 /// Authenticated client for communicating with [`AtpTransferService`].
 ///
-/// **Experimental:** no shipped program starts this service. See the [module](crate::atp::transfer_service).
+/// **Experimental**, see the [module](crate::atp::transfer_service).
 #[derive(Clone)]
 pub struct AtpTransferClient {
     target: ServiceTarget,

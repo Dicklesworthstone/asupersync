@@ -20,8 +20,8 @@ use asupersync::atp::identity::directory::{
 };
 use asupersync::atp::object::{ObjectGraph, ObjectId};
 use asupersync::atp::remote_transfer_service::{
-    IntermediaryQuotaPolicy, ModeNegotiationOffer, ReceiveOptions, RemoteTransferBudget,
-    RemoteTransferClient, RemoteTransferMode, SendOptions, load_secret_file,
+    IntermediaryQuotaPolicy, ModeNegotiationOffer, ReceiveOptions, RemotePeerAccount,
+    RemoteTransferBudget, RemoteTransferClient, RemoteTransferMode, SendOptions, load_secret_file,
 };
 use asupersync::atp::safety::{
     DestinationPolicy, ReceiveConsentSource, ReceiveMetadataPolicy, ReceivePlan,
@@ -432,7 +432,7 @@ struct AtpEarlyUsabilityArgs {
 
 #[derive(Args, Debug)]
 struct AtpGetArgs {
-    /// Transfer ID or share token to receive
+    /// Transfer ID or share token to receive (`-`: a line of standard input)
     #[arg(value_name = "TRANSFER")]
     transfer_id: String,
 
@@ -490,7 +490,11 @@ struct AtpSendArgs {
     #[arg(value_name = "SOURCE")]
     source: PathBuf,
 
-    /// Target peer or share token destination
+    /// Where to send it: HOST:PORT of `atp serve --listen`, or PEER@HOST:PORT
+    ///
+    /// With PEER@HOST:PORT, the transfer service of this machine (--service) sends SOURCE, one
+    /// file, to the transfer service of PEER at HOST:PORT. It goes to the inbox of PEER, and an
+    /// interrupted transfer is continued with `atp resume` (experimental).
     #[arg(value_name = "TARGET")]
     target: String,
 
@@ -523,6 +527,9 @@ struct AtpSendArgs {
     /// target never needs it.
     #[arg(long = "allow-plaintext", action = ArgAction::SetTrue)]
     allow_plaintext: bool,
+
+    #[command(flatten)]
+    control: AtpControlClientArgs,
 }
 
 #[derive(Args, Debug)]
@@ -637,7 +644,7 @@ struct AtpShareArgs {
     #[arg(long = "revocable", action = clap::ArgAction::SetTrue)]
     revocable: bool,
 
-    /// Revoke an existing share code (pass the share code as SOURCE)
+    /// Revoke an existing share code (pass the share code as SOURCE, or `-` for a line of standard input)
     #[arg(long = "revoke", action = clap::ArgAction::SetTrue)]
     revoke: bool,
 
@@ -721,11 +728,11 @@ enum AtpPairCommand {
     },
     /// Complete pairing with confirmation code
     Confirm {
-        /// Pairing token received from peer
+        /// Pairing token received from peer (`-`: a line of standard input)
         #[arg(value_name = "TOKEN")]
         pairing_token: String,
 
-        /// Human-readable confirmation phrase
+        /// Human-readable confirmation phrase (`-`: the next line of standard input)
         #[arg(value_name = "PHRASE")]
         confirmation_phrase: String,
     },
@@ -836,15 +843,73 @@ struct AtpWatchArgs {
     verbose: bool,
 }
 
+/// Where `atp serve` receives when it is told nothing else.
+const ATP_SERVE_LISTEN: &str = "0.0.0.0:8080";
+
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("services").multiple(true).args(["discovery_listen", "control_listen"])))]
 struct AtpServeArgs {
     /// Configuration profile: relay, mailbox, cache, full
     #[arg(long = "profile", default_value = "full")]
     profile: String,
 
-    /// Listen address and port
-    #[arg(long = "listen", default_value = "0.0.0.0:8080")]
-    listen: String,
+    /// Listen address and port for `atp send` [default: 0.0.0.0:8080, or none if one of the
+    /// services below is named]
+    #[arg(long = "listen")]
+    listen: Option<String>,
+
+    /// Loopback address for the service behind `pair`, `share`, `get` and `seed` (experimental)
+    ///
+    /// Other machines reach it through an SSH tunnel (`ssh -L`).
+    #[arg(
+        long = "discovery-listen",
+        value_name = "HOST:PORT",
+        requires = "owner"
+    )]
+    discovery_listen: Option<std::net::SocketAddr>,
+
+    /// Loopback address for the service behind `send PEER@HOST:PORT`, `resume`, `cancel`,
+    /// `transfer-status` and `inbox` (experimental)
+    ///
+    /// Only commands on this machine need it.
+    #[arg(
+        long = "control-listen",
+        value_name = "HOST:PORT",
+        requires = "owner",
+        requires = "transfer_listen"
+    )]
+    control_listen: Option<std::net::SocketAddr>,
+
+    /// Loopback address where the transfer services of other machines deliver files (experimental)
+    ///
+    /// They reach it through an SSH tunnel (`ssh -L`).
+    #[arg(
+        long = "transfer-listen",
+        value_name = "HOST:PORT",
+        requires = "control_listen"
+    )]
+    transfer_listen: Option<std::net::SocketAddr>,
+
+    /// Accounts file for these services (`atp keygen` creates it)
+    #[arg(
+        long = "accounts",
+        value_name = "FILE",
+        requires = "owner",
+        requires = "services"
+    )]
+    accounts: Option<PathBuf>,
+
+    /// The account in --accounts that is this machine's own
+    ///
+    /// Its token opens everything here, so it belongs on no other machine. The other accounts are
+    /// peers: each one shares its token with this machine, and gets only what is meant for it.
+    #[arg(
+        long = "owner",
+        value_name = "PEER",
+        requires = "accounts",
+        requires = "services"
+    )]
+    owner: Option<String>,
 
     /// Data directory for cache and inbox
     #[arg(long = "data-dir", default_value = "~/.atp")]
@@ -1008,7 +1073,8 @@ struct AtpRemoteServeArgs {
 }
 
 #[derive(Args, Debug)]
-#[command(group(clap::ArgGroup::new("new").required(true).args(["secret_file", "auth_token_file"])))]
+#[command(group(clap::ArgGroup::new("new").required(true).args(["secret_file", "auth_token_file", "existing_token_file"])))]
+#[command(group(clap::ArgGroup::new("token").args(["auth_token_file", "existing_token_file"])))]
 struct AtpKeygenArgs {
     /// Create this file with a new end-to-end secret
     ///
@@ -1021,12 +1087,19 @@ struct AtpKeygenArgs {
     #[arg(long = "auth-token-file", requires = "peer", requires = "accounts")]
     auth_token_file: Option<PathBuf>,
 
+    /// Add --peer to --accounts with the token in this file, which the other machine has created
+    ///
+    /// Two machines that send files to each other share one token. Each of them has it under the
+    /// name of the other one.
+    #[arg(long = "existing-token-file", requires = "peer", requires = "accounts")]
+    existing_token_file: Option<PathBuf>,
+
     /// Peer ID that the token is for
-    #[arg(long = "peer", requires = "auth_token_file")]
+    #[arg(long = "peer", requires = "token")]
     peer: Option<String>,
 
-    /// Accounts file for `relay serve` and `swarm donor`; created if there is none
-    #[arg(long = "accounts", requires = "auth_token_file")]
+    /// Accounts file for `serve`, `relay serve` and `swarm donor`; created if there is none
+    #[arg(long = "accounts", requires = "token")]
     accounts: Option<PathBuf>,
 }
 
@@ -2783,19 +2856,17 @@ impl Outputtable for AtpWatchOutput {
     }
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Default, serde::Serialize)]
 struct AtpServeOutput {
-    message: String,
-    listen_address: String,
-}
-
-impl AtpServeOutput {
-    fn new(message: &str, listen_address: &str) -> Self {
-        Self {
-            message: message.to_string(),
-            listen_address: listen_address.to_string(),
-        }
-    }
+    message: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listen_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_address: Option<String>,
 }
 
 impl Outputtable for AtpServeOutput {
@@ -2811,10 +2882,18 @@ impl Outputtable for AtpServeOutput {
         } else {
             "Listening on"
         };
-        format!(
-            "ATP daemon {}\n  {label}: {}",
-            self.message, self.listen_address
-        )
+        let mut out = format!("ATP daemon {}", self.message);
+        for (label, address) in [
+            (label, &self.listen_address),
+            ("Discovery service", &self.discovery_address),
+            ("Transfer service, for commands", &self.control_address),
+            ("Transfer service, for files", &self.transfer_address),
+        ] {
+            if let Some(address) = address {
+                out.push_str(&format!("\n  {label}: {address}"));
+            }
+        }
+        out
     }
 }
 
@@ -2929,19 +3008,22 @@ impl Outputtable for AtpInboxClearOutput {
 }
 
 #[derive(Debug, serde::Serialize)]
-struct AtpResumeOutput {
+struct AtpTransferOutput {
+    #[serde(skip)]
+    title: &'static str,
     #[serde(flatten)]
     response: asupersync::atp::transfer_service::TransferOperationResponse,
 }
 
-impl Outputtable for AtpResumeOutput {
+impl Outputtable for AtpTransferOutput {
     fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
         serde_json::to_value(&self.response)
     }
 
     fn human_format(&self) -> String {
         format!(
-            "Transfer resumed:\n  ID: {}\n  Transaction: {}\n  Resumed from: {} bytes\n  Transferred this attempt: {} bytes\n  Total: {}/{} bytes\n  Publications: {}\n  Outcome: {}\n  Status: {}",
+            "{}:\n  ID: {}\n  Transaction: {}\n  Resumed from: {} bytes\n  Transferred this attempt: {} bytes\n  Total: {}/{} bytes\n  Publications: {}\n  Outcome: {}\n  Status: {}",
+            self.title,
             self.response.transfer_id,
             self.response.transaction_id,
             self.response.resumed_from_bytes,
@@ -5909,11 +5991,12 @@ fn atp_early_usability_parse_error(err: impl std::error::Error) -> CliError {
 fn atp_get(args: &AtpGetArgs, output: &mut Output) -> Result<(), CliError> {
     // Parse destination policy from CLI arguments
     let destination_policy = parse_destination_policy(args)?;
+    let transfer_id = argument_or_line(&args.transfer_id, "TRANSFER", &mut io::stdin().lock())?;
 
     let live_service_requested = args.discovery.service.is_some()
         || std::env::var("ASUPERSYNC_ATP_DISCOVERY_SERVICE").is_ok()
-        || args.transfer_id.starts_with("atp://share/")
-        || args.transfer_id.starts_with("atp://seed/");
+        || transfer_id.starts_with("atp://share/")
+        || transfer_id.starts_with("atp://seed/");
 
     if live_service_requested && !args.dry_run {
         if matches!(destination_policy, DestinationPolicy::Deny) {
@@ -5942,7 +6025,7 @@ fn atp_get(args: &AtpGetArgs, output: &mut Output) -> Result<(), CliError> {
             .exit_code(ExitCode::USER_ERROR));
         }
         let receipt = client
-            .fetch_object_verified(&args.transfer_id, &dest_root, args.allow_overwrite)
+            .fetch_object_verified(&transfer_id, &dest_root, args.allow_overwrite)
             .map_err(map_discovery_error)?;
         output
             .write(&JsonOutputValue::new(receipt))
@@ -5956,10 +6039,9 @@ fn atp_get(args: &AtpGetArgs, output: &mut Output) -> Result<(), CliError> {
         .clone()
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let (graph, manifest_root) = object_graph_from_transfer_reference(&args.transfer_id)?;
+    let (graph, manifest_root) = object_graph_from_transfer_reference(&transfer_id)?;
 
-    let destination_relative_path =
-        destination_relative_path_from_transfer_reference(&args.transfer_id);
+    let destination_relative_path = destination_relative_path_from_transfer_reference(&transfer_id);
     let existing_destination_paths = scan_existing_paths(&destination_root)?;
     let storage_evidence = get_storage_evidence(&destination_root)?;
     let make_input = |consent_source| ReceivePreflightInput {
@@ -5980,7 +6062,7 @@ fn atp_get(args: &AtpGetArgs, output: &mut Output) -> Result<(), CliError> {
         metadata_policy: ReceiveMetadataPolicy::PortableOnly,
         consent_source,
         rollback_resume: RollbackResumePolicy::RollbackQuarantineKeepJournal,
-        trace_id: Some(format!("atp-get-{}", args.transfer_id)),
+        trace_id: Some(format!("atp-get-{transfer_id}")),
         replay_pointer: None,
     };
 
@@ -6593,6 +6675,15 @@ fn atp_send(args: &AtpSendArgs, output: &mut Output) -> Result<(), CliError> {
         output
             .write(&payload)
             .map_err(output_write_error("ATP send plan"))?;
+    } else if let Some((recipient, remote_data_addr)) = args.target.rsplit_once('@') {
+        atp_send_to_peer(args, recipient, remote_data_addr, output)?;
+    } else if args.control.service.is_some() {
+        return Err(CliError::new(
+            "invalid_argument",
+            "A transfer service sends to a peer, not to an address alone",
+        )
+        .detail("With --service, TARGET is PEER@HOST:PORT")
+        .exit_code(ExitCode::USER_ERROR));
     } else {
         // Real ATP-over-TCP transfer. Moves verified bytes to the peer and fails
         // closed on unresolved/non-loopback/unreachable targets before touching
@@ -6610,6 +6701,54 @@ fn atp_send(args: &AtpSendArgs, output: &mut Output) -> Result<(), CliError> {
             .map_err(output_write_error("ATP send result"))?;
     }
     Ok(())
+}
+
+/// Lets the transfer service of this machine send a file to the one of `recipient`.
+fn atp_send_to_peer(
+    args: &AtpSendArgs,
+    recipient: &str,
+    remote_data_addr: &str,
+    output: &mut Output,
+) -> Result<(), CliError> {
+    use asupersync::atp::transfer_service::{
+        ControlRequest, ControlResponse, StartTransferRequest,
+    };
+
+    let (client, tx_id) = build_atp_transfer_client(&args.control, "send")?;
+    // The service has another working directory.
+    let source_path = fs::canonicalize(&args.source).map_err(|err| {
+        CliError::new("io_error", "Failed to resolve the source path")
+            .detail(format!("{}: {err}", args.source.display()))
+            .exit_code(ExitCode::USER_ERROR)
+    })?;
+    let request = ControlRequest::StartTransfer(StartTransferRequest {
+        // The same command with the same transaction ID is the same transfer.
+        transfer_id: tx_id.clone(),
+        recipient: recipient.to_owned(),
+        source_path,
+        remote_data_addr: remote_data_addr.to_owned(),
+        chunk_size: None,
+        expires_at_epoch_secs: None,
+        stop_after_chunks: None,
+    });
+    let response = client.call(&tx_id, &request).map_err(|err| {
+        // What has arrived stays there, and `atp resume` goes on from it.
+        map_transfer_service_error(err, "send").context("transfer_id", tx_id.clone())
+    })?;
+    match response {
+        ControlResponse::TransferOperation(response) => output
+            .write(&AtpTransferOutput {
+                title: "Transfer sent",
+                response,
+            })
+            .map_err(output_write_error("ATP send result")),
+        other => Err(CliError::new(
+            "atp_service_protocol_error",
+            "Unexpected response from ATP transfer service",
+        )
+        .detail(format!("operation=send, response={other:?}"))
+        .exit_code(ExitCode::RUNTIME_ERROR)),
+    }
 }
 
 fn atp_sync(args: &AtpSyncArgs, output: &mut Output) -> Result<(), CliError> {
@@ -6702,7 +6841,7 @@ fn build_atp_discovery_client(
                 format!("ATP peer-discovery service is not configured for `{command}`"),
             )
             .detail(
-                "Pass --service host:port or set ASUPERSYNC_ATP_DISCOVERY_SERVICE to connect to a live peer-discovery service; refusing to fabricate local grants or identities. No asupersync command starts such a service yet: a program hosts it with asupersync::atp::discovery_service::AtpDiscoveryService::start.",
+                "Pass --service host:port or set ASUPERSYNC_ATP_DISCOVERY_SERVICE to connect to a live peer-discovery service; refusing to fabricate local grants or identities. `asupersync atp serve` starts one with --discovery-listen.",
             )
             .context("service_reachable", serde_json::json!(false))
             .exit_code(ExitCode::RUNTIME_ERROR)
@@ -6762,6 +6901,7 @@ fn atp_share(args: &AtpShareArgs, output: &mut Output) -> Result<(), CliError> {
     if args.revoke {
         let client = build_atp_discovery_client(&args.discovery, "share --revoke")?;
         let share_code = args.source.display().to_string();
+        let share_code = argument_or_line(&share_code, "SOURCE", &mut io::stdin().lock())?;
         let resp = client
             .call(&DiscoveryRequest::ShareRevoke { share_code })
             .map_err(map_discovery_error)?;
@@ -6861,6 +7001,9 @@ fn atp_pair(args: &AtpPairArgs, output: &mut Output) -> Result<(), CliError> {
             pairing_token,
             confirmation_phrase,
         } => {
+            let mut stdin = io::stdin().lock();
+            let pairing_token = argument_or_line(pairing_token, "TOKEN", &mut stdin)?;
+            let confirmation_phrase = argument_or_line(confirmation_phrase, "PHRASE", &mut stdin)?;
             if !pairing_token.starts_with("atp://pair/") {
                 return Err(
                     CliError::new("invalid_argument", "Invalid pairing token format")
@@ -6871,8 +7014,8 @@ fn atp_pair(args: &AtpPairArgs, output: &mut Output) -> Result<(), CliError> {
             let client = build_atp_discovery_client(&disc_args, "pair confirm")?;
             let resp = client
                 .call(&DiscoveryRequest::PairConfirm {
-                    pairing_token: pairing_token.clone(),
-                    confirmation_phrase: confirmation_phrase.clone(),
+                    pairing_token,
+                    confirmation_phrase,
                     display_name: None,
                 })
                 .map_err(map_discovery_error)?;
@@ -7153,21 +7296,50 @@ fn atp_auth_token(file: Option<&Path>) -> Result<Option<String>, CliError> {
     }
 }
 
-fn atp_keygen(args: &AtpKeygenArgs, output: &mut Output) -> Result<(), CliError> {
-    use asupersync::atp::remote_transfer_service::{create_account, create_secret_file};
+/// `argument`, or the next line of `input` if it is `-`. Whoever knows a share code or a pairing
+/// phrase can use it, and every local user can read the arguments of a process.
+fn argument_or_line(
+    argument: &str,
+    name: &str,
+    input: &mut impl io::BufRead,
+) -> Result<String, CliError> {
+    if argument != "-" {
+        return Ok(argument.to_owned());
+    }
+    let mut line = String::new();
+    input.read_line(&mut line).map_err(|err| {
+        CliError::new("io_error", "Failed to read standard input")
+            .detail(format!("{name}: {err}"))
+            .exit_code(ExitCode::RUNTIME_ERROR)
+    })?;
+    let line = line.trim();
+    if line.is_empty() {
+        return Err(
+            CliError::new("invalid_argument", "Standard input has no line for '-'")
+                .detail(format!("{name} is '-'"))
+                .exit_code(ExitCode::USER_ERROR),
+        );
+    }
+    Ok(line.to_owned())
+}
 
-    let created = match (
-        &args.secret_file,
-        &args.auth_token_file,
-        &args.peer,
-        &args.accounts,
-    ) {
-        (Some(secret_file), None, None, None) => {
+fn atp_keygen(args: &AtpKeygenArgs, output: &mut Output) -> Result<(), CliError> {
+    use asupersync::atp::remote_transfer_service::{
+        adopt_account, create_account, create_secret_file,
+    };
+
+    let created = match (&args.secret_file, &args.peer, &args.accounts) {
+        (Some(secret_file), None, None) => {
             create_secret_file(secret_file).map_err(map_remote_transfer_error)?;
             serde_json::json!({ "secret_file": secret_file })
         }
-        (None, Some(token_file), Some(peer), Some(accounts)) => {
-            create_account(accounts, peer, token_file).map_err(map_remote_transfer_error)?;
+        (None, Some(peer), Some(accounts)) => {
+            let (token_file, added) = match (&args.auth_token_file, &args.existing_token_file) {
+                (Some(new), None) => (new, create_account(accounts, peer, new)),
+                (None, Some(existing)) => (existing, adopt_account(accounts, peer, existing)),
+                _ => unreachable!("clap accepts no other combination"),
+            };
+            added.map_err(map_remote_transfer_error)?;
             serde_json::json!({
                 "auth_token_file": token_file,
                 "peer": peer,
@@ -7185,7 +7357,6 @@ fn atp_remote_serve(args: &AtpRemoteServeArgs) -> Result<(), CliError> {
     use asupersync::atp::remote_transfer_service::{
         LiveRelayMailboxService, RemoteServiceProfile, load_accounts_file,
     };
-    use std::io::Write as _;
     use std::net::ToSocketAddrs;
 
     let listen = args
@@ -7225,9 +7396,7 @@ fn atp_remote_serve(args: &AtpRemoteServeArgs) -> Result<(), CliError> {
         "profile": profile.as_str(),
         "pid": std::process::id(),
     });
-    println!("{ready}");
-    let _ = std::io::stdout().flush();
-    Err(map_remote_transfer_error(service.wait()))
+    run_atp_service(&ready, |stop| service.run_until(stop))
 }
 
 /// A client for the relay or for swarm donors, which know the caller as `peer`.
@@ -7458,7 +7627,6 @@ fn atp_swarm(args: &AtpSwarmArgs, output: &mut Output) -> Result<(), CliError> {
     use asupersync::atp::remote_transfer_service::{
         LiveSwarmDonorService, SwarmDataset, load_accounts_file, seal_swarm_dataset,
     };
-    use std::io::Write as _;
     use std::net::ToSocketAddrs;
 
     match &args.command {
@@ -7518,9 +7686,7 @@ fn atp_swarm(args: &AtpSwarmArgs, output: &mut Output) -> Result<(), CliError> {
                 "pid": std::process::id(),
                 "transfers": transfers,
             });
-            println!("{ready}");
-            let _ = std::io::stdout().flush();
-            Err(map_remote_transfer_error(service.wait()))
+            run_atp_service(&ready, |stop| service.run_until(stop))
         }
         AtpSwarmCommand::Get(get) => {
             let secret =
@@ -7550,26 +7716,15 @@ fn atp_swarm(args: &AtpSwarmArgs, output: &mut Output) -> Result<(), CliError> {
     }
 }
 
-/// Runs `atp serve` until it is stopped (br-asupersync-ylvfod).
-///
-/// With `stop` unset, SIGINT and SIGTERM stop it; their handlers are installed
-/// once the listener is bound. Tests pass their own handle instead, so the test
-/// process keeps its default signal dispositions.
-fn atp_serve_with_stop(
-    args: &AtpServeArgs,
-    output: &mut Output,
-    stop: Option<Arc<AtpServeStop>>,
-) -> Result<(), CliError> {
+/// The address for the ATP-over-TCP receiver of `atp serve` (br-asupersync-qk02uw).
+fn atp_serve_address(named: &str, allow_plaintext: bool) -> Result<std::net::SocketAddr, CliError> {
     use std::net::ToSocketAddrs;
 
-    // Real ATP-over-TCP receiver (br-asupersync-qk02uw). Previously this printed
-    // "daemon started" and exited without binding anything.
-    let listen = args
-        .listen
+    let listen = named
         .to_socket_addrs()
         .map_err(|err| {
             CliError::new("atp_listen_invalid", "ATP serve listen address is invalid")
-                .detail(format!("'{}': {err}", args.listen))
+                .detail(format!("'{named}': {err}"))
                 .exit_code(ExitCode::USER_ERROR)
         })?
         .next()
@@ -7578,13 +7733,13 @@ fn atp_serve_with_stop(
                 "atp_listen_invalid",
                 "ATP serve listen address resolved to nothing",
             )
-            .detail(args.listen.clone())
+            .detail(named.to_owned())
             .exit_code(ExitCode::USER_ERROR)
         })?;
     // asupersync-bi2462.126: this listener speaks plaintext, unauthenticated
     // ATP-over-TCP, whose integrity check trusts a manifest an on-path attacker
     // can substitute. Refuse it off loopback unless the operator opts in.
-    if !listen.ip().is_loopback() && !args.allow_plaintext {
+    if !listen.ip().is_loopback() && !allow_plaintext {
         return Err(CliError::new(
             "atp_plaintext_refused",
             "ATP serve refuses a plaintext, unauthenticated listener on a non-loopback address",
@@ -7595,6 +7750,174 @@ fn atp_serve_with_stop(
         ))
         .exit_code(ExitCode::USER_ERROR));
     }
+    Ok(listen)
+}
+
+/// The services of `atp serve` whose callers have accounts.
+struct AtpServices {
+    discovery: Option<asupersync::atp::discovery_service::AtpDiscoveryService>,
+    transfer: Option<asupersync::atp::transfer_service::AtpTransferService>,
+}
+
+impl AtpServices {
+    /// Starts what `args` name, with their state below `data_dir`.
+    fn start(args: &AtpServeArgs, data_dir: &Path) -> Result<Self, CliError> {
+        use asupersync::atp::discovery_service::AtpDiscoveryService;
+        use asupersync::atp::transfer_service::AtpTransferService;
+
+        let (Some(accounts), Some(owner)) = (&args.accounts, &args.owner) else {
+            return Ok(Self {
+                discovery: None,
+                transfer: None,
+            });
+        };
+        let accounts = AtpServiceAccounts::load(accounts, owner)?;
+        let discovery = args.discovery_listen.map(|listen| {
+            AtpDiscoveryService::start(accounts.discovery(data_dir.join("discovery"), listen))
+                .map_err(map_discovery_error)
+        });
+        let discovery = discovery.transpose()?;
+        let addresses = args.control_listen.zip(args.transfer_listen);
+        let transfer = addresses.map(|addresses| {
+            AtpTransferService::start(accounts.transfer(data_dir.join("transfers"), addresses))
+                .map_err(|err| map_transfer_service_error(err, "serve"))
+        });
+        let transfer = transfer.transpose()?;
+        Ok(Self {
+            discovery,
+            transfer,
+        })
+    }
+
+    fn addresses(&self) -> AtpServeOutput {
+        let (discovery, transfer) = (self.discovery.as_ref(), self.transfer.as_ref());
+        AtpServeOutput {
+            discovery_address: discovery.map(|service| service.addr().to_string()),
+            control_address: transfer.map(|service| service.control_addr().to_string()),
+            transfer_address: transfer.map(|service| service.data_addr().to_string()),
+            ..AtpServeOutput::default()
+        }
+    }
+}
+
+/// The accounts for the services of `atp serve`.
+struct AtpServiceAccounts {
+    /// The one of this machine.
+    own: RemotePeerAccount,
+    /// Other machines. The token of each one is known there, too.
+    peers: Vec<RemotePeerAccount>,
+}
+
+impl AtpServiceAccounts {
+    fn load(file: &Path, owner: &str) -> Result<Self, CliError> {
+        let accounts = asupersync::atp::remote_transfer_service::load_accounts_file(file)
+            .map_err(map_remote_transfer_error)?;
+        let unusable = |detail: String| {
+            CliError::new("invalid_argument", "ATP serve cannot use the accounts")
+                .detail(format!("{}: {detail}", file.display()))
+                .exit_code(ExitCode::USER_ERROR)
+        };
+        let mut names = BTreeSet::new();
+        for account in &accounts {
+            if !names.insert(&account.peer_id) {
+                let name = &account.peer_id;
+                return Err(unusable(format!("'{name}' appears more than once")));
+            }
+        }
+        let (own, peers): (Vec<_>, Vec<_>) = accounts
+            .into_iter()
+            .partition(|account| account.peer_id == owner);
+        let own = own.into_iter().next().ok_or_else(|| {
+            unusable(format!(
+                "there is no account '{owner}' for --owner; `asupersync atp keygen --peer {owner} \
+                 --accounts FILE --auth-token-file NEW_FILE` adds it"
+            ))
+        })?;
+        // Whoever has the token of the owner is the owner.
+        if let Some(peer) = peers.iter().find(|peer| peer.auth_token == own.auth_token) {
+            return Err(unusable(format!(
+                "'{}' has the same token as the owner '{owner}'",
+                peer.peer_id
+            )));
+        }
+        Ok(Self { own, peers })
+    }
+
+    fn discovery(
+        &self,
+        data_dir: PathBuf,
+        listen: std::net::SocketAddr,
+    ) -> asupersync::atp::discovery_service::DiscoveryServiceConfig {
+        use asupersync::atp::discovery_service::{DiscoveryPeerAccount, DiscoveryServiceConfig};
+
+        // The accounts have no keys, so a peer is known by its name.
+        let account = |account: &RemotePeerAccount| DiscoveryPeerAccount {
+            label: account.peer_id.clone(),
+            peer_id: asupersync::net::atp::protocol::PeerId::from_label(&account.peer_id),
+            auth_token: account.auth_token.clone(),
+            is_owner: account.peer_id == self.own.peer_id,
+        };
+        let own = account(&self.own);
+        let mut config = DiscoveryServiceConfig::loopback_with_owner(data_dir, own);
+        config.listen = listen;
+        for peer in &self.peers {
+            config.add_account(account(peer));
+        }
+        config
+    }
+
+    fn transfer(
+        &self,
+        data_dir: PathBuf,
+        (control, data): (std::net::SocketAddr, std::net::SocketAddr),
+    ) -> asupersync::atp::transfer_service::TransferServiceConfig {
+        use asupersync::atp::transfer_service::{
+            AccountAtPeer, CallerCredential, CallerScope, TransferServiceConfig,
+        };
+
+        let own = CallerCredential::with_scopes(
+            &self.own.peer_id,
+            &self.own.auth_token,
+            [CallerScope::Admin],
+        );
+        let mut config = TransferServiceConfig::loopback_with_caller(data_dir, own);
+        config.control_listen = control;
+        config.data_listen = data;
+        // What arrives waits for `atp inbox accept`.
+        config.staged_inbox = true;
+        for peer in &self.peers {
+            // Without directories of its own, a peer can name no file here.
+            config.add_caller(CallerCredential::standard(&peer.peer_id, &peer.auth_token));
+            let account_there = AccountAtPeer {
+                caller_id: self.own.peer_id.clone(),
+                secret: peer.auth_token.clone(),
+            };
+            config
+                .accounts_at_peers
+                .insert(peer.peer_id.clone(), account_there);
+        }
+        config
+    }
+}
+
+/// Runs `atp serve` until it is stopped (br-asupersync-ylvfod).
+///
+/// With `stop` unset, SIGINT and SIGTERM stop it; their handlers are installed
+/// once everything is bound. Tests pass their own handle instead, so the test
+/// process keeps its default signal dispositions.
+fn atp_serve_with_stop(
+    args: &AtpServeArgs,
+    output: &mut Output,
+    stop: Option<Arc<AtpServeStop>>,
+) -> Result<(), CliError> {
+    let names_a_service = args.discovery_listen.is_some() || args.control_listen.is_some();
+    let listen = match &args.listen {
+        None if names_a_service => None,
+        listen => Some(atp_serve_address(
+            listen.as_deref().unwrap_or(ATP_SERVE_LISTEN),
+            args.allow_plaintext,
+        )?),
+    };
     let data_dir = expand_home(
         &args.data_dir,
         std::env::var_os("HOME").map(PathBuf::from).as_deref(),
@@ -7606,41 +7929,25 @@ fn atp_serve_with_stop(
             data_dir.display()
         );
     }
-    let dest_dir = data_dir.join("inbox");
-    let listen_label = listen.to_string();
-
-    std::fs::create_dir_all(&dest_dir).map_err(|err| {
-        CliError::new("io_error", "Failed to create ATP serve inbox directory")
-            .detail(format!("Path: {}, Error: {}", dest_dir.display(), err))
-            .exit_code(ExitCode::RUNTIME_ERROR)
+    let runtime = if listen.is_some() {
+        asupersync::runtime::RuntimeBuilder::multi_thread()
+    } else {
+        // It only waits for the end. The services have runtimes of their own.
+        asupersync::runtime::RuntimeBuilder::current_thread()
+    };
+    let runtime = runtime.build().map_err(|err| {
+        CliError::new("atp_runtime_error", "Failed to build ATP runtime").detail(err.to_string())
     })?;
-
-    let runtime = asupersync::runtime::RuntimeBuilder::multi_thread()
-        .build()
-        .map_err(|err| {
-            CliError::new("atp_runtime_error", "Failed to build ATP runtime")
-                .detail(err.to_string())
-        })?;
-    let cfg = asupersync::net::atp::transport_tcp::TransferConfig::default();
-    let listener = runtime
-        .block_on(runtime.handle().spawn(async move {
-            asupersync::net::TcpListener::bind(listen)
-                .await
-                .map_err(|e| e.to_string())
-        }))
-        .map_err(|err: String| {
-            CliError::new(
-                "atp_serve_bind_failed",
-                "[ASUP-E702] ATP serve failed to bind listener",
-            )
-            .detail(format!("{listen_label}: {err}"))
-            .exit_code(ExitCode::RUNTIME_ERROR)
-        })?;
-    // Report the address actually bound: for `--listen 127.0.0.1:0` the OS picks
-    // the port, and the requested address would announce port 0.
-    let listen_label = listener
-        .local_addr()
-        .map_or(listen_label, |bound| bound.to_string());
+    let dest_dir = data_dir.join("inbox");
+    let receiver = listen
+        .map(|listen| bind_atp_receiver(&runtime, listen, &dest_dir))
+        .transpose()?;
+    let services = AtpServices::start(args, &data_dir)?;
+    let mut status = AtpServeOutput {
+        message: "listening",
+        listen_address: receiver.as_ref().map(|(_, address)| address.clone()),
+        ..services.addresses()
+    };
 
     // br-asupersync-ylvfod: a stop request (SIGINT or SIGTERM for the CLI) ends
     // the loop through serve()'s own cancellation path, which aborts and drains
@@ -7660,11 +7967,72 @@ fn atp_serve_with_stop(
     #[cfg(not(unix))]
     let stop = stop.unwrap_or_default();
 
-    let payload = AtpServeOutput::new("listening", &listen_label);
     output
-        .write(&payload)
+        .write(&status)
         .map_err(output_write_error("ATP serve status"))?;
 
+    let served = match receiver {
+        Some((listener, _)) => receive_atp(&runtime, listener, dest_dir, stop),
+        None => {
+            runtime.block_on(stop.asked.notified());
+            Ok(())
+        }
+    };
+    // This waits for the connections of the services and writes their last state.
+    drop(services);
+    // "stopped" is the final status line. The runtime is dropped before the
+    // signal thread, so a second signal still ends a teardown that hangs.
+    status.message = "stopped";
+    let result = served.and_then(|()| {
+        output
+            .write(&status)
+            .map_err(output_write_error("ATP serve status"))
+    });
+    drop(runtime);
+    result
+}
+
+/// Binds the ATP-over-TCP receiver of `atp serve`, and gives the address it has.
+fn bind_atp_receiver(
+    runtime: &asupersync::runtime::Runtime,
+    listen: std::net::SocketAddr,
+    dest_dir: &Path,
+) -> Result<(asupersync::net::TcpListener, String), CliError> {
+    std::fs::create_dir_all(dest_dir).map_err(|err| {
+        CliError::new("io_error", "Failed to create ATP serve inbox directory")
+            .detail(format!("Path: {}, Error: {}", dest_dir.display(), err))
+            .exit_code(ExitCode::RUNTIME_ERROR)
+    })?;
+    let listener = runtime
+        .block_on(runtime.handle().spawn(async move {
+            asupersync::net::TcpListener::bind(listen)
+                .await
+                .map_err(|e| e.to_string())
+        }))
+        .map_err(|err: String| {
+            CliError::new(
+                "atp_serve_bind_failed",
+                "[ASUP-E702] ATP serve failed to bind listener",
+            )
+            .detail(format!("{listen}: {err}"))
+            .exit_code(ExitCode::RUNTIME_ERROR)
+        })?;
+    // Report the address actually bound: for `--listen 127.0.0.1:0` the OS picks
+    // the port, and the requested address would announce port 0.
+    let address = listener.local_addr().unwrap_or(listen).to_string();
+    Ok((listener, address))
+}
+
+/// Receives until `stop` is asked for.
+///
+/// `serve()` returns Ok only once a stop request cancelled it and its receives drained.
+fn receive_atp(
+    runtime: &asupersync::runtime::Runtime,
+    listener: asupersync::net::TcpListener,
+    dest_dir: PathBuf,
+    stop: Arc<AtpServeStop>,
+) -> Result<(), CliError> {
+    let cfg = asupersync::net::atp::transport_tcp::TransferConfig::default();
     let served = runtime.block_on(runtime.handle().spawn(async move {
         let cx = Cx::current().expect("ATP serve task context");
         stop.attach(&cx);
@@ -7690,21 +8058,30 @@ fn atp_serve_with_stop(
         stop.detach();
         serve_result.map_err(|e| e.to_string())
     }));
-    // serve() returns Ok only once a stop request cancelled it and its receives
-    // drained, so "stopped" is the final status line. The runtime is dropped
-    // before the signal thread, so a second signal still ends a teardown that
-    // hangs.
-    let result = served
-        .map_err(|err: String| {
-            CliError::new("atp_serve_failed", "ATP serve loop failed").detail(err)
-        })
-        .and_then(|()| {
-            output
-                .write(&AtpServeOutput::new("stopped", &listen_label))
-                .map_err(output_write_error("ATP serve status"))
-        });
-    drop(runtime);
-    result
+    served.map_err(|err: String| {
+        CliError::new("atp_serve_failed", "ATP serve loop failed").detail(err)
+    })
+}
+
+/// Announces the relay or a donor, which is bound, and runs it until SIGINT or SIGTERM.
+fn run_atp_service<F>(ready: &serde_json::Value, run_until: F) -> Result<(), CliError>
+where
+    F: FnOnce(
+        asupersync::sync::Notified<'_>,
+    ) -> Result<(), asupersync::atp::remote_transfer_service::RemoteTransferError>,
+{
+    let say = |status: &serde_json::Value| {
+        println!("{status}");
+        let _ = io::stdout().flush();
+    };
+    let stop = Arc::new(AtpServeStop::default());
+    // Installed before the service is announced, as for `atp serve`.
+    #[cfg(unix)]
+    let _signals = AtpServeSignalThread::start(Arc::clone(&stop))?;
+    say(ready);
+    run_until(stop.asked.notified()).map_err(map_remote_transfer_error)?;
+    say(&serde_json::json!({ "status": "stopped", "listen_addr": ready["listen_addr"] }));
+    Ok(())
 }
 
 /// Hands a stop request to the `atp serve` task (br-asupersync-ylvfod).
@@ -7714,6 +8091,8 @@ fn atp_serve_with_stop(
 #[derive(Default)]
 struct AtpServeStop {
     state: std::sync::Mutex<AtpServeStopState>,
+    /// For those who only wait for the request.
+    asked: asupersync::sync::Notify,
 }
 
 #[derive(Default)]
@@ -7751,6 +8130,7 @@ impl AtpServeStop {
         if let Some(cx) = serve_cx {
             cancel_atp_serve(&cx);
         }
+        self.asked.notify_one();
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, AtpServeStopState> {
@@ -7859,8 +8239,8 @@ fn build_atp_transfer_client(
         .detail(format!(
             "`atp {operation}` requires a live authenticated ATP transfer service. \
              Pass --service <host:port> (or set ASUPERSYNC_ATP_SERVICE) together with \
-             --caller and --auth-token-file. No asupersync command starts such a service yet: \
-             a program hosts it with asupersync::atp::transfer_service::AtpTransferService::start."
+             --caller and --auth-token-file. `asupersync atp serve` starts one with \
+             --control-listen and --transfer-listen."
         ))
         .context("visibility_state", "unavailable")
         .context("service_reachable", false)
@@ -8068,7 +8448,10 @@ fn atp_resume(args: &AtpResumeArgs, output: &mut Output) -> Result<(), CliError>
         .map_err(|err| map_transfer_service_error(err, "resume"))?;
     match response {
         ControlResponse::TransferOperation(resp) => {
-            let payload = AtpResumeOutput { response: resp };
+            let payload = AtpTransferOutput {
+                title: "Transfer resumed",
+                response: resp,
+            };
             output
                 .write(&payload)
                 .map_err(output_write_error("ATP resume result"))

@@ -3839,12 +3839,14 @@ GA.
 but no other part of Asupersync uses them. The documentation of each names its open defects, or
 the contract that it has not met yet: the thread-per-core executor (`runtime::per_core`), the
 completion reactor (`runtime::reactor::completion`), the kernel budget bridge
-(`cx::kernel_bridge`), the embedded ATP endpoint (`net::atp::embedded`), the live ATP adapters
-(`atp::adapter::live`), and the ATP transfer and discovery services
-(`atp::transfer_service`, `atp::discovery_service`), which no shipped program starts.
+(`cx::kernel_bridge`), the embedded ATP endpoint (`net::atp::embedded`), and the live ATP adapters
+(`atp::adapter::live`).
 
-**Experimental, do not expose to a network.** `asupersync atp relay`, `mailbox` and `swarm`
-listen on loopback addresses only.
+**Experimental, do not expose to a network.** `asupersync atp relay`, `mailbox` and `swarm`, and
+the discovery and transfer services that `asupersync atp serve` runs if it is asked to
+(`atp::discovery_service`, `atp::transfer_service`), listen on loopback addresses only.
+[`docs/atp_two_machines.md`](./docs/atp_two_machines.md) shows how two machines use them through
+SSH tunnels.
 
 ### What Asupersync Doesn't Do
 
@@ -4098,6 +4100,7 @@ Open an issue at https://github.com/Dicklesworthstone/asupersync/issues
 | [`docs/doctor_diagnostics_report_contract.md`](./docs/doctor_diagnostics_report_contract.md) | **Doctor Core Report Contract**: summary/findings/evidence/commands/provenance schema with deterministic fixture bundle |
 | [`docs/doctor_cli_packaging_contract.md`](./docs/doctor_cli_packaging_contract.md) | **Doctor CLI Packaging Contract**: deterministic package payload, config templates, manifest policy, install smoke, and upgrade guidance |
 | [`docs/atp_architecture.md`](./docs/atp_architecture.md) | **ATP Architecture**: object-graph transfer model, native QUIC boundary, path graph, verification boundary, session negotiation, proof lanes, and CLI/daemon/SDK/relay/mailbox/swarm/replay examples |
+| [`docs/atp_two_machines.md`](./docs/atp_two_machines.md) | **ATP between two machines**: pair two machines, share a file, send one to the inbox of the other, and continue a transfer that stopped (experimental) |
 | [`docs/quic_atp_threat_model.md`](./docs/quic_atp_threat_model.md) | **ATP-over-QUIC Threat Model**: X.509, verified control/manifest channel, QUIC AEAD/direct-symbol auth, replay, amplification, downgrade, and no-claim boundaries for untrusted peers |
 | [`docs/atp_contributor_guide.md`](./docs/atp_contributor_guide.md) | **ATP Contributor Guide**: Beads-to-code map, edit rules, proof commands, and implementation boundaries for ATP work |
 | [`docs/raptorq_baseline_bench_profile.md`](./docs/raptorq_baseline_bench_profile.md) | **RaptorQ Baseline Packet**: deterministic bench/profile corpus + repro commands |
