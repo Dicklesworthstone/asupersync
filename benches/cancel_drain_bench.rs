@@ -3,10 +3,13 @@
 //!
 //! Benchmarks the performance of cancellation, drain, and governor operations:
 //! - Cancel injection/dispatch through GlobalInjector
+//! - Teardown of a runtime state with tasks
 //! - Mixed cancel+ready dispatch through PriorityScheduler
 //! - Governor suggest() and compute_potential() latency
 //! - StateSnapshot construction cost from RuntimeState
 //! - Convergence analysis on governor history
+//!
+//! Every other routine returns its input, so criterion drops it outside the timing.
 //!
 //! Performance targets:
 //! - Governor suggest(): < 50ns (quiescent fast path)
@@ -112,7 +115,7 @@ fn bench_cancel_dispatch(c: &mut Criterion) {
                         while injector.pop_cancel().is_some() {
                             dispatched += 1;
                         }
-                        black_box(dispatched)
+                        (injector, black_box(dispatched))
                     },
                     BatchSize::SmallInput,
                 )
@@ -132,7 +135,7 @@ fn bench_cancel_dispatch(c: &mut Criterion) {
                         for i in 0..n {
                             sched.inject_cancel(task(i), 5);
                         }
-                        black_box(())
+                        (state, sched)
                     },
                     BatchSize::SmallInput,
                 )
@@ -151,12 +154,50 @@ fn bench_cancel_dispatch(c: &mut Criterion) {
                         for i in 0..n {
                             sched.inject_cancel(task(i), 5);
                         }
-                        black_box(())
+                        (state, sched)
                     },
                     BatchSize::SmallInput,
                 )
             },
         );
+    }
+
+    group.finish();
+}
+
+// =============================================================================
+// TEARDOWN
+// =============================================================================
+
+/// Benchmarks dropping a `RuntimeState`, which retires every task it still has.
+///
+/// `records` has only task records, `admitted` has tasks with a stored future.
+fn bench_teardown(c: &mut Criterion) {
+    let mut group = c.benchmark_group("teardown");
+
+    for &count in &[10u32, 100, 1000] {
+        group.throughput(Throughput::Elements(u64::from(count)));
+
+        group.bench_with_input(BenchmarkId::new("records", count), &count, |b, &n| {
+            b.iter_batched(|| setup_runtime_state(n - 1), drop, BatchSize::SmallInput)
+        });
+
+        group.bench_with_input(BenchmarkId::new("admitted", count), &count, |b, &n| {
+            b.iter_batched(
+                || {
+                    let mut state = RuntimeState::new();
+                    let root = state.create_root_region(Budget::INFINITE);
+                    for _ in 0..n {
+                        state
+                            .create_task(root, Budget::INFINITE, std::future::pending::<()>())
+                            .expect("the root region admits the task");
+                    }
+                    state
+                },
+                drop,
+                BatchSize::SmallInput,
+            )
+        });
     }
 
     group.finish();
@@ -195,7 +236,7 @@ fn bench_cancel_ready_mixed(c: &mut Criterion) {
                     while sched.pop().is_some() {
                         total += 1;
                     }
-                    black_box(total)
+                    (sched, black_box(total))
                 },
                 BatchSize::SmallInput,
             )
@@ -455,7 +496,10 @@ fn bench_convergence_analysis(c: &mut Criterion) {
                     }
                     governor
                 },
-                |governor| black_box(governor.analyze_convergence()),
+                |governor| {
+                    let analysis = black_box(governor.analyze_convergence());
+                    (governor, analysis)
+                },
                 BatchSize::SmallInput,
             )
         });
@@ -519,7 +563,8 @@ fn bench_governor_overhead(c: &mut Criterion) {
                 for _ in 0..100 {
                     governor.compute_potential(&busy_snapshot);
                 }
-                black_box(governor.analyze_convergence())
+                let analysis = black_box(governor.analyze_convergence());
+                (governor, analysis)
             },
             BatchSize::SmallInput,
         )
@@ -535,6 +580,7 @@ fn bench_governor_overhead(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_cancel_dispatch,
+    bench_teardown,
     bench_cancel_ready_mixed,
     bench_governor_suggest,
     bench_potential_compute,

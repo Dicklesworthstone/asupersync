@@ -3,6 +3,10 @@
 //! This micro-benchmark measures the performance bottlenecks in the core
 //! scheduler dispatch loop by testing next_task() in isolation with various
 //! queue states and workloads.
+//!
+//! Every routine returns its worker, so criterion drops it outside the timing.
+//! Dropping it retires every task of the runtime state, which costs much more
+//! than a dispatch; `cancel_drain_bench` measures that as `teardown`.
 
 #![cfg(feature = "test-internals")]
 
@@ -75,7 +79,7 @@ fn bench_next_task_empty_queues(c: &mut Criterion) {
             || setup_worker_with_tasks(0, 0, 0),
             |mut worker| {
                 let result = worker.next_task();
-                black_box(result)
+                (worker, black_box(result))
             },
             BatchSize::SmallInput,
         )
@@ -88,7 +92,7 @@ fn bench_next_task_single_ready(c: &mut Criterion) {
             || setup_worker_with_tasks(1, 0, 0),
             |mut worker| {
                 let result = worker.next_task();
-                black_box(result)
+                (worker, black_box(result))
             },
             BatchSize::SmallInput,
         )
@@ -101,7 +105,7 @@ fn bench_next_task_single_cancel(c: &mut Criterion) {
             || setup_worker_with_tasks(0, 1, 0),
             |mut worker| {
                 let result = worker.next_task();
-                black_box(result)
+                (worker, black_box(result))
             },
             BatchSize::SmallInput,
         )
@@ -114,7 +118,7 @@ fn bench_next_task_single_timed(c: &mut Criterion) {
             || setup_worker_with_tasks(0, 0, 1),
             |mut worker| {
                 let result = worker.next_task();
-                black_box(result)
+                (worker, black_box(result))
             },
             BatchSize::SmallInput,
         )
@@ -133,7 +137,7 @@ fn bench_next_task_mixed_workload(c: &mut Criterion) {
                     || setup_worker_with_tasks(r, c, t),
                     |mut worker| {
                         let result = worker.next_task();
-                        black_box(result)
+                        (worker, black_box(result))
                     },
                     BatchSize::SmallInput,
                 )
@@ -154,7 +158,7 @@ fn bench_next_task_dispatch_sequence(c: &mut Criterion) {
                         results.push(task);
                     }
                 }
-                black_box(results)
+                (worker, black_box(results))
             },
             BatchSize::SmallInput,
         )
@@ -175,7 +179,7 @@ fn bench_next_task_cancel_streak_limit(c: &mut Criterion) {
             |mut worker| {
                 // This call should trigger fairness yield and dispatch ready task
                 let result = worker.next_task();
-                black_box(result)
+                (worker, black_box(result))
             },
             BatchSize::SmallInput,
         )

@@ -18,6 +18,11 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **The scheduler benchmarks no longer time the teardown (`asupersync-9x9yw5`)**: the routines of
+    `next_task_hotpath` and `cancel_drain_bench` dropped the runtime state inside the timing. They
+    return it now, and `cancel_drain_bench` measures its teardown as `teardown/records` and
+    `teardown/admitted`. The runtime is unchanged. Results of earlier revisions include the
+    teardown, so do not compare them with new ones.
   - **A root drain that times out can be noticed (`asupersync-bi2462.190`)**:
     `#[asupersync::main]` drops the tasks that are left when its drain times out, and the program
     exits as if all had finished. `#[asupersync::main(drain_timeout_exit_code = N)]` makes it exit
