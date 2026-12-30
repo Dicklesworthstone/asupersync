@@ -40,6 +40,10 @@
 //! Record-specific lookups that discover nameservers in `/etc/resolv.conf` read it on the
 //! same blocking worker as the wire query. Admission, cancellation, and the lookup timeout
 //! cover that discovery step too. Explicit nameservers bypass the system configuration.
+//! Of that file they use the `nameserver` lines, in their order. Without a usable one they ask
+//! the server on this machine, as resolv.conf(5) describes. `search`, `domain`, `sortlist` and
+//! `options` have no effect: the names of these records are taken as complete, and timeout and
+//! retries come from [`ResolverConfig`].
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
@@ -47,7 +51,7 @@ mod native;
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::{
-    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs,
+    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpStream as StdTcpStream, ToSocketAddrs,
     UdpSocket as StdUdpSocket,
 };
 use std::pin::Pin;
@@ -220,6 +224,10 @@ impl Resolver {
     ///
     /// Returns addresses suitable for connecting to the host.
     /// Results are cached according to TTL.
+    ///
+    /// An IPv6 address with a zone, such as `fe80::1%eth0`, is an invalid host here: the result is
+    /// a list of [`IpAddr`], which has no place for the interface. Use a
+    /// [`SocketAddrV6`] with its scope ID to connect to one.
     pub async fn lookup_ip(&self, host: &str) -> Result<LookupIp, DnsError> {
         // Literal IPs (IPv6 also in URL brackets) need no resolver selection.
         if let Some(ip) = parse_ip_literal(host) {
@@ -1051,8 +1059,18 @@ pub(crate) fn validate_configured_nameservers(
 
 fn system_nameservers() -> Vec<SocketAddr> {
     std::fs::read_to_string("/etc/resolv.conf")
-        .map(|contents| parse_resolv_conf_nameservers(&contents))
+        .map(|contents| nameservers_in_effect(&contents))
         .unwrap_or_default()
+}
+
+/// The nameservers that a `resolv.conf` with these contents stands for. Without a usable line it is
+/// the one on this machine.
+fn nameservers_in_effect(contents: &str) -> Vec<SocketAddr> {
+    let nameservers = parse_resolv_conf_nameservers(contents);
+    if nameservers.is_empty() {
+        return vec![SocketAddr::from(([127, 0, 0, 1], 53))];
+    }
+    nameservers
 }
 
 fn parse_resolv_conf_nameservers(contents: &str) -> Vec<SocketAddr> {
@@ -1076,8 +1094,7 @@ fn parse_resolv_conf_nameservers(contents: &str) -> Vec<SocketAddr> {
             continue;
         };
 
-        if let Ok(ip) = value.parse::<IpAddr>() {
-            let addr = SocketAddr::new(ip, 53);
+        if let Some(addr) = parse_system_nameserver(value) {
             if validate_nameserver_addr(addr).is_ok() && !nameservers.contains(&addr) {
                 nameservers.push(addr);
             }
@@ -1085,6 +1102,29 @@ fn parse_resolv_conf_nameservers(contents: &str) -> Vec<SocketAddr> {
     }
 
     nameservers
+}
+
+/// The address of a `nameserver` line. An IPv6 address can carry its interface, by number or by name
+/// (`fe80::1%eth0`, RFC 4007 section 11), and a link-local one cannot be reached without it. The line
+/// is skipped if this machine has no such interface.
+fn parse_system_nameserver(value: &str) -> Option<SocketAddr> {
+    let Some((address, zone)) = value.split_once('%') else {
+        return value.parse().ok().map(|ip| SocketAddr::new(ip, 53));
+    };
+    let address = address.parse().ok()?;
+    let scope_id = zone.parse().ok().or_else(|| interface_index(zone))?;
+    Some(SocketAddrV6::new(address, 53, 0, scope_id).into())
+}
+
+#[cfg(all(unix, feature = "full-platform"))]
+fn interface_index(name: &str) -> Option<u32> {
+    nix::net::if_::if_nametoindex(name).ok()
+}
+
+/// Without the platform crates only the number of an interface is understood.
+#[cfg(not(all(unix, feature = "full-platform")))]
+const fn interface_index(_name: &str) -> Option<u32> {
+    None
 }
 
 #[cfg(any(test, feature = "test-internals"))]

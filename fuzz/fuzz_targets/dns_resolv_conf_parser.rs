@@ -3,7 +3,7 @@
 use arbitrary::Arbitrary;
 use asupersync::net::dns::parse_resolv_conf_nameservers_for_test;
 use libfuzzer_sys::fuzz_target;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 const MAX_LINES: usize = 32;
 const MAX_TOKEN_LEN: usize = 64;
@@ -55,6 +55,8 @@ enum KeywordVariant {
 enum AddressVariant {
     V4([u8; 4]),
     V6([u16; 8]),
+    /// With the number of its interface.
+    ScopedV6([u16; 8], u32),
     UnspecifiedV4,
     UnspecifiedV6,
     Token(String),
@@ -168,6 +170,9 @@ fn render_address(value: &AddressVariant) -> String {
     match value {
         AddressVariant::V4(octets) => IpAddr::from(*octets).to_string(),
         AddressVariant::V6(segments) => IpAddr::from(*segments).to_string(),
+        AddressVariant::ScopedV6(segments, scope_id) => {
+            format!("{}%{scope_id}", Ipv6Addr::from(*segments))
+        }
         AddressVariant::UnspecifiedV4 => "0.0.0.0".to_string(),
         AddressVariant::UnspecifiedV6 => "::".to_string(),
         AddressVariant::Token(raw) => sanitize_token(raw),
@@ -191,15 +196,17 @@ fn reference_parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
         let Some(value) = fields.next() else {
             continue;
         };
-        let Ok(ip) = value.parse::<IpAddr>() else {
+        let addr = match value.split_once('%') {
+            None => value.parse().ok().map(|ip| SocketAddr::new(ip, 53)),
+            Some((ip, scope_id)) => match (ip.parse(), scope_id.parse()) {
+                (Ok(ip), Ok(scope_id)) => Some(SocketAddrV6::new(ip, 53, 0, scope_id).into()),
+                _ => None,
+            },
+        };
+        let Some(addr) = addr else {
             continue;
         };
-        if ip.is_unspecified() {
-            continue;
-        }
-
-        let addr = SocketAddr::new(ip, 53);
-        if !out.contains(&addr) {
+        if !addr.ip().is_unspecified() && !out.contains(&addr) {
             out.push(addr);
         }
     }
@@ -218,7 +225,8 @@ fn strip_comment(line: &str) -> &str {
 
 fn sanitize_fragment(raw: &str) -> String {
     raw.chars()
-        .filter(|ch| !matches!(ch, '\n' | '\r'))
+        // No `%` either: which interface names exist depends on the host.
+        .filter(|ch| !matches!(ch, '\n' | '\r' | '%'))
         .take(MAX_TOKEN_LEN)
         .collect()
 }

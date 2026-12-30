@@ -1258,6 +1258,110 @@ fn parse_resolv_conf_nameservers_ignores_semicolon_comments() {
     crate::test_complete!("parse_resolv_conf_nameservers_ignores_semicolon_comments");
 }
 
+#[test]
+#[cfg(unix)]
+fn a_nameserver_line_keeps_the_interface_of_an_ipv6_address() {
+    let loopback = if cfg!(target_os = "linux") {
+        "lo"
+    } else {
+        "lo0"
+    };
+    let index = nix::net::if_::if_nametoindex(loopback).expect("loopback interface");
+    let nameservers = parse_resolv_conf_nameservers(&format!(
+        "nameserver fe80::1%{loopback}\n\
+         nameserver fe80::1%{index} # the same one by its number\n\
+         nameserver fe80::2%4000000000\n\
+         nameserver fe80::3%no-such-interface\n\
+         nameserver fe80::4%\n\
+         nameserver 192.0.2.1%{loopback}\n\
+         nameserver fe80::5\n"
+    ));
+    let scoped = |last, scope_id| {
+        let address = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, last);
+        SocketAddr::V6(SocketAddrV6::new(address, 53, 0, scope_id))
+    };
+    assert_eq!(
+        nameservers,
+        [scoped(1, index), scoped(2, 4_000_000_000), scoped(5, 0)]
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_query_reaches_the_nameserver_behind_an_interface() {
+    // Loopback is there on every host. The link-local addresses are the ones that need the interface.
+    let mut lines = vec!["::1%lo".to_string()];
+    for interface in nix::ifaddrs::getifaddrs().expect("interfaces of this host") {
+        let address = interface.address.as_ref();
+        if let Some(address) = address.and_then(|address| address.as_sockaddr_in6())
+            && address.ip().is_unicast_link_local()
+        {
+            lines.push(format!("{}%{}", address.ip(), interface.interface_name));
+        }
+    }
+
+    let query = build_dns_query("wanted.example.test", DnsQueryType::A, 0x1234).unwrap();
+    for line in lines {
+        let nameservers = parse_resolv_conf_nameservers(&format!("nameserver {line}\n"));
+        let [SocketAddr::V6(mut nameserver)] = nameservers[..] else {
+            panic!("{line} became {nameservers:?}");
+        };
+        nameserver.set_port(0);
+        let server = match UdpSocket::bind(nameserver) {
+            Ok(server) => server,
+            // An address that is still being checked for duplicates cannot be bound.
+            Err(error) if line != "::1%lo" => {
+                eprintln!("{line} not tried: {error}");
+                continue;
+            }
+            Err(error) => panic!("{line}: {error}"),
+        };
+        nameserver.set_port(server.local_addr().unwrap().port());
+        server
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("bound the server");
+        let peer = thread::spawn(move || {
+            let mut packet = [0; 512];
+            let (len, client) = server.recv_from(&mut packet).expect("query");
+            packet[2] = 0x81; // a response, recursion desired
+            packet[3] = 0x80; // recursion available, no error
+            server.send_to(&packet[..len], client).expect("answer");
+        });
+        let answer = query_nameserver(
+            nameserver.into(),
+            &query,
+            0x1234,
+            Duration::from_secs(10),
+            None,
+        );
+        let answer = answer.unwrap_or_else(|error| panic!("{line}: {error:?}"));
+        assert_eq!((answer.rcode, answer.answers.len()), (0, 0), "{line}");
+        peer.join().expect("server");
+        eprintln!("{line} answered");
+    }
+}
+
+#[test]
+fn a_resolv_conf_without_a_usable_nameserver_means_this_machine() {
+    let this_machine = [SocketAddr::from(([127, 0, 0, 1], 53))];
+    for contents in [
+        "",
+        "search example.test\noptions rotate timeout:1\n",
+        "# nameserver 192.0.2.1\n",
+        "nameserver 0.0.0.0\nnameserver not-an-address\n",
+    ] {
+        assert_eq!(
+            nameservers_in_effect(contents),
+            this_machine,
+            "{contents:?}"
+        );
+    }
+    assert_eq!(
+        nameservers_in_effect("options rotate\nnameserver 192.0.2.1\n"),
+        [SocketAddr::from(([192, 0, 2, 1], 53))]
+    );
+}
+
 fn set_test_time(nanos: u64) {
     TEST_NOW.with(|now: &std::cell::Cell<u64>| now.set(nanos));
 }

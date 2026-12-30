@@ -18,6 +18,13 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **MX, SRV and TXT lookups find a nameserver behind an interface (`asupersync-jpjm4d`)**: a
+    router often announces itself as the nameserver with a link-local address, which stands in
+    `/etc/resolv.conf` as `nameserver fe80::1%eth0`. `Resolver` skipped such a line, and where it was
+    the only one, `lookup_mx`, `lookup_srv` and `lookup_txt` failed with "no DNS nameservers
+    configured". A file without a usable `nameserver` line now means the server on this machine, as
+    resolv.conf(5) says. `lookup_ip` was not affected, unless nameservers are configured: it asks the
+    system.
   - **WebSocket: the default heartbeat no longer registers a timer per message
     (`asupersync-rqa2l2`)**: since v0.6.0 a `recv` that had to wait for its message registered a
     timer for the next Ping and cancelled it again when the message came. The connection now keeps
