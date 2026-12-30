@@ -18,6 +18,15 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **The HTTP/3 listener says why it closes a connection (`asupersync-nbixp2`)**:
+    `NativeH3Listener` removed a connection that it could not initialize, or had no place for,
+    without a word, and the client waited for its idle timeout. The client now gets a close at once:
+    `H3_INTERNAL_ERROR` when the connection cannot be initialized, `H3_NO_ERROR` when there is no
+    place or the listener is shutting down. A connection that ends by an internal failure is closed
+    with `H3_INTERNAL_ERROR` as well; it was closed with `H3_NO_ERROR` or not at all.
+    `NativeH3ListenerReport::failed_connections` counted every client that closed its connection.
+    It no longer counts a client that closes without an error, or that goes silent with no request
+    open.
   - **`ProtoMessage` keeps the sign of a zero (`asupersync-fe1plr`)**: a `double` or `float` field
     without `optional` is left out of the message when it has its default value. The generated
     encoder took `-0.0` for that default, and the receiver read `0.0`. The protobuf specification

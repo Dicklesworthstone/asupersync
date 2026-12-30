@@ -185,15 +185,13 @@ mod native_h3_listener_live {
         .await
     }
 
-    async fn connect_with_h3_profile(
+    async fn connect_transport(
         cx: &Cx,
         server_addr: std::net::SocketAddr,
         peer: u8,
         config: NativeQuicConnectionConfig,
-        expected_settings: H3Settings,
-        session_config: asupersync::http::h3_native::H3ConnectionConfig,
-        local_settings: H3Settings,
-    ) -> (NativeQuicUdpConnection, NativeH3Session) {
+        parameters: Vec<u8>,
+    ) -> NativeQuicUdpConnection {
         let socket = QuicUdpEndpoint::bind(
             cx,
             "127.0.0.1:0".parse().unwrap(),
@@ -201,14 +199,14 @@ mod native_h3_listener_live {
         )
         .await
         .unwrap();
-        let mut owner = NativeQuicUdpConnection::connect(
+        let owner = NativeQuicUdpConnection::connect(
             cx,
             socket,
             server_addr,
             QuicHandshakeDriver::client(
                 client_config(vec![certificate("ca")], vec![H3_ALPN.to_vec()]).unwrap(),
                 ServerName::try_from("localhost").unwrap(),
-                transport_parameters(config),
+                parameters,
             )
             .unwrap(),
             ConnectionId::new(format!("listener-init-{peer}").as_bytes()).unwrap(),
@@ -220,6 +218,20 @@ mod native_h3_listener_live {
         .expect("public listener authenticates an unknown real UDP peer");
         assert_eq!(owner.negotiated_alpn(), H3_ALPN);
         assert_eq!(owner.peer_addr(), server_addr);
+        owner
+    }
+
+    async fn connect_with_h3_profile(
+        cx: &Cx,
+        server_addr: std::net::SocketAddr,
+        peer: u8,
+        config: NativeQuicConnectionConfig,
+        expected_settings: H3Settings,
+        session_config: asupersync::http::h3_native::H3ConnectionConfig,
+        local_settings: H3Settings,
+    ) -> (NativeQuicUdpConnection, NativeH3Session) {
+        let mut owner =
+            connect_transport(cx, server_addr, peer, config, transport_parameters(config)).await;
         let mut session = NativeH3Session::with_config(session_config);
         session
             .initialize(cx, owner.connection_mut(), local_settings)
@@ -4142,6 +4154,238 @@ mod native_h3_listener_live {
                 assert!(!report.drain_timed_out);
             });
         }
+
+        /// The code of the listener's CONNECTION_CLOSE, or `None` when none
+        /// comes within `IO_TIMEOUT`.
+        async fn listener_close_code(cx: &Cx, owner: &mut NativeQuicUdpConnection) -> Option<u64> {
+            let until = cx.now() + IO_TIMEOUT;
+            while !owner.connection().close_was_peer_initiated() {
+                if cx.now() >= until {
+                    return None;
+                }
+                owner
+                    .drive_io_once(cx, Duration::from_millis(50))
+                    .await
+                    .unwrap();
+            }
+            owner.connection().inner().transport().close_code()
+        }
+
+        #[test]
+        fn authenticated_listener_closes_a_connection_it_cannot_initialize() {
+            for workers in [1, 2] {
+                run(workers, async {
+                    let cx = Cx::current().unwrap();
+                    let router = Router::new().route(
+                        "/healthy",
+                        post(FnHandler::new(|| {
+                            Response::new(StatusCode::OK, "listener retained")
+                        })),
+                    );
+                    let mut listener_config = config(8);
+                    listener_config.endpoint.max_connections = 2;
+                    let listener = bind(&cx, router, listener_config).await;
+                    let address = listener.local_addr();
+                    let (shutdown_tx, mut shutdown_rx) = asupersync::channel::oneshot::channel();
+                    let serving = listener.serve_with_shutdown(&cx, async {
+                        shutdown_rx.recv(&cx).await.unwrap();
+                    });
+                    let client = async {
+                        // RFC 9114 section 6.2 asks a peer to allow three
+                        // unidirectional streams. Without one the listener has
+                        // no control stream.
+                        let mut refused = connection_config();
+                        refused.max_local_uni = 0;
+                        let mut owner = connect_transport(
+                            &cx,
+                            address,
+                            101,
+                            connection_config(),
+                            transport_parameters(refused),
+                        )
+                        .await;
+                        assert_eq!(
+                            listener_close_code(&cx, &mut owner).await,
+                            Some(0x102),
+                            "RFC 9114 H3_INTERNAL_ERROR"
+                        );
+                        let (mut healthy, mut healthy_h3) = connect(&cx, address, 102).await;
+                        response(
+                            &cx,
+                            &mut healthy,
+                            &mut healthy_h3,
+                            "/healthy",
+                            &H3ResponseHead::new(200, Vec::new()).unwrap(),
+                            b"listener retained",
+                        )
+                        .await;
+                        shutdown_tx.send(&cx, ()).unwrap();
+                        acknowledge_shutdown_goaway(&cx, &mut healthy, &mut healthy_h3, 4, None)
+                            .await;
+                    };
+                    let (report, ()) = zip(serving, client).await;
+                    let report = report.unwrap();
+                    assert_eq!(report.accepted_connections, 1);
+                    assert_eq!(report.failed_connections, 1);
+                    assert_eq!(report.completed_requests, 1);
+                    assert!(!report.drain_timed_out);
+                });
+            }
+        }
+
+        #[test]
+        fn authenticated_listener_tells_a_peer_that_it_has_no_place_for_it() {
+            for workers in [1, 2] {
+                run(workers, async move {
+                    let cx = Cx::current().unwrap();
+                    let (parked_tx, mut parked_rx) = asupersync::channel::oneshot::channel();
+                    let parked = Arc::new(Mutex::new(Some(parked_tx)));
+                    let (release_tx, release_rx) = asupersync::channel::oneshot::channel::<()>();
+                    let release = Arc::new(Mutex::new(Some(release_rx)));
+                    let router = Router::new()
+                        .route(
+                            "/owned",
+                            post(AsyncCxFnHandler1::<_, StreamingRawBody>::new(
+                                move |request_cx: Cx, _body: StreamingRawBody| {
+                                    let mut parked = parked.lock().unwrap().take();
+                                    let mut release = release.lock().unwrap().take().unwrap();
+                                    async move {
+                                        // Work that outlives its client: it
+                                        // ends when it is released.
+                                        std::future::poll_fn(|task_cx| {
+                                            let poll = release.poll_recv_uninterruptible(task_cx);
+                                            if poll.is_pending()
+                                                && let Some(signal) = parked.take()
+                                            {
+                                                signal
+                                                    .send(&request_cx, request_cx.clone())
+                                                    .unwrap();
+                                            }
+                                            poll
+                                        })
+                                        .await
+                                        .unwrap();
+                                        Response::new(StatusCode::OK, "nobody reads this")
+                                    }
+                                },
+                            )),
+                        )
+                        .route(
+                            "/healthy",
+                            post(FnHandler::new(|| {
+                                Response::new(StatusCode::OK, "listener retained")
+                            })),
+                        );
+                    // One place. The endpoint gives the route of a peer that
+                    // has left away after the drain period, the listener keeps
+                    // the place until the request has ended.
+                    let mut listener_config = config(8);
+                    assert_eq!(listener_config.endpoint.max_connections, 1);
+                    listener_config
+                        .endpoint
+                        .connection_config
+                        .drain_timeout_micros = 200_000;
+                    listener_config.request_drain_timeout = Duration::from_secs(20);
+                    let listener = bind(&cx, router, listener_config).await;
+                    let address = listener.local_addr();
+                    let (shutdown_tx, mut shutdown_rx) = asupersync::channel::oneshot::channel();
+                    let serving = listener.serve_with_shutdown(&cx, async {
+                        shutdown_rx.recv(&cx).await.unwrap();
+                    });
+                    let client = async {
+                        let (mut first, _session) = connect(&cx, address, 103).await;
+                        open_upload(&cx, &mut first, "/owned", None).await;
+                        let request_cx: Cx = parked_rx.recv(&cx).await.unwrap();
+                        first.close(&cx, 0x100).await.unwrap();
+
+                        let mut second = connect_transport(
+                            &cx,
+                            address,
+                            104,
+                            connection_config(),
+                            transport_parameters(connection_config()),
+                        )
+                        .await;
+                        assert_eq!(
+                            listener_close_code(&cx, &mut second).await,
+                            Some(0x100),
+                            "the listener tells the peer that it will not serve it"
+                        );
+                        assert!(request_cx.is_cancel_requested());
+
+                        release_tx.send(&cx, ()).unwrap();
+                        wait_region_closed(&request_cx).await;
+                        let (mut third, mut third_h3) = connect(&cx, address, 105).await;
+                        response(
+                            &cx,
+                            &mut third,
+                            &mut third_h3,
+                            "/healthy",
+                            &H3ResponseHead::new(200, Vec::new()).unwrap(),
+                            b"listener retained",
+                        )
+                        .await;
+                        shutdown_tx.send(&cx, ()).unwrap();
+                        acknowledge_shutdown_goaway(&cx, &mut third, &mut third_h3, 4, None).await;
+                    };
+                    let (report, ()) = zip(serving, client).await;
+                    let report = report.unwrap();
+                    assert_eq!(report.accepted_connections, 2);
+                    assert_eq!(report.failed_connections, 0);
+                    assert_eq!(report.completed_requests, 1);
+                    assert_eq!(report.cancelled_requests, 1);
+                    assert_eq!(report.failed_request_cleanups, 0);
+                    assert!(!report.drain_timed_out);
+                });
+            }
+        }
+
+        #[test]
+        fn authenticated_listener_counts_only_failures_as_failed_connections() {
+            // How the first peer leaves, and whether that is a failure.
+            for (leave, failed) in [
+                (Some(0x100), 0), // H3_NO_ERROR
+                (Some(0), 0),
+                (Some(0x102), 1), // H3_INTERNAL_ERROR
+                (None, 0),        // silent, with no request open
+            ] {
+                run(1, async move {
+                    let cx = Cx::current().unwrap();
+                    let mut listener_config = config(8);
+                    assert_eq!(listener_config.endpoint.max_connections, 1);
+                    listener_config.endpoint.connection_idle_timeout_micros = 300_000;
+                    listener_config
+                        .endpoint
+                        .connection_config
+                        .drain_timeout_micros = 200_000;
+                    let listener = bind(&cx, Router::new(), listener_config).await;
+                    let address = listener.local_addr();
+                    let (shutdown_tx, mut shutdown_rx) = asupersync::channel::oneshot::channel();
+                    let serving = listener.serve_with_shutdown(&cx, async {
+                        shutdown_rx.recv(&cx).await.unwrap();
+                    });
+                    let client = async {
+                        let (mut first, _session) = connect(&cx, address, 106).await;
+                        if let Some(code) = leave {
+                            first.close(&cx, code).await.unwrap();
+                        }
+                        drop(first);
+                        // There is one place, so this peer gets it only after
+                        // the listener has seen the first one leave.
+                        let (mut second, _session) = connect(&cx, address, 107).await;
+                        second.close(&cx, 0x100).await.unwrap();
+                        shutdown_tx.send(&cx, ()).unwrap();
+                    };
+                    let (report, ()) = zip(serving, client).await;
+                    let report = report.unwrap();
+                    assert_eq!(report.accepted_connections, 2, "{leave:?}");
+                    assert_eq!(report.failed_connections, failed, "{leave:?}");
+                    assert_eq!(report.idle_connection_timeouts, 0, "{leave:?}");
+                    assert!(!report.drain_timed_out, "{leave:?}");
+                });
+            }
+        }
+
         async fn write_trailers(
             cx: &Cx,
             owner: &mut NativeQuicUdpConnection,

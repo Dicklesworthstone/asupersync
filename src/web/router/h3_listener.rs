@@ -19,7 +19,9 @@ use crate::http::h1::stream::{
 use crate::http::h3::NativeH3SessionError;
 use crate::net::quic_core::{ConnectionId, TransportParameters};
 use crate::net::quic_native::managed_endpoint::StatelessResetKey;
-use crate::net::quic_native::{ManagedEndpointConfig, ManagedEndpointError, ManagedQuicEndpoint};
+use crate::net::quic_native::{
+    ConnectionRouterError, ManagedEndpointConfig, ManagedEndpointError, ManagedQuicEndpoint,
+};
 use crate::runtime::TaskHandle;
 use crate::types::{CancelReason, Outcome};
 use crate::web::request_region::ServerRequestDeadline;
@@ -302,6 +304,8 @@ pub struct NativeH3ListenerReport {
     /// Authenticated peers for which an H3 session was initialized.
     pub accepted_connections: u64,
     /// Failed admissions or connection-local protocol/transport failures.
+    /// A peer that closes its connection without an error, or that goes
+    /// silent with no request open, has not failed.
     pub failed_connections: u64,
     /// Connections retired by the configured application idle timeout.
     /// These clean retirements do not count as failed connections or a
@@ -829,18 +833,49 @@ const H3_MESSAGE_ERROR: u64 = 0x10e;
 /// The protocol error variants are coarse, so only unambiguous ones get a
 /// specific code; the rest use H3_GENERAL_PROTOCOL_ERROR, which section 8.1
 /// allows whenever an endpoint declines a more specific one. Transport and
-/// local state failures have no HTTP/3 code: those connections are removed.
-fn h3_connection_error_code(error: &NativeH3SessionError) -> Option<u64> {
+/// local state failures are this side's, so they are an internal error.
+fn h3_connection_error_code(error: &NativeH3SessionError) -> u64 {
     match error {
-        NativeH3SessionError::CriticalStreamClosed { .. } => Some(H3_CLOSED_CRITICAL_STREAM),
+        NativeH3SessionError::CriticalStreamClosed { .. } => H3_CLOSED_CRITICAL_STREAM,
         // A clean FIN inside an HTTP/3 frame.
-        NativeH3SessionError::TruncatedStream { .. } => Some(H3_FRAME_ERROR),
+        NativeH3SessionError::TruncatedStream { .. } => H3_FRAME_ERROR,
         NativeH3SessionError::Protocol(
             H3Error::DuplicateSetting(_) | H3Error::InvalidSettingValue(_),
-        ) => Some(H3_SETTINGS_ERROR),
-        NativeH3SessionError::Protocol(_) => Some(H3_GENERAL_PROTOCOL_ERROR),
-        NativeH3SessionError::Transport(_) | NativeH3SessionError::InvalidState(_) => None,
+        ) => H3_SETTINGS_ERROR,
+        NativeH3SessionError::Protocol(_) => H3_GENERAL_PROTOCOL_ERROR,
+        NativeH3SessionError::Transport(_) | NativeH3SessionError::InvalidState(_) => {
+            H3_INTERNAL_ERROR
+        }
     }
+}
+
+/// Whether the peer ended this connection itself and reported no error. After
+/// a stateless reset the peer had lost the connection.
+fn peer_left_cleanly(connection: &QuicConnection) -> bool {
+    connection.close_was_peer_initiated()
+        && !connection.was_stateless_reset()
+        && matches!(
+            connection.inner().transport().close_code(),
+            Some(0 | H3_NO_ERROR)
+        )
+}
+
+/// Close a connection that the listener gives up, and tell the peer why. It
+/// would otherwise wait for its idle timeout (br-asupersync-nbixp2 L1, L2).
+/// The endpoint keeps the authenticated route, sends the protected close and
+/// removes the route after the drain period. A route that cannot be closed
+/// this way is removed at once, and the result is false.
+fn close_connection(
+    cx: &Cx,
+    endpoint: &mut ManagedQuicEndpoint,
+    id: ConnectionId,
+    code: u64,
+) -> bool {
+    let closing = endpoint.request_authenticated_close(cx, id, code, true) == Ok(true);
+    if !closing {
+        let _ = endpoint.remove_connection(cx, id);
+    }
+    closing
 }
 
 fn streaming_chunk_bytes(queue_bytes: NonZeroUsize) -> usize {
@@ -1733,6 +1768,7 @@ impl ListenerState {
             return Poll::Ready(Ok(()));
         }
         let mut progress = false;
+        let mut retired_connection = false;
         // Receipt capacity is itself bounded by managed admission. Taking a
         // failed receipt releases only that peer's admission slot.
         while let Some((id, admitted)) = endpoint.take_authenticated_accept_result_with_id() {
@@ -1745,7 +1781,9 @@ impl ListenerState {
                 continue;
             }
             if self.draining || self.connections.len() >= self.config.endpoint.max_connections {
-                let _ = endpoint.remove_connection(cx, id);
+                // The requests of a peer that has left keep its place until
+                // their regions close, longer than the endpoint keeps the route.
+                retired_connection |= close_connection(cx, endpoint, id, H3_NO_ERROR);
                 continue;
             }
             let mut session = NativeH3Session::with_config(self.config.session_config());
@@ -1808,10 +1846,14 @@ impl ListenerState {
                         drained: false,
                     });
                 }
-                _ => {
+                failed => {
                     self.report.failed_connections =
                         self.report.failed_connections.saturating_add(1);
-                    let _ = endpoint.remove_connection(cx, id);
+                    let code = match failed {
+                        Ok(Err(error)) => h3_connection_error_code(&error),
+                        _ => H3_INTERNAL_ERROR,
+                    };
+                    retired_connection |= close_connection(cx, endpoint, id, code);
                 }
             }
         }
@@ -1827,73 +1869,65 @@ impl ListenerState {
             self.connections.rotate_left(1);
         }
         let mut completed = Vec::new();
-        let mut retired_connection = false;
         for connection in &mut self.connections {
             for request in connection.requests.values_mut() {
                 progress |= request.poll_deadline(cx, self.config.request_drain_timeout, task_cx);
             }
             if connection.live {
                 let result = endpoint.with_connection_mut(cx, connection.id, |transport| {
-                    connection.poll(
-                        cx,
-                        transport,
-                        &self.config,
-                        self.max_peer_uni_streams,
-                        self.draining,
-                        &mut active,
-                        &mut self.report,
-                        task_cx,
-                    )
-                });
-                let close_code = match &result {
-                    Ok(Err(error)) => h3_connection_error_code(error),
-                    _ => None,
-                };
-                match result {
-                    Ok(Ok(made_progress)) => progress |= made_progress,
-                    _ => {
-                        connection.live = false;
-                        connection.assembly.clear();
-                        connection.retirement_deadline = None;
-                        connection.application_idle_deadline = None;
-                        let clean_close = connection.idle_retirement
-                            || close_code == Some(0x100)
-                            || close_code == Some(0);
-                        if !clean_close {
-                            self.report.failed_connections =
-                                self.report.failed_connections.saturating_add(1);
-                        }
-                        let protected_close = close_code.is_some_and(|code| {
-                            endpoint
-                                .request_authenticated_close(cx, connection.id, code, true)
-                                .unwrap_or(false)
-                        });
-                        if protected_close {
-                            // An HTTP/3 connection error is sent to the peer
-                            // with its RFC 9114 code, so it does not wait out
-                            // its idle timeout. The endpoint retains the
-                            // authenticated route and sends its protected
-                            // close while owned request regions drain here.
-                            retired_connection = true;
-                        } else if endpoint.request_authenticated_close(
+                    connection
+                        .poll(
                             cx,
-                            connection.id,
-                            close_code.unwrap_or(0x100),
-                            false,
-                        ) == Ok(true)
-                        {
-                            retired_connection = true;
-                        } else {
-                            let _ = endpoint.remove_connection(cx, connection.id);
-                        }
-                        for request in connection.requests.values_mut() {
-                            if let Some(body) = &mut request.body {
-                                body.fail(IncomingBodyError::ClientAborted);
-                            }
-                            request.cancel(cx, self.config.request_drain_timeout);
-                        }
-                        progress = true;
+                            transport,
+                            &self.config,
+                            self.max_peer_uni_streams,
+                            self.draining,
+                            &mut active,
+                            &mut self.report,
+                            task_cx,
+                        )
+                        .map_err(|error| {
+                            (
+                                h3_connection_error_code(&error),
+                                peer_left_cleanly(transport),
+                            )
+                        })
+                });
+                let ended = match result {
+                    Ok(Ok(made_progress)) => {
+                        progress |= made_progress;
+                        None
                     }
+                    Ok(Err(ended)) => Some(ended),
+                    // The endpoint has dropped the route: the peer was silent
+                    // for the QUIC idle timeout. Nobody waits for an answer
+                    // unless a request is open.
+                    Err(ManagedEndpointError::ConnectionRouter(
+                        ConnectionRouterError::ConnectionNotFound(_),
+                    )) => Some((
+                        H3_INTERNAL_ERROR,
+                        connection.requests.is_empty() && connection.assembly.is_empty(),
+                    )),
+                    Err(_) => Some((H3_INTERNAL_ERROR, false)),
+                };
+                if let Some((code, peer_left)) = ended {
+                    connection.live = false;
+                    connection.assembly.clear();
+                    connection.retirement_deadline = None;
+                    connection.application_idle_deadline = None;
+                    if !peer_left && !connection.idle_retirement {
+                        self.report.failed_connections =
+                            self.report.failed_connections.saturating_add(1);
+                    }
+                    // Owned request regions drain here in the meantime.
+                    retired_connection |= close_connection(cx, endpoint, connection.id, code);
+                    for request in connection.requests.values_mut() {
+                        if let Some(body) = &mut request.body {
+                            body.fail(IncomingBodyError::ClientAborted);
+                        }
+                        request.cancel(cx, self.config.request_drain_timeout);
+                    }
+                    progress = true;
                 }
             }
             connection.requests.retain(|stream_id, request| {
