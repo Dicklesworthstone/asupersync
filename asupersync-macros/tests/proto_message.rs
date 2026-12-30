@@ -202,7 +202,8 @@ fn a_broken_packed_varint_is_reported_at_its_place_in_the_message() {
     // `name` takes four bytes, then the key and the length of `packed_values` two. Its first value
     // is good, so the broken one starts at byte 7.
     let message = |broken: &[u8]| {
-        let mut wire = vec![0x0a, 2, b'a', b'b', 0x1a, broken.len() as u8 + 1, 2];
+        let packed_len = u8::try_from(broken.len() + 1).expect("a short test vector");
+        let mut wire = vec![0x0a, 2, b'a', b'b', 0x1a, packed_len, 2];
         wire.extend_from_slice(broken);
         Envelope::decode_from_bytes(&wire, ProtobufWireLimits::default())
     };
@@ -249,10 +250,10 @@ fn derived_packed_projections_preserve_slice_wire_bytes_and_exact_budgets() {
         .write_packed_fixed64(1, &doubles.map(f64::to_bits))
         .expect("legacy packed doubles");
     slice_encoder
-        .write_packed_fixed32(2, &signed_fixed.map(|value| value as u32))
+        .write_packed_fixed32(2, &signed_fixed.map(i32::cast_unsigned))
         .expect("legacy packed signed fixed32");
     slice_encoder
-        .write_packed_varints(3, &signed_varints.map(|value| value as u64))
+        .write_packed_varints(3, &signed_varints.map(i64::cast_unsigned))
         .expect("legacy packed signed varints");
     slice_encoder
         .write_packed_fixed32(4, &floats.map(f32::to_bits))
@@ -543,7 +544,7 @@ fn parent_message_limits_reach_every_derived_nested_container() {
             ..BlobContainers::default()
         },
         BlobContainers {
-            choice: Some(BlobChoice::Child(blob.clone())),
+            choice: Some(BlobChoice::Child(blob)),
             ..BlobContainers::default()
         },
     ] {
@@ -706,7 +707,7 @@ mod map_admission_probe {
     use std::cell::Cell;
     use std::hash::Hash;
 
-    pub(super) struct HashMap<K, V> {
+    pub struct HashMap<K, V> {
         entries: std::collections::HashMap<K, V>,
         iterations: Cell<usize>,
         visits: Cell<usize>,
@@ -734,7 +735,7 @@ mod map_admission_probe {
             })
         }
 
-        pub(super) fn traversal_counts(&self) -> (usize, usize) {
+        pub(super) const fn traversal_counts(&self) -> (usize, usize) {
             (self.iterations.get(), self.visits.get())
         }
     }

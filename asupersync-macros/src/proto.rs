@@ -696,7 +696,7 @@ fn encode_call(
             {
                 use ::asupersync::grpc::protobuf::DerivedNestedMessage as _;
                 (#value).__asupersync_encode_nested(#tag, #encoder)?;
-            }
+            };
         },
         Kind::Enumeration(path) => quote! {
             let _: ::core::marker::PhantomData<#path> = ::core::marker::PhantomData;

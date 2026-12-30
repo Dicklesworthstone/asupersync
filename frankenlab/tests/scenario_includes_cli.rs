@@ -212,12 +212,8 @@ fn exact_cli_refuses_unsupported_models_and_preserves_real_workload_failures() {
     assert_eq!(report["passed"], false);
     assert_eq!(report["scenario_failed"], 1);
     assert_eq!(report["termination"], "stopped");
-    assert!(
-        !report["runs"][0]["invariant_violations"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    let violations = report["runs"][0]["invariant_violations"].as_array();
+    assert_ne!(violations.unwrap().len(), 0);
 }
 
 #[test]
@@ -381,7 +377,7 @@ fn exact_cli_saved_failure_is_executed_again_and_returns_a_fresh_failed_verdict(
         replay["lab"]["invariants"],
         source["runs"][0]["invariant_violations"]
     );
-    assert!(!replay["lab"]["invariants"].as_array().unwrap().is_empty());
+    assert_ne!(replay["lab"]["invariants"].as_array().unwrap().len(), 0);
     assert!(String::from_utf8_lossy(&output.stderr).contains("reproduced a scenario failure"));
 }
 
@@ -416,7 +412,7 @@ fn exact_cli_rejects_corrupt_oversized_and_incomplete_schedule_artifacts() {
     );
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("checksum mismatch"));
-    assert!(rejected.stdout.is_empty());
+    assert_eq!(String::from_utf8_lossy(&rejected.stdout), "");
     let too_large = run(
         "replay",
         &path,
@@ -611,6 +607,10 @@ fn resolved_cli_enforces_byte_limits_without_changing_legacy_input_policy() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one journey: each command uses the files of those before it"
+)]
 fn minimized_schedule_round_trips_real_failure_across_fresh_cli_processes() {
     let dir = directory("schedule_shrinking");
     let path = write(
@@ -683,7 +683,7 @@ fn minimized_schedule_round_trips_real_failure_across_fresh_cli_processes() {
     assert_eq!(replay["retained_source_indices"], minimized["retained_source_indices"]);
     assert_eq!(replay["source"]["schedule_hash"], source["runs"][0]["schedule_hash"]);
     assert_eq!(replay["lab"]["invariants"], replay["source"]["lab"]["invariants"]);
-    assert!(!replay["lab"]["invariants"].as_array().unwrap().is_empty());
+    assert_ne!(replay["lab"]["invariants"].as_array().unwrap().len(), 0);
     assert_eq!(replay["lab"]["quiescent"], true);
     assert!(String::from_utf8_lossy(&replayed.stderr).contains("reproduced a scenario failure"));
 
@@ -720,7 +720,7 @@ fn minimized_schedule_round_trips_real_failure_across_fresh_cli_processes() {
     let changed = write(&dir, "changed.yaml", &fs::read_to_string(&path).unwrap().replace("messages: 1", "messages: 2"));
     let mismatch = run("replay", &changed, false, &["--reproducer", reproducer.to_str().unwrap()]);
     assert!(!mismatch.status.success());
-    assert!(mismatch.stdout.is_empty());
+    assert_eq!(String::from_utf8_lossy(&mismatch.stdout), "");
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("workload identity mismatch"));
 
     for args in [
@@ -738,7 +738,7 @@ fn minimized_schedule_round_trips_real_failure_across_fresh_cli_processes() {
     fs::write(&corrupt_path, corrupt).unwrap();
     let refused = run("replay", &path, false, &["--reproducer", corrupt_path.to_str().unwrap()]);
     assert!(!refused.status.success());
-    assert!(refused.stdout.is_empty());
+    assert_eq!(String::from_utf8_lossy(&refused.stdout), "");
     assert!(String::from_utf8_lossy(&refused.stderr).contains("checksum"));
 }
 
@@ -763,7 +763,7 @@ fn schedule_minimization_refuses_passing_sources_and_unbounded_mode() {
         arguments.extend(extra);
         let refused = run("minimize", &path, false, &arguments);
         assert!(!refused.status.success());
-        assert!(refused.stdout.is_empty());
+        assert_eq!(String::from_utf8_lossy(&refused.stdout), "");
         assert!(!output.exists(), "an unverified result must not create an artifact");
     }
     assert!(!run("minimize", &path, false, &["--schedule", schedule.to_str().unwrap()]).status.success());
@@ -1094,7 +1094,7 @@ fn package_needs_a_run_that_fails() {
     let out = dir.join("out");
     let refused = run("package", &path, false, &["--out", out.to_str().unwrap()]);
     assert!(!refused.status.success());
-    assert!(refused.stdout.is_empty());
+    assert_eq!(String::from_utf8_lossy(&refused.stdout), "");
     assert!(String::from_utf8_lossy(&refused.stderr).contains("a package needs a run that fails"));
     assert!(!out.exists(), "a refused input leaves nothing behind");
 }

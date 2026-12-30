@@ -2,7 +2,7 @@ use super::*;
 use std::future::Future;
 use std::task::Waker;
 
-fn budget(bytes: usize, chunk: usize, reads: usize) -> StreamBudget {
+const fn budget(bytes: usize, chunk: usize, reads: usize) -> StreamBudget {
     StreamBudget::new(FetchStreamLimits::new(
         FetchBytesLimits::new(0, bytes, reads),
         chunk,
@@ -106,7 +106,7 @@ fn native_streaming_fails_without_admitting_a_handle() {
         credentials: false,
         body: None,
     };
-    let mut open = Box::pin(fetch_stream(
+    let mut open = std::pin::pin!(fetch_stream(
         request,
         FetchStreamLimits::new(FetchBytesLimits::new(0, 10, 2), 10),
         None,

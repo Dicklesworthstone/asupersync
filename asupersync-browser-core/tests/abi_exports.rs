@@ -71,7 +71,8 @@ fn runtime_create_request_json(
 
 /// A runtime that may open sockets to example.com, and one scope of it.
 fn websocket_scope(label: &str, web_socket_authority: serde_json::Value) -> (String, String) {
-    let request = serde_json::json!({ "webSocketAuthority": web_socket_authority }).to_string();
+    let request =
+        serde_json::Value::from_iter([("webSocketAuthority", web_socket_authority)]).to_string();
     let runtime_json = runtime_create(Some(request)).expect("runtime_create succeeds");
     let scope_json = scope_enter(
         to_json(&WasmScopeEnterRequest {

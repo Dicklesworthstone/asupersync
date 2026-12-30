@@ -14,7 +14,10 @@ the receipt that goes into the release bead before `cargo publish`.
    writing. Receipt: the diff summary in the bead.
 3. **Gates on the exact commit.** `cargo check --all-targets --all-features
    --keep-going`, `cargo clippy --all-targets --all-features -- -D warnings`,
-   `cargo fmt --check`, the native parked-task cancellation lane
+   the same lints for the other members with `cargo clippy --workspace
+   --exclude asupersync --all-targets --keep-going -- -D warnings` (from the
+   root, Cargo takes only the root package otherwise), `cargo fmt --check`,
+   the native parked-task cancellation lane
    (`runtime_abort_vs_cancel_semantics_audit`), and `cargo test --lib
    --features test-internals`, all run through `rch` with clean overlay on
    the release commit. Receipt: rch summary lines with worker and duration.

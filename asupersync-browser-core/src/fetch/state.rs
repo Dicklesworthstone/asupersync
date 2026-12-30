@@ -68,7 +68,7 @@ pub(super) struct FetchLease {
 }
 
 impl FetchLease {
-    pub(super) fn handle(&self) -> WasmHandleRef {
+    pub(super) const fn handle(&self) -> WasmHandleRef {
         self.handle
             .expect("fetch lease exists until terminal publication")
     }
@@ -162,7 +162,7 @@ impl BodyBudget {
         Self { limits, reads: 0 }
     }
 
-    pub(super) fn begin_read(&mut self) -> Result<(), FetchBytesError> {
+    pub(super) const fn begin_read(&mut self) -> Result<(), FetchBytesError> {
         if self.reads >= self.limits.max_body_reads {
             return Err(FetchBytesError::ReadLimit {
                 limit: self.limits.max_body_reads,

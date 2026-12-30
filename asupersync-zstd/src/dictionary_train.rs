@@ -289,7 +289,7 @@ mod tests {
             ),
             Err(DictionaryTrainingError::WorkingBytes)
         );
-        assert!(
+        assert_eq!(
             train_raw_dictionary(
                 samples,
                 DictionaryTrainingLimits {
@@ -297,24 +297,24 @@ mod tests {
                     ..limits
                 }
             )
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+            b""
         );
-        assert!(
+        assert_eq!(
             train_raw_dictionary(
                 &[b"x", b"", b"1234567"],
                 DictionaryTrainingLimits::new(3, 8, 0, 256)
             )
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+            b""
         );
-        assert!(
+        assert_eq!(
             train_raw_dictionary(
                 &[b"singledocument"],
                 DictionaryTrainingLimits::new(1, 32, 0, 256)
             )
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+            b""
         );
     }
 
@@ -327,10 +327,9 @@ mod tests {
             train_raw_dictionary(&[&noise, common, common], limits).unwrap(),
             common
         );
-        assert!(
-            train_raw_dictionary(&[b"1234", b"5678", b"12345678"], limits)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            train_raw_dictionary(&[b"1234", b"5678", b"12345678"], limits).unwrap(),
+            b""
         );
         let only = b"abcd1234".repeat(8);
         let duplicates: &[&[u8]] = &[&only, &only, &only];

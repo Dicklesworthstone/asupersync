@@ -1475,7 +1475,7 @@ struct MinimizeScenarioReport {
 
 #[derive(Debug, Clone)]
 enum MinimizeInput {
-    ScenarioYaml(Scenario),
+    ScenarioYaml(Box<Scenario>),
     IncidentReplayPackageJson(Box<FailurePackage>),
 }
 
@@ -1581,14 +1581,15 @@ fn parse_minimize_input(path: &Path, raw: &str) -> Result<MinimizeInput, String>
         return Ok(MinimizeInput::IncidentReplayPackageJson(Box::new(package)));
     }
 
-    parse_scenario(path, raw).map(MinimizeInput::ScenarioYaml)
+    parse_scenario(path, raw).map(|scenario| MinimizeInput::ScenarioYaml(Box::new(scenario)))
 }
 
 fn load_minimize_input(path: &Path, resolve_includes: bool) -> Result<MinimizeInput, String> {
     if resolve_includes {
         // Expand once, before the minimizer starts evaluating candidates. The
         // returned scenario and emitted minimum contain no include directives.
-        return load_scenario(path, true).map(MinimizeInput::ScenarioYaml);
+        return load_scenario(path, true)
+            .map(|scenario| MinimizeInput::ScenarioYaml(Box::new(scenario)));
     }
     let raw =
         fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
@@ -1952,6 +1953,10 @@ fn incident_oracle_kind(signature: &[String]) -> IncidentOracleKind {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one sequence: load the sources, confirm the failure, shrink the package, report"
+)]
 fn minimize_incident_replay_package_report(
     args: &MinimizeArgs,
     failure: &FailurePackage,
@@ -2180,6 +2185,10 @@ fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the lines of one report, in the order in which they are printed"
+)]
 fn format_incident_minimize_result(report: &MinimizeIncidentReplayPackageReport) -> String {
     let verdict = incident_verdict_tag(report.outcome.verdict);
     let mut lines = vec![
@@ -2193,8 +2202,7 @@ fn format_incident_minimize_result(report: &MinimizeIncidentReplayPackageReport)
             report
                 .detail
                 .as_ref()
-                .map(|detail| format!(" ({detail})"))
-                .unwrap_or_default()
+                .map_or_else(String::new, |detail| format!(" ({detail})"))
         ),
         format!("Shrink steps: {}", report.outcome.steps.len()),
         format!(
@@ -3058,8 +3066,7 @@ fn cmd_trace_recover(args: TraceRecoverArgs, json: bool) -> Result<(), String> {
     } else if let Some((epoch, bytes)) = &restored {
         let suffix = written
             .as_ref()
-            .map(|path| format!("; wrote {}", path.display()))
-            .unwrap_or_default();
+            .map_or_else(String::new, |path| format!("; wrote {}", path.display()));
         println!(
             "Recovered epoch {epoch} from {} ({} bytes, {} recorded epoch(s)){suffix}",
             args.journal_dir.display(),
@@ -3568,6 +3575,10 @@ cancellation:
     }
 
     /// A run with these failures; without any it passed.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "it stands in for a replay, which can fail to run"
+    )]
     fn gave(failures: &[&str]) -> Result<Replay, String> {
         Ok(Replay {
             signature: failures.iter().map(ToString::to_string).collect(),
@@ -3642,7 +3653,7 @@ cancellation:
         for fault_count in [1, 5] {
             let outcome = minimize_fault_indices(fault_count, 0, None, |_| breaks_if(true))
                 .expect("full fault set fails");
-            assert!(outcome.minimized_fault_indices.is_empty());
+            assert_eq!(outcome.minimized_fault_indices, [0_usize; 0]);
             assert_eq!(outcome.removed_fault_count, fault_count);
             assert_eq!(outcome.candidates.len(), 1);
         }

@@ -531,7 +531,7 @@ mod tests {
         let (sender, receiver) = tokio::sync::oneshot::channel::<u8>();
         let (count, waker) = counter();
         let mut task = Context::from_waker(&waker);
-        let mut bridge = Box::pin(with_tokio_context(&cx, || receiver));
+        let mut bridge = std::pin::pin!(with_tokio_context(&cx, || receiver));
         assert!(bridge.as_mut().poll(&mut task).is_pending());
         cx.cancel_fast(CancelKind::User);
         assert!(count.0.load(Ordering::SeqCst) > 0);
@@ -561,7 +561,7 @@ mod tests {
         let cx = Cx::for_testing();
         let (count, waker) = counter();
         let inner_cx = cx.clone();
-        let mut bridge = Box::pin(with_tokio_context(&cx, || {
+        let mut bridge = std::pin::pin!(with_tokio_context(&cx, || {
             std::future::poll_fn(move |_| {
                 inner_cx.cancel_fast(CancelKind::User);
                 Poll::<()>::Pending
@@ -623,7 +623,7 @@ mod tests {
         cx.set_request_id("bridge");
         let dropped = Arc::new(AtomicBool::new(false));
         let correct_context = Arc::new(AtomicBool::new(false));
-        let mut bridge = Box::pin(with_tokio_context(&cx, || DropContextProbe {
+        let mut bridge = std::pin::pin!(with_tokio_context(&cx, || DropContextProbe {
             dropped: dropped.clone(),
             correct_context: correct_context.clone(),
             panic_on_drop: false,
@@ -669,13 +669,13 @@ mod tests {
         let cx = Cx::for_testing();
         let (count, waker) = counter();
         let mut task = Context::from_waker(&waker);
-        let mut bridge = Box::pin(with_tokio_context(&cx, std::future::pending::<()>));
+        let mut bridge = std::pin::pin!(with_tokio_context(&cx, std::future::pending::<()>));
         assert!(bridge.as_mut().poll(&mut task).is_pending());
         cx.cancel_fast(CancelKind::User);
         assert!(matches!(bridge.as_mut().poll(&mut task), Poll::Ready(None)));
         assert_eq!(Arc::strong_count(&count), 2);
-        let wakes = count.0.load(Ordering::SeqCst);
+        let before = count.0.load(Ordering::SeqCst);
         cx.cancel_fast(CancelKind::User);
-        assert_eq!(count.0.load(Ordering::SeqCst), wakes);
+        assert_eq!(count.0.load(Ordering::SeqCst), before);
     }
 }

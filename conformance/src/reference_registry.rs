@@ -587,7 +587,8 @@ mod tests {
         assert!(
             report
                 .checked_binaries
-                .contains(&"otel_trace_context_propagation_conformance".to_string())
+                .iter()
+                .any(|binary| binary == "otel_trace_context_propagation_conformance")
         );
     }
 

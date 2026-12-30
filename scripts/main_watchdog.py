@@ -55,10 +55,10 @@ a subset of them is not detected (`--with-all-features` checks the full set). A
 features of touched test targets, which no default lane builds. A
 changed file no crate root reaches is reported as unmapped: nothing compiles it.
 A touched workspace member crate (for example asupersync-macros) gets its own
-`cargo test -p <crate>` lane; its clippy is not run. A change under `src/` also runs
-`asupersync lab differential` in the `lab-differential` lane. Every batch runs the whole
-library suite with `test-internals` (`lib-all`). Head lanes run `--parallel` at a time;
-bisection is serial.
+`cargo test -p <crate>` lane; `clippy-members` lints all of them in every batch. A change
+under `src/` also runs `asupersync lab differential` in the `lab-differential` lane. Every
+batch runs the whole library suite with `test-internals` (`lib-all`). Head lanes run
+`--parallel` at a time; bisection is serial.
 
 Periodic lanes (`PERIODIC_LANES`, and a row for each Cargo feature with and without the
 default ones) cover what no batch touches. They have their own interval, file one P1 bead
@@ -2643,6 +2643,17 @@ def every_batch_lanes(jobs: int) -> list[dict[str, Any]]:
             "id": "check-members",
             "kind": "build",
             "argv": ["cargo", "check", "-j", str(jobs), "--workspace", "--exclude", "asupersync", "--all-targets", "--keep-going", "--message-format=short"],
+        },
+        {
+            # For the same reason clippy-default lints the root package alone. v0.6.0 was tagged
+            # with 31 findings in four other members, and no lane showed them (asupersync-slgzib).
+            "id": "clippy-members",
+            "kind": "build",
+            "argv": [
+                "cargo", "clippy", "-j", str(jobs), "--workspace", "--exclude", "asupersync", "--all-targets",
+                "--keep-going", "--message-format=short", "--", "-D", "warnings",
+            ],
+            "needs_clippy_component": True,
         },
         {
             # Nothing else builds for the browser. The core crate stopped compiling for wasm32

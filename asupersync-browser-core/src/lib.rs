@@ -114,7 +114,7 @@ struct BrowserFetchAuthorityConfig {
     max_header_count: usize,
 }
 
-/// Permission to open WebSockets. The default permits none.
+/// Permission to open `WebSocket` connections. The default permits none.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BrowserWebSocketGrant {
@@ -154,7 +154,7 @@ impl WebSocketInbox {
     const MAX_MESSAGES: usize = 4096;
     const MAX_BYTES: usize = 64 * 1024 * 1024;
 
-    fn has_room_for(&self, bytes: usize) -> bool {
+    const fn has_room_for(&self, bytes: usize) -> bool {
         self.outcomes.len() < Self::MAX_MESSAGES && bytes <= Self::MAX_BYTES - self.bytes
     }
 

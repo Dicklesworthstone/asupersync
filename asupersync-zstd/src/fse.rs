@@ -559,7 +559,7 @@ mod tests {
             let log: u8 = fields[0].parse().unwrap();
             let max_symbol: usize = fields[1].parse().unwrap();
             let used: usize = fields[2].parse().unwrap();
-            let bytes: Vec<u8> = (0..fields[3].len())
+            let mut input: Vec<u8> = (0..fields[3].len())
                 .step_by(2)
                 .map(|i| u8::from_str_radix(&fields[3][i..i + 2], 16).unwrap())
                 .collect();
@@ -569,7 +569,6 @@ mod tests {
                 .collect();
             assert_eq!(expected.len(), max_symbol + 1);
             // Trailing bytes after the description must be ignored.
-            let mut input = bytes.clone();
             input.extend_from_slice(&[0xA5, 0x5A, 0xFF]);
             let (got_log, got, got_used) = read_table_description(&input, 9, 256).unwrap();
             assert_eq!((got_log, &got, got_used), (log, &expected, used), "{line}");

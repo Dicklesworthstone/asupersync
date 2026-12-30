@@ -5,11 +5,24 @@ use asupersync_zstd::{
     DecodeError, DecodeLimits, Dictionary, StreamDecoder, StreamStatus, decode_all,
     decode_all_with_dictionary,
 };
+use std::fmt::Write as _;
 
 const TRAINED: &[u8] = include_bytes!("vectors/dictionary_v1.zdict");
 
 fn sample(i: usize) -> Vec<u8> {
-    (0..14).map(|j| format!("job={:03} region={:02} stream=object/{:02} action=commit stage=finalizing sequence={:06}\n",i%32,j%7,(i+j)%55,i+j)).collect::<String>().into_bytes()
+    let mut lines = String::new();
+    for j in 0..14 {
+        writeln!(
+            lines,
+            "job={:03} region={:02} stream=object/{:02} action=commit stage=finalizing sequence={:06}",
+            i % 32,
+            j % 7,
+            (i + j) % 55,
+            i + j
+        )
+        .unwrap();
+    }
+    lines.into_bytes()
 }
 
 fn source_frame(bytes: &[u8], dict: &[u8]) -> Vec<u8> {
@@ -43,7 +56,7 @@ fn fragmented(input: &[u8], dictionary: Dictionary, limit: usize) -> Result<Vec<
 #[test]
 fn upstream_dictionary_frames_round_trip_with_fragmented_and_bulk_decoders() {
     let raw = [sample(124), sample(22)].concat();
-    for (dict, id) in [(&raw[..], 0), (TRAINED, 123456)] {
+    for (dict, id) in [(&raw[..], 0), (TRAINED, 123_456)] {
         let d = Dictionary::parse(dict, dict.len()).unwrap();
         assert_eq!(d.id(), id);
         let plain = sample(901);
@@ -111,14 +124,14 @@ fn upstream_decodes_independent_frames_written_with_one_prepared_encoder() {
         }
         let plain = sample(124);
         let params = EncodeParams::new(Level::DoubleFast);
-        let encoded = encoder.encode_all(&plain, &params);
+        let with_dictionary = encoder.encode_all(&plain, &params);
         let baseline = encode_all(&plain, &params);
         assert!(
-            encoded.len() < baseline.len(),
+            with_dictionary.len() < baseline.len(),
             "dictionary={} plain={} dict_frame={} plain_frame={}",
             dict.id(),
             plain.len(),
-            encoded.len(),
+            with_dictionary.len(),
             baseline.len()
         );
     }

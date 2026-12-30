@@ -153,7 +153,7 @@ impl StreamBudget {
         }
     }
 
-    pub(crate) fn begin_read(&mut self) -> Result<(), FetchBytesError> {
+    pub(crate) const fn begin_read(&mut self) -> Result<(), FetchBytesError> {
         self.body.begin_read()
     }
 

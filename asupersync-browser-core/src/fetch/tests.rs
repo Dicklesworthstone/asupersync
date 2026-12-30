@@ -50,7 +50,7 @@ impl Drop for Owners {
         }
     }
 }
-fn limits() -> FetchBytesLimits {
+const fn limits() -> FetchBytesLimits {
     FetchBytesLimits::new(4, 8, 3)
 }
 fn live() -> usize {
@@ -296,7 +296,7 @@ fn empty_chunks_and_the_eof_call_share_the_finite_read_budget() {
         budget.begin_read(),
         Err(FetchBytesError::ReadLimit { limit: 2 })
     );
-    assert!(body.is_empty());
+    assert_eq!(body, b"");
 }
 
 #[test]
@@ -350,7 +350,7 @@ fn diagnostics_do_not_include_response_payloads_or_host_exception_strings() {
 fn native_entry_point_does_not_fabricate_a_network_result_or_admit_a_handle() {
     let owners = Owners::new();
     let baseline = live();
-    let mut future = Box::pin(fetch_bytes(owners.request(), limits(), None));
+    let mut future = std::pin::pin!(fetch_bytes(owners.request(), limits(), None));
     let result = future
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()));

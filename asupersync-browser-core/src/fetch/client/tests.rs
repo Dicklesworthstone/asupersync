@@ -4,7 +4,7 @@ use std::marker::PhantomPinned;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::task::Waker;
 
-fn limits() -> FetchBytesLimits {
+const fn limits() -> FetchBytesLimits {
     FetchBytesLimits::new(8, 32, 4)
 }
 fn poll(task: &mut ClientFetch) -> Poll<Result<FetchBytesResponse, FetchBytesError>> {

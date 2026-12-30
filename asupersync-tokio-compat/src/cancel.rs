@@ -541,7 +541,7 @@ mod tests {
     #[test]
     fn repoll_replaces_the_registered_waker() {
         let signal = CancelSignal::new();
-        let mut fut = Box::pin(CancelAware::with_signal(
+        let mut fut = std::pin::pin!(CancelAware::with_signal(
             future::pending::<()>(),
             CancellationMode::BestEffort,
             signal.clone(),
@@ -660,7 +660,7 @@ mod tests {
         }
         let signal = CancelSignal::new();
         let waker = Waker::from(Arc::new(Reenter(signal.clone())));
-        let mut fut = Box::pin(CancelAware::with_signal(
+        let mut fut = std::pin::pin!(CancelAware::with_signal(
             future::pending::<()>(),
             CancellationMode::BestEffort,
             signal.clone(),
@@ -684,12 +684,12 @@ mod tests {
         let signal = CancelSignal::new();
         let bad_waker = Waker::from(Arc::new(PanicWake));
         let (count, good_waker) = counter();
-        let mut bad = Box::pin(CancelAware::with_signal(
+        let mut bad = std::pin::pin!(CancelAware::with_signal(
             future::pending::<()>(),
             CancellationMode::Strict,
             signal.clone(),
         ));
-        let mut good = Box::pin(CancelAware::with_signal(
+        let mut good = std::pin::pin!(CancelAware::with_signal(
             future::pending::<()>(),
             CancellationMode::Strict,
             signal.clone(),

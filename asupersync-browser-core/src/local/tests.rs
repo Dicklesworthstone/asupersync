@@ -5,7 +5,7 @@ use std::future::{pending, poll_fn, ready};
 use std::marker::PhantomPinned;
 use std::sync::atomic::AtomicUsize;
 
-fn ok(value: u64) -> WasmAbiOutcomeEnvelope {
+const fn ok(value: u64) -> WasmAbiOutcomeEnvelope {
     WasmAbiOutcomeEnvelope::Ok {
         value: WasmAbiValue::U64(value),
     }
@@ -46,7 +46,7 @@ impl Drop for Owners {
         }
     }
 }
-fn request(scope: WasmHandleRef) -> WasmTaskSpawnRequest {
+const fn request(scope: WasmHandleRef) -> WasmTaskSpawnRequest {
     WasmTaskSpawnRequest {
         scope,
         label: None,
