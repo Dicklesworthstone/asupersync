@@ -14,7 +14,7 @@
 
 A spec-first, cancel-correct, capability-secure async runtime for Rust with
 1,700+ tracked files under `src/`, including 1,400+ Rust files; the generated
-API map currently lists 19 entry points, 120 modules, and 315 root exports.
+API map currently lists 25 entry points, 125 modules, and 382 root exports.
 That artifact is a lexical root-export inventory: it has no per-item support
 class, includes cfg-gated test/legacy modules, and proves neither default
 production availability nor runtime behavior. Refresh live counts from
@@ -41,14 +41,18 @@ guarantees:
 
 ## Release and Live-HEAD Status
 
-Last reconciled: 2026-08-21.
+Last reconciled: 2026-12-27. Publication status was checked separately on
+GitHub and crates.io; a workspace version is not proof of publication.
 
 | Boundary | Current status | Authority |
 |---|---|---|
-| Published Rust release | v0.4.9 is the functional baseline | annotated tag, release registry, `Cargo.toml` |
-| 0.4.x compatibility floor | v0.4.3 public API and documented behavior remain mandatory | live `AGENTS.md` compatibility policy |
-| Unreleased `main` delta | Registered unary `ServiceHandler` implementations can route over native H2 through additive `ServiceHandlerFuture`, `call_unary`, `dispatch_registered_unary`, `dispatch_registered_unary_with_trailers`, `bind_registered_http2`, and `serve_http2`; legacy-shaped impl blocks need no new required trait item, while metadata-only dispatch and `Server::serve` retain their established fail-closed/probe roles | commit `3c73a334c`; `src/grpc/{service,server}.rs`; focused real-H2 and audit tests |
-| Open correctness boundaries | Callback/waker execution under runtime-state locks (`asupersync-909482`) and ATP receive-watchdog acceptance (`asupersync-2qas9c`) remain unshipped until live tracker/source evidence says otherwise | live Beads plus focused source/proof |
+| GitHub release assets | v0.7.0 (2026-11-21) is the latest published GitHub release. v0.6.0 has a tag but no GitHub release | git tag and GitHub release registry |
+| Published Rust crate | crates.io lists `asupersync` 0.7.0 (2026-11-21); 0.6.0, 0.6.1, 0.6.2 and 0.5.0 are there too | crates.io package registry |
+| Source on `main` | workspace version 0.7.0 is also the published one, so the number does not tell a checkout of `main` from the crate. What `main` has beyond the crate is under `[Unreleased]` in the changelog. Browser JavaScript packages are at 0.4.11 | live `Cargo.toml`, package manifests, `CHANGELOG.md` |
+| Compatibility floor | v0.4.3 public API and documented behavior remain mandatory for 0.4.x; the policy text for 0.5.x and later awaits the owner | live `AGENTS.md` compatibility policy and `asupersync-bi2462.138` |
+| Registered unary gRPC services | Published since v0.5.0. Registered unary `ServiceHandler` implementations route over native H2 through `ServiceHandlerFuture`, `call_unary`, `dispatch_registered_unary`, `dispatch_registered_unary_with_trailers`, `bind_registered_http2`, and `serve_http2`; legacy-shaped impl blocks need no new required trait item, while metadata-only dispatch and `Server::serve` retain their established fail-closed/probe roles | commit `3c73a334c`; `src/grpc/{service,server}.rs`; focused real-H2 and audit tests |
+| Current-thread root | Published since v0.5.0. `block_on` runs its root as a caller-thread task with an owned local lane. The root counts toward task admission and keeps `is_quiescent()` false until it retires | commits `daaa8b609` and `8bacdbac3`; `tests/runtime_current_thread_root_task.rs`; `asupersync-94jh37` |
+| Open correctness boundaries | The release-blocking cancellation contract is red: `spawn_blocking` does not keep a running closure inside its region (`asupersync-bi2462.201`). Callback/waker execution under runtime-state locks (`asupersync-909482`) and ATP receive-watchdog acceptance (`asupersync-2qas9c`) are open too | live Beads plus focused source/proof |
 
 This card is the canonical summary for current release, post-release, and
 open-boundary state. Domain references may explain a boundary where it is
@@ -92,7 +96,7 @@ Severity lattice: `Ok < Err < Cancelled < Panicked`. Monotone aggregation.
 
 | Workspace member / package | Purpose |
 |-------|---------|
-| `asupersync` | Main runtime (1,700+ tracked files under `src/`, 120 API-map modules) |
+| `asupersync` | Main runtime (1,700+ tracked files under `src/`, 125 API-map modules) |
 | `asupersync-macros` | Proc macros: `scope!`, `spawn!`, `join!`, `join_all!`, `race!`, `select!`; entry attributes `#[main]`, `#[test]`, `#[lab_test]`; protobuf derives `ProtoMessage` / `ProtoOneof`; explicit-path-only `proc_macros::session_protocol!` |
 | `asupersync-browser-core` | Canonical browser-runtime core for JS/TS packages |
 | `asupersync-tokio-compat` | Quarantined interop bridge for stubborn Tokio-only dependencies |
@@ -194,7 +198,7 @@ path is authoritative.
 - `Cargo.toml`
 - `src/lib.rs`
 - `TESTING_FOR_AGENTS.md`
-- `CHANGELOG.md` (v0.4.0-v0.4.9 sections)
+- `CHANGELOG.md`
 - `CHANGELOG_RESEARCH.md` (evidence and no-claim notes for major refresh windows)
 - `artifacts/api_surface_map_v1.json`
 
@@ -223,8 +227,8 @@ path is authoritative.
 - `artifacts/migration_readiness_planner_signoff_v1.json`
 - `docs/tokio_migration_cookbooks.md`
 - `asupersync-tokio-compat/src/runtime.rs` (live context bridge; it does not install a Tokio runtime)
-- `docs/tokio_interop_support_matrix.md`
-- `docs/tokio_compatibility_limitation_matrix.md`
+- `docs/tokio_interop_support_matrix.md` and `docs/tokio_compatibility_limitation_matrix.md`
+  (judgements of March 2026, not test results; withdrawn in part, see the notice at the top of each)
 
 ### 5. Browser / WASM docs
 

@@ -90,11 +90,10 @@ needs v0.4.9 or a source revision containing commit `a4b16b4e0` before using it.
 ## Enter The Owning Worker For Local Tasks
 
 `Cx::spawn_local` requires the worker-local lane owned by the same runtime.
-On current `main`, `RuntimeBuilder::current_thread()` installs that lane on
+Since v0.5.0, `RuntimeBuilder::current_thread()` installs that lane on
 the caller during `Runtime::block_on`; its root `Cx` can spawn `!Send` tasks
-that run on the calling thread. This behavior is source-bound to commits
-`daaa8b609` and `8bacdbac3`; check the release card before assuming it is
-published. A different runtime's context or a harness without an owner lane
+that run on the calling thread (commits `daaa8b609` and `8bacdbac3`).
+A different runtime's context or a harness without an owner lane
 still returns `SpawnError::LocalSchedulerUnavailable` (ASUP-E004). Attaching
 a blocking-pool handle does not install a local lane.
 

@@ -3,10 +3,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-VALIDATOR="$SCRIPT_DIR/../../sw/scripts/validate-skill.py"
+VALIDATOR="${ASUPERSYNC_SKILL_VALIDATOR:-$SCRIPT_DIR/../../sw/scripts/validate-skill.py}"
 
 if [[ ! -f "$VALIDATOR" ]]; then
   echo "error: validator not found: $VALIDATOR" >&2
+  echo "Set ASUPERSYNC_SKILL_VALIDATOR to the installed sw/scripts/validate-skill.py path." >&2
   exit 1
 fi
 
@@ -96,12 +97,12 @@ reject_docs() {
 require_text "Release and Live-HEAD Status" \
   "$SKILL_DIR/references/SOURCE-MAP.md" \
   "source map must contain the one current release/status card"
-require_text "v0.4.9 is the functional baseline" \
+require_text "is the latest published GitHub release" \
   "$SKILL_DIR/references/SOURCE-MAP.md" \
   "status card must name the published source baseline"
 require_text "3c73a334c" \
   "$SKILL_DIR/references/SOURCE-MAP.md" \
-  "status card must identify the current post-v0.4.9 gRPC delta"
+  "status card must name the commit of the registered unary gRPC services"
 require_text '`Cx::spawn_local` requires a worker-local lane' \
   "$SKILL_DIR/SKILL.md" \
   "entrypoint must route local tasks through a real owner-worker lane"
@@ -288,9 +289,9 @@ require_text '`Server::dispatch_registered_unary_with_trailers`' \
 require_text '`ServiceHandlerFuture`' \
   "$SKILL_DIR/references/WEB-GRPC-HTTP.md" \
   "web/gRPC guidance must name the callable handler return alias"
-require_text 'not part of the published' \
+require_text 'published since v0.5.0' \
   "$SKILL_DIR/references/WEB-GRPC-HTTP.md" \
-  "web/gRPC guidance must distinguish live HEAD from the published crate"
+  "web/gRPC guidance must say since when registered services are in the published crate"
 reject_docs 'non-exhaustive `SqliteOperationError`' \
   "SQLite operation wrapper was incorrectly classified as non-exhaustive"
 require_text '`rusqlite::Error::SqlInputError`' \
@@ -497,28 +498,31 @@ if missing:
     raise SystemExit(1)
 print("live repository path references passed")
 PY
-  require_text 'version = "0.4.9"' \
-    "$ASUPERSYNC_SOURCE_ROOT/Cargo.toml" \
-    "live source does not match the documented v0.4.9 workspace baseline"
+  # The documented numbers are compared with the live files, so that a release
+  # makes a stale card fail and nobody has to edit this script.
+  live_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ASUPERSYNC_SOURCE_ROOT/Cargo.toml" | head -n 1)"
+  require_text "workspace version $live_version " \
+    "$SKILL_DIR/references/SOURCE-MAP.md" \
+    "status card does not name the live workspace version $live_version"
   require_text 'ProtoMessage, ProtoOneof' \
     "$ASUPERSYNC_SOURCE_ROOT/src/lib.rs" \
     "live source lacks the documented protobuf proc-macro derives"
   require_text 'session_protocol' \
     "$ASUPERSYNC_SOURCE_ROOT/src/lib.rs" \
     "live source lacks the documented explicit-path session protocol macro"
-  require_text '"entry_points": 19' \
-    "$ASUPERSYNC_SOURCE_ROOT/artifacts/api_surface_map_v1.json" \
-    "live API map no longer matches the documented entry-point count"
-  require_text '"modules": 120' \
-    "$ASUPERSYNC_SOURCE_ROOT/artifacts/api_surface_map_v1.json" \
-    "live API map no longer matches the documented module count"
-  require_text '"root_exports": 315' \
-    "$ASUPERSYNC_SOURCE_ROOT/artifacts/api_surface_map_v1.json" \
-    "live API map no longer matches the documented root-export count"
+  live_counts="$(python3 -c '
+import json, sys
+counts = json.load(open(sys.argv[1]))["counts"]
+print("{entry_points} entry points, {modules} modules, and {root_exports} root exports".format(**counts))
+' "$ASUPERSYNC_SOURCE_ROOT/artifacts/api_surface_map_v1.json")"
+  require_text "API map currently lists $live_counts" \
+    "$SKILL_DIR/references/SOURCE-MAP.md" \
+    "source map does not name the live API-map counts: $live_counts"
   for browser_package in browser-core browser react next; do
-    require_text '"version": "0.4.9"' \
-      "$ASUPERSYNC_SOURCE_ROOT/packages/$browser_package/package.json" \
-      "live browser package version no longer matches the documented v0.4.9 baseline"
+    live_package="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$ASUPERSYNC_SOURCE_ROOT/packages/$browser_package/package.json")"
+    require_text "Browser JavaScript packages are at $live_package " \
+      "$SKILL_DIR/references/SOURCE-MAP.md" \
+      "status card does not name the live version $live_package of $browser_package"
   done
   require_text 'pub fn with_blocking_pool_handle' \
     "$ASUPERSYNC_SOURCE_ROOT/src/cx/cx.rs" \

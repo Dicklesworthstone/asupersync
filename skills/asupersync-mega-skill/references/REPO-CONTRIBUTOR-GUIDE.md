@@ -31,8 +31,8 @@ Rules from AGENTS.md for AI coding agents working in this codebase.
 
 ## Backwards Compatibility (v0.4.3 Hard Gate)
 
-Current workspace version is 0.4.9 (v0.4.0 -> v0.4.9 shipped 2026-08-07 ->
-2026-08-20). For every `0.4.x` release, compatibility with the public API and
+The current version is in the [status card](SOURCE-MAP.md#release-and-live-head-status).
+For every `0.4.x` release, compatibility with the public API and
 documented behavior of **v0.4.3** is a hard release gate (AGENTS.md
 "Backwards Compatibility"):
 

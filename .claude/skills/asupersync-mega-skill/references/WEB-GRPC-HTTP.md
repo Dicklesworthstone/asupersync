@@ -11,7 +11,7 @@ This is where agents often accidentally preserve Tokio-era habits. Do not.
 - [HTTP/1 Streaming Request Bodies (v0.4.4)](#http1-streaming-request-bodies-v044)
 - [Borrowed Request-Head Inspection And Strict Framing (v0.4.5-v0.4.6)](#borrowed-request-head-inspection-and-strict-framing-v045-v046)
 - [gRPC Pattern](#grpc-pattern)
-- [Callable Registered gRPC Services (unreleased after v0.4.9)](#callable-registered-grpc-services-unreleased-after-v049)
+- [Callable Registered gRPC Services](#callable-registered-grpc-services)
 - [Long-Lived Components Belong Outside Handlers](#long-lived-components-belong-outside-handlers)
 - [Migration Shape For Existing Axum / Tonic Apps](#migration-shape-for-existing-axum--tonic-apps)
 - [Watch For These Mistakes](#watch-for-these-mistakes)
@@ -178,10 +178,10 @@ Use the call wrapper as the boundary object:
 The native `grpc` module is not compiled for `wasm32`. `grpc::web` is a native
 server-side bridge, not a claim that the full gRPC stack runs in a browser.
 
-## Callable Registered gRPC Services (unreleased after v0.4.9)
+## Callable Registered gRPC Services
 
-Current `main` closes the registered-unary gap between service registration and
-native H2 serving. Implement `ServiceHandler::call_unary` with the public
+The registered-unary path joins service registration and native H2 serving.
+Implement `ServiceHandler::call_unary` with the public
 `ServiceHandlerFuture` return alias for a descriptor-declared unary method,
 then use one of these additive paths:
 
@@ -212,8 +212,8 @@ Compatibility is deliberate:
 - malformed paths, unknown services/methods, and streaming-only descriptors
   fail closed with gRPC status 12 rather than HTTP 404 or accidental dispatch.
 
-This is live-HEAD behavior from commit `3c73a334c`, not part of the published
-v0.4.9 crate. The real transport regression sends TCP/H2 frames through a
+This is published since v0.5.0 (commit `3c73a334c`); v0.4.x crates do not have
+it. The real transport regression sends TCP/H2 frames through a
 registered callable service and directly proves success, request-trailer
 delivery, response framing, and unknown-method `UNIMPLEMENTED` through
 `bind_registered_http2`. `serve_http2` is source-verified delegation to that

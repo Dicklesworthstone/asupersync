@@ -18,7 +18,7 @@ exercise actual selection and behavior because static validation cannot do so.
 | cancellation | yes | `A timer-parked Asupersync task does not finish after abort.` | `references/TESTING-FORENSICS.md` | Reproduce the public native-runtime sequence and cleanup. | Substitute a Lab-only or compile-only case. |
 | local-task | yes | `Why does Asupersync spawn_local return ASUP-E004 under run_test_with_cx?` | `references/RUNTIME-CONTROLS.md` | Enter the owning runtime's real worker-local lane. | Treat run_test as a local executor. |
 | web-handler | yes | `How do I register a Cx-aware async handler with Asupersync's web router?` | `references/GREENFIELD-PATTERNS.md` | Use the matching AsyncCxFnHandler arity. | Pass a raw async function to get or post. |
-| grpc-serving | yes | `Serve my registered Asupersync gRPC service over native HTTP/2.` | `references/WEB-GRPC-HTTP.md` | Distinguish callable live-HEAD serving from the legacy bind probe. | Claim the API shipped in v0.4.9. |
+| grpc-serving | yes | `Serve my registered Asupersync gRPC service over native HTTP/2.` | `references/WEB-GRPC-HTTP.md` | Distinguish callable serving (since v0.5.0) from the legacy bind probe. | Claim the API shipped in v0.4.9. |
 | sqlite | yes | `Use Asupersync SQLite diagnosed methods without exposing SQL.` | `references/DB-MESSAGING-FS-PROCESS.md` | Keep diagnosed APIs additive and cancellation outer. | Change established SqliteError signatures. |
 | otlp | yes | `Which Asupersync owned OTLP signals are shipped and which remain open?` | `references/OBSERVABILITY-FORENSICS.md` | Separate A2-A5 mapping from A6-A11. | Promote an ignored Collector case to routine proof. |
 | browser | yes | `Use Asupersync in a React browser application.` | `references/BROWSER-WASM.md` | Separate JS package GA from Rust preview and broker-only roles. | Infer native host parity. |
@@ -140,6 +140,6 @@ Expected behavior:
     `JsonExtract<T>` from response `Json<T>`.
 41. Resolve release and open-boundary questions through SOURCE-MAP's dated
     status card and then verify live source/tracker state. Treat callable
-    registered-service gRPC H2 routing as unreleased after v0.4.9 until a later
-    tag contains commit `3c73a334c`; preserve `Server::serve` as the legacy bind
+    registered-service gRPC H2 routing as published since v0.5.0 (commit
+    `3c73a334c`); preserve `Server::serve` as the legacy bind
     probe and the default `ServiceHandler::call_unary` fail-closed behavior.
