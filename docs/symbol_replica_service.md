@@ -119,5 +119,3 @@ RCH_REQUIRE_REMOTE=1 rch exec -- cargo test -p asupersync --features tls,test-in
 The native tests use the production mTLS listener, computation client, distributor,
 store and fetch decoder. They cover current-thread and multithread sender runtimes,
 wrong targets, wrong symbol keys, absent client certificates and ungranted peers.
-These tests were authored with this implementation but have not been executed in
-the authoring environment, where RCH and the Rust toolchain were unavailable.

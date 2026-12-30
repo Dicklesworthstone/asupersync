@@ -7,9 +7,7 @@ been observed ready together. The existing `bind_initialized`, managed
 supervisor, readiness and dependency APIs remain unchanged.
 
 This module currently inherits the `test-internals` feature gate. It is an
-experimental validation surface, not a default production API. No Rust build
-or native test was executed in the authoring environment; do not mistake the
-committed tests or this example for release qualification.
+experimental validation surface, not a default production API.
 
 ## Why startup is an owned operation
 
@@ -187,8 +185,5 @@ owner does not grant that mask or promise that arbitrary cleanup will finish.
 The initializer also handles cancellation arriving between its observer poll
 and the socket's checkpoint, retaining the acquired stream for cleanup.
 
-The authoring session's RCH attempts failed before compilation with command not
-found (exit 127). Rust/Cargo/rustfmt/UBS were unavailable. Source/API review,
-lexical delimiter checks and blob hashes do not prove Rust typing, native
-wakeups, cleanup liveness, performance or release readiness. Run the authorized
-RCH feature/profile and native-cancellation lanes before promotion.
+None of these tests measures performance. Promotion out of `test-internals` also
+needs the native cancellation lane of `AGENTS.md`.

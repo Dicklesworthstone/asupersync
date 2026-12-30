@@ -202,7 +202,5 @@ RCH_REQUIRE_REMOTE=1 rch exec -- cargo test -p asupersync --lib io::replay_archi
 RCH_REQUIRE_REMOTE=1 rch exec -- cargo test -p asupersync --test replay_archive_native
 ```
 
-These Rust tests were authored but not compiled or run in the authoring session:
-Rust, Cargo, rustfmt and RCH were unavailable. Independent execution of system
-libsodium verifies the fixture/reference envelope, not the Rust implementation,
-native scheduler behavior, security review, or release readiness.
+The run of the system's libsodium checks the fixture and the reference envelope, not
+the Rust implementation, and it is not a security review.

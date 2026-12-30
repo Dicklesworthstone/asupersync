@@ -6,9 +6,8 @@ revocation checks, receiver codec, write-ahead barriers, scoped workers and drai
 operations as the established shared service. It does not open a per-session
 listener, allocate another SDK transfer credit, or introduce a wire version.
 
-**This implementation and its Rust tests were not compiled or executed in the
-authoring environment.** Source checks and Git publication do not establish
-runtime, cancellation, performance or power-loss correctness.
+`tests/atp_shared_receiver_journal.rs` kills and restarts the receiving process. It
+does not measure performance and does not simulate a power loss.
 
 The samples below need the `tls` feature of `asupersync`.
 
@@ -149,7 +148,7 @@ shapes are exercised. A successful worker exit alone is insufficient: the parent
 requires a witness written after assertions and confirmed native runtime drain.
 All test-created files and diagnostic logs remain retained.
 
-These are authored acceptance cases, not executed evidence. The required RCH check
-could not start because `rch` is absent; no local Cargo fallback or GitHub Actions
-were used. Shared CLI catalog integration, durable service-wide admission history,
-atomic publication and uncertain-commit reconciliation remain separate work.
+`atpd-live serve-journaled` uses this service with a durable catalog of its
+sessions ([guide](./atpd_receiver_journal.md#several-clients-on-one-port-serve-journaled)).
+It settles an uncertain commit for its own data files. For any other sink that
+reconciliation, like atomic publication, remains separate work.

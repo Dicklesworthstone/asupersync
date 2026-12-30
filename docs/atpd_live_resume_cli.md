@@ -8,8 +8,7 @@ profiles are unchanged. This is one transfer per receiver process, not a shared
 multi-client resume registry.
 
 The implementation and its tests require the same native Unix `atp-cli` profile
-as `atpd-live`. They have not been compiled or executed in the authoring
-environment. Use the repository-authorized validation route before deployment.
+as `atpd-live`.
 
 ## Running a transfer
 
@@ -112,7 +111,7 @@ existing process-lifetime ownership rule. Local crash inspection or restarting
 with those files is not continuation of the lost in-memory session. There is no
 cross-process exactly-once guarantee or automatic cleanup.
 
-## Authored validation
+## Validation
 
 The command unit tests cover option bounds, retry classifications, absolute
 recovery deadlines, independent commit/Proof facts, and legacy command parsing.
@@ -123,7 +122,7 @@ published file. They require two actual connections, matching final bytes/hash,
 and exactly one staging/destination inode pair. The quota is sized for just one
 transfer, so re-creating and charging a sink on reconnect cannot pass.
 
-Other authored cases cover ordinary/empty transfers on both runtime shapes,
+Other cases cover ordinary/empty transfers on both runtime shapes,
 non-retried certificate refusal, SIGTERM between attempts, a silent peer with a
 finite connection count, and refusal of multi-client settings before creation.
-These are unexecuted tests, not runtime, power-loss, or throughput evidence.
+None of them simulates a power loss or measures throughput.

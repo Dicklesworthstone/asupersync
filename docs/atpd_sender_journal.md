@@ -189,10 +189,7 @@ attempt budget, and a single publication reservation. Other cases cover empty
 and ordinary delivery, create-only paths, and snapshot exhaustion before data.
 Both native runtime shapes are exercised by the recovery scenario.
 
-**Compilation and these Rust tests have not run in the authoring environment.**
-Source preservation, patch checks, hashes, and a successful Git commit do not
-establish Rust typing, runtime behavior, cancellation correctness, or crash
-recovery. Use the repository-authorized RCH validation before deployment.
+None of these tests simulates a power loss.
 
 This adds sender-process continuation while the receiver survives. It does not
 restore a partial receiver after its process exits, recover a nonreplayable

@@ -98,11 +98,8 @@ descendant is parked in cleanup, lookup before factory execution, stale
 generation release refusal, closed-context admission refusal, collision
 failure, FIFO waiter cancellation, replacement cancellation, abandoned
 controllers with parked descendant cleanup, and empty names after closure.
-The native journey runs on one and two workers. These tests
-were authored but not compiled or executed in this environment. The required
-RCH follow-up is default `cargo check --all-targets --keep-going` and
-`cargo test --test named_supervision -- --nocapture`; a receipt is required
-before treating their behavior as proven.
+The native journey runs on one and two workers. Run them with
+`cargo test --test named_supervision -- --nocapture`.
 
 Runtime teardown also retires unapplied finalizer commands, closing their
 acknowledgment channels even when retained contexts keep the mailbox alive.

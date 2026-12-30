@@ -126,8 +126,8 @@ current-thread and two-worker runtimes. Diagnostics stay on their runtime owner
 thread even when optional features make them non-Send. Global harness teardown
 runs only after the per-invocation ownership assertions.
 
-These are authored tests until executed. They are not compiler, native pass,
-performance, cross-process failure, or arbitrary-transport quiescence evidence.
+They say nothing about performance, about the failure of a process, or about
+quiescence over an arbitrary transport.
 
 ## Shared per-peer admission
 

@@ -9,8 +9,7 @@ source.
 This is an opt-in **single-client, single-transfer** command. It uses the existing
 `atp-live-resume/1` protocol, mandatory mutual TLS, byte revalidation, persistence
 barriers, and private file store. It does not change the shared receiver, its
-revocation policy, the legacy commands, or the SDK wire format. The code and tests
-are committed, but were not compiled or executed in the authoring environment.
+revocation policy, the legacy commands, or the SDK wire format.
 
 ## Creation and restart
 
@@ -64,7 +63,7 @@ Reprovision the same client selector and server identity with current trust poli
 The current receiver configuration must cover the saved negotiation; it cannot
 renegotiate an old integrity chain. The original client must still authenticate,
 and the sender retains its verified server-certificate pin. These commands do not
-accept the shared service's `--revocations` reload option.
+accept the `--revocations` option of the shared commands.
 
 ## Recover an interrupted final journal write
 
@@ -253,6 +252,71 @@ added. Protect the paths, ancestry, ACLs and backups; checksums detect corruptio
 not malicious rewriting or rollback, and synchronization does not prove power-loss
 behavior for every filesystem/device.
 
+## Several clients on one port: `serve-journaled`
+
+`serve-journaled` keeps one journal per session and serves many clients on one
+listener. A catalog records which session owns which files, so a restarted
+receiver finds them again. Create the catalog once, in an empty private directory
+of its own:
+
+```sh
+atpd-live init-receiver-catalog \
+  --path /srv/atp/state/journals/sessions.catalog \
+  --max-keys 1024 --max-total-journal-bytes 17314349056
+
+atpd-live serve-journaled \
+  --config /srv/atp/receiver.json \
+  --catalog /srv/atp/state/journals/sessions.catalog \
+  --max-sessions 32 --max-sessions-per-client 8 \
+  --max-session-keys 1024 --attempts-per-session 16 \
+  --idle-retention-secs 300 --proof-recovery-secs 60 \
+  --journal-profile compact --journal-snapshots 262144 --journal-bytes 16777216
+```
+
+After a stop or a crash, run the same `serve-journaled` command again. Do not
+initialize the catalog a second time. Senders use `send-resumable` or
+`send-journaled` as before. The session and retention flags mean the same as for
+[`serve-resumable`](./atpd_live_shared_resume.md).
+
+**Files.** Session number N gets `transfer-N.data` in its client's inbox and
+`transfer-N.wal` in the catalog's directory, with N as 16 hexadecimal digits. The
+compact profile adds `transfer-N.intent` next to the WAL. Any other file in the
+catalog's directory is refused. That directory and the inboxes must not contain
+each other.
+
+**Budgets.** Every new session takes one key and its full `--journal-bytes` from
+the catalog, plus 131,328 bytes with the compact profile. The example has room for
+1,024 sessions of 16,908,544 bytes each. Neither is given back when a session ends.
+Once keys or bytes run out, new sessions are refused, while recorded ones can still
+reconnect. A new catalog counts from zero again, so give it inboxes that hold no
+`transfer-*.data` files.
+
+| Flag | Bound |
+| --- | --- |
+| `--max-keys` | 1 through 65,536. |
+| `--journal-profile` | `legacy` (default) or `compact`, for new sessions. |
+| `--journal-snapshots` | 1 through 65,536; 1,048,576 with `compact`. |
+| `--journal-bytes` | 96 bytes (128 with `compact`) through 128 MiB. |
+
+**Restart.** A recorded session keeps the profile and the limits it started with,
+whatever the new command line says. The receiver refuses to start if a client's
+inbox is now a different directory, or if `max_transfer_bytes` is below the limit
+of a recorded session. A session whose files are missing or damaged is refused;
+nothing is created in their place. Unlike `resume-receiver`, this command settles
+a session left in `Finalizing` by itself: it checks the data against the recorded
+length and SHA-256, syncs it and records the commit.
+
+**End of a session.** A session is retired when its attempts or its retention time
+run out, when its client or the session itself is [revoked](./atpd_live_revocations.md),
+or after a local failure. The catalog records this, so the key is also refused after
+a restart. A normal shutdown keeps unfinished sessions for the next start. No file
+is ever removed.
+
+The command prints `ready` with `mode: shared_journaled`, a `journal_completion`
+for each finished connection, `journal_session_retired` with the reason, and
+`stopped`. As with the single receiver, the data file is written in place: wait for
+a `journal_completion` whose checkpoint phase is `committed` before using it.
+
 ## Validation scope
 
 Unit tests cover CLI budgets, explicit profile selection, non-renewing Proof
@@ -274,8 +338,5 @@ It exercises current-thread and sharded runtime configurations. Full WAL inspect
 is performed after the owner is quiescent except at the deliberately parked retry
 boundary. No existing test is removed or weakened; all test artifacts are retained.
 
-Rust/Cargo/rustfmt/RCH are unavailable in the authoring environment. The attempted
-RCH check stopped at command-not-found, not at a Rust compilation result. Source
-preservation, whitespace and Git blob checks do not establish passing native tests.
-Shared multi-client partial restoration, atomic destination publication, and
-reconciliation of an uncertain application commit remain separate integrations.
+Atomic destination publication and reconciliation of an uncertain application
+commit remain separate integrations.

@@ -124,8 +124,6 @@ restart with identical authenticated keys, persistent capacity, concurrent clien
 authorization refusal, offline inspection, and publication followed by receipt
 failure. All test-created fixtures and logs are retained.
 
-**These Rust tests have not been compiled or executed in the authoring environment.**
-Use the repository-authorized RCH route before deployment. Source, checksum and
-Git-object checks are not runtime, cancellation, or power-loss proof. Restoration
+None of these tests simulates a power loss. Restoration
 of partial streams, automatic final-Proof recovery after receiver process death,
 durable source continuation, and exactly-once external effects remain unfinished.

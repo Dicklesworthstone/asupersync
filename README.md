@@ -1064,9 +1064,8 @@ have independent finite lifetime byte ceilings, bounded queues, and stream
 flow control; HTTP body framing and trailers are refused. Output can half-close
 while input continues, with the request owner, descendants, and admission
 credit retained until cleanup actually finishes. The ordinary CONNECT opt-in
-does not enable RFC 8441 extended CONNECT. Native loopback tests are provided
-in `tests/http2_listener_connect.rs`; those new tests have not been compiled or
-executed in the GitHub API landing environment.
+does not enable RFC 8441 extended CONNECT. `tests/http2_listener_connect.rs`
+tests this over real loopback connections.
 
 `Router::connect_tunnel` exposes the same ordinary CONNECT lane to web
 handlers. Register it on the outer router and extract `Http2ConnectTarget`,
@@ -1085,8 +1084,7 @@ authentication before acceptance. Paired admission preserves any tighter
 application policy already on the listener config. The Router does not open
 an outbound connection. Three native Router journeys in
 `tests/http2_listener_streaming/router_connect_tests.rs` cover authentication,
-live echo, forged metadata refusal, and layered admission limits; these new
-journeys are also uncompiled and unexecuted in this landing environment.
+live echo, forged metadata refusal, and layered admission limits.
 
 Filesystem status is deliberately conservative. `src/fs/` currently exposes
 `File`, buffered readers/writers, metadata, directory/path helpers,
@@ -2025,8 +2023,7 @@ be interpreted as Unix socket paths or ambiguous numeric addresses. Existing
 single-node `RedisClient` APIs remain available. Thirteen tests in
 `src/messaging/redis/cluster_tests.rs` include scripted native topology,
 connection reuse, redirect, credential-refusal, and uncertain-write journeys,
-plus 24 parked cancellation/drop scenarios. Those Rust tests have not been
-compiled or executed in the GitHub API landing environment.
+plus 24 parked cancellation/drop scenarios.
 
 ### Blocking Pool Safety Semantics
 

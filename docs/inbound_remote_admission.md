@@ -320,7 +320,7 @@ Urgent must not bypass an older promoted Background. Urgent overflow and unknown
 peers refuse before factories; queued urgent cancellation/disconnect and renewal
 must progress without displacing the active handler or consuming extra credit.
 Logical test identities share a fixture certificate; this is not a production
-PKI-separation claim. Tests are authored until these commands execute:
+PKI-separation claim. The commands are:
 
 ```sh
 RCH_REQUIRE_REMOTE=1 rch exec -- cargo test -p asupersync --lib distributed::remote_owned::admission::

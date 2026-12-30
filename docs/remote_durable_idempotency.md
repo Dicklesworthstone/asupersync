@@ -249,9 +249,8 @@ preservation, independent reconciliation, fully reserved journal capacity,
 persisted and transient clocks, wrong posture/live owners, source modification,
 replacement write/sync failures, publication error/panic, complete corruption,
 and real atomic file replacement followed by reopen. Native runtime tests cover
-blocking admission and queued/running cancellation ownership. These tests are
-authored until executed; they do not by themselves establish power-loss behavior
-for a particular filesystem.
+blocking admission and queued/running cancellation ownership. These tests do not
+establish power-loss behavior for a particular filesystem.
 
 ## Reclaiming journal capacity
 
@@ -402,7 +401,6 @@ cross-instance and stale cursors, live permits, failed writes and authenticated
 tail recovery, real-file reopen followed by reconciliation, and the owned
 adapter's active and queued concurrency exclusions. The restart journey checks
 both the reconciled result's replay and the remaining entry's in-doubt fence.
-These are authored validation targets; an execution receipt is still required.
 
 ## Publishing recovery through a running listener
 

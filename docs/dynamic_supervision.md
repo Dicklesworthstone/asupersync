@@ -74,10 +74,9 @@ There is no successful dummy task or global registration.
 ## Initialization-aware worker readiness
 
 This new surface is temporarily gated by `test-internals` for explicit validation
-and is not compiled in default builds, including default lib tests. It has not
-been compiled or executed in the authoring environment. Enabling the existing
-internal-testing feature is not production approval; promotion requires the
-native validation below. Existing supervision APIs remain enabled as before.
+and is not compiled in default builds, including default lib tests. Enabling the
+existing internal-testing feature is not production approval; promotion requires
+the native validation below. Existing supervision APIs remain enabled as before.
 
 `start_initialized_worker(name, policy, initialize, run)` uses the same admission
 and managed generation controller as `start_worker`. It returns the exact child
@@ -202,12 +201,6 @@ allowing restart; and retain an acquired socket through acknowledged startup
 cancellation until run receives and releases it. They end with actual controller
 and enclosing-region closure, not a metadata-only completion assertion.
 
-Bead N/A for this increment: the oversized tracker export returned empty content
-through the available connector. No tracker closure is claimed. The focused RCH
-commands could not execute because RCH, Rust/Cargo, rustfmt and UBS are unavailable
-in this editing environment. These tests are authored, NOT compiled or run; source
-review and matching Git blob hashes are not native correctness or release proof.
-
 ## Lifecycle and identity
 
 Every admission has a `DynamicChildId` containing the owner region, enclosing
@@ -273,7 +266,4 @@ RCH_REQUIRE_REMOTE=1 rch exec -- cargo test -p asupersync --test dynamic_supervi
 The tests use real managed controllers, lab/native schedulers, channels and
 runtime-registered lab finalizers. Native cleanup callbacks are labeled as
 application cleanup, not falsely described as registered region finalizers.
-The authoring environment had no Rust toolchain, rustfmt or RCH, so these commands
-have **not** been executed there. Source review and Git blob comparisons do not
-establish successful compilation, native cancellation correctness, performance,
-or a release-ready workspace. Run the authorized RCH lanes before deployment.
+They do not measure performance.

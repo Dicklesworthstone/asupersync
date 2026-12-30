@@ -115,15 +115,13 @@ RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/asupersync-swim-drive
 RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/asupersync-swim-driver-validation cargo test -p asupersync --test swim_driver_native -- --nocapture
 ```
 
-The implementation adds 13 focused unit tests and three real native loopback test
-sources. They include exact-byte Pending retry, queue overflow, malformed/topology
+The implementation adds 13 focused unit tests and three real native loopback tests.
+They include exact-byte Pending retry, queue overflow, malformed/topology
 refusal, traffic floods, indirect probing through three actual state machines,
 no-input failure detection, Leave deadlines, observer lag, owner drop, current-thread
 and two-worker probe/ACK exchange, and parked cancellation followed by actual
 suspicion/death and socket release.
 
-These Rust tests were **not compiled or executed** in the authoring environment.
-Rust, Cargo, rustfmt and RCH were unavailable. Patch/file checks are not Rust
-validation, independent interoperability, release proof, or closure of the broader
-snapshot/SWIM/authority gap. Related bead:
+They do not show interoperability with another implementation, and they do not close
+the broader snapshot/SWIM/authority gap. Related bead:
 `asupersync-gap-snapshot-transport-swim-pbft-e6drlx` (remains open).

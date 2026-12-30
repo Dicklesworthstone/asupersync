@@ -179,8 +179,5 @@ RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_initialize
 RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_initialized_topology cargo test -p asupersync --features test-internals --test initialized_supervisor_native
 ```
 
-Both commands require the repository-authorized remote runner. In this authoring
-session they stopped before compilation because `rch` was not installed (127).
-The Rust source, tests and example have **not been compiled or executed**.
-Source review, delimiter/whitespace checks and Git blob comparisons are not
-native behavioral evidence or release readiness. No default promotion is made.
+Both commands need the repository's remote runner. The API stays behind
+`test-internals`.

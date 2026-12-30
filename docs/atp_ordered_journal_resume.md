@@ -77,14 +77,11 @@ a superseding receive followed by verified publication. Two existing recovery
 and cancellation tests now require refusal or zero credit at the stronger shared
 boundary. Their bitmap replay and no-cleanup assertions remain intact.
 
-These Rust changes and tests were NOT compiled or executed in the authoring
-environment. Rust, Cargo, rustfmt, RCH and UBS were unavailable; RCH and UBS
-attempts returned command-not-found. Full-source hash and patch-application
-checks and a separate Python ordering specification were checked, not native
-runtime correctness or power-loss behavior. Run remote-required default/native
-checks, append_journal::resume::tests, existing journal/bitmap/restore/checkpoint/
-finalization/cancellation tests, formatting and clippy on the landed commit
-before deployment.
+These tests are part of the library tests. They do not simulate a power loss:
+
+```sh
+RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_guides cargo test -p asupersync --lib atp::journal::append_journal::resume::
+```
 
 Record authentication does not authenticate the outer sequence headers. These
 checks are not an authenticated append-only chain, log-completeness proof,

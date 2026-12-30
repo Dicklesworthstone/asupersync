@@ -152,10 +152,8 @@ the expected digest are supplied explicitly. A changed-destination negative
 control must invalidate the final output even when its I/O error is ignored.
 The two variants use current-thread and two-worker native runtime configurations.
 
-These tests are authored, not executed evidence. Rust/Cargo/rustfmt and RCH were
-unavailable in the authoring environment; the remote-required attempts stopped at
-`rch: command not found` (exit 127). No compiler, native, performance, release, or
-full incident-replay success is claimed. Related `br-asupersync-bi2462.8` remains open.
+These tests do not measure performance, and they do not show that a whole incident can
+be replayed; `asupersync-bi2462.8` covers that.
 
 ```sh
 RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/asupersync-group-session-validation cargo test -p asupersync --lib io::replay_group_session::

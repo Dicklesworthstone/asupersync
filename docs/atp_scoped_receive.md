@@ -130,7 +130,7 @@ with ambiguous body progress.
 
 ## Validation boundary
 
-Thirteen authored Rust tests cover 36 public scheduler/publication/size/read-
+Thirteen tests cover 36 public scheduler/publication/size/read-
 fragmentation combinations, a real TCP peer that remains open after the body,
 partial-read borrowing-wait abandonment, clone admission and spare-worker
 progress, byte/ledger limits, object/pin rejection, source errors and truncation,
@@ -139,11 +139,11 @@ cancellation, and retained admission through a dropped running pool step.
 The pool-step gate is supplemental helper coverage; the file and TCP scenarios
 exercise the public receive methods. No existing tests are removed or weakened.
 
-These Rust tests have not been compiled or executed in the authoring environment:
-Rust, Cargo, rustfmt and RCH are unavailable. Source review and exact uploaded
-blob/unchanged-baseline comparisons are not native runtime proof or a measured
-performance improvement. Run the focused `receive` library tests through the
-repository's authorized RCH lane before deployment.
+They are part of the library tests and do not measure performance:
+
+```sh
+RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_guides cargo test -p asupersync --lib atp::journal::sparse_writer::scoped::receive::
+```
 
 Existing pathname races, external filesystem modification, best-effort probe
 cleanup and `CopyAndVerify`'s non-atomic visibility remain unchanged. No universal

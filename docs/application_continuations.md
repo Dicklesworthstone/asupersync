@@ -84,8 +84,7 @@ to external systems are not rolled back and remote quiescence is not inferred.
 
 The initial tests cover canonical and hostile metadata, explicit unsupported
 snapshots, independent source/workload identity, trusted-codec refusal and native
-execution of the remaining counter steps under a real checked lease. They are
-authored until executed, not proof of current compilation or native behavior.
+execution of the remaining counter steps under a real checked lease.
 
 ```sh
 RCH_REQUIRE_REMOTE=1 rch exec -- cargo test -p asupersync --features tls --lib distributed::symbol_service::native::checkpoint::continuation::
@@ -134,7 +133,6 @@ effect factory, and membership revocation while a restored TCP read is genuinely
 Pending. The latter must close/drain its child and expose non-success; the silent
 effect peer must actually observe EOF. All child processes and helper threads
 have owned cleanup paths, and files remain retained rather than auto-deleted.
-These are authored regressions until run, not current native execution evidence.
 
 ```sh
 RCH_REQUIRE_REMOTE=1 rch exec -- cargo test -p asupersync --features tls,test-internals --test symbol_durable_process continuation:: -- --nocapture

@@ -182,17 +182,17 @@ combinations, fresh revalidation after content changes, refusal before the
 publication continuation, competing clone admission at the witnessed boundary,
 late cancellation, dropped waits, and sealed errors/panics at the actual final
 sync barrier. Empty and nonempty manifest-addressed, chunk-only files require
-the trusted pin and cannot finalize via a legacy-root fallback. These additions
-also remain uncompiled and unexecuted here.
+the trusted pin and cannot finalize via a legacy-root fallback.
 
-These Rust tests were authored but not compiled or executed in the authoring
-environment, which lacks Rust, Cargo, rustfmt and RCH. Source/blob hashes,
-whitespace, and preservation of existing test bodies were checked. The earlier
-content-authentication work also compared an independent finite-domain Python
-coverage model with a per-byte oracle in 287,934 cases; that is not execution
-of the Rust implementation or native runtime proof. Run the focused commitment
-and sparse-writer library tests through the repository-authorized RCH lane
-before deployment. No measured throughput or latency improvement is claimed.
+All of them are part of the library tests:
+
+```sh
+RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_guides cargo test -p asupersync --lib atp::journal::sparse_writer::
+```
+
+The content-authentication work also compared an independent finite-domain Python
+coverage model with a per-byte oracle in 287,934 cases. The model is not the Rust
+code. No measured throughput or latency improvement is claimed.
 
 Host path-race confinement and external modification between verification and
 publication are not solved here. Historical unscoped placement is unchanged.

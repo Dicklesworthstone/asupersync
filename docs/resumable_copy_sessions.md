@@ -148,8 +148,5 @@ cancellation, and the same session resumes with a live context to produce exact
 peer-visible bytes and completed half-closes. Gate fixtures are controlled
 backpressure, not a claim to simulate TCP or replace the native networking path.
 
-These tests were authored but **not compiled or executed** in the authoring
-environment: it had no Rust compiler, Cargo, rustfmt or RCH. Source review,
-lexical delimiter checks and Git blob comparisons do not establish native
-behavior, formatting, performance, or release readiness. Run the authorized
-RCH lanes, including the existing native cancellation contract, before release.
+None of these tests measures performance. A change here also has to run the native
+cancellation contract of `AGENTS.md`.

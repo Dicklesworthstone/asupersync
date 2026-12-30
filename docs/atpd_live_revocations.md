@@ -1,6 +1,7 @@
 # Revoke shared-receiver clients or individual sessions with a protected policy file
 
-`serve-resumable` and `serve-durable` accept an optional `--revocations` path.
+`serve-resumable`, `serve-durable` and `serve-journaled` accept an optional
+`--revocations` path.
 They load this policy before readiness and reload it on SIGHUP. Each valid
 update tightens the running service's authority; certificate denials also tighten
 the shared TLS allowlist. It cancels matching routed workers without stopping unrelated clients
@@ -186,7 +187,4 @@ started commits, and uncollected success for both denial scopes, including atomi
 capacity refusal. A catalog reopen test checks a retained session tombstone and
 its unaffected sibling. Test-created files and old policy snapshots are retained, not deleted.
 
-These tests have not been compiled or executed in the authoring environment.
-Successful Git publication, source preservation, and file hashes are not Rust,
-native cancellation, handshake, or power-loss validation. Run the repository's
-authorized RCH validation before relying on this implementation in production.
+None of these tests simulates a power loss.

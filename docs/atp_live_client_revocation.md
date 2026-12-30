@@ -115,6 +115,8 @@ runtimes. Tests require exact cancellation reasons, sink byte counts, commit
 counts, canonical joins, and native task/obligation quiescence. Public fixture
 certificates are used; no production credentials are embedded.
 
-These Rust tests have not been compiled or executed in the authoring environment.
-Source preservation, patch application, and Git hashes do not establish runtime
-correctness. Use the repository-authorized RCH validation route before deployment.
+The native tests are in `tests/atp_resume_revocation.rs`:
+
+```sh
+RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_guides cargo test -p asupersync --features tls,test-internals --test atp_resume_revocation -- --nocapture
+```

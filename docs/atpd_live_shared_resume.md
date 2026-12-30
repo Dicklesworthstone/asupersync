@@ -12,9 +12,7 @@ and receiver registry must survive a reconnect. Existing `serve`, `send`,
 `receive-resumable`, `send-resumable`, and legacy `atpd` behavior is unchanged.
 
 The source-tree command uses the same native Unix `atp-cli` profile as the other
-`atpd-live` commands. Compilation and the tests described below were unavailable
-in the authoring environment. Use the repository-authorized RCH validation route
-before deployment; this document is an interface contract, not execution evidence.
+`atpd-live` commands.
 
 ## Start the receiver
 
@@ -155,8 +153,6 @@ A separate synchronous mTLS peer exercises exact nonce reuse, tombstone refusal,
 finite lifetime keys, cached Proof, and SIGTERM after a real acknowledged prefix.
 Existing standalone tests and fixtures are preserved.
 
-**These tests have not been compiled or executed in the authoring environment.**
-Source-preservation, whitespace and Git-object checks are not runtime evidence.
 No new dependencies, unsafe code, filesystem deletion, automatic retransmission
 loop, hot-reload mechanism, legacy daemon RPC, or durable session journal is added.
 

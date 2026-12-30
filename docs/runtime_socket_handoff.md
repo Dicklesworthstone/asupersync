@@ -26,15 +26,9 @@ departures. Further inspection of main at
 adoption, shared opposite-direction interests and waiter callback locking still
 needed repair; the follow-up changes address those boundaries.
 
-The library changes and native tests remain **uncompiled and unexecuted** in
-this session. Pinned `nightly-2026-08-31` rustfmt parsing and source review are
-supplemental checks. The standard-library-only registration census was compiled
-separately and passed; it does not execute the runtime. GitHub Actions is
-disabled under the repository's validation policy, so a commit does not imply
-that CI will supply the missing evidence. The land-then-heal rules in
-`asupersync-bi2462.162` still require an exact-commit RCH/watchdog receipt and
-forward repair of any red result. Neither issue nor a release is qualified by
-this source review.
+That investigation did not compile or run the library changes and the native
+tests. The verification commands at the end of this page do. The registration
+census uses only the standard library and does not execute the runtime.
 
 ## Ownership and readiness decisions
 
@@ -110,8 +104,7 @@ It covers drop and explicit shutdown in both native runtime flavors, exact
 payloads, socket identity, bidirectional completion and EOF. The earlier native
 test that merely retains the old context while polling under a fresh destination
 context remains intact. These new cases and the deterministic admission-race,
-shared-owner and reentrant-callback tests are uncompiled and unexecuted here;
-the verification commands below still require exact-commit RCH receipts.
+shared-owner and reentrant-callback tests are among the verification commands below.
 
 ## Concurrent waiters and cancellation
 

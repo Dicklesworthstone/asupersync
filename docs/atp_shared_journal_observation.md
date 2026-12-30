@@ -167,12 +167,10 @@ the observer must report Committed only in the successful-persistence variant;
 and the peer must receive no final Proof in either cancelled variant. A previously
 returned Finalizing snapshot remains unchanged.
 
-These are authored scenarios, not passing test evidence. Rust, Cargo, rustfmt and
-RCH are unavailable in the authoring environment; the RCH attempt stops at command
-not found. Source/hash/patch checks do not establish Rust typing, native runtime
-correctness, cancellation correctness, or filesystem durability. The integration
-suite uses complete runtime teardown/reconstruction, not OS crash/power-loss proof.
+The integration suite tears the whole runtime down and builds it again. It does not
+simulate a crash of the operating system or a power loss.
 
-Shared CLI catalog selection and atomic destination publication remain separate
-work. This change neither claims to implement those integrations nor permits
-restoration of an unresolved `Finalizing` checkpoint.
+`atpd-live serve-journaled` uses this service with a catalog of its journals. The
+service does not restore an unresolved `Finalizing` checkpoint; that command settles
+it first, for its own data files. Atomic destination publication remains separate
+work.

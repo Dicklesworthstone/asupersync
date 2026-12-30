@@ -11,9 +11,8 @@ continuity checks, and receiver implementation. Existing `receive`, shared-servi
 factories, CLI commands, sender APIs, and the `LiveFileSink` publication contract
 are not automatically switched to journaling.
 
-**Compilation and the new Rust tests have not run in the authoring environment.**
-Source review and Git-object checks are not native execution or power-loss evidence.
-Use the repository-authorized RCH validation before deployment.
+`tests/atp_receiver_journal.rs` kills and restarts the receiving process. It does not
+simulate a power loss.
 
 The samples below need the `tls` feature of `asupersync`.
 
@@ -202,10 +201,11 @@ count; a third process recovers its completed Proof. Other cases cover changed d
 wrong client selection, a parked unconfirmed commit, capacity failure before a sink
 write, and ordinary/empty transfers from the real SDK sender. Successful subprocess
 exit alone is insufficient: tests require post-assertion, post-drain witness files.
-These tests are authored but uncompiled and unexecuted here.
 
-This is a standalone one-client SDK receiver path. Shared multi-client restoration,
-existing CLI selection, atomic-publication sink integration, and recovery of an
+This is the SDK's receiver path for one client.
+[The shared receiver journal](./atp_shared_receiver_journal.md) covers several
+clients, and `atpd-live receive-journaled` and `atpd-live serve-journaled` offer
+both on the command line. Atomic-publication sink integration and recovery of an
 unconfirmed application commit remain separate work. A surviving resumable sender
 or its protected replayable-source journal is still required; receiver state alone
 cannot reconstruct a lost nonreplayable producer.

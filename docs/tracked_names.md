@@ -129,10 +129,7 @@ drop cleanup, name-isolated fanout, independent/migrating wakers, the pre-park
 release race, admission rollback, elapsed and virtual deadlines, and notifier
 panic recovery.
 
-The implementation environment had neither a Rust toolchain nor RCH access.
-These Rust tests were authored but not compiled or executed there. Source SHA
-and whitespace checks are not compilation, formatting, Clippy, or test proof.
-Run the project's RCH validation lane before claiming executable evidence:
+They are part of the library tests:
 
 ```sh
 rch exec -- cargo test -p asupersync --lib cx::tracked_registry -- --nocapture

@@ -6,9 +6,6 @@ committed transfer without uploading or publishing that file again. This is
 sink. The existing `atp-live-resume/1` protocol is unchanged. The sender process
 must retain its original session, observed EOF, agreed limits and final receipt.
 
-This implementation and its twelve new tests have not been compiled or executed
-in the authoring environment. Source/patch checks are not runtime validation.
-
 ## Explicit opt-in
 
 ```sh
@@ -121,7 +118,6 @@ wrong final commitments, new data after completion, old refusal-mode compatibili
 unresolved history, modified files and current certificate authorization.
 
 The existing SDK restoration implementation is preserved, not rewritten.
-All twelve new tests remain unexecuted. Use the authorized RCH validation route
-before deployment. Partial-stream crash recovery, durable sender continuation,
+Partial-stream crash recovery, durable sender continuation,
 publication-to-ledger failure reconciliation, hostile rollback resistance and
 exactly-once arbitrary external effects remain separate unfinished work.

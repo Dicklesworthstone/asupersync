@@ -164,11 +164,6 @@ release message. The tests require exactly the expected bytes, resumed join
 observations and an enclosing-region barrier. Their watchdog is a test bound,
 not a bracket termination guarantee.
 
-These tests were authored but NOT compiled or executed in the authoring session:
-Rust, Cargo, rustfmt and RCH were unavailable. Source review, lexical delimiter
-checks and Git blob comparisons are not native behavioral proof. Run the
-repository-authorized RCH lanes before relying on this code in production.
-
 ## Multiple resources and failed startup
 
 `Cx::spawn_resource_scope(config, capacity, work)` reuses the same controller for
@@ -312,8 +307,5 @@ RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_resource_s
 RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_resource_stack cargo test -p asupersync --test resource_stack_native
 ```
 
-These tests have NOT been compiled or run in the authoring environment. Rust,
-Cargo, rustfmt, RCH and UBS were unavailable. Source/API inspection and exact Git
-blob comparisons do not establish Rust typing, native liveness, performance, or
-release readiness. The existing single-resource and native parked-cancellation
+None of these tests measures performance. The existing single-resource and native parked-cancellation
 lanes remain required and are not replaced by these new targets.

@@ -104,8 +104,7 @@ for source closure when recovery fails. Upstream buffers and arbitrary provider
 work still retain their own limits. The focused additional tests are in
 `src/io/ext/buf_read_ext/skip_until/tests.rs`; they include a native duplex source
 that parks mid-discard, resumes on a later wait, and delivers the following record
-without waiting for the peer to close. Like the first bounded-read tests, they
-were authored without a Rust runner and are not executed-runtime evidence.
+without waiting for the peer to close.
 
 ## Boundaries and validation
 
@@ -117,7 +116,8 @@ helpers. Dropping the owning buffer/stream can still discard retained data.
 The focused tests live in `src/io/ext/buf_read_ext/limited_tests.rs`. They cover
 zero/exact/oversized limits, binary input, prefix retention, cancellation/restart,
 source errors, bounded refills, and native duplex input that stays open beyond
-a rejected record. These tests were authored without Cargo, rustc, rustfmt, or
-RCH available and have NOT been compiled or executed in that environment.
-Use the repository-authorized Rust validation path before treating them as
-runtime evidence. Source review and whitespace checks are not Rust execution.
+a rejected record.
+
+```sh
+RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_guides cargo test -p asupersync --lib io::ext::buf_read_ext::
+```

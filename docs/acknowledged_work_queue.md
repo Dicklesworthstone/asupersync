@@ -230,14 +230,11 @@ capacity before exhaustion, and real managed-worker panics followed by healthy
 job completion and return of the exhausted payload. Every native journey finishes
 with an enclosing-region close. Two new lab tests cover repeated checked-quota
 refusal and successful holder handoff before source-task exit at a full quota.
-None of these descriptions is a claim of executed Rust behavioral proof.
 
 ```sh
 RCH_REQUIRE_REMOTE=1 rch exec -- cargo test -p asupersync --lib channel::ack::
 RCH_REQUIRE_REMOTE=1 rch exec -- cargo test -p asupersync --test ack_queue_native
 ```
 
-No Rust compiler, Cargo, rustfmt or RCH was available in the authoring environment.
-These Rust tests were authored but not compiled or run. Source review, Git blob
-comparisons and the separately executed finite-state accounting model do not
-establish Rust typing, native scheduling behavior, performance or release readiness.
+These tests do not measure performance. A separate finite-state model checks the
+accounting rules, not the Rust code.

@@ -88,16 +88,20 @@ or unresolved publication, not membership in the active bitmap map. Consumers
 that previously inferred data availability from transient states must request
 those bytes again. This is a safety correction, not downstream release approval.
 
-Fourteen authored Rust regression tests cover interval projection, mixed/error
+Fourteen regression tests cover interval projection, mixed/error
 states, malformed ranges, huge sparse layouts, signed journal reopen/reload,
 transient and terminal exclusion, record ordering, authentication and summary
 refusals before mutation, portable filename boundaries, repeated recovery and
 atomic replacement of link aliases. Native integration scenarios use both
 scheduler flavors; existing recovery tests remain unchanged.
 
-Rust, Cargo, rustfmt and RCH are unavailable in the authoring environment.
-The Rust tests have not been compiled or executed. An independent Python
-projection model matched a per-byte oracle on 43,690 layouts and three large
-boundary cases; the old aligned shortcut disagreed in 942 cases. Model checks,
-source hashes and preserved test bodies are not native execution, clean clippy,
-physical payload recovery, downstream compatibility or release-readiness proof.
+They are part of the library tests:
+
+```sh
+RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_guides cargo test -p asupersync --lib atp::journal::recovery::
+RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_guides cargo test -p asupersync --lib atp::journal::chunk_bitmap::
+```
+
+An independent Python projection model matched a per-byte oracle on 43,690 layouts
+and three large boundary cases; the old aligned shortcut disagreed in 942 cases.
+The model is not the Rust code, and it does not recover a payload.

@@ -145,7 +145,9 @@ timeout, malformed/uncommitted peer state, wrong Proof, empty streams, and an ac
 second sender subprocess. Subprocess results require explicit witness files after
 assertions, not exit status alone. Fixtures are public test material and retained.
 
-These Rust tests have not been compiled or run in the authoring environment.
-Source preservation, encoding models, and Git hashes do not establish runtime or
-power-loss behavior. Use the repository-authorized RCH validation path before
-relying on this implementation in production.
+The integration suite is `tests/atp_sender_final_proof.rs`. It does not simulate a
+power loss:
+
+```sh
+RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_guides cargo test -p asupersync --features tls,test-internals --test atp_sender_final_proof -- --nocapture
+```

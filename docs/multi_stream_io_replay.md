@@ -183,10 +183,8 @@ cancellation, exact RSS, performance or wall-clock bound.
 
 Owned-duplex replay adds 23 focused unit tests, including synchronous reentrant
 wakes, callback-panic fanout, waker retirement, cross-thread parked-read handoff,
-reunification, and directional abandonment. These tests were authored but NOT
-compiled or executed in this session: the remote-required RCH test attempt exits
-127 because RCH is unavailable. The OS-thread handoff test is not the native
-runtime cancellation gate, and source/lexical checks are not execution evidence.
+reunification, and directional abandonment. The OS-thread handoff test is not the
+native runtime cancellation gate.
 
 The original capture/persistence batch adds 28 unit tests and two native process tests. Primitive
 coverage includes actual multi-threaded capture, lost-wake-sensitive registration,
@@ -208,9 +206,6 @@ RCH_REQUIRE_REMOTE=1 rch exec -- cargo test -p asupersync --lib io::replay_archi
 RCH_REQUIRE_REMOTE=1 rch exec -- cargo test -p asupersync --test replay_group_native
 ```
 
-Rust/Cargo/rustfmt/RCH were unavailable in the authoring environment. These Rust
-tests were authored but NOT compiled or executed. Lexical checks, source review,
-Git blob comparisons and independent libsodium/reference-format checks are not
-Rust execution evidence. This feature does not record connection establishment,
+This feature does not record connection establishment,
 clock/entropy effects, pending readiness, cancellation, task schedules or arbitrary
 concurrent-program behavior, and is not whole-application replay or attestation.

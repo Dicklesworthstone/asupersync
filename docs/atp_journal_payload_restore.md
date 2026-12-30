@@ -60,16 +60,19 @@ concurrently consumed through aliases sharing its seek position.
 
 ## Validation
 
-Eight authored Rust tests exercise actual journal compaction/reopen, both native
+Eight tests exercise actual journal compaction/reopen, both native
 scheduler flavors, all publication policies, suffix framing, sparse holes, empty
 and complete restores, corruption/truncation, quota and offer-identity refusal,
 terminal/unknown/wrong-key journals, checkpoint failure after a copied prefix,
 and lazy Send ownership. Existing scoped-writer source and tests are unchanged
 apart from one module declaration.
 
-Rust, Cargo, rustfmt and RCH are unavailable in the authoring environment. These
-Rust tests have not been compiled or executed. Source/blob and whitespace checks
-are not native-runtime, cross-platform, performance or release-readiness proof.
+They are part of the library tests. They do not measure performance, and they say
+nothing about a platform on which they have not run:
+
+```sh
+RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_guides cargo test -p asupersync --lib atp::journal::sparse_writer::scoped::restore::
+```
 
 ## Fully offloaded startup
 
@@ -89,10 +92,9 @@ semantics still apply, and a slow open or journal parse cannot be preempted.
 
 Restoration does not automatically journal later writes or delete the old journal
 and source. Applications still own subsequent durability ordering and checkpoint
-production. Four additional authored tests cover path-based startup and shared
+production. Four additional tests cover path-based startup and shared
 finalization on both schedulers, refusals before source opening, missing storage,
-capability/cancellation refusal and lazy Send ownership. These tests are also
-uncompiled and unexecuted in this environment.
+capability/cancellation refusal and lazy Send ownership.
 
 ## Automatic checkpoints for a known-manifest live receiver
 
@@ -185,12 +187,10 @@ optimization or a total-memory bound. Existing publication policy, external muta
 path-race, non-Unix directory-sync, and storage-device durability limits still apply.
 Journal files contain sensitive metadata and must remain in trusted storage.
 
-Nine additional Rust tests are authored for prefix/terminal record ordering on both
+Nine additional tests cover prefix/terminal record ordering on both
 native scheduler flavors and all publication policies, physical prefix restoration,
 preflight/cancellation refusal, dropped checkpoint waits, handoff fencing, real journal
 storage failure, independent publication reporting, and real TCP/mTLS backpressure.
 The completion-error observation test deliberately faults the adapter report after
-real publication; it is not a power-loss or failed-storage simulation. Rust, Cargo,
-rustfmt and RCH are unavailable in the authoring environment, so these tests have not
-been compiled or executed. Source preservation and delimiter checks are not native
-runtime, downstream compatibility, performance, or release-readiness evidence.
+real publication; it is not a power-loss or failed-storage simulation. None of these
+tests measures performance.

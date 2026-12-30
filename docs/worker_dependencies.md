@@ -1,7 +1,6 @@
 # Readiness-dependent execution
 
-This surface is **opt-in under `test-internals` and has not yet been compiled
-or executed by its author**. It extends `cx::worker_readiness`; it does not
+This surface is **opt-in under `test-internals`**. It extends `cx::worker_readiness`; it does not
 promote readiness or these dependency APIs into the default production build.
 
 `WorkerDependencies` adds two operations missing from individual readiness
@@ -170,10 +169,7 @@ The old dependent's cleanup gate must finish before its replacement runs.
 A separate lab regression aborts the caller only after the work returned and
 its descendant cleanup is pending, then checks the retained original value.
 
-The authoring environment has no Rust, Cargo, rustfmt, RCH or UBS. Both focused
-RCH invocations fail before execution with command-not-found; no local Cargo
-fallback or Actions run is authorized. These tests are authored, **not executed**.
 A separate finite-state readiness model checks double-collect interleavings and
-rejects a deliberately broken non-revalidating variant. That and lexical/hash
-checks are supplemental, not proof of Rust typing, native wakeup correctness,
-performance, complete supervision semantics or release readiness.
+rejects a deliberately broken non-revalidating variant. The model is not the Rust
+code, and neither it nor the tests cover performance or complete supervision
+semantics.

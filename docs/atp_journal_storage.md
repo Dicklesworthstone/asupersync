@@ -94,7 +94,7 @@ entry durability or universal power-loss guarantee is added.
 
 ## Validation boundary
 
-Seven storage and twelve compaction Rust tests are authored. They cover partial
+Seven storage and twelve compaction tests cover partial
 and complete uncertain appends, destructor behavior, real descriptor failure,
 every byte cut of a candidate, repeated retention/reopen with a one-entry cache,
 automatic rotation, terminal preservation, both candidate durability barriers,
@@ -102,9 +102,12 @@ sequence conflicts, wrong keys, malformed canonical lengths, missing history,
 empty journals and the public native bitmap recovery path on both schedulers.
 All 26 original journal tests and the first seven storage test bodies are kept.
 
-Rust, Cargo, rustfmt and RCH are unavailable in the authoring environment. These
-Rust tests have NOT been compiled or executed. An independent byte-framing model
-passed 7,120 truncation/reappend cases and 120 retention rounds, with conflicting-
-copy and old-data-loss controls; this is not execution of the Rust code. Source
-hashes and whitespace checks are structural validation, not native-runtime,
-clean-clippy, physical power-loss, downstream compatibility or release proof.
+They are part of the library tests:
+
+```sh
+RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_guides cargo test -p asupersync --lib atp::journal::append_journal::
+```
+
+An independent byte-framing model passed 7,120 truncation/reappend cases and 120
+retention rounds, with conflicting-copy and old-data-loss controls. The model is
+not the Rust code, and neither it nor the tests simulate a physical power loss.

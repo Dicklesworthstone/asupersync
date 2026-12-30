@@ -115,7 +115,7 @@ Use the durable backend through operator provisioning when restart survival is
 required. Old authenticated checkpoints remain authentic: without separately
 trusted current identity, signatures cannot select latest state or prevent rollback.
 
-Validation targets (tests are authored until executed):
+Validation targets:
 
 ```sh
 RCH_REQUIRE_REMOTE=1 rch exec -- cargo test -p asupersync --features tls --lib distributed::symbol_service::native::checkpoint::
@@ -126,5 +126,5 @@ The existing disk/mTLS process harness now also saves a publisher manifest,
 forgets all batch/decoder/source owners, terminates the acknowledging replica,
 reopens it in a new process and restores the exact snapshot using only that file
 plus independent authority/credentials. A wrong-key source must cause no remote
-journal append. These are process-restart regressions, not power-loss validation
-or a native pass claim. All preexisting durable-process tests remain intact.
+journal append. These are process-restart regressions, not power-loss validation.
+All preexisting durable-process tests remain intact.

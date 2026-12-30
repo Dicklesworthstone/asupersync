@@ -84,14 +84,15 @@ limitations remain. Prefix validation costs a read of the retained bytes and
 adds no cancellation latency bound. Caller-owned source/manifest memory is not
 covered by the payload and ledger limits.
 
-Thirteen Rust tests are authored across offset inspection and suffix recovery.
+Thirteen tests check offset inspection and suffix recovery.
 They cover 24 disconnect/retry scheduler/policy combinations, quota and stale
 snapshot refusals before source polling, prefix corruption and tail replacement,
 chunk-only pins, full/empty prefix authentication, borrowing-wait abandonment,
 clone backpressure and cancellation followed by a live-context retry. A native
 TCP scenario on both schedulers truncates one connection, resumes only its
 suffix on another connection, leaves that peer open and reads its next frame.
-These tests have NOT been compiled or executed in the authoring environment,
-which lacks Rust/Cargo/rustfmt/RCH. Source/hash and whitespace checks do not
-substitute for native execution or downstream compatibility testing. No test
-gate is weakened, and no release or performance claim is made.
+They are part of the library tests and do not measure performance:
+
+```sh
+RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_guides cargo test -p asupersync --lib atp::journal::sparse_writer::scoped::receive::resume::
+```

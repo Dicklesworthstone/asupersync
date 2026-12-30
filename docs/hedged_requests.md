@@ -78,17 +78,12 @@ No ambient clock, detached worker, dependency or public signature replacement
 is introduced. The legacy `Scope::hedge` and prebuilt-future timeout APIs are
 unchanged.
 
-## Execution status
+## Tests
 
 `tests/hedge_factory_native.rs` contains fourteen regression tests using real
 current-thread and multi-worker tasks, including pending channel receives with
 live senders, withheld asynchronous cleanup, cancelled timer waits, synchronous
-factory panics, cleanup panics, authority refusal and unpolled-owner cases.
-These are authored tests, **not passing execution evidence**: Rust/Cargo,
-rustfmt and RCH were unavailable in the authoring environment. The bead remains
-unclosed pending the required execution and remaining acceptance criteria.
-
-Run on the repository's authorized Rust execution path:
+factory panics, cleanup panics, authority refusal and unpolled-owner cases:
 
 ```sh
 cargo test -p asupersync --test hedge_factory_native -- --nocapture

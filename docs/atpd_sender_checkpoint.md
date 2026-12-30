@@ -112,10 +112,7 @@ original input, unchanged history, uncommitted receiver refusal, configuration
 and client-authorization changes, create-only paths, and SIGTERM only after
 observing real TLS bytes and exclusive file ownership.
 
-**These Rust tests have not been compiled or executed in the authoring
-environment.** Source preservation, whitespace and Git-object checks are not
-native execution or power-loss proof. Run the repository-authorized validation
-route before deployment.
+None of these tests simulates a power loss.
 
 This does not recover a sender interrupted before EOF or a receiver that never
 committed. A crash after saving intent but before remote commit remains unresolved.

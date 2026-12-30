@@ -79,7 +79,7 @@ before delivering a signed Dead statement through the mTLS service. The owner mu
 wake with `Revoked`, reject clean release, and finish without parent cancellation
 or a leaked obligation. Separate tests cover real timer expiry and external driver
 drop. Tests cover current-thread and multi-thread native runtimes where specified.
-They are authored until executed, not native success or performance receipts.
+They do not measure performance.
 
 ```sh
 RCH_REQUIRE_REMOTE=1 rch exec -- cargo test -p asupersync --lib distributed::membership::owned::
@@ -187,7 +187,6 @@ must return an explicit retirement response only after child drain and socket
 owner destruction; the independent TCP peer must observe connection close.
 Other native tests hold a blocking descendant through cancellation and revoke
 during drain, and retain a descendant panic instead of accepting a returned body.
-These are authored tests, not native execution or performance receipts.
 
 ```sh
 RCH_REQUIRE_REMOTE=1 rch exec -- cargo test -p asupersync --lib distributed::membership::owned::work::

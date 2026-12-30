@@ -74,9 +74,8 @@ cleanup, and require the race to remain pending until that cleanup is released.
 The same controls exercise timeout, loser panic, factory admission and all four
 macro forms. Existing prebuilt parser/expansion checks are preserved.
 
-The authoring environment has no Rust/Cargo/rustfmt/RCH toolchain. These are
-uncompiled test sources, not passing-test evidence. Required execution includes
-the native cancellation baseline, the macro unit tests, and this native target:
+A change here has to run the native cancellation baseline, the macro unit tests,
+and this native target:
 
 ```sh
 RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/asupersync-race-factory-validation cargo test -p asupersync --test runtime_abort_vs_cancel_semantics_audit
@@ -131,5 +130,4 @@ borrowed/non-Send futures and a context that has no spawn authority.
 
 The native target additionally includes heterogeneous blocking/biased selection,
 a non-Send `else` compatibility control, and a real one-hour sleep loser that
-must observe cancellation and finish cleanup within the test watchdog. These
-remain uncompiled/unexecuted sources until the named Rust validation runs.
+must observe cancellation and finish cleanup within the test watchdog.

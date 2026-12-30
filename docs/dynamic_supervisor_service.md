@@ -147,9 +147,7 @@ RCH_REQUIRE_REMOTE=1 rch exec -- cargo test -p asupersync --lib cx::supervisor_s
 RCH_REQUIRE_REMOTE=1 rch exec -- cargo test -p asupersync --test dynamic_supervisor_service_native
 ```
 
-These commands have NOT been run in the authoring environment. It lacks Rust,
-Cargo, rustfmt and RCH. Source/API review and patch-application checks are not
-compiler evidence, native execution evidence, a benchmark, or release approval.
+These tests are not a benchmark.
 
 This does not implement cross-entry restart dependencies, live mutation of a
 compiled child topology, durable supervision recovery, or complete OTP semantics.

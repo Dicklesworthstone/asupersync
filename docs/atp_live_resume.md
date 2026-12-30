@@ -257,11 +257,13 @@ failed factories, authentication refusal, changed offers, lost Proof, commit
 drain, actual file publication, and buffered hello/epoch handoff. Three additional
 unit tests cover configuration, retained credit ownership and key separation.
 
-These tests were authored without an available Rust/Cargo/RCH runner and have
-**not been compiled or executed** in that environment. Execute the repository's
-authorized validation lanes before treating this as runtime or durability proof.
-Shared-port routing is implemented, but the `atpd-live` CLI is not yet a resume
-route. The profile does not serialize session state, resume after process exit,
-recover arbitrary application side effects, or guarantee exactly-once effects
-across crashes. The file sink's trusted-directory and retained-plaintext-alias
+These tests are no proof of durability across a power loss.
+`atpd-live` offers this profile on the command line: `receive-resumable` and
+`send-resumable` for one transfer ([guide](./atpd_live_resume_cli.md)), and
+`serve-resumable` for several clients on one port
+([guide](./atpd_live_shared_resume.md)). The profile by itself does not serialize
+session state or resume after process exit; the journals of the
+[receiver](./atpd_receiver_journal.md) and the [sender](./atpd_sender_journal.md)
+add that. It does not recover arbitrary application side effects or guarantee
+exactly-once effects across crashes. The file sink's trusted-directory and retained-plaintext-alias
 requirements remain unchanged.
