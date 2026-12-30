@@ -752,6 +752,72 @@
       "support_class": "terminology",
       "blocker_bead_id": "",
       "notes": "Comment on the non-Windows suppress_windows_udp_connection_reset no-op, describing a deliberate platform-conditional shim rather than unfinished work. Adjudicated under asupersync-pzfwf5, which narrows the matching no-mock allowlist entry to the same comment."
+    },
+    {
+      "id": "src-mysql-rsa-exchange-refused",
+      "paths": [
+        "src/database/mysql.rs"
+      ],
+      "terms": [
+        "RSA exchange without TLS is not implemented"
+      ],
+      "disposition": "unsupported-fail-closed",
+      "support_class": "explicitly_unsupported",
+      "blocker_bead_id": "",
+      "notes": "The client supports sha256_password over TLS only. Without TLS validate_sha256_password_auth returns an error before any password byte is sent."
+    },
+    {
+      "id": "src-distributed-bridge-first-node-name",
+      "paths": [
+        "src/distributed/bridge.rs"
+      ],
+      "terms": [
+        "The record began to count under a placeholder"
+      ],
+      "disposition": "documented-deferred-surface",
+      "support_class": "internal_bookkeeping",
+      "blocker_bead_id": "",
+      "notes": "A region bridge counts under a provisional node name until set_local_node names it, and the comment says that its counts are dropped then. Nothing is unfinished."
+    },
+    {
+      "id": "src-http-unix-peer-address",
+      "paths": [
+        "src/http/h1/listener.rs",
+        "src/http/h2/listener.rs"
+      ],
+      "terms": [
+        "UNIX_PEER_PLACEHOLDER"
+      ],
+      "disposition": "documented-deferred-surface",
+      "support_class": "internal_bookkeeping",
+      "blocker_bead_id": "",
+      "notes": "The name of the constant address under which the connection manager counts all peers of a Unix-domain listener, which have no socket address."
+    },
+    {
+      "id": "src-atp-quic-path-migration-refused",
+      "paths": [
+        "src/net/atp/transport_quic/native_link.rs"
+      ],
+      "terms": [
+        "QUIC path migration is not implemented here"
+      ],
+      "disposition": "unsupported-fail-closed",
+      "support_class": "explicitly_unsupported",
+      "blocker_bead_id": "",
+      "notes": "The live ATP link drops every datagram from an address other than the authenticated one before it parses it."
+    },
+    {
+      "id": "src-atp-tcp-delta-size-preflight",
+      "paths": [
+        "src/net/atp/transport_tcp/mod.rs"
+      ],
+      "terms": [
+        "so the preflight placeholder has"
+      ],
+      "disposition": "documented-deferred-surface",
+      "support_class": "internal_bookkeeping",
+      "blocker_bead_id": "",
+      "notes": "The size check of a delta manifest runs before the hashes exist. It encodes a value of the same length in their place, and the real manifest has the real hashes."
     }
   ]
 }
