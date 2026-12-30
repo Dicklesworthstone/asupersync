@@ -490,7 +490,16 @@ class HostDatagrams {
 }
 globalThis.WebTransport = HostDatagrams;
 const turn = () => new Promise(resolve => setImmediate(resolve));
-const runtime = ok(core.runtime_create());
+// Without a grant for the origin, nothing reaches the host.
+const ungranted = ok(core.runtime_create());
+const outside = ok(core.scope_enter({ parent: ungranted }));
+const denied = core.webtransport_open({ scope: outside, url: 'https://example.test/transport' });
+assert.equal(denied.failure?.code, 'capability_denied', JSON.stringify(denied));
+assert.equal(adapters.length, 0);
+ok(core.scope_close(outside));
+ok(core.runtime_close(ungranted));
+const runtime = ok(core.runtime_create({
+  webTransportAuthority: { allowedOrigins: ['https://example.test'] } }));
 const scope = ok(core.scope_enter({ parent: runtime, label: 'facade-boundaries' }));
 const session = ok(core.webtransport_open({ scope, url: 'https://example.test/transport' }));
 await turn();
@@ -519,6 +528,11 @@ await turn();
 const failingHost = adapters.at(-1);
 ok(core.webtransport_send({ session: failing, value: 'probe' }));
 await turn();
+// The cause is delivered once, and then the session is gone.
+assert.deepEqual(core.webtransport_recv({ session: failing }), { outcome: 'err', failure: {
+  code: 'internal_failure', recoverability: 'transient',
+  message: 'webtransport datagram write failed: datagram refused',
+}});
 rejected(core.webtransport_recv({ session: failing }), 'recv', 'unknown WebTransport session handle');
 assert(failingHost.events.some(event => event[0] === 'transport-close' && event[1] === 'write_failure'));
 ok(core.scope_close(scope));
