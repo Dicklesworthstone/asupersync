@@ -3052,6 +3052,19 @@ PERIODIC_LANES = (
         expected_targets=("lib",),
         min_passed=32000,
     ),
+    # The unit tests inside the programs, which no `--lib` and no `--test` lane builds (bi2462.147.212). The parser
+    # counts all programs as one target, so only the floor notices when one of the larger ones ran none.
+    Periodic(
+        "program-units",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "--locked", "-p", "asupersync", "--no-fail-fast", "--features",
+            "cli,atp-cli,atpd-daemon,dependency-ledger,test-internals", "--bins", "--", "--test-threads=2",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=("lib",),
+        min_passed=500,
+    ),
     # This tree's entry macros on the published runtime 0.4.3, which accepts them (bi2462.190). The library's test
     # program runs them; the examples show that an explicit drain does not compile there.
     Periodic(
