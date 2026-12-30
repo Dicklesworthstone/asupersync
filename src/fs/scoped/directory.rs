@@ -93,6 +93,15 @@ where
     ///
     /// The supplied directory path has ordinary host path/symlink semantics.
     /// This is neither a consistent filesystem snapshot nor a sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Preserves the authority and admission errors of [`Self::run_io`]. A
+    /// cancellation that a worker checkpoint sees is `Io(Interrupted)`. Some
+    /// filesystems do not report file types with their entries, for example XFS
+    /// with `ftype=0` and some NFS and FUSE mounts. There an entry that is
+    /// removed before its type is queried fails the listing with `Io(NotFound)`,
+    /// the kind that a missing directory has.
     pub async fn read_dir_bounded(
         &self,
         path: impl Into<PathBuf>,
@@ -112,8 +121,7 @@ where
     }
 }
 
-// Shared by single-directory enumeration and recursive traversal. The budget
-// counts all discovered entries, so a traversal cannot reset it per directory.
+// Counts the entries and path bytes of one operation against its limits.
 pub(super) struct DirectoryBudget {
     limits: DirectoryReadLimits,
     entries: usize,

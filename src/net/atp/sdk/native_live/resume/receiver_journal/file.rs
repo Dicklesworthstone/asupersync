@@ -48,7 +48,10 @@ type Job<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send>>;
 /// Explicit persistent storage ceilings; neither is reset on reopen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReceiverFileLimits {
-    /// Maximum data-file length, independent of the journal byte budget.
+    /// Maximum data-file length. The journal budget is separate and can end a
+    /// transfer earlier with `StorageFull`: this profile also writes the plaintext
+    /// of every epoch to the journal, so its 128 MiB carry about 126 MiB of data.
+    /// [`ReceiverCompactFileLimits`] is the profile for larger transfers.
     pub max_data_bytes: u64,
     /// Maximum distinct snapshots, including intent and completion records.
     pub max_snapshots: u32,
@@ -725,8 +728,9 @@ pub struct ReceiverJournalFile {
 /// Non-owning observation of the latest confirmed journal checkpoint.
 ///
 /// Keep this before moving a file pair into a standalone or shared receiver.
-/// It cannot write, bind, retry, publish, or release the owner's locks. Clones
-/// do not prolong the data/WAL lifetime, and reads never wait on its state mutex.
+/// It cannot write, bind, retry, publish, or release the owner's locks. Only a
+/// running [`Self::checkpoint`] call can keep the data/WAL open and locked after
+/// its owner, until the call returns. Reads never wait on its state mutex.
 /// A checkpoint is historical local state, not a peer acknowledgment or
 /// evidence that all current work is durable. On reopen, retained data still
 /// requires the normal restoration content checks.
@@ -785,7 +789,7 @@ impl fmt::Debug for ReceiverJournalFile {
 }
 impl ReceiverJournalFile {
     /// Observe confirmed WAL state after this owner moves into a receiver.
-    /// The observer does not extend file-lock ownership or expose mutable state.
+    /// The observer does not own the files or expose mutable state.
     #[must_use]
     pub fn observer(&self) -> ReceiverJournalObserver {
         ReceiverJournalObserver {

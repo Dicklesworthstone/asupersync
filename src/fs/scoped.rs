@@ -56,7 +56,8 @@ pub enum ScopedFsError {
     Admission(SpawnError),
     /// The child was refused, cancelled before execution, or panicked.
     Join(JoinError),
-    /// The operation returned an actual filesystem error.
+    /// The operation returned an I/O error. A checkpoint of its own that sees
+    /// the cancellation is one as well, of kind `Interrupted`.
     Io(io::Error),
 }
 

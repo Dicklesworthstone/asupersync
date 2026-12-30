@@ -108,6 +108,9 @@ keeps pending payloads in two reusable slots in a fixed **131,328-byte** private
 intent file; the WAL records metadata and cryptographic commitments. Completed
 historical payloads are revalidated against their original data offsets on
 reopen. This avoids accumulating a second payload copy throughout WAL history.
+Without `--intent` the WAL keeps that second copy, so `--max-journal-bytes` also
+limits the transfer: the 16 MiB of the first example carry less than 16 MiB of data,
+and the largest possible WAL, 128 MiB, about 126 MiB.
 
 ```sh
 atpd-live receive-journaled \
@@ -131,6 +134,15 @@ With full 64 KiB epochs, the compact format needs 131,075 snapshots and
 `epoch_bytes`, `max_transfer_bytes`, and the client's retained-data limits to
 cover the intended transfer. These are format bounds, not an executed 4 GiB
 transfer measurement. Smaller epochs and reconnects consume more records.
+
+`operation_timeout_secs` also bounds two passes over the whole data file: the
+check of the retained bytes when `resume-receiver` starts, and the final check
+before the commit, during which the sender waits for the Proof under its own
+`operation_timeout_secs`. Set it on both sides to more than the time that
+hashing the largest transfer takes on the receiver's disk. 30 seconds for 4 GiB
+need 143 MB/s. If the first pass runs out of time, the restart fails and leaves
+the files as they are. If the second does, the receiver still finishes the
+commit, but the Proof has to go out on another attempt.
 
 The intent path must be distinct from the WAL and data paths, outside the inbox,
 and inside an already private directory. All three files are create-only and
