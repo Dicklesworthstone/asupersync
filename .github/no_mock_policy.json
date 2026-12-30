@@ -308,17 +308,6 @@
       ]
     },
     {
-      "pattern": "src/atp/writer.rs",
-      "category": "production_stub",
-      "owner": "runtime-core",
-      "reason": "The sentence says that `finalize` refuses instead of making up a proof.",
-      "revisit_condition": "Revisit when the sentence changes; any other flagged line in this file fails the gate.",
-      "replacement_issue": "asupersync-5yx8sq",
-      "justified_text": [
-        "^\\s*/// rather than fabricate a mock `TransferProof` for an unperformed transfer$"
-      ]
-    },
-    {
       "pattern": "src/cx/dynamic_supervisor/worker.rs",
       "category": "production_stub",
       "owner": "runtime-core",

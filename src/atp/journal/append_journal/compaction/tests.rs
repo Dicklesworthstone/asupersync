@@ -1,4 +1,4 @@
-//! Retention/reopen tests exercise real encoded generations, not a mock log.
+//! Retention/reopen tests exercise real encoded generations in real files.
 
 use super::*;
 use crate::atp::journal::{ChunkState, recover_journal_and_bitmap};

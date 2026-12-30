@@ -1848,7 +1848,7 @@ mod journaled_tests {
                 .write(catalog.clone(), b"existing catalog".to_vec())
                 .await
                 .unwrap();
-            // A real filesystem refusal, not a sleep or successful mock barrier.
+            // The filesystem itself refuses here. No sleep and no injected barrier is involved.
             assert!(
                 cx.scoped_fs()
                     .run_io(move |_| {

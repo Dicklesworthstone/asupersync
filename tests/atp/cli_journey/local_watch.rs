@@ -800,7 +800,7 @@ fn local_watch_argument_authority_and_finite_apply_limits_refuse_before_initiali
     for flags in [
         &[][..],
         &["--max-applications", "1"][..],
-        &["--staging-dir", "PLACEHOLDER"][..],
+        &["--staging-dir", "<staging>"][..],
         &["--allow-overwrite"][..],
         &["--allow-permission-change"][..],
         &["--allow-delete"][..],

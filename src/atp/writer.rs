@@ -434,7 +434,7 @@ impl AtpWriter {
     ///
     /// The legacy writer has no network transport and transmits no bytes to
     /// `remote_peer`. It refuses with `AtpError::Policy(PolicyError::FeatureDisabled)`
-    /// rather than fabricate a mock `TransferProof` for an unperformed transfer
+    /// rather than fabricate a `TransferProof` for an unperformed transfer
     /// (asupersync-txa7vi). Use `crate::net::atp::sdk`.
     pub async fn finalize(&mut self, cx: &Cx) -> AtpOutcome<TransferProof> {
         cx.trace("atp_writer_finalize");
@@ -877,7 +877,7 @@ impl AtpSink {
     ///
     /// The legacy sink has no network transport and transmits no bytes to
     /// `remote_peer`. It refuses with `AtpError::Policy(PolicyError::FeatureDisabled)`
-    /// rather than fabricate a mock `TransferProof` for an unperformed transfer
+    /// rather than fabricate a `TransferProof` for an unperformed transfer
     /// (asupersync-txa7vi). Use `crate::net::atp::sdk`.
     pub async fn close(mut self, cx: &Cx) -> AtpOutcome<TransferProof> {
         self.writer.finalize(cx).await
