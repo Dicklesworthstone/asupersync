@@ -34,7 +34,9 @@
 #![allow(clippy::significant_drop_tightening)]
 
 use super::client::{Message, MessageAssembler, WebSocket, WebSocketConfig, WsCancelWakerGuard};
-use super::close::{CloseDeadline, CloseHandshake, CloseReason, CloseState, close_timeout_error};
+use super::close::{
+    CloseDeadline, CloseHandshake, CloseReason, CloseState, close_timeout_error, offer_last_output,
+};
 use super::frame::{Frame, FrameCodec, Opcode, WsError};
 use crate::bytes::{Bytes, BytesMut};
 use crate::codec::Decoder;
@@ -155,6 +157,45 @@ impl<IO> WebSocketShared<IO> {
             ));
         }
         Ok(())
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> WebSocketShared<IO> {
+    /// Fails the connection, as the unsplit `WebSocket` does. `holds_permit`
+    /// says that the caller is the writer and has not begun its frame.
+    ///
+    /// Another writer may be in the middle of a frame. Its unsent tail is in
+    /// `write_buf` then, and the Close is queued behind it for that writer to
+    /// send. With nothing in `write_buf` that writer sends nothing more, or
+    /// the place of its frame is unknown here, and the peer gets no Close.
+    ///
+    /// The caller broadcasts `close_changed` once it has released the lock:
+    /// the other half may be parked on this transport.
+    fn fail_connection(&mut self, reason: CloseReason, op_cx: Option<&Cx>, holds_permit: bool) {
+        let between_frames = holds_permit || !self.writer_active;
+        let mut encoded = BytesMut::new();
+        if (between_frames || !self.write_buf.is_empty())
+            && self.close_handshake.is_open()
+            && let Some(close) = reason.failure_frame()
+            && self
+                .codec
+                .encode_with_entropy(
+                    &close,
+                    &mut encoded,
+                    op_cx.map_or_else(|| self.entropy.as_ref(), Cx::entropy),
+                )
+                .is_ok()
+            && self
+                .config
+                .check_outbound_write_budget(0, encoded.len())
+                .is_ok()
+        {
+            self.write_buf.extend_from_slice(&encoded);
+            if between_frames {
+                offer_last_output(&mut self.io, &mut self.write_buf);
+            }
+        }
+        self.force_close(reason);
     }
 }
 
@@ -822,7 +863,7 @@ async fn write_owned_buf_with_permit_inner<IO: AsyncWrite + Unpin>(
     if buf.is_empty() {
         return Ok(());
     }
-    check_shared_outbound_write_budget(shared, 0, buf.len())?;
+    check_shared_outbound_write_budget(shared, op_cx, buf.len())?;
 
     let is_open = shared.lock().close_handshake.is_open();
     // The read half can receive and queue a Close while this send waits for
@@ -919,17 +960,24 @@ async fn write_owned_buf_with_permit_inner<IO: AsyncWrite + Unpin>(
     Ok(())
 }
 
-fn check_shared_outbound_write_budget<IO>(
+/// Admits a whole frame of `attempted` bytes. The caller holds the write permit
+/// and has flushed what earlier writes retained.
+fn check_shared_outbound_write_budget<IO: AsyncWrite + Unpin>(
     shared: &Arc<Mutex<WebSocketShared<IO>>>,
-    pending: usize,
+    op_cx: Option<&Cx>,
     attempted: usize,
 ) -> Result<(), WsError> {
     let mut guard = shared.lock();
-    if let Err(err) = guard.config.check_outbound_write_budget(pending, attempted) {
-        close_shared_after_outbound_backpressure(&mut guard);
-        return Err(err);
+    let Err(err) = guard.config.check_outbound_write_budget(0, attempted) else {
+        return Ok(());
+    };
+    if let Some(reason) = guard.config.slow_consumer_close_reason() {
+        guard.fail_connection(reason, op_cx, true);
+        let changed = Arc::clone(&guard.close_changed);
+        drop(guard);
+        changed.notify_waiters();
     }
-    Ok(())
+    Err(err)
 }
 
 fn close_shared_after_outbound_backpressure<IO>(shared: &mut WebSocketShared<IO>) {
@@ -1216,27 +1264,18 @@ where
                         continue;
                     }
                     Err(err) => {
-                        // RFC 6455 §7.1.7, as for push_frame below.
-                        let mut shared = self.shared.lock();
-                        shared.codec.poison();
-                        shared.force_close(CloseReason::new(err.as_close_code(), None));
+                        self.fail_connection(cx, &err);
                         return Err(err);
                     }
                 }
             }
 
             // Try to decode a frame from the buffer
-            let maybe_frame = {
+            let decoded = {
                 let shared = &mut *self.shared.lock();
-                let (codec, read_buf) = (&mut shared.codec, &mut shared.read_buf);
-                match codec.decode(read_buf) {
-                    Ok(frame) => frame,
-                    Err(error) => {
-                        shared.force_close(CloseReason::new(error.as_close_code(), None));
-                        return Err(error);
-                    }
-                }
+                shared.codec.decode(&mut shared.read_buf)
             };
+            let maybe_frame = decoded.inspect_err(|error| self.fail_connection(cx, error))?;
 
             if let Some(frame) = maybe_frame {
                 // Handle control frames
@@ -1296,12 +1335,7 @@ where
                             Ok(Some(msg)) => return Ok(Some(msg)),
                             Ok(None) => {}
                             Err(err) => {
-                                // RFC 6455 §7.1.7: a failed connection processes
-                                // no further peer data, including frames already
-                                // buffered behind the violation.
-                                let mut shared = self.shared.lock();
-                                shared.codec.poison();
-                                shared.force_close(CloseReason::new(err.as_close_code(), None));
+                                self.fail_connection(cx, &err);
                                 return Err(err);
                             }
                         }
@@ -1380,6 +1414,21 @@ where
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.shared.lock().close_handshake.is_closed()
+    }
+
+    /// Fails the connection after the peer broke the protocol. RFC 6455
+    /// §7.1.7: no further peer data is processed, including frames already
+    /// buffered behind the violation. A send whose frame the transport has not
+    /// begun to take ends too.
+    fn fail_connection(&self, cx: &Cx, error: &WsError) {
+        let changed = {
+            let shared = &mut *self.shared.lock();
+            shared.codec.poison();
+            let reason = CloseReason::new(error.as_close_code(), None);
+            shared.fail_connection(reason, Some(cx), false);
+            Arc::clone(&shared.close_changed)
+        };
+        changed.notify_waiters();
     }
 
     fn fail_heartbeat(&self) {

@@ -18,6 +18,15 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A WebSocket peer learns why its connection failed (`asupersync-5aioka`)**: when the peer broke
+    the protocol, `recv` returned the error and the connection ended without a word. The client, the
+    server and the split halves now send a Close frame first, with 1002, 1007 or 1009 (RFC 6455
+    section 7.1.7). `SlowConsumerPolicy::CloseWithTryAgainLater` sends its 1013, which it only
+    recorded. The Close is sent if the transport takes it at once and it fits
+    `max_pending_write_bytes`; no call waits for it, and the returned errors are the same. A split
+    `send` whose frame the transport has not begun to take ends when the receive fails; it waited
+    until the peer read. The documentation of `CloseConfig::close_on_drop` said that a dropped
+    connection sends a Close. It never did, and the text says so now.
   - **The scheduler benchmarks no longer time the teardown (`asupersync-9x9yw5`)**: the routines of
     `next_task_hotpath` and `cancel_drain_bench` dropped the runtime state inside the timing. They
     return it now, and `cancel_drain_bench` measures its teardown as `teardown/records` and

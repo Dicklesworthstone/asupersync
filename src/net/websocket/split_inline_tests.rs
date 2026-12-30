@@ -3703,3 +3703,140 @@ fn split_transport_calls_clone_the_task_waker_at_most_once_each() {
     assert!(state.heartbeat_writer.is_none());
     assert_eq!(state.io.written, b"queued");
 }
+
+/// Split halves with the server's codec, so that no frame they send is masked.
+fn split_server(io: TestIo) -> (WebSocketRead<TestIo>, WebSocketWrite<TestIo>) {
+    let (read, write) = WebSocket::from_upgraded(io, WebSocketConfig::default()).split();
+    read.shared.lock().codec = FrameCodec::server();
+    (read, write)
+}
+
+/// A text frame that is not UTF-8, from a client.
+fn invalid_text() -> Vec<u8> {
+    encode_client_frame_with_entropy(
+        &Frame::text(vec![0xFF, 0xFE]),
+        &FixedEntropy([0x11, 0x22, 0x33, 0x44]),
+    )
+}
+
+// br-asupersync-5aioka item 5, as on the unsplit client: the peer learns why
+// the connection ends. A dropped send may have left the tail of its frame, and
+// the Close goes behind it.
+#[test]
+fn a_failed_receive_sends_its_close_behind_a_dropped_sends_tail() {
+    let cx = Cx::for_testing();
+    let frame = Frame::binary(vec![0xCD; 1000]);
+    for sent_before in [false, true] {
+        let mut io = TestIo::new(invalid_text());
+        if sent_before {
+            io = io.with_partial_first_write(2);
+        }
+        let (mut read, write) = split_server(io);
+        let mut expected = Vec::new();
+        if sent_before {
+            let mut send = Box::pin(write.send_frame(&frame));
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(send.as_mut().poll(&mut task).is_pending());
+            drop(send);
+            assert!(!read.shared.lock().write_buf.is_empty(), "a tail is left");
+            expected = encode_server_frame(frame.clone());
+        }
+        let received = future::block_on(read.recv(&cx));
+        assert!(
+            matches!(received, Err(WsError::InvalidUtf8)),
+            "{received:?}"
+        );
+        assert!(write.is_closed());
+        expected.extend(encode_server_frame(Frame::close(Some(1007), None)));
+        assert_eq!(read.shared.lock().io.written, expected);
+    }
+}
+
+// A writer in the middle of its frame sends the Close behind it, as it does
+// with the echo of a peer's Close.
+#[test]
+fn a_failed_receive_leaves_its_close_to_a_writer_in_mid_frame() {
+    let cx = Cx::for_testing();
+    let frame = Frame::binary(vec![0xAB; 1000]);
+    let (mut read, write) = split_server(TestIo::new(invalid_text()).with_partial_first_write(100));
+    let mut task = Context::from_waker(Waker::noop());
+    let mut send = Box::pin(write.send_frame(&frame));
+    assert!(send.as_mut().poll(&mut task).is_pending());
+    assert_eq!(read.shared.lock().io.written.len(), 100);
+
+    let received = std::pin::pin!(read.recv(&cx)).poll(&mut task);
+    assert!(
+        matches!(received, Poll::Ready(Err(WsError::InvalidUtf8))),
+        "the receive does not wait for the writer: {received:?}"
+    );
+    assert_eq!(
+        read.shared.lock().io.written.len(),
+        100,
+        "nothing in between"
+    );
+    future::block_on(send).expect("the frame that has begun is finished");
+    let mut expected = encode_server_frame(frame);
+    expected.extend(encode_server_frame(Frame::close(Some(1007), None)));
+    assert_eq!(read.shared.lock().io.written, expected);
+}
+
+// The transport has taken nothing of this send's frame and never will. The
+// send was not woken and waited for the peer to read.
+#[test]
+fn a_failed_receive_ends_a_send_that_has_not_begun() {
+    let cx = Cx::for_testing();
+    let (mut read, mut write) = split_server(TestIo::new(invalid_text()).with_stalled_writes());
+    let wake = CountingWake::new();
+    let waker = Waker::from(Arc::clone(&wake));
+    let mut send = Box::pin(write.send(&cx, Message::text("parked")));
+    assert!(
+        send.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    assert!(
+        read.shared.lock().writer_active,
+        "the send holds the permit"
+    );
+    let before = wake.count();
+
+    let received = future::block_on(read.recv(&cx));
+    assert!(
+        matches!(received, Err(WsError::InvalidUtf8)),
+        "{received:?}"
+    );
+    assert!(wake.count() > before, "the parked send is woken");
+    let ended = send.as_mut().poll(&mut Context::from_waker(&waker));
+    assert!(
+        matches!(&ended, Poll::Ready(Err(WsError::Io(error))) if error.kind() == io::ErrorKind::NotConnected),
+        "{ended:?}"
+    );
+    drop(send);
+    let state = read.shared.lock();
+    assert!(state.io.written.is_empty());
+    assert!(
+        state.write_buf.is_empty(),
+        "no later call finds a Close to flush"
+    );
+    assert!(!state.writer_active);
+}
+
+#[test]
+fn the_split_close_policy_sends_its_1013() {
+    let config = WebSocketConfig::default()
+        .max_pending_write_bytes(64)
+        .slow_consumer_policy(super::super::SlowConsumerPolicy::CloseWithTryAgainLater);
+    let (read, mut write) = WebSocket::from_upgraded(TestIo::new(vec![]), config).split();
+    read.shared.lock().codec = FrameCodec::server();
+    let refused = future::block_on(write.send(&Cx::for_testing(), Message::binary(vec![0; 100])));
+    assert!(matches!(refused, Err(WsError::OutboundBufferFull { .. })));
+    assert!(write.is_closed());
+    let close = Frame::close(Some(1013), Some("outbound write buffer full"));
+    let state = read.shared.lock();
+    assert_eq!(
+        state.io.written,
+        encode_server_frame(close),
+        "the Close alone, no byte of the refused frame"
+    );
+    assert!(!state.writer_active);
+}

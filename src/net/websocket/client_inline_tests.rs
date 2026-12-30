@@ -1812,3 +1812,80 @@ fn a_pending_receive_stores_its_read_buffer_once() {
     let size = std::mem::size_of_val(&receive);
     assert!(size <= 6 * 1024, "a pending receive holds {size} bytes");
 }
+
+// br-asupersync-5aioka item 5: a failed connection ended without a word, so
+// the peer could not tell a protocol error from a lost connection. RFC 6455
+// section 7.1.7: send a Close frame with the status code first.
+#[test]
+fn a_failed_receive_sends_one_close_with_its_code() {
+    let entropy = FixedEntropy([0x0A, 0x0B, 0x0C, 0x0D]);
+    let cx = test_cx_with_entropy(Arc::new(entropy));
+    let masked = encode_client_frame_with_entropy(&Frame::text("masked"), &entropy);
+    for (wire, code) in [
+        (masked, 1002),
+        (encode_server_frame(Frame::text(vec![0xFF, 0xFE])), 1007),
+        (encode_server_frame(Frame::binary(vec![0; 64])), 1009),
+    ] {
+        let config = WebSocketConfig::default().max_frame_size(32);
+        let mut ws = WebSocket::from_upgraded(TestIo::with_read_data(wire), config);
+        future::block_on(ws.recv(&cx)).expect_err("the peer broke the protocol");
+        assert!(ws.is_closed());
+        let close = encode_client_frame_with_entropy(&Frame::close(Some(code), None), &entropy);
+        assert_eq!(ws.io.written, close, "one Close with {code}");
+
+        future::block_on(ws.recv(&cx)).expect_err("a failed connection stays failed");
+        assert_eq!(ws.io.written, close, "nothing follows the Close");
+    }
+}
+
+// The peer may have stopped reading. Neither the error nor a later call waits
+// for it, and a Close that did not go out at once does not go out later.
+#[test]
+fn a_failed_receive_does_not_wait_for_its_close() {
+    let cx = test_cx_with_entropy(Arc::new(FixedEntropy([1, 2, 3, 4])));
+    let bad = encode_server_frame(Frame::text(vec![0xFF]));
+    let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+    for (io, taken) in [
+        (
+            TestIo::with_read_data(bad.clone()).with_pending_first_write(),
+            0,
+        ),
+        (
+            TestIo::with_read_data(bad.clone()).with_partial_first_write(3),
+            3,
+        ),
+        (TestIo::with_read_data(bad).with_write_failure(), 0),
+    ] {
+        let mut ws = WebSocket::from_upgraded(io, WebSocketConfig::default());
+        for attempt in 0..2 {
+            let received = std::pin::pin!(ws.recv(&cx)).poll(&mut task);
+            assert!(
+                matches!(received, Poll::Ready(Err(_))),
+                "attempt {attempt}: {received:?}"
+            );
+            assert_eq!(ws.io.written.len(), taken, "attempt {attempt}");
+            assert!(ws.write_buf.is_empty(), "attempt {attempt}");
+        }
+    }
+}
+
+// `CloseWithTryAgainLater` documents a failure with 1013, and the peer never
+// saw one.
+#[test]
+fn the_close_policy_sends_its_1013() {
+    let entropy = FixedEntropy([0x21, 0x22, 0x23, 0x24]);
+    let cx = test_cx_with_entropy(Arc::new(entropy));
+    let config = WebSocketConfig::default()
+        .max_pending_write_bytes(64)
+        .slow_consumer_policy(SlowConsumerPolicy::CloseWithTryAgainLater);
+    let mut ws = WebSocket::from_upgraded(TestIo::new(), config);
+    let refused = future::block_on(ws.send(&cx, Message::binary(vec![0; 100])));
+    assert!(matches!(refused, Err(WsError::OutboundBufferFull { .. })));
+    assert!(ws.is_closed());
+    let close = Frame::close(Some(1013), Some("outbound write buffer full"));
+    assert_eq!(
+        ws.io.written,
+        encode_client_frame_with_entropy(&close, &entropy),
+        "the Close alone, no byte of the refused frame"
+    );
+}

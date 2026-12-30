@@ -181,6 +181,16 @@ fn incoming_wire(input: Input, masked: bool) -> Vec<u8> {
     }
 }
 
+/// The status code that tells the peer why its input failed the connection.
+fn failure_code(input: Input) -> u16 {
+    match input {
+        Input::Expansion | Input::EncodedLimit => 1009,
+        Input::InvalidText => 1007,
+        Input::InvalidDeflate | Input::RsvContinuation | Input::RsvControl | Input::Legacy => 1002,
+        Input::Valid => unreachable!(),
+    }
+}
+
 // The same expected user-visible behavior is exercised through all three
 // public receivers; the protocol bytes and error expectations are independent.
 macro_rules! exercise_receiver {
@@ -219,6 +229,10 @@ fn raw_scenario(workers: usize, role: Role, input: Input) {
         if matches!(input, Input::Valid) {
             assert_eq!(control(&mut peer, !server), (10, b"probe".to_vec()));
             assert_eq!(control(&mut peer, !server), (8, vec![0x03, 0xe8]));
+        } else {
+            // RFC 6455 section 7.1.7: a Close with the reason, then the end.
+            let code = failure_code(input).to_be_bytes().to_vec();
+            assert_eq!(control(&mut peer, !server), (8, code), "{role:?} {input:?}");
         }
         let mut byte = [0];
         assert_eq!(peer.read(&mut byte).expect("transport EOF"), 0);
@@ -745,6 +759,8 @@ fn large_invalid_text_scenario(workers: usize, role: Role) {
             );
         }
         peer.write_all(&wire).unwrap();
+        let code = 1007_u16.to_be_bytes().to_vec();
+        assert_eq!(control(&mut peer, !server), (8, code), "{role:?}");
         let mut byte = [0];
         assert_eq!(peer.read(&mut byte).expect("transport EOF"), 0);
     });

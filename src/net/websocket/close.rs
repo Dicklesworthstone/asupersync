@@ -15,6 +15,14 @@
 //! - Cancellation closes with `CloseConfig::cancellation_code` (GoingAway, 1001, by default)
 //! - Partial close is handled gracefully
 //!
+//! # Failing a connection
+//!
+//! When the peer breaks the protocol, the receive that finds it returns the
+//! error and the connection is closed without a handshake. The peer first gets
+//! a Close frame with the code of [`WsError::as_close_code`], as RFC 6455
+//! section 7.1.7 asks, if the transport takes it at once. Nothing waits for a
+//! peer that does not read.
+//!
 //! # Example
 //!
 //! ```ignore
@@ -29,15 +37,16 @@
 //! ```
 
 use super::{CloseCode, Frame, Opcode, WsError};
-use crate::bytes::Bytes;
+use crate::bytes::{Bytes, BytesMut};
 use crate::cx::Cx;
+use crate::io::AsyncWrite;
 use crate::time::{Sleep, TimerDriverHandle};
 use crate::types::Time;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 const CLOSE_CODE_BYTES: usize = 2;
@@ -179,6 +188,15 @@ impl CloseReason {
         }
     }
 
+    /// The Close frame that tells the peer why this side fails the connection,
+    /// or `None` for a code that must not be sent, such as 1006 after a lost
+    /// transport.
+    pub(super) fn failure_frame(&self) -> Option<Frame> {
+        self.code
+            .is_some_and(CloseCode::is_sendable)
+            .then(|| self.to_frame())
+    }
+
     /// Returns the outbound wire close code when this reason can be sent
     /// without violating RFC 6455's send-side close-code rules.
     #[must_use]
@@ -297,7 +315,8 @@ impl CloseState {
 pub struct CloseConfig {
     /// Timeout for waiting for close response from peer.
     pub close_timeout: Duration,
-    /// Whether to send close frame on drop if still open.
+    /// Has no effect yet: a connection that is dropped while it is open ends
+    /// without a Close frame, whatever this says. Call `close` first.
     pub close_on_drop: bool,
     /// Default close code for cancellation.
     pub cancellation_code: CloseCode,
@@ -327,7 +346,7 @@ impl CloseConfig {
         self
     }
 
-    /// Set whether to send close on drop.
+    /// Set [`close_on_drop`](Self::close_on_drop), which has no effect yet.
     #[must_use]
     pub fn with_close_on_drop(mut self, enabled: bool) -> Self {
         self.close_on_drop = enabled;
@@ -442,6 +461,26 @@ pub(super) fn close_timeout_error() -> WsError {
         std::io::ErrorKind::TimedOut,
         "WebSocket close handshake timed out",
     ))
+}
+
+/// Offers the last output of a failed connection to the transport, once.
+///
+/// `output` is the unsent tail of an earlier frame, if there is one, and then
+/// the Close frame. The peer may have stopped reading, so neither the caller's
+/// error nor a later call waits for it: what the transport does not take now is
+/// dropped. No wakeup is wanted either, hence the no-op waker.
+pub(super) fn offer_last_output<IO: AsyncWrite + Unpin>(io: &mut IO, output: &mut BytesMut) {
+    let mut task = Context::from_waker(Waker::noop());
+    while !output.is_empty() {
+        match Pin::new(&mut *io).poll_write(&mut task, &output[..]) {
+            Poll::Ready(Ok(written)) if written > 0 => {
+                let _ = output.split_to(written);
+            }
+            _ => break,
+        }
+    }
+    let _ = Pin::new(io).poll_flush(&mut task);
+    output.clear();
 }
 
 /// Close handshake state machine.

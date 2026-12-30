@@ -24,6 +24,7 @@
 
 use super::close::{
     CloseConfig, CloseDeadline, CloseHandshake, CloseReason, CloseState, close_timeout_error,
+    offer_last_output,
 };
 use super::frame::{CloseCode, Frame, FrameCodec, Opcode, WsError};
 use super::handshake::{ClientHandshake, HandshakeError, HttpResponse, WsUrl};
@@ -345,6 +346,9 @@ pub enum SlowConsumerPolicy {
     /// Keep the connection open and report a typed error to the caller.
     Wait,
     /// Fail the connection with 1013 (Try Again Later) and report a typed error.
+    ///
+    /// The peer gets the Close frame if it fits the cap and the transport takes
+    /// it at once.
     CloseWithTryAgainLater,
 }
 
@@ -779,14 +783,17 @@ where
                     Err(err) => {
                         // RFC 6455 §7.1.7, as for push_frame below.
                         self.codec.poison();
-                        self.force_close(CloseReason::new(err.as_close_code(), None));
+                        self.fail_connection(
+                            CloseReason::new(err.as_close_code(), None),
+                            cx.entropy(),
+                        );
                         return Err(err);
                     }
                 }
             }
 
             let decoded = self.codec.decode(&mut self.read_buf).inspect_err(|error| {
-                self.force_close(CloseReason::new(error.as_close_code(), None));
+                self.fail_connection(CloseReason::new(error.as_close_code(), None), cx.entropy());
             })?;
             if let Some(frame) = decoded {
                 // Handle control frames
@@ -833,7 +840,10 @@ where
                             // no further peer data, including frames already
                             // buffered behind the violation.
                             self.codec.poison();
-                            self.force_close(CloseReason::new(err.as_close_code(), None));
+                            self.fail_connection(
+                                CloseReason::new(err.as_close_code(), None),
+                                cx.entropy(),
+                            );
                             return Err(err);
                         }
                     },
@@ -1289,7 +1299,10 @@ where
             .config
             .check_outbound_write_budget(self.write_buf.len(), encoded.len())
         {
-            self.close_after_outbound_backpressure();
+            // No byte of this frame is on the wire, so a Close can follow.
+            if let Some(reason) = self.config.slow_consumer_close_reason() {
+                self.fail_connection(reason, entropy);
+            }
             return Err(err);
         }
         self.write_frame_bytes_to_io_with_cx(op_cx, &mut encoded)
@@ -1300,6 +1313,24 @@ where
         if let Some(reason) = self.config.slow_consumer_close_reason() {
             self.force_close(reason);
         }
+    }
+
+    /// Fails the connection (RFC 6455 section 7.1.7). The peer gets a Close
+    /// frame with the reason if it fits the write cap and the transport takes
+    /// it at once.
+    fn fail_connection(&mut self, reason: CloseReason, entropy: &dyn EntropySource) {
+        if self.close_handshake.is_open()
+            && let Some(close) = reason.failure_frame()
+            && let Ok(encoded) = self.encode_frame_bytes_with_entropy(&close, entropy)
+            && self
+                .config
+                .check_outbound_write_budget(0, encoded.len())
+                .is_ok()
+        {
+            self.write_buf.extend_from_slice(&encoded);
+            offer_last_output(&mut self.io, &mut self.write_buf);
+        }
+        self.force_close(reason);
     }
 
     fn force_close(&mut self, reason: CloseReason) {

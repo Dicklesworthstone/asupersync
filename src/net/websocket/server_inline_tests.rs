@@ -2139,3 +2139,79 @@ fn recv_processes_no_data_after_an_assembly_failure() {
         );
     });
 }
+
+fn upgraded(io: TestIo, config: WebSocketConfig) -> ServerWebSocket<TestIo> {
+    let accept = AcceptResponse {
+        accept_key: String::new(),
+        protocol: None,
+        extensions: Vec::new(),
+    };
+    ServerWebSocket::from_upgraded(io, config, accept, &[])
+}
+
+// br-asupersync-5aioka item 5, as on the client: the peer learns why the
+// server ends the connection.
+#[test]
+fn a_failed_receive_sends_one_close_with_its_code() {
+    let cx = Cx::for_testing();
+    for (wire, code) in [
+        (encode_server_frame(Frame::text("unmasked")), 1002),
+        (encode_client_frame(Frame::text(vec![0xFF, 0xFE])), 1007),
+        (encode_client_frame(Frame::binary(vec![0; 64])), 1009),
+    ] {
+        let config = WebSocketConfig::default().max_frame_size(32);
+        let mut ws = upgraded(TestIo::with_read_data(wire), config);
+        future::block_on(ws.recv(&cx)).expect_err("the peer broke the protocol");
+        assert!(ws.is_closed());
+        let close = encode_server_frame(Frame::close(Some(code), None));
+        assert_eq!(ws.io.written, close, "one Close with {code}");
+
+        future::block_on(ws.recv(&cx)).expect_err("a failed connection stays failed");
+        assert_eq!(ws.io.written, close, "nothing follows the Close");
+    }
+}
+
+#[test]
+fn a_failed_receive_does_not_wait_for_its_close() {
+    let cx = Cx::for_testing();
+    let bad = encode_client_frame(Frame::text(vec![0xFF]));
+    let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut stalled = TestIo::with_read_data(bad.clone());
+    stalled.stall_writes = true;
+    for (io, taken) in [
+        (stalled, 0),
+        (
+            TestIo::with_read_data(bad.clone()).with_partial_first_write(3),
+            3,
+        ),
+        (TestIo::with_read_data(bad).with_write_failure(), 0),
+    ] {
+        let mut ws = upgraded(io, WebSocketConfig::default());
+        for attempt in 0..2 {
+            let received = std::pin::pin!(ws.recv(&cx)).poll(&mut task);
+            assert!(
+                matches!(received, Poll::Ready(Err(_))),
+                "attempt {attempt}: {received:?}"
+            );
+            assert_eq!(ws.io.written.len(), taken, "attempt {attempt}");
+            assert!(ws.write_buf.is_empty(), "attempt {attempt}");
+        }
+    }
+}
+
+#[test]
+fn the_close_policy_sends_its_1013() {
+    let config = WebSocketConfig::default()
+        .max_pending_write_bytes(64)
+        .slow_consumer_policy(SlowConsumerPolicy::CloseWithTryAgainLater);
+    let mut ws = upgraded(TestIo::new(), config);
+    let refused = future::block_on(ws.send(&Cx::for_testing(), Message::binary(vec![0; 100])));
+    assert!(matches!(refused, Err(WsError::OutboundBufferFull { .. })));
+    assert!(ws.is_closed());
+    let close = Frame::close(Some(1013), Some("outbound write buffer full"));
+    assert_eq!(
+        ws.io.written,
+        encode_server_frame(close),
+        "the Close alone, no byte of the refused frame"
+    );
+}
