@@ -746,6 +746,50 @@ fn split_recv_keeps_one_inline_copy_of_the_receive_operation() {
     );
 }
 
+#[test]
+fn split_send_keeps_one_inline_copy_of_the_write_operation() {
+    let websocket = WebSocket::from_upgraded(
+        TestIo::new(vec![]).with_stalled_writes(),
+        WebSocketConfig {
+            ping_interval: None,
+            ..WebSocketConfig::default()
+        },
+    );
+    let (_read, mut write) = websocket.split();
+    let cx = Cx::for_testing();
+    let mut encoded = BytesMut::new();
+    let operation = std::mem::size_of_val(&write_owned_buf_with_permit_inner(
+        &write.shared,
+        Some(&cx),
+        &mut encoded,
+        true,
+    ));
+    // What the close watch needs for itself, around an operation that stores nothing.
+    let watch = std::mem::size_of_val(&watch_split_close(
+        &write.shared,
+        Some(&cx),
+        std::pin::pin!(async { Ok::<_, WsError>(()) }),
+    ));
+    let watched = std::mem::size_of_val(&write_owned_buf_with_permit(
+        &write.shared,
+        Some(&cx),
+        &mut encoded,
+        true,
+    ));
+    assert!(
+        watched < watch + operation + operation / 2,
+        "a send must borrow its pinned write, not store it twice: \
+         watched={watched}, watch={watch}, operation={operation}"
+    );
+    let mut send = std::pin::pin!(write.send(&cx, Message::text("parked")));
+    assert!(
+        send.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending(),
+        "the measured future must reach the parked transport write"
+    );
+}
+
 // The read half echoes a peer Close while the write half's frame is parked
 // unsent. The writer appended its unsent tail after the queued echo, so
 // the wire carried X[..n], Close, X[n..] and the peer saw a corrupt frame
