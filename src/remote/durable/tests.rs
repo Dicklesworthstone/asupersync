@@ -1291,3 +1291,31 @@ fn real_reopened_journal_discovers_then_reconciles_without_reexecuting() {
         Err(DurableRemoteError::InDoubt)
     ));
 }
+
+// Between its fork and its exec a child has a duplicate of every descriptor, so a duplicate stands
+// for the child here. It must not keep the lock of an owner that is gone.
+#[test]
+fn a_journal_reopens_while_a_child_still_has_its_file() {
+    let (path, file) = linked_file();
+    let child = file.try_clone().unwrap();
+    drop(
+        DurableRemoteJournal::create::<Vec<u8>, Vec<u8>>(
+            file,
+            COMPUTATION,
+            APPLICATION_VERSION,
+            AuthKey::from_seed(99),
+            limits(),
+        )
+        .unwrap(),
+    );
+    let restored = DurableRemoteJournal::open::<Vec<u8>, Vec<u8>>(
+        open_file(&path),
+        COMPUTATION,
+        APPLICATION_VERSION,
+        AuthKey::from_seed(99),
+        limits(),
+    )
+    .unwrap();
+    assert_eq!(restored.status(), DurableRemoteJournalStatus::Writable);
+    drop(child);
+}

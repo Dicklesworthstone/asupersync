@@ -123,7 +123,7 @@ fn checkpoints() -> (ReceiverCheckpoint, ReceiverCheckpoint, ReceiverCheckpoint)
     (start, pending, stable)
 }
 fn append_data(store: &ReceiverJournalFile, bytes: &[u8]) {
-    (&store.storage.data).write_all(bytes).unwrap();
+    (&*store.storage.data).write_all(bytes).unwrap();
     store.storage.data.sync_all().unwrap();
 }
 
@@ -1422,6 +1422,58 @@ fn torn_tail_recovery_continues_after_partial_epoch_and_two_restarts() {
             assert_eq!(std::fs::read(&recovered).unwrap(), committed);
             assert_eq!(std::fs::read(&data).unwrap(), b"abcdefghijklmnopqrstuvwx");
             assert_eq!(std::fs::read(&journal).unwrap(), evidence);
+        }
+    }
+}
+
+// A child between its fork and its exec has such duplicates.
+#[test]
+fn a_pair_reopens_while_a_child_still_has_its_files() {
+    let (journal, data) = files();
+    let (start, pending, _) = checkpoints();
+    let store = ReceiverJournalFile::create_new(&journal, &data, limits()).unwrap();
+    store.storage.append(start).unwrap();
+    store.storage.append(pending).unwrap();
+    append_data(&store, b"abc");
+    drop(store);
+    // Only a reopened pair hands its history to a session.
+    let store = ReceiverJournalFile::open_existing(&journal, &data).unwrap();
+    let child = (
+        store.storage.state.lock().file.try_clone().unwrap(),
+        store.storage.data.try_clone().unwrap(),
+    );
+    drop(store.service_session().unwrap());
+    let reopened = ReceiverJournalFile::open_existing(&journal, &data).unwrap();
+    assert_eq!(reopened.checkpoint().unwrap().pending_bytes(), 8);
+    drop(child);
+}
+
+#[test]
+fn a_running_data_write_keeps_the_pair_locked_until_it_ends() {
+    let (journal, data) = files();
+    let (start, _, _) = checkpoints();
+    let store = ReceiverJournalFile::create_new(&journal, &data, limits()).unwrap();
+    store.storage.append(start).unwrap();
+    let sink = store.sink().unwrap();
+    // What a write on the blocking pool holds, also after its sink is dropped.
+    let running = Arc::clone(&sink.file.inner);
+    drop(sink);
+    drop(store);
+    let kind = |result: io::Result<ReceiverJournalFile>| result.err().map(|error| error.kind());
+    assert_eq!(
+        kind(ReceiverJournalFile::open_existing(&journal, &data)),
+        Some(io::ErrorKind::WouldBlock)
+    );
+    drop(running);
+    // A child of another test can have the descriptor for a moment longer.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match kind(ReceiverJournalFile::open_existing(&journal, &data)) {
+            None => break,
+            Some(io::ErrorKind::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::yield_now();
+            }
+            other => panic!("the ended write still holds the data file: {other:?}"),
         }
     }
 }

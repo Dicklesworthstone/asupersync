@@ -64,8 +64,7 @@ impl DurableRemoteJournal {
         now_millis: u64,
         publish: impl FnOnce() -> io::Result<()>,
     ) -> Result<DurableRemoteCompactionReport, DurableRemoteError> {
-        lock(&replacement)?;
-        self.core.compact(replacement, now_millis, publish)
+        self.core.compact(lock(replacement)?, now_millis, publish)
     }
 }
 

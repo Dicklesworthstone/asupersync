@@ -24,6 +24,7 @@ use crate::cx::Cx;
 use crate::fs::File as AsyncFile;
 use crate::io::AsyncWrite;
 use crate::runtime::spawn_blocking_io;
+use crate::util::locked_file::LockedFile;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -163,7 +164,7 @@ fn identity(file: &File, path: &Path, directory: &File, single_link: bool) -> io
 }
 
 struct State {
-    file: File,
+    file: LockedFile,
     latest: Option<ReceiverCheckpoint>,
     records: u32,
     bytes: u64,
@@ -175,7 +176,7 @@ struct Storage {
     journal_directory: File,
     data_path: PathBuf,
     data_directory: File,
-    data: File,
+    data: LockedFile,
     intent: Option<compact::Intent>,
     limits: ReceiverFileLimits,
     state: Mutex<State>,
@@ -213,7 +214,7 @@ fn frame_size(bytes: &[u8], records: u32, max_payload: usize) -> io::Result<Opti
     Ok((bytes.len() == 16).then(|| u32::from_be_bytes(lower) as usize))
 }
 
-fn hash_prefix(file: &mut File, mut remaining: u64) -> io::Result<Sha256> {
+fn hash_prefix(file: &mut impl Read, mut remaining: u64) -> io::Result<Sha256> {
     let mut digest = Sha256::new();
     let mut bytes = Zeroizing::new(vec![0; 65_536]);
     while remaining != 0 {
@@ -257,15 +258,15 @@ fn copy_torn_prefix(
     body_hash: [u8; 32],
     path: &Path,
     parent: &File,
-) -> io::Result<File> {
-    let mut output = OpenOptions::new()
+) -> io::Result<LockedFile> {
+    let output = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    output.try_lock().map_err(io::Error::from)?;
+    let mut output = LockedFile::try_lock(output).map_err(io::Error::from)?;
     identity(&output, path, parent, true)?;
     let body = length.min(state.bytes) - header.len() as u64;
     output.seek(SeekFrom::Start(header.len() as u64))?;
@@ -338,14 +339,14 @@ impl Storage {
             return Err(invalid());
         }
         // No automatic cleanup on partial creation failure. Each file is create-only.
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(create.is_some())
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&journal_path)?;
-        file.try_lock().map_err(io::Error::from)?;
+        let mut file = LockedFile::try_lock(file).map_err(io::Error::from)?;
         identity(&file, &journal_path, &journal_directory, true)?;
         let data = OpenOptions::new()
             .read(true)
@@ -354,7 +355,7 @@ impl Storage {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&data_path)?;
-        data.try_lock().map_err(io::Error::from)?;
+        let data = LockedFile::try_lock(data).map_err(io::Error::from)?;
         identity(&data, &data_path, &data_directory, true)?;
         let intent = intent_path
             .as_ref()
@@ -1166,6 +1167,15 @@ struct ReceiverFileSink {
     job: Option<Job<()>>,
     failed: bool,
     terminal: Option<Result<(), Failure>>,
+}
+impl Drop for ReceiverFileSink {
+    fn drop(&mut self) {
+        // A write that has begun goes on after this drop. No other owner may lock the data before
+        // it ends, so then only closing the last descriptor unlocks it.
+        if Arc::get_mut(&mut self.file.inner).is_none() {
+            self.storage.data.unlock_only_by_closing();
+        }
+    }
 }
 impl AsyncWrite for ReceiverFileSink {
     fn poll_write(

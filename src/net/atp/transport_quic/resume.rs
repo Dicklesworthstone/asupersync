@@ -138,6 +138,7 @@ mod storage {
     use crate::atp::object::ObjectId;
     use crate::security::{AuthKey, AuthenticationTag};
     use crate::types::Outcome;
+    use crate::util::locked_file::LockedFile;
     use parking_lot::Mutex;
     use std::fs::{File, OpenOptions};
     use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -156,7 +157,7 @@ mod storage {
         // The original payload inode is also the exclusive cache lock. Every
         // in-flight blocking job owns Store, so dropping a receive cannot unlock
         // it while a syscall still runs. This path is never removed/replaced.
-        payload: File,
+        payload: LockedFile,
         directory: File,
         journal_directory: File,
         journal: AppendJournal,
@@ -368,7 +369,7 @@ mod storage {
 
     fn verify_range(
         cx: &Cx,
-        file: &mut File,
+        file: &mut (impl Read + Seek),
         offset: u64,
         chunk: &DeltaChunkWire,
     ) -> io::Result<()> {
@@ -396,7 +397,7 @@ mod storage {
     fn persist_range(
         cx: &Cx,
         source: &mut File,
-        payload: &mut File,
+        payload: &mut LockedFile,
         chunk: &DeltaChunkWire,
     ) -> io::Result<ContentId> {
         source.seek(SeekFrom::Start(chunk.entry_offset))?;
@@ -444,7 +445,7 @@ mod storage {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut payload = match options.open(&payload_path) {
+        let payload = match options.open(&payload_path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 regular(&payload_path)?;
@@ -455,7 +456,7 @@ mod storage {
             }
             Err(error) => return Err(error),
         };
-        payload.try_lock().map_err(io::Error::from)?;
+        let mut payload = LockedFile::try_lock(payload).map_err(io::Error::from)?;
         same_handle(&root, &directory, true)?;
         same_handle(&payload_path, &payload, false)?;
         if regular(&payload_path)?.len() > manifest.total_bytes || manifest.total_bytes > MAX_BYTES

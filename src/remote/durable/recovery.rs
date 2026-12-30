@@ -71,8 +71,7 @@ impl DurableRemoteJournal {
         replacement: File,
         publish: impl FnOnce() -> io::Result<()>,
     ) -> Result<DurableRemoteRecoveryReport, DurableRemoteError> {
-        lock(&replacement)?;
-        self.core.recover_tail(replacement, publish)
+        self.core.recover_tail(lock(replacement)?, publish)
     }
 }
 

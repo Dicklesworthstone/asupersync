@@ -577,3 +577,20 @@ fn a_tail_with_a_non_zero_byte_still_fails_authentication() {
         Err(DurableSymbolError::Authentication)
     ));
 }
+
+// Between its fork and its exec a child has a duplicate of every descriptor, so a duplicate stands
+// for the child here. It must not keep the lock of an owner that is gone.
+#[test]
+fn a_journal_reopens_while_a_child_still_has_its_file() {
+    let (path, file) = owned_file();
+    let child = file.try_clone().unwrap();
+    let keys = || (AuthKey::from_seed(42), AuthKey::from_seed(99));
+    let (symbols, journal) = keys();
+    drop(DurableSymbolReplicaStore::create(file, "replica", symbols, journal, limits()).unwrap());
+    let (symbols, journal) = keys();
+    let restored =
+        DurableSymbolReplicaStore::open(file_at(&path), "replica", symbols, journal, limits())
+            .unwrap();
+    assert_eq!(restored.status(), JournalStatus::Writable);
+    drop(child);
+}

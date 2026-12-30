@@ -9,6 +9,7 @@ use super::super::{
 };
 use super::NativeDirectoryStatePublication;
 use crate::cx::Cx;
+use crate::util::locked_file::LockedFile;
 use nix::dir::Dir;
 use nix::fcntl::{OFlag, RenameFlags, openat, renameat2};
 use nix::sys::stat::{Mode, SFlag};
@@ -43,7 +44,7 @@ pub(super) struct Lease {
     pub(super) directory: NativeRoot,
     pub(super) local: NativeRoot,
     pub(super) remote: NativeRoot,
-    lock: File,
+    lock: LockedFile,
     lock_stamp: Stamp,
 }
 
@@ -151,15 +152,15 @@ pub(super) fn open(
     }
 }
 
-fn open_lock(directory: &NativeRoot, create: bool) -> Result<File, NativeDirectoryError> {
+fn open_lock(directory: &NativeRoot, create: bool) -> Result<LockedFile, NativeDirectoryError> {
     let path = directory.path.join(LOCK);
     let lock = open_writable(directory, LOCK, create)?;
     let stamp = private_file(&lock, &path)?;
     if stamp.size != 0 {
         return Err(refused(&path, "state lock must be empty"));
     }
-    match lock.try_lock() {
-        Ok(()) => {
+    match LockedFile::try_lock(lock) {
+        Ok(lock) => {
             if create {
                 lock.sync_all().map_err(|error| io_error(&path, error))?;
             }

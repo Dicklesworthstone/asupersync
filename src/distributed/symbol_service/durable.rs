@@ -25,6 +25,7 @@ use super::{
 };
 use crate::remote::NodeId;
 use crate::security::{AuthKey, AuthenticationTag};
+use crate::util::locked_file::LockedFile;
 use parking_lot::Mutex;
 use std::fmt;
 use std::fs::{File, TryLockError};
@@ -115,7 +116,7 @@ impl From<io::Error> for DurableSymbolError {
 pub struct DurableSymbolReplicaStore {
     replica: String,
     batch_limits: SymbolBatchLimits,
-    state: Mutex<Journal<File>>,
+    state: Mutex<Journal<LockedFile>>,
 }
 
 impl fmt::Debug for DurableSymbolReplicaStore {
@@ -143,8 +144,7 @@ impl DurableSymbolReplicaStore {
     ) -> Result<Self, DurableSymbolError> {
         let replica = replica.into();
         validate_identity(&replica)?;
-        lock(&file)?;
-        let journal = Journal::create(file, &replica, symbol_key, journal_key, limits)?;
+        let journal = Journal::create(lock(file)?, &replica, symbol_key, journal_key, limits)?;
         Ok(Self {
             replica,
             batch_limits: limits.batch,
@@ -169,8 +169,7 @@ impl DurableSymbolReplicaStore {
     ) -> Result<Self, DurableSymbolError> {
         let replica = replica.into();
         validate_identity(&replica)?;
-        lock(&file)?;
-        let journal = Journal::open(file, &replica, symbol_key, journal_key, limits)?;
+        let journal = Journal::open(lock(file)?, &replica, symbol_key, journal_key, limits)?;
         Ok(Self {
             replica,
             batch_limits: limits.batch,
@@ -243,16 +242,16 @@ fn validate_identity(value: &str) -> Result<(), DurableSymbolError> {
     Ok(())
 }
 
-fn lock(file: &File) -> Result<(), DurableSymbolError> {
-    match file.try_lock() {
-        Ok(()) => {}
+fn lock(file: File) -> Result<LockedFile, DurableSymbolError> {
+    let file = match LockedFile::try_lock(file) {
+        Ok(file) => file,
         Err(TryLockError::WouldBlock) => return Err(DurableSymbolError::Locked),
         Err(TryLockError::Error(error)) => return Err(error.into()),
-    }
+    };
     if !file.metadata()?.is_file() {
         return Err(DurableSymbolError::NotRegular);
     }
-    Ok(())
+    Ok(file)
 }
 
 // Kept private: fault tests exercise the actual commit/recovery engine without
@@ -261,7 +260,7 @@ trait JournalIo: Read + Write + Seek {
     fn length(&self) -> io::Result<u64>;
     fn sync(&mut self) -> io::Result<()>;
 }
-impl JournalIo for File {
+impl JournalIo for LockedFile {
     fn length(&self) -> io::Result<u64> {
         Ok(self.metadata()?.len())
     }

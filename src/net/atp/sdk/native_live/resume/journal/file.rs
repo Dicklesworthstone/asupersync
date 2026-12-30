@@ -7,6 +7,7 @@
 
 use super::{MAX_SENDER_CHECKPOINT_BYTES, SenderCheckpoint, SenderCheckpointStore};
 use crate::runtime::spawn_blocking_io;
+use crate::util::locked_file::LockedFile;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -50,7 +51,7 @@ fn restore_error((kind, raw): Failure) -> io::Error {
 }
 
 struct State {
-    file: File,
+    file: LockedFile,
     records: u32,
     previous: [u8; 32],
     latest: Option<SenderCheckpoint>,
@@ -80,14 +81,14 @@ impl Storage {
         let parent = std::fs::canonicalize(parent)?;
         let directory = File::open(&parent)?;
         let path = parent.join(name);
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(create.is_some())
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)?;
-        file.try_lock().map_err(io::Error::from)?;
+        let mut file = LockedFile::try_lock(file).map_err(io::Error::from)?;
         Self::verify(&path, &directory, &file)?;
         let mut header = [0; HEADER];
         if let Some(maximum) = create {

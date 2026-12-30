@@ -36,6 +36,7 @@ use crate::net::atp::crypto::transport_session::{
 };
 use crate::net::atp::relay::{ProofTag, RelayReservationId};
 use crate::runtime::{TaskHandle, spawn_blocking};
+use crate::util::locked_file::LockedFile;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1512,10 +1513,10 @@ fn read_state_json<T: for<'de> Deserialize<'de>>(
 }
 
 /// Take a lock that ends with this process. `None` if another process has it.
-fn try_lock_file(path: &Path) -> io::Result<Option<File>> {
+fn try_lock_file(path: &Path) -> io::Result<Option<LockedFile>> {
     let lock = private_file().create(true).truncate(false).open(path)?;
-    match lock.try_lock() {
-        Ok(()) => Ok(Some(lock)),
+    match LockedFile::try_lock(lock) {
+        Ok(lock) => Ok(Some(lock)),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(err)) => Err(err),
     }
@@ -1523,8 +1524,9 @@ fn try_lock_file(path: &Path) -> io::Result<Option<File>> {
 
 /// A lock file that is there only while a command runs.
 struct CommandLock {
+    #[cfg(unix)]
     path: PathBuf,
-    _file: File,
+    _file: LockedFile,
 }
 
 impl CommandLock {
@@ -1533,14 +1535,18 @@ impl CommandLock {
             detail: format!("lock '{}': {err}", path.display()),
         })?;
         match lock {
-            Some(file) => Ok(Self { path, _file: file }),
+            Some(file) => Ok(Self {
+                #[cfg(unix)]
+                path,
+                _file: file,
+            }),
             None => Err(RemoteTransferError::TransferInProgress {
                 detail: busy.to_owned(),
             }),
         }
     }
 
-    fn try_take(path: &Path) -> io::Result<Option<File>> {
+    fn try_take(path: &Path) -> io::Result<Option<LockedFile>> {
         loop {
             let Some(file) = try_lock_file(path)? else {
                 return Ok(None);
@@ -2255,7 +2261,7 @@ struct IntermediaryState {
     damaged: BTreeMap<String, u64>,
     recovered_from_disk: bool,
     /// Keeps a second relay out of the data directory.
-    _lock: File,
+    _lock: LockedFile,
 }
 
 impl IntermediaryState {
@@ -2293,7 +2299,7 @@ impl IntermediaryState {
     }
 
     /// Create the data directory if needed and take its lock, which ends with this process.
-    fn lock_data_dir(data_dir: &Path) -> Result<File, RemoteTransferError> {
+    fn lock_data_dir(data_dir: &Path) -> Result<LockedFile, RemoteTransferError> {
         let io_error = |err: io::Error| RemoteTransferError::Io {
             detail: format!("lock data directory '{}': {err}", data_dir.display()),
         };

@@ -1,7 +1,7 @@
 use super::*;
 use crate::distributed::membership::authority::MembershipUpdate;
 use crate::distributed::membership::{MembershipEvent, MembershipKind};
-use crate::sync::atomic::{AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::fs::OpenOptions;
 use std::io::Cursor;
 
@@ -434,4 +434,69 @@ fn real_nonempty_file_is_never_reinitialized() {
         Err(MembershipJournalError::NotEmpty)
     ));
     assert_eq!(std::fs::read(path).unwrap(), b"not a journal");
+}
+
+fn file_at(path: &std::path::Path) -> File {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap()
+}
+
+// Between its fork and its exec a child has a duplicate of every descriptor, so a duplicate stands
+// for the child here. It must not keep the lock of an owner that is gone.
+#[test]
+fn a_journal_reopens_while_a_child_still_has_its_file() {
+    let (path, file) = file();
+    let mut children = vec![file.try_clone().unwrap()];
+    drop(MembershipJournal::create(file, config()).unwrap());
+
+    // The same holds for an open that fails after it took the lock.
+    let file = file_at(&path);
+    children.push(file.try_clone().unwrap());
+    let mut wrong_key = config();
+    wrong_key.journal_key = AuthKey::from_seed(12_345);
+    assert!(matches!(
+        MembershipJournal::open(file, wrong_key),
+        Err(MembershipJournalError::Authentication | MembershipJournalError::Format)
+    ));
+
+    let restored = MembershipJournal::open(file_at(&path), config()).unwrap();
+    assert_eq!(restored.status(), MembershipJournalStatus::Writable);
+    drop(children);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_journal_reopens_while_other_threads_start_children() {
+    const REOPENS: usize = 50;
+    let done = AtomicBool::new(false);
+    let refused = std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                // Bounded, so that a failing reopen below ends the test as well.
+                for _ in 0..5_000 {
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::process::Command::new("true").status().unwrap();
+                }
+            });
+        }
+        let refused = (0..REOPENS)
+            .filter(|_| {
+                let (path, file) = file();
+                drop(MembershipJournal::create(file, config()).unwrap());
+                match MembershipJournal::open(file_at(&path), config()) {
+                    Ok(_) => false,
+                    Err(MembershipJournalError::Locked) => true,
+                    Err(error) => panic!("reopen: {error}"),
+                }
+            })
+            .count();
+        done.store(true, Ordering::Relaxed);
+        refused
+    });
+    assert_eq!(refused, 0, "refused of {REOPENS} reopens");
 }

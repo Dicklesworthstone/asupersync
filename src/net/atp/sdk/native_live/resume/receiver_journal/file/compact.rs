@@ -8,6 +8,7 @@ use super::{
     EPOCH_HEADER_BYTES, MAX_RECEIVER_CHECKPOINT_BYTES, ReceiverCheckpoint, identity, invalid,
     private_parent,
 };
+use crate::util::locked_file::LockedFile;
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -41,7 +42,7 @@ fn pending_hash(bytes: &[u8]) -> [u8; 32] {
 }
 
 pub(super) struct Intent {
-    file: File,
+    file: LockedFile,
     path: PathBuf,
     directory: File,
 }
@@ -56,7 +57,7 @@ impl Intent {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)?;
-        file.try_lock().map_err(io::Error::from)?;
+        let file = LockedFile::try_lock(file).map_err(io::Error::from)?;
         identity(&file, &path, &directory, true)?;
         if create {
             // Initialize once at the fixed size. Later writes never change it.

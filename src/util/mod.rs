@@ -10,6 +10,8 @@ pub mod det_rng;
 pub mod entropy;
 #[cfg(feature = "full-runtime")]
 pub mod entropy_replay;
+#[cfg(all(feature = "full-runtime", not(target_arch = "wasm32")))]
+pub(crate) mod locked_file;
 #[cfg(feature = "full-runtime")]
 pub mod path_security;
 pub mod pool;

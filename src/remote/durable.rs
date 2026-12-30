@@ -29,6 +29,7 @@
 use super::{IdempotencyKey, NodeId, RemoteOutcome, RemoteServiceWireOutcome};
 use crate::distributed::{ComputationRegistryFingerprint, ComputationSchemaRegistry, HasSchema};
 use crate::security::{AuthKey, AuthenticationTag};
+use crate::util::locked_file::LockedFile;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -289,7 +290,7 @@ pub struct DurableRemotePendingPage {
 /// [`Self::recover_tail`] can restore append access through an authenticated
 /// prefix replacement without resolving any pending request.
 pub struct DurableRemoteJournal {
-    core: Journal<File>,
+    core: Journal<LockedFile>,
 }
 
 impl fmt::Debug for DurableRemoteJournal {
@@ -315,9 +316,8 @@ impl DurableRemoteJournal {
     ) -> Result<Self, DurableRemoteError> {
         let config =
             Config::new::<I, O>(computation.into(), application_version, journal_key, limits)?;
-        lock(&file)?;
         Ok(Self {
-            core: Journal::create(file, config)?,
+            core: Journal::create(lock(file)?, config)?,
         })
     }
 
@@ -332,9 +332,8 @@ impl DurableRemoteJournal {
     ) -> Result<Self, DurableRemoteError> {
         let config =
             Config::new::<I, O>(computation.into(), application_version, journal_key, limits)?;
-        lock(&file)?;
         Ok(Self {
-            core: Journal::open(file, config)?,
+            core: Journal::open(lock(file)?, config)?,
         })
     }
 
@@ -567,7 +566,7 @@ trait JournalIo: Read + Write + Seek {
     fn sync(&mut self) -> io::Result<()>;
 }
 
-impl JournalIo for File {
+impl JournalIo for LockedFile {
     fn length(&self) -> io::Result<u64> {
         Ok(self.metadata()?.len())
     }
@@ -617,16 +616,16 @@ fn copy_bytes(source: &[u8]) -> Result<Zeroizing<Vec<u8>>, DurableRemoteError> {
     bytes.extend_from_slice(source);
     Ok(bytes)
 }
-fn lock(file: &File) -> Result<(), DurableRemoteError> {
-    match file.try_lock() {
-        Ok(()) => {}
+fn lock(file: File) -> Result<LockedFile, DurableRemoteError> {
+    let file = match LockedFile::try_lock(file) {
+        Ok(file) => file,
         Err(TryLockError::WouldBlock) => return Err(DurableRemoteError::Locked),
         Err(TryLockError::Error(error)) => return Err(error.into()),
-    }
+    };
     if !file.metadata()?.is_file() {
         return Err(DurableRemoteError::NotRegular);
     }
-    Ok(())
+    Ok(file)
 }
 fn record_size(peer_len: usize, payload_len: usize) -> Result<u64, DurableRemoteError> {
     size64(add(

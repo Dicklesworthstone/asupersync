@@ -21,6 +21,7 @@ use crate::net::atp::transport_common::{EntryDigest, flat_merkle_root_from_diges
 use crate::net::atp::transport_quic::{self, ReceiveReceipt, SendReport};
 use crate::runtime::{TaskHandle, spawn_blocking_io};
 use crate::types::Policy;
+use crate::util::locked_file::LockedFile;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -529,7 +530,7 @@ fn write_journal(directory: &Path, record: &Journal, nonce: &[u8; 16]) -> io::Re
 // exit; a crashed owner cannot strand a create-new lockfile. Blocking jobs hold
 // Arc<Lease> so dropping an async wait cannot admit a competing journal writer.
 struct Lease {
-    _lock: File,
+    _lock: LockedFile,
     directory: PathBuf,
     admission: NativeAdmission,
 }
@@ -553,11 +554,11 @@ impl Lease {
             .write(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
-        match lock.try_lock() {
-            Ok(()) => {}
+        let lock = match LockedFile::try_lock(lock) {
+            Ok(lock) => lock,
             Err(TryLockError::WouldBlock) => return Err(NativeCheckpointError::Busy),
             Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
+        };
         let record = read_journal(&directory)?;
         Ok((
             Arc::new(Self {
@@ -596,7 +597,7 @@ fn publish_prepared(
             .create_new(true)
             .mode(0o600)
             .open(directory.join("lock"))?;
-        lock.try_lock().map_err(io::Error::from)?;
+        let lock = LockedFile::try_lock(lock).map_err(io::Error::from)?;
         lock.sync_all()?;
         write_journal(&directory, record, nonce)?;
         File::open(parent)?.sync_all()

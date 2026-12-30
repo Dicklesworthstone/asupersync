@@ -94,3 +94,16 @@ fn public_mode_symlinks_and_extra_hard_links_are_refused() {
     std::fs::hard_link(&path, path.with_extension("hard-link")).unwrap();
     assert!(FinalProofFile::open_existing(&path).is_err());
 }
+
+// A child between its fork and its exec has such a duplicate.
+#[test]
+fn a_checkpoint_reopens_while_a_child_still_has_its_file() {
+    let path = path();
+    let store = FinalProofFile::create_new(&path).unwrap();
+    let bytes = checkpoint().to_canonical_bytes().unwrap();
+    store.storage.write_once(&bytes).unwrap();
+    let child = store.storage.file.lock().try_clone().unwrap();
+    drop(store);
+    assert!(FinalProofFile::open_existing(&path).unwrap().is_persisted());
+    drop(child);
+}

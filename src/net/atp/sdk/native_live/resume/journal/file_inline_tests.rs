@@ -188,3 +188,16 @@ fn missing_empty_aliased_and_nonprivate_journals_are_refused() {
     std::fs::hard_link(&path, path.with_extension("hardlink")).unwrap();
     assert!(SenderJournalFile::open_existing(&path).is_err());
 }
+
+// A child between its fork and its exec has such a duplicate.
+#[test]
+fn a_journal_reopens_while_a_child_still_has_its_file() {
+    let path = path();
+    let store = SenderJournalFile::create_new(&path, 3).unwrap();
+    store.storage.append(sample()).unwrap();
+    let child = store.storage.state.lock().file.try_clone().unwrap();
+    drop(store);
+    let reopened = SenderJournalFile::open_existing(&path).unwrap();
+    assert_eq!(reopened.persisted_snapshots(), 1);
+    drop(child);
+}

@@ -18,6 +18,7 @@ use super::authority::{
 };
 use crate::remote::NodeId;
 use crate::security::{AuthKey, AuthenticationTag};
+use crate::util::locked_file::LockedFile;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{File, TryLockError};
@@ -130,7 +131,7 @@ impl From<io::Error> for MembershipJournalError {
 /// is proportional to the member ceiling, not the unbounded historical churn.
 /// Replay is additionally bounded by `max_journal_bytes`.
 pub struct MembershipJournal {
-    core: Journal<File>,
+    core: Journal<LockedFile>,
 }
 impl fmt::Debug for MembershipJournal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -147,9 +148,8 @@ impl MembershipJournal {
         file: File,
         config: MembershipJournalConfig,
     ) -> Result<Self, MembershipJournalError> {
-        lock(&file)?;
         Ok(Self {
-            core: Journal::create(file, config)?,
+            core: Journal::create(lock(file)?, config)?,
         })
     }
     /// Authenticate, replay and sync before exposing any recovered membership.
@@ -158,9 +158,8 @@ impl MembershipJournal {
         file: File,
         config: MembershipJournalConfig,
     ) -> Result<Self, MembershipJournalError> {
-        lock(&file)?;
         Ok(Self {
-            core: Journal::open(file, config)?,
+            core: Journal::open(lock(file)?, config)?,
         })
     }
     /// Verify and sync a new authority decision. Latest identical repeats do not
@@ -190,16 +189,16 @@ impl MembershipJournal {
     }
 }
 
-fn lock(file: &File) -> Result<(), MembershipJournalError> {
-    match file.try_lock() {
-        Ok(()) => {}
+fn lock(file: File) -> Result<LockedFile, MembershipJournalError> {
+    let file = match LockedFile::try_lock(file) {
+        Ok(file) => file,
         Err(TryLockError::WouldBlock) => return Err(MembershipJournalError::Locked),
         Err(TryLockError::Error(error)) => return Err(error.into()),
-    }
+    };
     if !file.metadata()?.is_file() {
         return Err(MembershipJournalError::NotRegular);
     }
-    Ok(())
+    Ok(file)
 }
 fn add(a: usize, b: usize) -> Result<usize, MembershipJournalError> {
     a.checked_add(b).ok_or(MembershipJournalError::Limit)
@@ -284,7 +283,7 @@ trait JournalIo: Read + Write + Seek {
     fn length(&self) -> io::Result<u64>;
     fn sync(&mut self) -> io::Result<()>;
 }
-impl JournalIo for File {
+impl JournalIo for LockedFile {
     fn length(&self) -> io::Result<u64> {
         Ok(self.metadata()?.len())
     }

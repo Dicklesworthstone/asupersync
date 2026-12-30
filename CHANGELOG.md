@@ -18,6 +18,15 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A journal can be reopened while another thread starts a child process (`asupersync-ebka79`)**:
+    the durable journals lock their file, and the lock ended when the file was closed. A child
+    between its fork and its exec still has every open file of its parent, so a journal that was
+    dropped in that time stayed locked, and reopening it failed with `Locked`, `Busy` or
+    `WouldBlock` although nobody used it. The owner now unlocks the file itself. This covers the
+    membership, symbol and remote journals, the ATP sender and receiver journals, native upload
+    checkpoints, the QUIC resume cache, the state of a directory sync and the data directory of a
+    relay. A data write that still runs when its receiver is dropped keeps the file locked until it
+    ends, as before.
   - **Text of an ATP peer cannot act on the terminal (`asupersync-nnm3gw`)**: errors that quote a
     peer reached stderr as the peer had written them, so it could send escape sequences to the
     operator's terminal or forge a line such as `atp: committed transfer`. `atp`,

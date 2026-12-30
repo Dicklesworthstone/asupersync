@@ -7,6 +7,7 @@
 
 use super::{FinalProofCheckpoint, FinalProofStore, MAX_FINAL_PROOF_CHECKPOINT_BYTES};
 use crate::runtime::spawn_blocking_io;
+use crate::util::locked_file::LockedFile;
 use parking_lot::Mutex;
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -24,7 +25,7 @@ type Terminal = Result<(), (io::ErrorKind, Option<i32>)>;
 struct Storage {
     path: PathBuf,
     directory: File,
-    file: Mutex<File>,
+    file: Mutex<LockedFile>,
 }
 
 fn invalid() -> io::Error {
@@ -54,7 +55,7 @@ impl Storage {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)?;
-        file.try_lock().map_err(io::Error::from)?;
+        let file = LockedFile::try_lock(file).map_err(io::Error::from)?;
         let storage = Self {
             path,
             directory,
