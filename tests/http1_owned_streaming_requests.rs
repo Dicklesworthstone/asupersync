@@ -4,10 +4,9 @@
 //! on current-thread and two-worker runtimes with unified and sharded state.
 
 #![cfg(not(target_arch = "wasm32"))]
-// An integration test is its own crate and does not inherit `src/lib.rs`'s
-// `recursion_limit`. With every feature enabled, proving `Send` for the serve
-// future overflows rustc's default depth.
-#![recursion_limit = "256"]
+// A crate that spawns the server has to build with rustc's default limit
+// (br-asupersync-bi2462.317).
+#![deny(recursion_depth_exceeding_limit)]
 
 use asupersync::channel::oneshot;
 use asupersync::cx::{ChildRegionSpec, Cx};

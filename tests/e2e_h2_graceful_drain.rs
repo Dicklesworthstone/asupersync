@@ -24,8 +24,10 @@
 //!     socket stays bound (TCP handshakes succeed, nothing is served) for the
 //!     whole drain window and closes only once the drain is over.
 
-#![recursion_limit = "256"]
 #![cfg(feature = "test-internals")]
+// A crate that spawns the listener has to build with rustc's default limit
+// (br-asupersync-bi2462.317).
+#![deny(recursion_depth_exceeding_limit)]
 
 use std::future::Future;
 use std::io::{Read, Write};

@@ -1,8 +1,10 @@
 //! Native peer-credit stalls must release response ownership without stopping
 //! sibling traffic. The raw client deliberately never auto-updates its windows.
 
-#![recursion_limit = "256"]
 #![cfg(not(target_arch = "wasm32"))]
+// A crate that spawns the listener has to build with rustc's default limit
+// (br-asupersync-bi2462.317).
+#![deny(recursion_depth_exceeding_limit)]
 
 use std::future::{Future, poll_fn};
 use std::io::{Read, Write};

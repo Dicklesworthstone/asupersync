@@ -74,14 +74,16 @@
 // Proving `Send` for a spawned deep chain of `async fn`s walks one solver
 // frame per link; past the default depth of 128 rustc raises the
 // future-incompatible `recursion_depth_exceeding_limit` lint (an error under
-// `-D warnings`). Measured on 2026-09-08 with this attribute removed
-// (br-asupersync-lf8muy): the one remaining overflow in this crate is the
-// HTTP/1 listener drain chain (`Http1StreamingServer::serve_produced_with_peer_addr`
-// -> `serve_produced_connection` -> `race_force_close` -> `PollFn` ...) behind
-// `runtime.try_spawn` in `src/http/h1/listener.rs`. The ATP RaptorQ receive
-// chain no longer needs it: its deep subtrees are type-erased at their
-// per-round await sites in `net/atp/transport_rq` (`erase_send`). Cut the H1
-// chain the same way before removing this.
+// `-D warnings`). Deep futures go through `util::erase_send`, so a crate that
+// spawns an HTTP server, a gRPC call or a PostgreSQL connection needs no such
+// attribute (br-asupersync-bi2462.317). Measure that with a build: the lint
+// also fires where a generic function is instantiated, and `cargo check` never
+// gets there. A task around
+// `ServerRequestRegion::run_with_protocol_drain` does: its handler need not be
+// `Send`, so its type cannot be erased. This crate needs the attribute too.
+// Without it, on 2026-12-28, rustc named the connect in `src/grpc/client.rs`
+// (br-asupersync-37eut3). It names one place per crate, so there may be more
+// behind that one. Erase them the same way before removing this.
 #![recursion_limit = "256"]
 #![allow(clippy::missing_panics_doc)]
 #![allow(clippy::missing_errors_doc)]

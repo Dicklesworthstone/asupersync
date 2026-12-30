@@ -2312,7 +2312,16 @@ impl NativeH2Target {
         }
     }
 
-    async fn connect(&self, timeout: Duration) -> Result<NativeChannelDial, Status> {
+    /// Erased, because the setup of a streaming call has the type of its messages and is
+    /// therefore built in the crate of the caller, with everything that it awaits.
+    fn connect(
+        &self,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<NativeChannelDial, Status>> + Send + '_>> {
+        erase_send(self.dial(timeout))
+    }
+
+    async fn dial(&self, timeout: Duration) -> Result<NativeChannelDial, Status> {
         if let Some(proxy) = &self.http_connect_proxy {
             let authority = match &self.destination {
                 NativeH2Destination::Address(address) => address.to_string(),

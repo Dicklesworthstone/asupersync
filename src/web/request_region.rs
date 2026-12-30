@@ -1085,7 +1085,11 @@ impl ServerRequestRegion {
                 .spawn_in_cancellation_dominant(&scope, move |body_cx| async move {
                     let region = Self::from_body_cx(protocol, body_cx.clone(), started_at);
                     let handler_cx = body_cx.clone();
-                    let mut execution = Box::pin(CatchUnwind {
+                    // The erased type ends the compiler's search for `Send` here,
+                    // which otherwise starts again in the crate of the caller.
+                    let mut execution: Pin<
+                        Box<dyn Future<Output = std::thread::Result<ServerHopOutcome<R>>> + Send>,
+                    > = Box::pin(CatchUnwind {
                         inner: region.run_with_protocol_drain(
                             source,
                             Some(body_cx),

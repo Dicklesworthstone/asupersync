@@ -1,5 +1,8 @@
 #![allow(missing_docs)]
 #![allow(clippy::all)]
+// A crate that spawns the listener has to build with rustc's default limit
+// (br-asupersync-bi2462.317).
+#![deny(recursion_depth_exceeding_limit)]
 
 //! br-asupersync-47reux — TLS+ALPN-h2 → h2 connection preface composition.
 //!

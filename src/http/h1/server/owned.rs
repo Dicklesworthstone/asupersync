@@ -226,8 +226,17 @@ impl OwnedRequests {
             // close. Reclaim it only after the whole request subtree retires.
             let mut transport = StreamingTransport::take(task_transport);
             let (io, read_buffer) = transport.parts();
-            let flow =
-                execute_produced_request_flow(&body_cx, io, read_buffer, handler, execution, true);
+            // Erased for the same reason as in `run_owned_request`: with all of this flow behind
+            // it, `run_with_protocol_drain` passes the recursion limit of the user's crate. Only
+            // a build shows that, `cargo check` does not.
+            let flow = crate::util::erase_send(execute_produced_request_flow(
+                &body_cx,
+                io,
+                read_buffer,
+                handler,
+                execution,
+                true,
+            ));
             let outcome = region
                 .run_with_protocol_drain(source, Some(body_cx.clone()), drain_grace, flow)
                 .await;

@@ -5,6 +5,9 @@
 //! without treating a TLS transport drop as a required close-notify receipt.
 
 #![cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+// A crate that spawns the server has to build with rustc's default limit
+// (br-asupersync-bi2462.317).
+#![deny(recursion_depth_exceeding_limit)]
 
 use asupersync::bytes::{Buf, Bytes, BytesMut};
 use asupersync::channel::oneshot;

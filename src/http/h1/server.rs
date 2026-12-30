@@ -3389,14 +3389,14 @@ where
         cx,
     );
     let request_cx = region.cx().clone();
-    let flow = execute_produced_request_flow(
+    let flow = crate::util::erase_send(execute_produced_request_flow(
         &request_cx,
         &mut io,
         &mut read_buffer,
         handler,
         execution,
         false,
-    );
+    ));
     let hop = race_force_close(
         config.shutdown.as_ref(),
         region.run_with_protocol_drain(config.source, Some(cx.clone()), config.drain_grace, flow),

@@ -1748,12 +1748,6 @@ impl Drop for InFlightRequestGuard {
 /// Race `fut` against the shutdown signal reaching `ForceClosing`
 /// (HTTP/1.1 server parity): `None` means force-close fired and the future
 /// was dropped without completing.
-/// `fut` as it is, with `Send` proven here. Without this, a crate that names a handler for the
-/// listener has the compiler walk through all of `fut` again, past the default recursion limit.
-fn known_to_be_send<F: Future + Send>(fut: F) -> impl Future<Output = F::Output> + Send {
-    fut
-}
-
 async fn race_force_close<F: Future>(signal: &ShutdownSignal, fut: F) -> Option<F::Output> {
     let mut fut = std::pin::pin!(fut);
     let mut force_close_fut = std::pin::pin!(signal.wait_for_phase(ShutdownPhase::ForceClosing));
@@ -1957,8 +1951,9 @@ async fn execute_owned_h2_body<F, Fut, T>(
     factory: F,
 ) -> ServerHopOutcome<T>
 where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = T>,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
 {
     let region = ServerRequestRegion::from_body_cx("h2", body_cx.clone(), config.started_at);
     // A shutdown may win after the spawn post but before its first poll. Do
@@ -1967,7 +1962,10 @@ where
         region.finish("cancelled");
         return ServerHopOutcome::Cancelled;
     }
-    let mut execution = Box::pin(CatchUnwind {
+    // The erased type ends the compiler's search for `Send` here, as in HTTP/1.1.
+    let mut execution: Pin<
+        Box<dyn Future<Output = std::thread::Result<ServerHopOutcome<T>>> + Send>,
+    > = Box::pin(CatchUnwind {
         inner: region.run_with_protocol_drain(
             config.source,
             Some(body_cx),
@@ -3859,7 +3857,10 @@ where
         let producer_signal = signal.clone();
         let handler_connection_cx = cx.clone();
         let response = {
-            let handler_future = known_to_be_send(async move {
+            // Erased, so that a crate which names a handler does not have the compiler look
+            // for `Send` through the hop and the handler in one go. Returning `impl Future + Send`
+            // is not enough: `cargo check` stops there, a build looks through it.
+            let handler_future = crate::util::erase_send(async move {
                 match ServerRequestRegion::mint("h2", request_budget, request_now) {
                     Some(region) => {
                         // Race the whole hop against ForceClosing so a slow handler
