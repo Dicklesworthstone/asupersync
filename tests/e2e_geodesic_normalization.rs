@@ -511,9 +511,11 @@ fn e2e_normalization_golden_checksum() {
 
     // Golden checksum: pinned to detect behavioral changes.
     // Update this value only after reviewing what changed.
+    // Since df65a64f9 obligation events of one region depend on each other, because they
+    // share its quota. That leaves `obligation_interleave` 8 owner switches (before: 3).
     let golden = report.golden_checksum;
     assert_eq!(
-        golden, 0xb1d2_4508_21ed_a8ad,
+        golden, 0x25a7_4bda_0b4e_bae7,
         "golden checksum changed — normalization behavior diverged. \
          Review the report above and update if intentional."
     );
