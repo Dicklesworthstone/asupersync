@@ -1500,6 +1500,9 @@ impl ServerRequestRegion {
     ///    [`CancelKind::Deadline`], as when `conn_cx` is the request Cx itself)
     ///    takes the deadline path.
     ///
+    /// If `conn_cx` is the request Cx itself, its cancellation is the
+    /// request's own and keeps the reason it was given.
+    ///
     /// Budget trace events (`server.budget_installed`,
     /// `server.budget_consumed`) are emitted on every path.
     pub async fn run_with_protocol_drain<R, Fut>(
@@ -1540,11 +1543,19 @@ impl ServerRequestRegion {
             self.finish("cancelled");
             return ServerHopOutcome::Cancelled;
         }
+        // On the owned paths `conn_cx` is the request Cx itself. Its reason
+        // must not become `ParentCancelled`, which would replace a weaker one
+        // (br-asupersync-bi2462.204.2).
+        let own_context = conn_cx.as_ref().is_some_and(|connection| {
+            std::sync::Arc::ptr_eq(&connection.cancellation, &self.cx.cancellation)
+        });
         if conn_cx.as_ref().is_some_and(Cx::is_cancel_requested) {
-            self.cx.cancel_with(
-                CancelKind::ParentCancelled,
-                Some("connection cancelled before handler start"),
-            );
+            if !own_context {
+                self.cx.cancel_with(
+                    CancelKind::ParentCancelled,
+                    Some("connection cancelled before handler start"),
+                );
+            }
             self.finish("cancelled");
             return ServerHopOutcome::Cancelled;
         }
@@ -1607,10 +1618,12 @@ impl ServerRequestRegion {
                 ServerHopOutcome::Panicked(message)
             }
             Some(PhaseA::ConnCancelled) if !own_deadline => {
-                self.cx.cancel_with(
-                    CancelKind::ParentCancelled,
-                    Some("connection cancelled while request in flight"),
-                );
+                if !own_context {
+                    self.cx.cancel_with(
+                        CancelKind::ParentCancelled,
+                        Some("connection cancelled while request in flight"),
+                    );
+                }
                 match self.drain_handler(drain_grace, fut.as_mut()).await {
                     Some(Ok(response)) => {
                         // Commit a response completed during drain: the

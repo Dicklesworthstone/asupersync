@@ -3294,6 +3294,54 @@ mod server_hop {
         });
     }
 
+    /// When the connection Cx is the request Cx itself, a cancellation of the
+    /// request is not one of its parent: the handler finds the reason that was
+    /// given. A connection of its own still counts as the parent.
+    #[test]
+    fn bi2462_204_2_a_request_keeps_the_reason_of_its_own_cancellation() {
+        for (own, kind, seen) in [
+            (true, CancelKind::User, CancelKind::User),
+            (true, CancelKind::PollQuota, CancelKind::PollQuota),
+            (true, CancelKind::Shutdown, CancelKind::Shutdown),
+            (false, CancelKind::User, CancelKind::ParentCancelled),
+        ] {
+            block_on(async {
+                let region = ServerRequestRegion::mint("test", Budget::INFINITE, NOW)
+                    .expect("runtime installed");
+                let request_cx = region.cx().clone();
+                let conn_cx = if own {
+                    request_cx.clone()
+                } else {
+                    Cx::for_testing()
+                };
+                let cancelled = conn_cx.clone();
+                // The cancellation arrives during the first poll, after the
+                // handler has looked for one. The second poll finds it.
+                let mut polls = 0;
+                let handler = std::future::poll_fn(move |_task_cx| {
+                    polls += 1;
+                    if polls == 1 {
+                        cancelled.cancel_with(kind, Some("not wanted any more"));
+                        return std::task::Poll::Pending;
+                    }
+                    std::task::Poll::Ready(request_cx.cancel_reason().map(|reason| reason.kind))
+                });
+                let outcome = region
+                    .run_with_protocol_drain(
+                        RequestBudgetSource::Inherited,
+                        Some(conn_cx),
+                        Duration::from_millis(500),
+                        handler,
+                    )
+                    .await;
+                assert!(
+                    matches!(outcome, ServerHopOutcome::Ok(Some(found)) if found == seen),
+                    "own context: {own}, cancelled with {kind:?}, got {outcome:?}"
+                );
+            });
+        }
+    }
+
     // --- AC2 lab matrix: normal / timeout / disconnect cells run as ---
     // --- LabRuntime tasks under virtual time, oracle-clean each.    ---
 
