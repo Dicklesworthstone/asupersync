@@ -484,6 +484,8 @@ fn masked_owner_poll_defers_branch_cancellation_until_an_unmasked_poll() {
                 let checked = seen.clone();
                 let mask = Arc::new(Witness::default());
                 let owner_mask = Arc::clone(&mask);
+                let waiting = Arc::new(Witness::default());
+                let owner_waiting = Arc::clone(&waiting);
                 let (_sa, ra) = mpsc::channel(1);
                 let (_sb, rb) = mpsc::channel(1);
                 let owner = cx
@@ -508,7 +510,13 @@ fn masked_owner_poll_defers_branch_cancellation_until_an_unmasked_poll() {
                                 owner_mask.changed.notify_waiters();
                                 Poll::Ready(())
                             } else {
-                                assert!(race.as_mut().poll(task).is_pending());
+                                // This poll starts the branches. A second one without the mask
+                                // could see an abort that came after the check above.
+                                if !owner_waiting.parked.load(Ordering::Acquire) {
+                                    assert!(race.as_mut().poll(task).is_pending());
+                                    owner_waiting.parked.store(true, Ordering::Release);
+                                    owner_waiting.changed.notify_waiters();
+                                }
                                 Poll::Pending
                             }
                         })
@@ -522,10 +530,10 @@ fn masked_owner_poll_defers_branch_cancellation_until_an_unmasked_poll() {
                         race.await
                     })
                     .unwrap();
-                for branch in &seen {
-                    branch
+                for witness in [&seen[0], &seen[1], &waiting] {
+                    witness
                         .changed
-                        .wait_until(|| branch.parked.load(Ordering::Acquire))
+                        .wait_until(|| witness.parked.load(Ordering::Acquire))
                         .await;
                 }
                 let reason = CancelReason::user("masked race owner").with_task(owner.task_id());
