@@ -208,8 +208,8 @@ Asupersync’s “observational equivalence” (`≃`) is intended to respect th
 we care about equivalence classes (partial orders), not raw interleavings.
 
 This is the semantic backbone for the **optimal-DPOR design target** and stable
-trace replay (§8). It does not by itself establish that the current explorer
-implements an optimal-DPOR algorithm.
+trace replay (§8). It does not by itself establish that one of the current
+explorers implements an optimal-DPOR algorithm.
 
 ### 1.9 Linear resources (obligations) as a discipline
 
@@ -1718,14 +1718,27 @@ spawned = completed
 Because `≃` quotients by independence, the right exploration target is **one execution per Mazurkiewicz trace** (not per interleaving).
 This is exactly what *optimal DPOR* algorithms achieve.
 
-Current implementation boundary: `src/lab/explorer.rs` detects races in a
-completed trace and hashes the parent seed plus race positions to select a new
-deterministic run. It does not restore the exact prefix at a backtracking state
-and force the alternative enabled event. Its sleep-set structure deduplicates
-observed race patterns rather than implementing a conventional state-indexed
-DPOR sleep set. The shipped explorer is therefore DPOR-style, race-informed
-schedule fuzzing with trace-class telemetry; one execution per reachable class
-remains a design target, not a current completeness guarantee.
+Current implementation boundary: the lab ships three explorers, and none of them
+is optimal DPOR. One execution per reachable class remains a design target, not a
+current completeness guarantee.
+
+* `DporExplorer` (`src/lab/explorer.rs`) detects races in a completed trace and
+  hashes the parent seed plus race positions to select a new deterministic run.
+  It does not restore the exact prefix at a backtracking state and force the
+  alternative enabled event. Its sleep-set structure deduplicates observed race
+  patterns rather than implementing a conventional state-indexed DPOR sleep set.
+  It is DPOR-style, race-informed schedule fuzzing with trace-class telemetry.
+* `ExactScheduleExplorer` (`src/lab/exact_explorer.rs`) does restore exact
+  prefixes. It runs a fresh workload, checks every enabled set on the way against
+  the one it recorded, and forces one alternative. It enumerates all schedules
+  that the scheduler admits, equivalent ones included. If it reports that the
+  search is exhausted, that holds for the given workload with one virtual worker
+  and no chaos.
+* `ExactDporExplorer` (`src/lab/exact_dpor.rs`) runs on the same engine, but forces
+  only alternatives that could reverse a conflict seen in an earlier run. It has no
+  source sets and no sleep sets, so equivalent schedules can run more than once. It
+  sees only effects that are in the trace, so an empty queue does not prove that
+  every class was covered.
 
 At a high level:
 
