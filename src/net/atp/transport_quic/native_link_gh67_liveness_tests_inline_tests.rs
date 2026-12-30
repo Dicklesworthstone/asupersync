@@ -1148,6 +1148,126 @@ fn long_blocking_step_keeps_pinging_the_peer_over_real_udp() {
     });
 }
 
+/// While the receiver saves something, it acknowledges what arrives within the
+/// 25 ms that a peer may count on (RFC 9000 section 13.2.1), not only with its
+/// keep-alive every 200 ms. A sender's retransmission timer has the same 200 ms.
+#[test]
+fn a_receiver_with_local_work_acknowledges_before_its_next_keep_alive_over_real_udp() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::Poll;
+    const ROUNDS: u64 = 20;
+
+    block_on(async {
+        let cx = Cx::for_testing();
+        let config = QuicConfig::default();
+        let (mut client, mut server) = established_loopback_links(&cx, &config).await;
+        let (mut client_control, mut server_control) =
+            opened_control_streams(&cx, &mut client, &mut server).await;
+        server.flush(&cx).await.unwrap();
+        let answered = AtomicBool::new(false);
+        // Polled again with each turn of the receiver, so it needs no waker.
+        let work = std::future::poll_fn(|_| {
+            if answered.load(Ordering::Acquire) {
+                Poll::Ready(Ok::<(), QuicTransportError>(()))
+            } else {
+                Poll::Pending
+            }
+        });
+        let receiver = keep_peer_alive_while(&cx, &mut server, &mut server_control, work);
+        let sender = async {
+            let started = Instant::now();
+            let packets_before = client.udp_packets_received;
+            for round in 0..ROUNDS {
+                let frame = Frame::empty(FrameType::KeepAlive).unwrap();
+                client_control.send(&cx, &mut client.conn, &frame).unwrap();
+                client.flush(&cx).await.unwrap();
+                let sent = client.last_flushed_stream_frames();
+                assert!(!sent.is_empty());
+                while client.stream_frames_still_in_flight(&sent) {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(20),
+                        "round {round} was never acknowledged"
+                    );
+                    client
+                        .pump_inbound_for(&cx, Duration::from_millis(50))
+                        .await
+                        .unwrap();
+                }
+            }
+            answered.store(true, Ordering::Release);
+            (
+                started.elapsed(),
+                client.udp_packets_received - packets_before,
+            )
+        };
+        let (finished, (elapsed, packets)) = zip(receiver, sender).await;
+        finished.expect("the local work ends well");
+        // With the keep-alives alone every round waits for the next one: about 4 s.
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{ROUNDS} acknowledgements took {elapsed:?}"
+        );
+        // One packet for each round and for each keep-alive, and none in answer to an ACK.
+        let keep_alives = u64::try_from(elapsed.as_millis() / 200).unwrap() + 1;
+        assert!(
+            packets <= ROUNDS + keep_alives + 1,
+            "{packets} packets for {ROUNDS} rounds in {elapsed:?}"
+        );
+    });
+}
+
+/// Symbols have no window that bounds what waits unread. While the receiver
+/// saves something, it leaves them in the socket until its next keep-alive.
+#[test]
+fn a_receiver_with_local_work_leaves_symbols_in_the_socket_until_its_keep_alive_over_real_udp() {
+    use std::task::Poll;
+    const SYMBOLS: u64 = 10;
+    // The first keep-alive is due after 200 ms.
+    const LOCAL_WORK: Duration = Duration::from_millis(100);
+
+    block_on(async {
+        let cx = Cx::for_testing();
+        let config = QuicConfig::default();
+        let (mut client, mut server) = established_loopback_links(&cx, &config).await;
+        let mut server_control =
+            NativeQuicFrameTransport::for_stream(super::super::first_client_bidi_stream());
+        for sent in 0..=SYMBOLS {
+            client
+                .conn
+                .send_datagram(&cx, Bytes::from_static(b"symbol"))
+                .unwrap();
+            assert!(client.flush(&cx).await.unwrap() > 0);
+            if sent == 0 {
+                // The receiver knows now that this sender sends symbols.
+                server
+                    .pump_inbound_for(&cx, Duration::from_secs(10))
+                    .await
+                    .unwrap();
+                assert_eq!(server.conn.datagrams_received(), 1);
+            }
+        }
+        let started = Instant::now();
+        // Polled again with each turn of the receiver, so it needs no waker.
+        let work = std::future::poll_fn(|_| {
+            if started.elapsed() < LOCAL_WORK {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok::<(), QuicTransportError>(()))
+            }
+        });
+        keep_peer_alive_while(&cx, &mut server, &mut server_control, work)
+            .await
+            .expect("the local work ends well");
+        assert_eq!(server.conn.datagrams_received(), 1, "read while it saved");
+
+        // They were there all the time, and a keep-alive takes them in.
+        emit_keep_alive(&cx, &mut server, &mut server_control)
+            .await
+            .unwrap();
+        assert_eq!(server.conn.datagrams_received(), 1 + SYMBOLS);
+    });
+}
+
 /// asupersync-nnm3gw (review MEDIUMs 1 and 3): a refusing receiver waits
 /// its whole bound for the sender's Close however busy the sender is, and
 /// sends the Proof alone. This sender keeps the receiver's socket busy and

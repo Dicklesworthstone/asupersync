@@ -186,6 +186,12 @@ async fn send_and_flush_native_keep_alive(
 /// three seconds before the Proof existed (GH#67 follow-up, asupersync-t64ggs).
 const LOCAL_WORK_KEEP_ALIVE_CADENCE: Duration = Duration::from_millis(200);
 
+/// How often the receiver acknowledges what arrived while it is busy with
+/// local work. We advertise no `max_ack_delay`, so the sender may count on the
+/// default of 25 ms (RFC 9000 sections 13.2.1 and 18.2). One that hears nothing
+/// for [`SOURCE_STREAM_PTO`] sends again whatever is in flight.
+const LOCAL_WORK_ACK_CADENCE: Duration = Duration::from_millis(20);
+
 /// Rate limiter for [`keep_peer_alive_during_local_work`]: at most one
 /// keep-alive per cadence, measured from the previous emission.
 struct LocalWorkKeepAlive {
@@ -240,6 +246,19 @@ async fn emit_keep_alive(
     send_and_flush_native_keep_alive(cx, link, control).await
 }
 
+/// Drain whatever the socket already holds without waiting, and acknowledge it.
+/// Sends nothing if nothing arrived.
+///
+/// A sender of symbols is left to the keep-alive. The unread bytes of a stream
+/// are bounded by its window. Symbols have none, and their queue only counts
+/// them, so reading them more often fills memory for as long as the disk takes.
+async fn acknowledge_arrivals(cx: &Cx, link: &mut QuicLink) -> Result<(), QuicTransportError> {
+    if link.conn.datagrams_received() == 0 && link.pump_inbound_for(cx, Duration::ZERO).await? > 0 {
+        link.flush(cx).await?;
+    }
+    Ok(())
+}
+
 /// What the keep-alive loop observed when its race resolved.
 enum KeepAliveTurn<T> {
     /// The long step finished.
@@ -250,14 +269,14 @@ enum KeepAliveTurn<T> {
 
 /// Runs `work` (a long blocking step such as a decoded-block write or the
 /// member-file batch of a packed tree, executed on a blocking thread) while
-/// keeping the peer alive: at [`LOCAL_WORK_KEEP_ALIVE_CADENCE`] the socket is
-/// drained and acknowledged and a keep-alive PING goes out until `work`
-/// completes. Without this the receiver is silent for the whole step; a step
-/// stretched by disk load past the sender's idle budget (20 s of a blocked
-/// datagram cwnd, or the proof wait) made the sender declare a healthy
-/// receiver dead (GH#67 follow-up, asupersync-t64ggs).
+/// keeping the peer alive: at [`LOCAL_WORK_ACK_CADENCE`] the socket is drained
+/// and acknowledged, and at [`LOCAL_WORK_KEEP_ALIVE_CADENCE`] a keep-alive PING
+/// goes out as well, until `work` completes. Without this the receiver is
+/// silent for the whole step; a step stretched by disk load past the sender's
+/// idle budget (20 s of a blocked datagram cwnd, or the proof wait) made the
+/// sender declare a healthy receiver dead (GH#67 follow-up, asupersync-t64ggs).
 ///
-/// Only the cadence sleep is raced against `work`; each keep-alive emission
+/// Only the cadence sleep is raced against `work`; each emission
 /// runs to completion, and `work` is always driven to completion even after
 /// a keep-alive fails, because the blocking step is not cancel-safe (a
 /// detached write would keep running while the staging directory is torn
@@ -270,12 +289,13 @@ async fn keep_peer_alive_while<T>(
     work: impl std::future::Future<Output = Result<T, QuicTransportError>>,
 ) -> Result<T, QuicTransportError> {
     let mut work = std::pin::pin!(work);
+    let mut keep_alive = LocalWorkKeepAlive::new(Instant::now());
     let mut keep_alive_failure: Option<QuicTransportError> = None;
     loop {
         let turn = {
             let step = async { KeepAliveTurn::Done(work.as_mut().await) };
             let tick = async {
-                crate::time::sleep(cx.now(), LOCAL_WORK_KEEP_ALIVE_CADENCE).await;
+                crate::time::sleep(cx.now(), LOCAL_WORK_ACK_CADENCE).await;
                 KeepAliveTurn::Tick
             };
             futures_lite::future::or(step, tick).await
@@ -295,7 +315,16 @@ async fn keep_peer_alive_while<T>(
                 // allocation per tick) so the Send proof of every caller
                 // stops here instead of nesting through the flush
                 // (br-asupersync-c2unfu).
-                if let Err(failure) = erase_send(emit_keep_alive(cx, link, control)).await {
+                // The sleeps of a cancelled receiver end at once. Its
+                // keep-alive fails, and that ends this loop.
+                let emission = if cx.is_cancel_requested()
+                    || keep_alive.due(Instant::now(), LOCAL_WORK_KEEP_ALIVE_CADENCE)
+                {
+                    erase_send(emit_keep_alive(cx, link, control)).await
+                } else {
+                    erase_send(acknowledge_arrivals(cx, link)).await
+                };
+                if let Err(failure) = emission {
                     quic_rqtrace!("receiver: keep_alive_failed error={failure:?}");
                     if cx.is_cancel_requested() {
                         // Every further sleep would end at once and every
