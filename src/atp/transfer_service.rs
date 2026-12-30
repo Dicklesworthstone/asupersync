@@ -38,8 +38,9 @@
 //! # What it does not do
 //!
 //! Files of cancelled transfers and of cleared inbox entries stay in the directory of the service,
-//! and the record of transactions only grows. A receiver that is not connected when a transfer is
-//! cancelled keeps what it has.
+//! and the record of transactions only grows. A receiver that does not hear of a cancel at once is
+//! told later, a few times within two minutes. If it cannot be reached by then, or if the service of
+//! the sender stops before, its record of the transfer stays as it is.
 
 use crate::atp::discovery_service::is_safe_single_filename;
 use crate::atp::remote_transfer_service::{
@@ -65,7 +66,7 @@ use std::io::{self, Read, Seek, Write};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::pin::pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
@@ -92,8 +93,16 @@ const CONNECT_TIME: Duration = Duration::from_secs(5);
 /// How long the other side of a transfer may be silent. It speaks up every two seconds while it is
 /// at work.
 const QUIET_TIME: Duration = Duration::from_secs(15);
-/// How long a transfer that was cancelled has to tell the other side.
+/// How long a transfer that was cancelled has to tell the other side, before the one who wanted it
+/// sent gets an answer.
 const WITHDRAWAL_GRACE: Duration = Duration::from_secs(1);
+/// The pauses before each attempt to tell a receiver of a cancel that it has not heard of.
+const TELLING_PAUSES: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_secs(2),
+    Duration::from_secs(10),
+    Duration::from_secs(60),
+];
 /// How long a new connection of a transfer waits for the end of the earlier one.
 const TAKEOVER_TIME: Duration = Duration::from_secs(5);
 /// How long a cancel waits to learn whether the file has been published. It writes to the disk
@@ -1547,6 +1556,8 @@ struct Attempt {
     shared: Arc<Shared>,
     transfer_id: String,
     running: Arc<Running>,
+    /// Whether the receiver has heard of a cancel, or has cancelled the transfer itself.
+    receiver_knows: AtomicBool,
 }
 
 impl Attempt {
@@ -1565,6 +1576,7 @@ impl Attempt {
             shared: Arc::clone(shared),
             transfer_id,
             running,
+            receiver_knows: AtomicBool::new(false),
         })
     }
 }
@@ -2316,8 +2328,12 @@ impl Shared {
                     None => Err(attempt.withdrawn()),
                 };
                 let failure = sent.as_ref().err().map(ToString::to_string);
+                let receiver_knows = attempt.receiver_knows.load(Ordering::Acquire);
                 let record = self.in_pool(move |shared| shared.set_down(attempt, failure));
                 let record = record.await;
+                if !receiver_knows && let Ok(record) = &record {
+                    self.tell_later(cx, record);
+                }
                 let sent = sent?;
                 (record?, sent)
             }
@@ -2429,7 +2445,7 @@ impl Shared {
             sent.map_err(|error| lost(&record, "send a chunk", error))?;
             let position = match hear(cx, &mut session, &record).await? {
                 ReceiverSays::Stored(position) => position,
-                other => return Err(self.not_stored(&record, other).await),
+                other => return Err(self.not_stored(attempt, &record, other).await),
             };
             chunks += 1;
             if position.bytes != source.read || position.sha256 != digest(&source.hasher) {
@@ -2473,7 +2489,7 @@ impl Shared {
                     bytes: source.read - from,
                 })
             }
-            other => Err(self.not_stored(&record, other).await),
+            other => Err(self.not_stored(attempt, &record, other).await),
         }
     }
 
@@ -2537,7 +2553,7 @@ impl Shared {
                     .in_pool(move |shared| shared.writer().published(&id, path, &sha256, count));
                 published.await.map(Reached::Published)
             }
-            other => Err(self.not_stored(&record, other).await),
+            other => Err(self.not_stored(attempt, &record, other).await),
         }
     }
 
@@ -2564,15 +2580,45 @@ impl Shared {
             .send(cx, &SenderSays::Withdraw { reason })
             .await
             .is_ok()
+            && let Ok(ReceiverSays::Cancelled { .. }) = hear(cx, session, &record).await
         {
-            let _ = hear(cx, session, &record).await;
+            attempt.receiver_knows.store(true, Ordering::Release);
         }
         withdrawn.error(&attempt.transfer_id)
+    }
+
+    /// Tells the receiver of `record` that the transfer was cancelled here, if it was. That happens
+    /// in a task of its own: the cancel is decided, so nobody waits for this.
+    fn tell_later(self: &Arc<Self>, cx: &Cx, record: &TransferRecord) {
+        if record.state != TransferLifecycleState::CancelledBeforePublication
+            || record.direction != TransferDirection::Send
+        {
+            return;
+        }
+        let (shared, record) = (Arc::clone(self), record.clone());
+        // If no task can be started, the service is stopping.
+        let _ = cx.spawn(move |cx| async move {
+            for pause in TELLING_PAUSES {
+                crate::time::sleep(cx.now(), pause).await;
+                if cx.is_cancel_requested() {
+                    return;
+                }
+                let Ok(attempt) = Attempt::begin(&shared, &record.transfer_id) else {
+                    return;
+                };
+                // The receiver says what it has, and then hears that the transfer is cancelled.
+                let _ = shared.ask(&cx, &attempt, record.clone(), false).await;
+                if attempt.receiver_knows.load(Ordering::Acquire) {
+                    return;
+                }
+            }
+        });
     }
 
     /// What an answer means that is not the one hoped for.
     async fn not_stored(
         self: &Arc<Self>,
+        attempt: &Attempt,
         record: &TransferRecord,
         answer: ReceiverSays,
     ) -> TransferServiceError {
@@ -2580,6 +2626,7 @@ impl Shared {
         match answer {
             ReceiverSays::Refused { error } => error,
             ReceiverSays::Cancelled { reason } => {
+                attempt.receiver_knows.store(true, Ordering::Release);
                 let detail = format!("receiver cancelled transfer before publication: {reason}");
                 let error = wrong_state(&id, CANCELLED, detail);
                 let recorded = self.in_pool(move |shared| shared.writer().cancelled(&id, reason));
@@ -3276,6 +3323,8 @@ impl Shared {
 /// What a cancel achieved.
 enum Cancelled {
     Decided(TransferRecord),
+    /// Decided just now, and nobody is at work who could tell the other side.
+    Untold(TransferRecord),
     /// The receiver may be publishing. With the attempt that is waiting for its answer, if there is
     /// one.
     Unknown(TransferRecord, Option<Arc<Running>>),
@@ -3323,11 +3372,12 @@ impl Shared {
                 asked.state = TransferLifecycleState::CancelledBeforePublication;
                 let asked = writer.put_transfer(asked)?;
                 let running = self.state.lock().running.get(transfer_id).cloned();
-                if let Some(running) = running {
-                    running.withdraw(Withdrawn::Cancelled {
-                        reason: asked.cancel_reason.clone().unwrap_or_default(),
-                    });
-                }
+                let Some(running) = running else {
+                    return Ok(Cancelled::Untold(asked));
+                };
+                running.withdraw(Withdrawn::Cancelled {
+                    reason: asked.cancel_reason.clone().unwrap_or_default(),
+                });
                 Ok(Cancelled::Decided(asked))
             }
         }
@@ -3358,13 +3408,18 @@ impl Shared {
             self.learn_outcome(cx, record).await;
             cancelled = request().await?;
         }
+        if let Cancelled::Untold(record) = &cancelled {
+            self.tell_later(cx, record);
+        }
         let (record, status, effect) = match cancelled {
             Cancelled::Decided(record) if record.state == TransferLifecycleState::Published => (
                 record,
                 PUBLISHED_BEFORE_CANCEL,
                 "already_published_no_rollback",
             ),
-            Cancelled::Decided(record) => (record, CANCELLED, "stopped_before_publication"),
+            Cancelled::Decided(record) | Cancelled::Untold(record) => {
+                (record, CANCELLED, "stopped_before_publication")
+            }
             Cancelled::Unknown(record, _) => {
                 (record, PUBLICATION_IN_PROGRESS, "publication_not_stopped")
             }
@@ -3397,6 +3452,12 @@ impl Shared {
         };
         // What was learned is on record. If the receiver cannot be reached, nothing was.
         let _ = self.ask(cx, &attempt, record, false).await;
+        let receiver_knows = attempt.receiver_knows.load(Ordering::Acquire);
+        let learned = self.transfer(&attempt.transfer_id);
+        drop(attempt);
+        if !receiver_knows && let Some(record) = learned {
+            self.tell_later(cx, &record);
+        }
     }
 }
 

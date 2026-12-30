@@ -730,6 +730,73 @@ fn a_cancel_stops_a_running_transfer_on_both_sides() {
 }
 
 #[test]
+fn a_receiver_whose_disk_is_slow_hears_of_a_cancel_afterwards() {
+    let pair = Pair::new();
+    let source = pair.file("report.bin", &content(16 * KIB * KIB));
+    let mut request = pair.start_request("report", &source);
+    request.chunk_size = Some(KIB);
+    thread::scope(|scope| {
+        let sending = scope.spawn(|| pair.start("start", request));
+        until("pieces arrive", || {
+            let sent = pair.sender.inspect_transfer("report");
+            sent.is_some_and(|sent| sent.chunks_checkpointed > 2)
+        });
+        // As long as this is held, the receiver cannot record anything.
+        let disk = pair.receiver.shared.files.lock();
+        let answer = cancelled(pair.call("cancel", &cancel_request("report", "wrong file")));
+        assert_eq!(answer.final_outcome, "cancelled_before_publication");
+        // The one who wanted it sent does not wait for the disk of the receiver.
+        let sent = sending.join().expect("an answer").expect_err("cancelled");
+        assert_eq!(sent.cli_error_type(), "atp_invalid_state_transition");
+        assert!(!pair.received("report").state.is_terminal());
+        drop(disk);
+    });
+    until("the receiver knows", || {
+        pair.received("report").state == TransferLifecycleState::CancelledBeforePublication
+    });
+    let received = pair.received("report");
+    assert_eq!(received.cancel_reason.as_deref(), Some("wrong file"));
+}
+
+#[test]
+fn a_receiver_hears_of_the_cancel_of_an_interrupted_transfer() {
+    let pair = Pair::new();
+    let source = pair.file("report.bin", &content(64 * KIB));
+    for id in ["reached", "gone"] {
+        let mut request = pair.start_request(id, &source);
+        request.stop_after_chunks = Some(2);
+        let sent = pair.start(&format!("start-{id}"), request).expect("sent");
+        assert_eq!(sent.status, "interrupted_checkpointed", "{id}");
+    }
+    let answer = cancelled(pair.call("cancel", &cancel_request("reached", "stop")));
+    assert_eq!(answer.final_outcome, "cancelled_before_publication");
+    until("the receiver knows", || {
+        pair.received("reached").state == TransferLifecycleState::CancelledBeforePublication
+    });
+    let received = pair.received("reached");
+    assert_eq!(received.cancel_reason.as_deref(), Some("stop"));
+    assert_eq!(received.chunks_checkpointed, 2);
+
+    // A service that still tries to tell a receiver stops at once.
+    let Pair {
+        dir: _dir,
+        sender,
+        receiver,
+    } = pair;
+    receiver.shutdown();
+    let there = client(sender.control_addr(), "alice");
+    let answer = cancelled(there.call("cancel-gone", &cancel_request("gone", "stop")));
+    assert_eq!(answer.final_outcome, "cancelled_before_publication");
+    let started = Instant::now();
+    sender.shutdown();
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn a_cancel_on_the_side_of_the_receiver_reaches_the_sender() {
     let pair = Pair::new();
     let source = pair.file("report.bin", &content(16 * KIB * KIB));
