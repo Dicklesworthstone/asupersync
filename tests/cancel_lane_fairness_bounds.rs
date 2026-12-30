@@ -16,8 +16,9 @@
 //!   Priority queue: src/runtime/scheduler/priority.rs
 //!   Existing tests: tests/scheduler_lane_fairness.rs
 
-use asupersync::runtime::RuntimeState;
+use asupersync::Cx;
 use asupersync::runtime::scheduler::three_lane::ThreeLaneScheduler;
+use asupersync::runtime::{RuntimeBuilder, RuntimeState};
 use asupersync::sync::ContendedMutex;
 use asupersync::test_utils::init_test_logging;
 use asupersync::time::{TimerDriverHandle, VirtualClock};
@@ -248,6 +249,110 @@ fn metrics_no_fairness_yield_when_cancel_below_limit() {
         metrics.fairness_yields, 0,
         "no fairness yield needed when cancel count < limit"
     );
+}
+
+// ===========================================================================
+// THE BOUND ON A RUNTIME (asupersync-bi2462.94)
+// ===========================================================================
+
+/// Ends this poll and asks for the next one at once.
+async fn one_more_poll() {
+    let mut asked = false;
+    std::future::poll_fn(|context| {
+        if asked {
+            return std::task::Poll::Ready(());
+        }
+        asked = true;
+        context.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await;
+}
+
+/// Fills the cancel lane of a runtime with one worker and keeps it full. Returns the largest number
+/// of polls of cancelled tasks between two polls of a task that is always ready.
+fn longest_cancel_run(builder: RuntimeBuilder) -> usize {
+    const TASKS: usize = 40;
+    const CLEANUP_POLLS: usize = 100;
+
+    let runtime = builder.worker_threads(1).build().expect("a runtime");
+    runtime.block_on(runtime.handle().spawn(async {
+        let cx = Cx::current().expect("the context of this task");
+        let started = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let run = Arc::new(AtomicUsize::new(0));
+        let mut flood = Vec::new();
+        for _ in 0..TASKS {
+            let started = Arc::clone(&started);
+            let finished = Arc::clone(&finished);
+            let run = Arc::clone(&run);
+            let task = cx.spawn(move |cx| async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                // Parked until the abort, so that only the cancel lane holds this task then. One
+                // that is cancelled while it is queued as ready keeps its place in that queue and
+                // takes a step of the ready work with it (asupersync-bi2462.340).
+                std::future::poll_fn(|_| match cx.checkpoint() {
+                    Ok(()) => std::task::Poll::Pending,
+                    Err(_) => std::task::Poll::Ready(()),
+                })
+                .await;
+                for _ in 0..CLEANUP_POLLS {
+                    run.fetch_add(1, Ordering::SeqCst);
+                    one_more_poll().await;
+                }
+                finished.fetch_add(1, Ordering::SeqCst);
+            });
+            flood.push(task.expect("a task of the flood"));
+        }
+        // An abort before its first poll would end a task without its cleanup. With one worker, a
+        // task that has started has also parked before this one looks again.
+        while started.load(Ordering::SeqCst) < TASKS {
+            one_more_poll().await;
+        }
+        for task in &flood {
+            task.abort();
+        }
+        // As long as none has finished, all of them are in the cancel lane.
+        let mut longest = 0;
+        while finished.load(Ordering::SeqCst) == 0 {
+            one_more_poll().await;
+            longest = longest.max(run.swap(0, Ordering::SeqCst));
+        }
+        for mut task in flood {
+            task.join(&cx).await.expect("the cleanup ran to its end");
+        }
+        longest
+    }))
+}
+
+#[test]
+fn a_cancel_flood_on_a_runtime_leaves_ready_work_its_step() {
+    let threads = RuntimeBuilder::multi_thread;
+    let mut measured = Vec::new();
+    for (name, builder, limit) in [
+        ("defaults", threads(), 16),
+        ("current thread", RuntimeBuilder::current_thread(), 16),
+        ("a limit of 4", threads().cancel_lane_max_streak(4), 4),
+        // The largest limit that this policy can choose.
+        (
+            "adaptive",
+            threads().enable_adaptive_cancel_streak(true),
+            64,
+        ),
+        // The governor may double the limit while it drains.
+        ("governor", threads().enable_governor(true), 32),
+    ] {
+        let longest = longest_cancel_run(builder);
+        println!("CANCEL_RUN {name}: {longest} polls of cancelled tasks in a row, limit {limit}");
+        measured.push((name, longest, limit));
+    }
+    for (name, longest, limit) in measured {
+        assert!(
+            longest <= limit,
+            "{name}: ready work waited for {longest} polls of cancelled tasks, the limit is {limit}"
+        );
+        assert!(longest > 1, "{name}: the cancel lane was never full");
+    }
 }
 
 // ===========================================================================
