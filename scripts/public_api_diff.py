@@ -10,7 +10,11 @@ compared the public surface below the crate root. This is that comparison.
                      methods, and the trait impls of each public type, including
                      auto traits, each with its impl's generics. Blanket impls,
                      named lifetimes in impl headers and the unstable auto traits
-                     (Freeze, UnsafeUnpin) are left out: callers cannot observe them.
+                     (Forget, Freeze, Move, UnsafeUnpin) are left out: callers
+                     cannot observe them. The bounds of an auto trait impl that
+                     name no parameter of the type (`&'static str: Send`) are left
+                     out too: they are facts about private fields. When such a
+                     field costs the trait, rustdoc prints `!Send` instead.
   diff BASE HEAD     Compare two rustdoc JSON files and print
                        -   a fact whose identity is gone (item, impl, method, field)
                        !   a breaking addition: a new required trait item, a field
@@ -40,13 +44,24 @@ a JSON format change fails there first.
 from __future__ import annotations
 
 import json
+import re
 import sys
 from typing import Any
 
 MAX_DEPTH = 24
 # Auto traits stable code cannot name or bound on; their presence is not part of the compatible surface.
 # (StructuralPartialEq is kept: losing it forbids using the type's constants as match patterns.)
-UNSTABLE_AUTO_TRAITS = frozenset({"core::marker::Freeze", "core::marker::UnsafeUnpin"})
+UNSTABLE_AUTO_TRAITS = frozenset({"core::marker::Forget", "core::marker::Freeze", "core::marker::Move",
+                                  "core::marker::UnsafeUnpin"})
+
+
+def names_any(value: Any, names: set[str]) -> bool:
+    """Whether a rustdoc JSON type names one of the parameters, as a type or inside a const expression."""
+    if isinstance(value, dict):
+        return any(names_any(v, names) for v in value.values())
+    if isinstance(value, list):
+        return any(names_any(v, names) for v in value)
+    return isinstance(value, str) and not names.isdisjoint(re.findall(r"\w+", value))
 
 
 class Surface:
@@ -137,6 +152,8 @@ class Surface:
             return f"&{life}{'mut ' if value['is_mutable'] else ''}{self.ty(value['type'])}"
         if kind == "raw_pointer":
             return f"*{'mut' if value['is_mutable'] else 'const'} {self.ty(value['type'])}"
+        if kind == "pat":
+            return f"{self.ty(value['type'])} is {value['__pat_unstable_do_not_use']}"
         if kind == "impl_trait":
             return f"impl {self.bounds(value)}"
         if kind == "dyn_trait":
@@ -177,14 +194,18 @@ class Surface:
                 out.append(f"const {p['name']}: {self.ty(kind['const']['type'])}")
         return f"<{', '.join(out)}>" if out else ""
 
-    def generics(self, generics: dict[str, Any] | None, impl_scope: bool = False) -> str:
+    def generics(self, generics: dict[str, Any] | None, impl_scope: bool = False, derived: bool = False) -> str:
+        """`derived`: the impl is one that rustdoc worked out itself, so its bounds come from the fields."""
         if not generics:
             return ""
         text = self.generic_params(generics.get("params", []), impl_scope)
+        own = {p["name"] for p in generics.get("params", []) if "lifetime" not in p["kind"]}
         preds = []
         for w in generics.get("where_predicates", []):
             if "bound_predicate" in w:
                 bp = w["bound_predicate"]
+                if derived and not names_any(bp["type"], own):
+                    continue
                 preds.append(f"{self.ty(bp['type'])}: {self.bounds(bp['bounds'])}")
             elif "lifetime_predicate" in w and not impl_scope:
                 lp = w["lifetime_predicate"]
@@ -299,7 +320,7 @@ class Surface:
             im = imp["inner"]["impl"]
             if im.get("blanket_impl") is not None:
                 continue
-            impl_generics = self.generics(im.get("generics"), impl_scope=True)
+            impl_generics = self.generics(im.get("generics"), impl_scope=True, derived=bool(im.get("is_synthetic")))
             scope = f" [impl{impl_generics}]" if impl_generics else ""
             if im.get("trait") is None:
                 for mid in im.get("items", []):

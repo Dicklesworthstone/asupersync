@@ -114,6 +114,41 @@ pub mod pool {
 pub use pool::Handle;
 ";
 
+/// A private field of a concrete type that is neither `Send` nor `Sync`.
+const LOST_SEND: &str = r"
+pub mod pool {
+    #[derive(Debug, Clone)]
+    pub struct Handle<T> {
+        pub value: T,
+        slot: u8,
+        owner: std::rc::Rc<()>,
+    }
+}
+";
+
+/// A private field that is `Send` only when `T` is also `Sync`.
+const TIGHTER_SEND: &str = r"
+pub mod pool {
+    #[derive(Debug, Clone)]
+    pub struct Handle<T> {
+        pub value: T,
+        slot: u8,
+        shared: std::sync::Arc<T>,
+    }
+}
+";
+
+/// `Handle` alone, as it is in `BASE`.
+const HANDLE: &str = r"
+pub mod pool {
+    #[derive(Debug, Clone)]
+    pub struct Handle<T> {
+        pub value: T,
+        slot: u8,
+    }
+}
+";
+
 fn scratch() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("public_api_diff_contract_{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create scratch dir");
@@ -195,6 +230,60 @@ fn compatible_growth_is_reported_but_passes() {
     ] {
         assert!(lines.contains(&expected), "missing {expected:?}");
     }
+}
+
+/// The bounds that rustdoc derives from private fields are left out of the surface when they name
+/// no parameter. This is the other side of that rule: a field that costs a caller the trait shows.
+#[test]
+fn a_private_field_that_costs_an_auto_trait_is_flagged() {
+    let dir = scratch();
+    let base = render(&dir, "handle", HANDLE);
+    let marker = "impl surface_fixture::pool::Handle: core::marker::";
+
+    let (code, out) = diff(&base, &render(&dir, "lost_send", LOST_SEND));
+    assert_eq!(code, 1, "a lost `Send` must fail the gate");
+    for lost in ["Send", "Sync"] {
+        let gone = format!("- {marker}{lost} [impl<T> where T: core::marker::{lost}]");
+        assert!(out.lines().any(|l| l == gone), "missing {gone:?} in {out}");
+    }
+    assert!(
+        !out.contains(&format!("- {marker}Unpin")),
+        "`Rc` is `Unpin`: {out}"
+    );
+
+    let (code, out) = diff(&base, &render(&dir, "tighter_send", TIGHTER_SEND));
+    assert_eq!(
+        code, 1,
+        "a stricter condition for `Send` must fail the gate"
+    );
+    for side in ["~- ", "~+ "] {
+        let changed = format!("{side}{marker}Send [impl<T> where ");
+        assert!(
+            out.lines().any(|l| l.starts_with(&changed)),
+            "missing {changed:?} in {out}"
+        );
+    }
+}
+
+/// A toolchain that adds an unstable auto trait would put one line per public type into every diff.
+#[test]
+fn only_stable_auto_traits_are_part_of_the_surface() {
+    let dir = scratch();
+    let output = Command::new("python3")
+        .args(["scripts/public_api_diff.py", "surface"])
+        .arg(render(&dir, "markers", HANDLE))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("python3 must print the surface");
+    assert!(output.status.success(), "surface failed: {output:?}");
+    let surface = String::from_utf8(output.stdout).expect("utf-8 surface");
+    let mut markers: Vec<&str> = surface
+        .lines()
+        .filter_map(|l| l.strip_prefix("impl surface_fixture::pool::Handle: core::marker::"))
+        .filter_map(|l| l.split(' ').next())
+        .collect();
+    markers.sort_unstable();
+    assert_eq!(markers, ["Send", "Sync", "Unpin"], "in {surface}");
 }
 
 #[test]
