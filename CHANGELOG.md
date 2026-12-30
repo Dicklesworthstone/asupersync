@@ -18,6 +18,14 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **WebSocket: the default heartbeat no longer registers a timer per message
+    (`asupersync-rqa2l2`)**: since v0.6.0 a `recv` that had to wait for its message registered a
+    timer for the next Ping and cancelled it again when the message came. The connection now keeps
+    that timer from one `recv` to the next and arms it again at most twice per `ping_interval`. The
+    times of the Pings and of the timeout have not changed. Between two `recv` calls a connection
+    therefore holds one timer, which can wake its task once without a message. A `recv` that is
+    dropped while it waits still leaves none. `.ping_interval(None)` turns the heartbeat off, as
+    before.
   - **`ChildSpec::managed(name)`: a child of a managed supervisor needs no start function
     (`asupersync-bi2462.325`)**: `ChildSpec::new` asks for one, but a supervisor that is run through
     `CompiledSupervisor::bind_managed` starts its children through their `ManagedChildBinding` and

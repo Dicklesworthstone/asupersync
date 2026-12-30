@@ -991,3 +991,235 @@ fn an_always_ready_write_past_the_deadline_cannot_skip_a_failed_heartbeat_whole(
 fn an_always_ready_write_past_the_deadline_cannot_skip_a_failed_heartbeat_split() {
     ready_write_cannot_skip_a_failed_heartbeat(true);
 }
+
+// br-asupersync-rqa2l2: every receive that waited for its message registered a
+// timer for the next Ping and cancelled it when the message came.
+
+/// Delivers the frames that a test queues; without one, a read parks.
+#[derive(Clone, Default)]
+struct QueuedIo(Arc<Mutex<Queued>>);
+
+#[derive(Default)]
+struct Queued {
+    frames: std::collections::VecDeque<Vec<u8>>,
+    ended: bool,
+    written: Vec<u8>,
+}
+
+impl QueuedIo {
+    fn queue(&self, frame: &[u8]) {
+        let mut queued = self.0.lock().expect("queued");
+        queued.frames.push_back(frame.to_vec());
+    }
+
+    fn pings(&self) -> usize {
+        // A masked client Ping: two header bytes, the mask, sixteen bytes.
+        let queued = self.0.lock().expect("queued");
+        assert!(queued.written.len().is_multiple_of(22), "only whole Pings");
+        let pings = queued.written.chunks(22);
+        assert!(pings.clone().all(|frame| frame[..2] == [0x89, 0x90]));
+        pings.count()
+    }
+}
+
+impl AsyncRead for QueuedIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut queued = self.0.lock().expect("queued");
+        if let Some(frame) = queued.frames.pop_front() {
+            buf.put_slice(&frame);
+        } else if !queued.ended {
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for QueuedIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let mut queued = self.0.lock().expect("queued");
+        queued.written.extend_from_slice(data);
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+const FRAME: [u8; 3] = [0x82, 0x01, 0x07];
+
+/// Runs the body with a whole and with a split client connection, and checks
+/// that dropping the connection leaves no timer.
+macro_rules! whole_and_split {
+    (|$conn:ident, $io:ident, $clock:ident, $cx:ident, $timer:ident| $body:block) => {
+        for split in [false, true] {
+            let $clock = Arc::new(VirtualClock::new());
+            let $cx = timed_cx(&$clock);
+            let $timer = $cx.timer_driver().expect("timer driver");
+            let $io = QueuedIo::default();
+            let interval = Some(Duration::from_nanos(INTERVAL_NS));
+            let config = WebSocketConfig::new().ping_interval(interval);
+            let ws = WebSocket::from_upgraded($io.clone(), config);
+            if split {
+                let (mut $conn, _write) = ws.split();
+                $body
+            } else {
+                let mut $conn = ws;
+                $body
+            }
+            assert_eq!(
+                $timer.pending_count(),
+                0,
+                "split={split}: the connection is gone"
+            );
+        }
+    };
+}
+
+/// How many timers `timer` has registered, this probe included.
+fn registrations(timer: &TimerDriverHandle) -> u64 {
+    let probe = timer.register(timer.now() + Duration::from_secs(60), Waker::noop().clone());
+    let _ = timer.cancel(&probe);
+    probe.generation()
+}
+
+#[test]
+fn messages_of_one_interval_share_one_timer() {
+    // A task keeps its waker. `Waker::noop` need not equal its own clone, and a wait with another
+    // waker registers the timer again.
+    let waker = Waker::from(Arc::new(WakeCounter::default()));
+    whole_and_split!(|conn, io, clock, cx, timer| {
+        let mut task = Context::from_waker(&waker);
+        let start = registrations(&timer);
+        for message in 0..100 {
+            clock.advance(INTERVAL_NS / 200);
+            let mut recv = std::pin::pin!(conn.recv(&cx));
+            assert!(recv.as_mut().poll(&mut task).is_pending(), "no message yet");
+            assert_eq!(timer.pending_count(), 1, "message {message}: the Ping");
+            io.queue(&FRAME);
+            let received = recv.as_mut().poll(&mut task);
+            assert!(matches!(received, Poll::Ready(Ok(Some(_)))));
+        }
+        assert_eq!(registrations(&timer) - start, 2, "one timer and one probe");
+        assert_eq!(timer.pending_count(), 1, "it stays for the next message");
+        assert_eq!(io.pings(), 0);
+    });
+}
+
+#[test]
+fn a_kept_timer_follows_the_deadline_that_a_pong_moved() {
+    whole_and_split!(|conn, io, clock, cx, timer| {
+        let ms = INTERVAL_NS / 10;
+        let wakes = Arc::new(WakeCounter::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut task = Context::from_waker(&waker);
+        let mut recv = std::pin::pin!(conn.recv(&cx));
+        let mut step = |advance: u64, woken: usize, pings: usize| {
+            clock.advance(advance);
+            let _ = timer.process_timers();
+            assert_eq!(
+                wakes.0.swap(0, Ordering::Relaxed),
+                woken,
+                "{:?}",
+                timer.now()
+            );
+            assert!(recv.as_mut().poll(&mut task).is_pending());
+            assert_eq!(io.pings(), pings, "{:?}", timer.now());
+            assert_eq!(timer.pending_count(), 1, "{:?}", timer.now());
+        };
+        step(0, 0, 0);
+        step(10 * ms, 1, 1); // The first Ping, to be answered by 20.
+        let mut pong = vec![0x8a, 0x10];
+        pong.extend_from_slice(b"asup-hb:");
+        pong.extend_from_slice(&1_u64.to_be_bytes());
+        io.queue(&pong);
+        step(5 * ms, 0, 1); // The Pong at 15 moves the deadline to 25.
+        step(5 * ms, 1, 1); // The timer fires at 20 and is armed for 25.
+        step(4 * ms, 0, 1);
+        step(ms, 1, 2); // The second Ping, to be answered by 35.
+        clock.advance(10 * ms);
+        assert_eq!(timer.process_timers(), 1);
+        let outcome = recv.as_mut().poll(&mut task);
+        let Poll::Ready(outcome) = outcome else {
+            panic!("a silent peer keeps the connection");
+        };
+        assert_timed_out(&outcome, "no second Pong");
+    });
+}
+
+#[test]
+fn a_dropped_receive_takes_the_kept_timer_with_it() {
+    whole_and_split!(|conn, io, clock, cx, timer| {
+        for _ in 0..3 {
+            {
+                let mut recv = std::pin::pin!(conn.recv(&cx));
+                assert!(poll_once(recv.as_mut()).is_pending());
+                io.queue(&FRAME);
+                assert!(matches!(poll_once(recv), Poll::Ready(Ok(Some(_)))));
+            }
+            assert_eq!(timer.pending_count(), 1, "kept");
+            {
+                let mut recv = std::pin::pin!(conn.recv(&cx));
+                assert!(poll_once(recv.as_mut()).is_pending());
+                assert_eq!(timer.pending_count(), 1);
+            }
+            assert_eq!(timer.pending_count(), 0);
+        }
+    });
+}
+
+#[test]
+fn an_ended_stream_keeps_no_timer() {
+    whole_and_split!(|conn, io, clock, cx, timer| {
+        {
+            let mut recv = std::pin::pin!(conn.recv(&cx));
+            assert!(poll_once(recv.as_mut()).is_pending());
+            io.queue(&FRAME);
+            assert!(matches!(poll_once(recv), Poll::Ready(Ok(Some(_)))));
+        }
+        io.0.lock().expect("queued").ended = true;
+        let ended = drive(conn.recv(&cx));
+        assert!(matches!(ended, Ok(None)), "{ended:?}");
+        assert_eq!(timer.pending_count(), 0);
+        drop(conn);
+    });
+}
+
+#[test]
+fn a_kept_timer_wakes_the_task_that_receives_now() {
+    whole_and_split!(|conn, io, clock, cx, timer| {
+        let first = Arc::new(WakeCounter::default());
+        let second = Arc::new(WakeCounter::default());
+        {
+            let waker = Waker::from(Arc::clone(&first));
+            let mut task = Context::from_waker(&waker);
+            let mut recv = std::pin::pin!(conn.recv(&cx));
+            assert!(recv.as_mut().poll(&mut task).is_pending());
+            io.queue(&FRAME);
+            assert!(matches!(recv.poll(&mut task), Poll::Ready(Ok(Some(_)))));
+        }
+        let waker = Waker::from(Arc::clone(&second));
+        let mut recv = std::pin::pin!(conn.recv(&cx));
+        assert!(
+            recv.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        clock.advance(INTERVAL_NS);
+        assert_eq!(timer.process_timers(), 1);
+        assert_eq!(first.0.load(Ordering::Relaxed), 0);
+        assert_eq!(second.0.load(Ordering::Relaxed), 1);
+    });
+}

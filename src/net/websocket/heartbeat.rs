@@ -8,7 +8,7 @@ use crate::types::Time;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 #[derive(Default)]
@@ -26,12 +26,28 @@ pub(super) struct Heartbeat {
     last_read: Option<Time>,
     /// The read buffer held no complete frame when last decoded.
     drained: bool,
+    /// The timer of the last read wait, still armed. The deadline stays the
+    /// same for a whole interval, so on ping-pong traffic the next wait finds
+    /// it ready to use instead of registering one per message
+    /// (br-asupersync-rqa2l2).
+    timer: Option<Sleep>,
 }
 
 #[derive(Clone)]
 pub(super) struct HeartbeatDeadline {
     at: Time,
     clock: Option<TimerDriverHandle>,
+}
+
+impl HeartbeatDeadline {
+    /// A driverless first receive retains the shared wall-clock pump; neither
+    /// time reads nor registration may follow a later Cx.
+    fn sleep(&self) -> Sleep {
+        match self.clock.as_ref() {
+            Some(clock) => Sleep::with_timer_driver(self.at, clock.clone()),
+            None => Sleep::with_wall_clock(self.at),
+        }
+    }
 }
 
 impl Heartbeat {
@@ -142,6 +158,17 @@ impl Heartbeat {
         self.pending_ping = None;
     }
 
+    /// Takes the timer out for one read wait. Return it with
+    /// [`Self::keep_timer`] when bytes arrived. A receive that is dropped while
+    /// it waits takes the registration with it.
+    pub(super) fn take_timer(&mut self) -> Option<Sleep> {
+        self.timer.take()
+    }
+
+    pub(super) fn keep_timer(&mut self, timer: Option<Sleep>) {
+        self.timer = timer;
+    }
+
     pub(super) fn deadline(&self) -> Option<HeartbeatDeadline> {
         let at = self
             .outstanding
@@ -177,8 +204,9 @@ pub(super) fn timeout_error() -> WsError {
 }
 
 /// Timer completion is distinct from I/O completion so an idle read can wake
-/// to send its scheduled Ping. A dropped wait retains no timer registration;
-/// its absolute deadline remains in the connection's Heartbeat.
+/// to send its scheduled Ping. The wait retains no timer registration, whether
+/// it ends or is dropped; its absolute deadline remains in the connection's
+/// Heartbeat.
 /// The caller pins the operation so this wrapper stores only its borrow,
 /// instead of retaining both an owned argument and a pinned copy across await.
 pub(super) async fn wait_until<T, F>(
@@ -192,50 +220,106 @@ where
     let mut cancelled = std::pin::pin!(cx.cancelled());
     let mut timer = None;
     poll_fn(|task| {
-        // Timer cancellation checks and transport effects belong to the
-        // explicit receiver context, never a different ambient caller.
-        let _ambient = Cx::set_current(Some(cx.clone()));
-        if cancelled.as_mut().poll(task).is_ready() && cx.checkpoint().is_err() {
-            return Poll::Ready(Err(WsError::Io(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "cancelled",
-            ))));
-        }
-        // An elapsed deadline still wins over ready transport I/O. Use the
-        // connection's retained clock, including an explicitly chosen wall
-        // clock, without allocating or registering a Sleep for ready traffic.
-        if deadline.as_ref().is_some_and(|deadline| {
-            let now = deadline
-                .clock
-                .as_ref()
-                .map_or_else(crate::time::raw_wall_now, TimerDriverHandle::now);
-            now >= deadline.at
-        }) {
-            return Poll::Ready(Ok(None));
-        }
-        if let Poll::Ready(result) = future.as_mut().poll(task) {
-            // Transport effects may already have committed. As with a timer
-            // checked before I/O, a deadline crossed inside this poll is
-            // observed by the next heartbeat update, not by discarding output.
-            return Poll::Ready(result.map(Some));
-        }
-        if let Some(deadline) = deadline.as_ref() {
-            // Arm only after Pending, and poll immediately: the deadline may
-            // have passed during transport polling. Sleep's registration and
-            // readiness handshake covers a concurrent timer-driver advance.
-            // A driverless first receive retains the shared wall-clock pump;
-            // neither time reads nor registration may follow a later Cx.
-            let timer = timer.get_or_insert_with(|| match deadline.clock.as_ref() {
-                Some(clock) => Sleep::with_timer_driver(deadline.at, clock.clone()),
-                None => Sleep::with_wall_clock(deadline.at),
-            });
-            if Pin::new(timer).poll(task).is_ready() {
-                return Poll::Ready(Ok(None));
-            }
-        }
-        Poll::Pending
+        let cancelled = cancelled.as_mut();
+        poll_wait(
+            task,
+            cx,
+            cancelled,
+            deadline.as_ref(),
+            &mut timer,
+            future.as_mut(),
+        )
     })
     .await
+}
+
+/// [`wait_until`] with a timer that outlives the wait. When the operation
+/// finishes first, `timer` is still armed and serves the next wait. After a
+/// deadline or without one, it is empty.
+pub(super) async fn wait_with_timer<T, F>(
+    cx: &Cx,
+    deadline: Option<HeartbeatDeadline>,
+    timer: &mut Option<Sleep>,
+    mut future: Pin<&mut F>,
+) -> Result<Option<T>, WsError>
+where
+    F: Future<Output = Result<T, WsError>> + ?Sized,
+{
+    let mut cancelled = std::pin::pin!(cx.cancelled());
+    poll_fn(|task| {
+        let cancelled = cancelled.as_mut();
+        poll_wait(
+            task,
+            cx,
+            cancelled,
+            deadline.as_ref(),
+            timer,
+            future.as_mut(),
+        )
+    })
+    .await
+}
+
+fn poll_wait<T, F>(
+    task: &mut Context<'_>,
+    cx: &Cx,
+    cancelled: Pin<&mut impl Future>,
+    deadline: Option<&HeartbeatDeadline>,
+    timer: &mut Option<Sleep>,
+    future: Pin<&mut F>,
+) -> Poll<Result<Option<T>, WsError>>
+where
+    F: Future<Output = Result<T, WsError>> + ?Sized,
+{
+    // Timer and transport effects belong to the explicit receiver context,
+    // never a different ambient caller.
+    let _ambient = Cx::set_current(Some(cx.clone()));
+    if cancelled.poll(task).is_ready() && cx.checkpoint().is_err() {
+        return Poll::Ready(Err(WsError::Io(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "cancelled",
+        ))));
+    }
+    // An elapsed deadline still wins over ready transport I/O. Use the
+    // connection's retained clock, including an explicitly chosen wall
+    // clock, without allocating or registering a Sleep for ready traffic.
+    if deadline.is_some_and(|deadline| {
+        let now = deadline
+            .clock
+            .as_ref()
+            .map_or_else(crate::time::raw_wall_now, TimerDriverHandle::now);
+        now >= deadline.at
+    }) {
+        *timer = None;
+        return Poll::Ready(Ok(None));
+    }
+    if let Poll::Ready(result) = future.poll(task) {
+        // Transport effects may already have committed. As with a timer
+        // checked before I/O, a deadline crossed inside this poll is
+        // observed by the next heartbeat update, not by discarding output.
+        return Poll::Ready(result.map(Some));
+    }
+    let Some(deadline) = deadline else {
+        *timer = None;
+        return Poll::Pending;
+    };
+    // Arm only after Pending, and poll immediately: the deadline may have
+    // passed during transport polling. Sleep's registration and readiness
+    // handshake covers a concurrent timer-driver advance. A kept timer may
+    // be armed for an earlier deadline, because a Pong only moves it later:
+    // let it fire then, once per interval, instead of arming it per message.
+    drop(timer.take_if(|kept| kept.deadline() > deadline.at));
+    let armed = timer.get_or_insert_with(|| deadline.sleep());
+    // Not `Sleep::poll`: that also ends for a cancellation, which would look
+    // like a silent peer here. `cancelled` above reports it as what it is.
+    while Pin::new(&mut *armed).poll_deadline(task).is_ready() {
+        if armed.deadline() >= deadline.at {
+            *timer = None;
+            return Poll::Ready(Ok(None));
+        }
+        armed.reset(deadline.at);
+    }
+    Poll::Pending
 }
 
 #[cfg(test)]

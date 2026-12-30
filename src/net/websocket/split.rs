@@ -1316,10 +1316,17 @@ where
                 }
 
                 // Need more data - read from socket
-                let deadline = self.shared.lock().heartbeat.deadline();
-                let read =
-                    super::heartbeat::wait_until(cx, deadline, std::pin::pin!(self.read_more(cx)))
-                        .await?;
+                let (deadline, mut timer) = {
+                    let heartbeat = &mut self.shared.lock().heartbeat;
+                    (heartbeat.deadline(), heartbeat.take_timer())
+                };
+                let read = super::heartbeat::wait_with_timer(
+                    cx,
+                    deadline,
+                    &mut timer,
+                    std::pin::pin!(self.read_more(cx)),
+                )
+                .await?;
                 let Some(n) = read else {
                     continue;
                 };
@@ -1330,6 +1337,7 @@ where
                         .force_close(CloseReason::new(super::CloseCode::Abnormal, None));
                     return Ok(None);
                 }
+                self.shared.lock().heartbeat.keep_timer(timer);
             }
         }
     }

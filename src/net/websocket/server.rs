@@ -628,9 +628,14 @@ where
                 }
 
                 let deadline = self.heartbeat.deadline();
-                let read_result =
-                    super::heartbeat::wait_until(cx, deadline, std::pin::pin!(self.read_more(cx)))
-                        .await;
+                let mut timer = self.heartbeat.take_timer();
+                let read_result = super::heartbeat::wait_with_timer(
+                    cx,
+                    deadline,
+                    &mut timer,
+                    std::pin::pin!(self.read_more(cx)),
+                )
+                .await;
                 let n = match read_result {
                     Ok(Some(n)) => n,
                     Ok(None) => continue,
@@ -647,6 +652,7 @@ where
                         .force_close(CloseReason::new(super::CloseCode::Abnormal, None));
                     return Ok(None);
                 }
+                self.heartbeat.keep_timer(timer);
             }
         }
     }
