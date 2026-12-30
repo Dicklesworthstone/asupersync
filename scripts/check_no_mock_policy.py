@@ -544,8 +544,12 @@ def _item_extent(source: str, mask: bytearray, i: int) -> tuple[int, bool] | Non
     delimiters: list[str] = []
     # Restrict comma termination to a variant/field-shaped prefix. In a
     # function return type such as Result<A, B>, the comma is not an item end.
+    # `pub(super)` is a visibility in front of the item, not a tuple variant.
     comma_terminated = (
-        re.match(r"\s*(?:r#)?[A-Za-z_][A-Za-z_0-9]*\s*(?=[(:,=])", source[i:])
+        re.match(
+            r"\s*(?:pub\b\s*(?:\([^()]*\)\s*)?)?(?!pub\b)(?:r#)?[A-Za-z_][A-Za-z_0-9]*\s*(?=[(:,=])",
+            source[i:],
+        )
         is not None
     )
     first_close: int | None = None
@@ -607,7 +611,9 @@ def cfg_test_regions(source: str) -> list[tuple[int, int]] | None:
     must open its own line at exactly the attribute's indent column. That is a
     second, independent witness for the extent the lexer computed, so a lexer
     that silently drifted past the real close cannot quietly widen a test region
-    over production code.
+    over production code. An item whose whole body is on one line
+    (`trait Io: Read + Write {}`) has no such line; there the line itself must
+    begin at the attribute's column.
     """
     mask = rust_code_mask(source)
     if mask is None:
@@ -664,6 +670,17 @@ def cfg_test_regions(source: str) -> list[tuple[int, int]] | None:
         if is_braced:
             attribute_indent = _indent_width(source, start)
             close_indent = _indent_width(source, end_offset)
+            close_line = _line_start(source, end_offset)
+            body = next(
+                offset
+                for offset in range(attribute_end, end_offset)
+                if mask[offset] and source[offset] == "{"
+            )
+            if body >= close_line:
+                first_code = close_line
+                while source[first_code] in " \t":
+                    first_code += 1
+                close_indent = first_code - close_line
             if attribute_indent is None or close_indent != attribute_indent:
                 return None
 
@@ -862,17 +879,9 @@ def coverage_for_path(
                 return ("expired_allowlist", entry)
             return ("allowlist", entry)
 
-    if path in set(policy.get("allowlist_paths", [])):
-        return (
-            "legacy_allowlist",
-            {
-                "path": path,
-                "category": "documented_allowlist",
-                "owner": "legacy",
-                "reason": "legacy exact-path allowlist entry",
-            },
-        )
-
+    # `allowlist_paths` grants nothing. It names whole files without a reason, so
+    # a new stub in one of them would pass. The list stays only because
+    # formal/lean/coverage/no_mock_inventory_v1.json mirrors it.
     for waiver in policy.get("waivers", []):
         if waiver.get("status") == "active" and entry_matches(waiver, path, category, hits):
             if entry_expired(waiver, now_utc):
@@ -966,7 +975,7 @@ def evaluate_policy(
             "policy_entry": entry,
         }
 
-        if coverage in ("allowlist", "legacy_allowlist", "waiver"):
+        if coverage in ("allowlist", "waiver"):
             category_counts[classified.category]["covered"] += 1
             covered.append(row)
             if coverage in ("allowlist", "waiver") and entry is not None:
@@ -1288,6 +1297,19 @@ def run_policy_fixture_self_tests(policy_path: pathlib.Path) -> int:
     if cfg_test_regions(generic_return) != [(1, 4)]:
         print("policy fixture failed: generic return-type comma ended the function early")
         return 1
+    if cfg_test_regions(generic_return.replace("fn helper", "pub(super) fn helper")) != [(1, 4)]:
+        print("policy fixture failed: a visibility was taken for a tuple variant")
+        return 1
+    one_line = "#[cfg(test)]\ntrait Io: Read + Write {}\n\nfn production() {}\n"
+    if cfg_test_regions(one_line) != [(1, 2)]:
+        print("policy fixture failed: the extent of a one-line item is not exact")
+        return 1
+    if cfg_test_regions(one_line.replace("{}\n\n", "{} ")) is not None:
+        print("policy fixture failed: production code behind a one-line item did not fail closed")
+        return 1
+    if cfg_test_regions(one_line.replace("trait", "    trait")) is not None:
+        print("policy fixture failed: a one-line item at another column did not fail closed")
+        return 1
     if cfg_test_regions(f"/* unterminated\n#[cfg(test)]\nmod tests {{ {TERM_STUB} }}\n") is not None:
         print("policy fixture failed: unterminated block comment did not fail closed")
         return 1
@@ -1345,6 +1367,14 @@ def run_policy_fixture_self_tests(policy_path: pathlib.Path) -> int:
         for row in narrowed_violating["violations"]
     ):
         print("policy fixture failed: unjustified hit did not fall through to a violation")
+        return 1
+    listed = evaluate_with_policy(
+        dict(narrowed_policy, allowlist_entries=[], allowlist_paths=[narrowed_path]),
+        narrowed_path,
+        f"pub fn unfinished() {{ {TERM_DEFERRED}!() }}\n",
+    )
+    if listed["status"] != "fail":
+        print("policy fixture failed: a path in allowlist_paths passed without an entry")
         return 1
 
     invalid_justified_text = dict(policy)

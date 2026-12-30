@@ -209,9 +209,11 @@ fn no_mock_policy_metadata_is_actionable_and_not_overbroad() {
 #[test]
 fn no_mock_policy_lexical_exceptions_preserve_uncovered_production_hits() {
     // Exercise the scanner's real coverage decision with the current source
-    // lines and an extra bad line on each path. The whole-tree gate below
-    // remains independent. PBFT warning markers retain an explicit unfinished
-    // production classification and owning issue; new gaps remain uncovered.
+    // lines and extra bad lines on each path that has an exception. The
+    // whole-tree gate below remains independent. An exception must be needed:
+    // one that is not is hidden behind wider coverage, or its line is gone.
+    // PBFT warning markers retain an explicit unfinished production
+    // classification and owning issue; new gaps remain uncovered.
     command_output(
         {
             let mut command = Command::new("python3");
@@ -225,13 +227,23 @@ import runpy
 
 scanner = runpy.run_path("scripts/check_no_mock_policy.py")
 policy = scanner["load_policy"](pathlib.Path(".github/no_mock_policy.json"))
-paths = [
+entries = policy["allowlist_entries"]
+whole_files = [
+    entry["pattern"]
+    for entry in entries
+    if entry["category"] == "production_stub" and not entry.get("justified_text")
+]
+assert not whole_files, f"production exceptions must name their exact lines: {whole_files}"
+paths = [entry["pattern"] for entry in entries if entry.get("justified_text")]
+pbft = "src/distributed/consensus/pbft.rs"
+assert {
     "src/grpc/client.rs",
     "src/grpc/service.rs",
     "src/net/atp/transport_rq/mod.rs",
-]
-pbft = "src/distributed/consensus/pbft.rs"
-scanned = scanner["run_scan"](paths + [pbft], policy["scan"]["terms"])
+    pbft,
+} <= set(paths), paths
+assert all(pathlib.Path(path).is_file() for path in paths), paths
+scanned = scanner["run_scan"](paths, policy["scan"]["terms"])
 hits, _, undetermined = scanner["partition_test_gated_hits"](scanned, pathlib.Path.cwd())
 for path in undetermined:
     # An unresolved test boundary must retain every hit as production.
@@ -244,18 +256,23 @@ def coverage(path, path_hits, selected_policy=policy):
     category = scanner["classify_path"](path, selected_policy)
     return scanner["coverage_for_path"](path, category, selected_policy, now, path_hits)
 
-without_exceptions = dict(policy)
-without_exceptions["allowlist_entries"] = [
-    entry for entry in policy["allowlist_entries"] if entry.get("pattern") not in paths
+inventions = [
+    ('return Ok("fake success");', "fake"),
+    ("unimplemented!()", "unimplemented"),
+    ('Err(Status::unimplemented("not done yet"))', "unimplemented"),
+    ("// placeholder until the real one lands", "placeholder"),
 ]
 for path in paths:
     path_hits = [hit for hit in hits if hit.path == path]
-    assert path_hits, path
+    assert path_hits, f"no flagged line needs the exception for {path} any more; remove it"
     status, entry = coverage(path, path_hits)
     assert status == "allowlist" and entry.get("justified_text"), (path, status)
-    assert coverage(path, path_hits, without_exceptions)[0] == "violation", path
-    invented = scanner["Hit"](path, 0, 'return Ok("fake success");', ("fake",))
-    assert coverage(path, path_hits + [invented])[0] == "violation", path
+    without = dict(policy)
+    without["allowlist_entries"] = [row for row in entries if row.get("pattern") != path]
+    assert coverage(path, path_hits, without)[0] == "violation", (path, "covered twice")
+    for text, term in inventions:
+        invented = scanner["Hit"](path, 0, text, (term,))
+        assert coverage(path, path_hits + [invented])[0] == "violation", (path, text)
 
 pbft_hits = [hit for hit in hits if hit.path == pbft]
 assert pbft_hits, "the documented unfinished PBFT path must remain visible"
@@ -271,7 +288,7 @@ assert coverage(pbft, pbft_hits, without_pbft)[0] == "violation"
 invented_pbft = scanner["Hit"](pbft, 0, 'return Ok("fake success");', ("fake",))
 assert coverage(pbft, [invented_pbft])[0] == "violation", "new PBFT gaps must fail"
 assert coverage(pbft, pbft_hits + [invented_pbft])[0] == "violation"
-print(f"three lexical exceptions stay narrow; {len(pbft_hits)} live PBFT hits retain an unfinished-code owner")
+print(f"{len(paths)} lexical exceptions stay narrow; {len(pbft_hits)} live PBFT hits retain an unfinished-code owner")
 "#,
                 )
                 .current_dir(repo_path(""));
