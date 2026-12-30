@@ -18,6 +18,9 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **The MySQL client has no `unsafe` code of its own any more
+    (`asupersync-builtin-quic-db-i74f9h.6`)**: it overwrites password-derived buffers with the
+    `zeroize` crate, which the feature already brought along.
   - **A symbol replica whose journal failed no longer takes the rest of an upload
     (`asupersync-p2gmw0`)**: after a failed append the durable store refuses every COMMIT, but the
     chunked service went on taking chunks for uploads that had begun. BEGIN and CHUNK now refuse

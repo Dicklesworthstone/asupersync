@@ -149,6 +149,11 @@ wants the result any more. The `pollfd` is a local variable, and the entry names
 its target by number and points at no memory. The buffer of the cancelled
 request stays borrowed until the ring has reported its terminal completion.
 
+`asupersync-builtin-quic-db-i74f9h.6` removed the row of `src/database/mysql.rs`.
+The MySQL client overwrites password-derived buffers with `zeroize::Zeroizing`
+now, like the PostgreSQL client, instead of volatile writes of its own. The
+inventory has 148 rows and 1,099 operations.
+
 ## Row Schema
 
 Each `sites[]` row must include:

@@ -387,11 +387,11 @@
     }
   },
   "summary": {
-    "boundary_rows": 149,
-    "operation_count": 1101,
+    "boundary_rows": 148,
+    "operation_count": 1099,
     "operation_kind_counts": {
-      "allow_unsafe_code": 163,
-      "unsafe_block": 798,
+      "allow_unsafe_code": 162,
+      "unsafe_block": 797,
       "unsafe_fn": 116,
       "unsafe_impl": 24,
       "unsafe_trait": 0
@@ -402,7 +402,7 @@
       "channel-test-boundary": 2,
       "compat-boundary": 1,
       "conformance-boundary": 2,
-      "database-test-or-ffi-boundary": 2,
+      "database-test-or-ffi-boundary": 1,
       "env-var-mutation": 10,
       "filesystem-ffi": 4,
       "fuzz-target": 28,
@@ -1924,32 +1924,6 @@
           "kind": "allow_unsafe_code",
           "line": 1474,
           "pattern": "#[allow(unsafe_code)]"
-        }
-      ]
-    },
-    {
-      "site_id": "unsafe-src-database-mysql-rs",
-      "path": "src/database/mysql.rs",
-      "category": "database-test-or-ffi-boundary",
-      "scope": "file-or-item-boundary",
-      "feature_or_platform_gate": "see source cfg attributes and Cargo feature gates",
-      "why_safe_rust_is_insufficient": "Initial inventory row: this path contains one or more unsafe operations or unsafe-code allow scopes. UNSAFE-2 must enforce exact live-site matching and may split this row into narrower item rows where useful.",
-      "safety_invariant": "Unsafe operations must remain confined to audited protocol/test boundaries and must not create dangling references or invalid UTF-8 outside the asserted scenario.",
-      "expected_evidence": "Category-specific evidence is defined in docs/unsafe_boundary_ledger.md; this inventory row records the current boundary and must be refined before closing UNSAFE-2 if exact per-block enforcement needs a narrower row.",
-      "explicit_no_claims": [
-        "This row is an inventory and schema baseline, not fresh execution proof for every platform path.",
-        "Test-only, conformance, fuzz, and compat-boundary rows do not prove core runtime production safety."
-      ],
-      "operation_locators": [
-        {
-          "kind": "allow_unsafe_code",
-          "line": 2114,
-          "pattern": "#[allow(unsafe_code)] // see SAFETY note below."
-        },
-        {
-          "kind": "unsafe_block",
-          "line": 2122,
-          "pattern": "unsafe {"
         }
       ]
     },

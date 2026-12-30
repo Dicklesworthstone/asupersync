@@ -8103,6 +8103,17 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn auth_password_packet_is_framed_once_and_overwritten_on_drop() {
+        fn overwritten_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
+        let packet = cleartext_auth_packet(3, b"pre", "secret", b"post").unwrap();
+        overwritten_on_drop(&packet);
+        assert_eq!(packet.as_slice(), b"\x0e\0\0\x03presecret\0post");
+        // A longer packet would have moved and left a copy of the password behind.
+        assert_eq!(packet.capacity(), packet.len());
+    }
+
     // asupersync-bi2462.112: existing sha256_password accounts can authenticate
     // over verified TLS without the separate non-TLS RSA exchange.
     #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
