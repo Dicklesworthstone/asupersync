@@ -48,6 +48,7 @@ use crate::security::SecretString;
 #[cfg(feature = "tls")]
 use crate::tls::{TlsConnector, TlsStream};
 use crate::types::{CancelReason, Outcome};
+use crate::util::erase_send;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::io;
@@ -5285,7 +5286,8 @@ impl PgConnection {
 
     async fn ensure_open_for_request(&mut self, cx: &Cx) -> Outcome<PgOpenState, PgError> {
         if self.inner.pending_session_reset {
-            match self.reset_pooled_session(cx).await {
+            // Once per checkout from a resetting pool. Erased, or every query repeats its `Send` proof.
+            match erase_send(self.reset_pooled_session(cx)).await {
                 Outcome::Ok(()) => {}
                 Outcome::Err(err) => return Outcome::Err(err),
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
@@ -5433,7 +5435,11 @@ impl PgConnection {
 
     #[inline]
     async fn ensure_no_orphaned_transaction(&mut self, cx: &Cx) -> Outcome<(), PgError> {
-        match self.clear_orphaned_transaction(cx).await {
+        if !self.inner.needs_rollback {
+            return Outcome::Ok(());
+        }
+        // Boxed, because every request passes here and hardly one of them has a debt.
+        match erase_send(self.clear_orphaned_transaction(cx)).await {
             Ok(()) => Outcome::Ok(()),
             Err(err) => outcome_from_error(err),
         }
@@ -5621,8 +5627,6 @@ impl PgConnection {
         tls: PgTlsOptions,
         logical_replication: bool,
     ) -> Outcome<Self, PgError> {
-        use std::future::Future;
-
         if cx.checkpoint().is_err() {
             return Outcome::Cancelled(cancelled_reason(cx));
         }
@@ -5631,7 +5635,7 @@ impl PgConnection {
             .unwrap_or(tls.connect_timeout_duration());
         let now = crate::time::wall_now();
         let mut deadline = std::pin::pin!(crate::time::Sleep::after(now, duration));
-        let mut connect = std::pin::pin!(Self::connect_with_tls_options_inner(
+        let mut connect = erase_send(Self::connect_with_tls_options_inner(
             cx,
             options,
             tls,
@@ -8330,17 +8334,18 @@ impl PgConnection {
     }
 
     async fn flush_pending_deallocates_before_request(&mut self, cx: &Cx) -> Outcome<(), PgError> {
-        match self.flush_pending_deallocates(cx).await {
-            Outcome::Ok(()) => {
-                if self.inner.closed {
-                    Outcome::Err(PgError::ConnectionClosed)
-                } else {
-                    Outcome::Ok(())
-                }
+        if !self.inner.deallocate_retry_queue.is_empty() {
+            // Boxed, because every request passes here and hardly one of them finds a
+            // statement to close.
+            match erase_send(self.flush_pending_deallocates(cx)).await {
+                Outcome::Ok(()) => {}
+                failed => return failed,
             }
-            Outcome::Err(err) => Outcome::Err(err),
-            Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
-            Outcome::Panicked(payload) => Outcome::Panicked(payload),
+        }
+        if self.inner.closed {
+            Outcome::Err(PgError::ConnectionClosed)
+        } else {
+            Outcome::Ok(())
         }
     }
 
@@ -8962,14 +8967,10 @@ impl PgConnection {
 
     /// Clear an orphaned transaction left by a dropped `PgTransaction`.
     ///
-    /// If `needs_rollback` is set, require a successful ROLLBACK completion
+    /// Called when `needs_rollback` is set: require a successful ROLLBACK completion
     /// and an idle `ReadyForQuery` before admitting any caller operation.
     /// A synchronization marker alone does not prove rollback succeeded.
     async fn clear_orphaned_transaction(&mut self, cx: &Cx) -> Result<(), PgError> {
-        if !self.inner.needs_rollback {
-            return Ok(());
-        }
-
         // Mark the connection closed while we perform the rollback.
         // If this future is dropped mid-flight (e.g. by timeout), the connection
         // will remain closed, preventing protocol desynchronization.

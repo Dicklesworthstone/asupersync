@@ -352,8 +352,7 @@ impl RemoteSymbolTransport {
         let wire = RemoteServiceWireRequest::from_spawn_request(self.hello.clone(), &request)
             .map_err(|_| RemoteSymbolError::Configuration)?;
         drop(request);
-        match client
-            .call(&self.cx, &wire)
+        match crate::util::erase_send(client.call(&self.cx, &wire))
             .await
             .map_err(RemoteSymbolError::Client)?
         {

@@ -34,6 +34,8 @@ use crate::net::TcpStream;
 use crate::tls::TlsConnector;
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 use crate::tls::TlsStream;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::util::erase_send;
 
 use super::codec::{Codec, FramedCodec, IdentityCodec};
 #[cfg(not(target_arch = "wasm32"))]
@@ -1406,7 +1408,7 @@ impl<C: Codec> GrpcClient<C> {
         let request = Request::with_metadata(request.into_inner(), setup.metadata);
         // Boxed like the unary setup in native_h2_unary: without optimization every
         // wrapper of the caller keeps a copy of this large future on the stack.
-        let stream = Box::pin(setup.endpoint.connect_with_dial(
+        let stream = erase_send(setup.endpoint.connect_with_dial(
             cx,
             path,
             request,
@@ -1501,7 +1503,7 @@ impl<C: Codec> GrpcClient<C> {
         let connector = self.channel.tls_connector().cloned();
         let request = Request::with_metadata((), setup.metadata);
         // Boxed for the reason given in native_server_streaming_admitted.
-        let stream = Box::pin(setup.endpoint.connect_duplex_with_dial(
+        let stream = erase_send(setup.endpoint.connect_duplex_with_dial(
             cx,
             path,
             request,
@@ -2089,7 +2091,7 @@ impl<C: Codec> GrpcClient<C> {
         let connector = self.channel.tls_connector().cloned();
         let request = Request::with_metadata(request.into_inner(), setup.metadata);
         // Boxed for the reason given in native_server_streaming_admitted.
-        let mut stream = Box::pin(setup.endpoint.connect_with_dial(
+        let mut stream = erase_send(setup.endpoint.connect_with_dial(
             &cx,
             path,
             request,
@@ -2123,7 +2125,7 @@ impl<C: Codec> GrpcClient<C> {
         let setup = self.prepare_native_stream(&cx, path, &Request::new(()))?;
         let connector = self.channel.tls_connector().cloned();
         // Boxed for the reason given in native_server_streaming_admitted.
-        let mut stream = Box::pin(setup.endpoint.connect_duplex_with_dial(
+        let mut stream = erase_send(setup.endpoint.connect_duplex_with_dial(
             &cx,
             path,
             Request::with_metadata((), setup.metadata),
@@ -2518,7 +2520,7 @@ async fn native_h2_unary(
     // Keep connection setup and its two admission paths out of the caller's
     // async state. Deadline/context wrappers otherwise retain nested copies
     // of the large native dial future before their first poll.
-    let io = Box::pin(async move {
+    let io = erase_send(async move {
         if let Some(admission) = admission {
             let permit = admission.acquire(&cx).await?;
             // The outer timeout includes the queue. Refresh the wire budget

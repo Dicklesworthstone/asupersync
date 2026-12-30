@@ -134,6 +134,8 @@ use crate::sync::OwnedSemaphorePermit;
 use crate::types::resource::{PoolConfig, SymbolPool};
 use crate::types::symbol::{ObjectId, ObjectParams, Symbol, SymbolId, SymbolKind};
 use crate::util::entropy::{EntropySource, OsEntropy};
+// The receive pipeline boxes its deep subtrees where each round awaits them, never per datagram.
+pub(crate) use crate::util::erase_send;
 use adaptive::{AdaptiveController, AdaptivePolicy, BlockPlan, PathEstimate, PathSignalSample};
 
 /// Protocol identifier carried in the handshake; bump on wire-incompatible
@@ -19435,21 +19437,6 @@ where
             }
         }
     }
-}
-
-/// Box a deep `async fn` future behind `dyn Future + Send`.
-///
-/// Proving `Send` for the receive pipeline walks one solver frame per async
-/// link, and the whole chain (`receive_once` -> `receive_connection_with_options`
-/// -> `drain_round_tail` -> `feed_datagram_to_decoders` -> ...) exceeds rustc's
-/// default recursion depth when a caller spawns it. Erasing the deep subtrees
-/// at their per-round await sites starts a fresh proof there, so no crate that
-/// spawns a receive needs `#![recursion_limit]` (br-asupersync-lf8muy). One
-/// allocation per call; never used on the per-datagram path.
-pub(crate) fn erase_send<'a, T>(
-    future: impl std::future::Future<Output = T> + Send + 'a,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>> {
-    Box::pin(future)
 }
 
 /// Drain UDP symbols that raced behind the TCP round marker.

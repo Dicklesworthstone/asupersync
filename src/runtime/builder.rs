@@ -500,7 +500,8 @@ impl NativeThreadHostServices {
                 let id = worker.id;
                 format!("{}-{id}", runtime.config.thread_name_prefix)
             };
-            let runtime_handle = RuntimeHandle::weak(runtime);
+            let weak_runtime = Arc::downgrade(runtime);
+            let runtime_handle = RuntimeHandle::weak(weak_runtime);
             let on_start = runtime.config.on_thread_start.clone();
             let on_stop = runtime.config.on_thread_stop.clone();
             // GH#58: a current-thread runtime's worker is loaned to
@@ -5619,7 +5620,7 @@ mod root_drain_tests;
 /// ```
 #[derive(Clone)]
 pub struct Runtime {
-    inner: Arc<RuntimeInner>,
+    inner: Arc<dyn ErasedRuntime>,
 }
 
 impl Runtime {
@@ -5849,7 +5850,8 @@ impl Runtime {
         self,
         start: impl FnOnce(&Arc<RuntimeInner>) -> Result<(), Error>,
     ) -> Result<Self, Error> {
-        if let Err(error) = start(&self.inner) {
+        let started = start(&Arc::clone(&self.inner).into_concrete());
+        if let Err(error) = started {
             // A worker's start hook can already have retained a strong handle
             // or spawned a task holding one. Dropping this Runtime alone need
             // not stop those workers. Use the explicit shutdown/reaper path
@@ -6020,7 +6022,7 @@ impl Runtime {
             // caller-owned worker loan before retiring shared task storage.
             .cloned()
             .ok_or(RuntimePumpError::Shutdown)?;
-        let _runtime = ScopedRuntimeHandle::new(RuntimeHandle::weak(&self.inner));
+        let _runtime = ScopedRuntimeHandle::new(RuntimeHandle::weak(Arc::downgrade(&self.inner)));
         let outcome = driver.try_pump(max_steps);
         // Shutdown can arrive during the final permitted poll, after the
         // driver's last pre-poll check. Retire this thread's local work while
@@ -6598,7 +6600,7 @@ impl Runtime {
         if spawn_publishers.is_none() {
             // Without a reaper the earlier call has let go of the runtime, and
             // this may be its last owner.
-            match Arc::try_unwrap(self.inner) {
+            match Arc::try_unwrap(self.inner.into_concrete()) {
                 Ok(inner) => inner.finish_shutdown(&shutdown_complete),
                 Err(inner) => drop(inner),
             }
@@ -6613,9 +6615,10 @@ impl Runtime {
         let reaper_retained = Arc::clone(&retained);
         let reaper_completion = Arc::clone(&shutdown_complete);
         let job = Box::new(move || {
-            let Some(Runtime { mut inner }) = reaper_retained.lock().take() else {
+            let Some(runtime) = reaper_retained.lock().take() else {
                 return;
             };
+            let mut inner = runtime.inner.into_concrete();
             RuntimeInner::wait_for_spawn_publishers(spawn_publishers.as_ref());
             inner.signal_shutdown();
             inner.retire_stopped_tasks_after_shutdown();
@@ -7427,8 +7430,8 @@ impl Runtime {
 #[derive(Clone)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum RuntimeHandleRef {
-    Strong(Arc<RuntimeInner>),
-    Weak(Weak<RuntimeInner>),
+    Strong(Arc<dyn ErasedRuntime>),
+    Weak(Weak<dyn ErasedRuntime>),
 }
 
 /// Handle for spawning tasks onto a runtime from outside async context.
@@ -7449,16 +7452,16 @@ pub struct RuntimeHandle {
 }
 
 impl RuntimeHandle {
-    fn strong(inner: Arc<RuntimeInner>) -> Self {
+    fn strong(inner: Arc<dyn ErasedRuntime>) -> Self {
         Self {
             inner: RuntimeHandleRef::Strong(inner),
         }
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    fn weak(inner: &Arc<RuntimeInner>) -> Self {
+    fn weak(inner: Weak<dyn ErasedRuntime>) -> Self {
         Self {
-            inner: RuntimeHandleRef::Weak(Arc::downgrade(inner)),
+            inner: RuntimeHandleRef::Weak(inner),
         }
     }
 
@@ -7579,7 +7582,7 @@ impl RuntimeHandle {
             .register_sync_finalizer(region_id, f)
     }
 
-    fn try_inner(&self) -> Result<Arc<RuntimeInner>, SpawnError> {
+    fn try_inner(&self) -> Result<Arc<dyn ErasedRuntime>, SpawnError> {
         match &self.inner {
             RuntimeHandleRef::Strong(inner) => Ok(Arc::clone(inner)),
             RuntimeHandleRef::Weak(inner) => inner.upgrade().ok_or(SpawnError::RuntimeUnavailable),
@@ -8142,33 +8145,46 @@ struct RuntimeInner {
     native_host_wake: Option<Arc<NativeHostWake>>,
 }
 
-/// An erased registration boundary keeps request contexts independent of the
-/// runtime's concrete scheduler and state types. The weak pointer still
-/// refers to the same runtime allocation and cannot prolong its lifetime.
-#[cfg(any(not(feature = "slim-runtime-profile"), feature = "service-protocols"))]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-trait RequestOwnerFactory: Send + Sync {
-    fn register(
-        self: Arc<Self>,
-        parent: &crate::cx::Cx,
-    ) -> Result<CallerTaskRegistration, SpawnError>;
+/// What the owners of a runtime hold instead of the concrete [`RuntimeInner`].
+///
+/// A future that captures a [`Runtime`], a [`RuntimeHandle`] or a request context must be
+/// `Send` to be spawned. The compiler proves that by walking through every type below the
+/// captured value, again in each crate that spawns such a future. With the concrete type
+/// that walk took about a hundred of the 128 steps that a crate has by default, and the
+/// layers of the future itself went past the rest. That is a warning today and an error in
+/// a later compiler (br-asupersync-bi2462.317). The bounds of this trait are proven once,
+/// here, and the walk ends at the trait object.
+trait ErasedRuntime: Send + Sync {
+    fn concrete(&self) -> &RuntimeInner;
+
+    /// For the teardown, which takes the runtime out of its last `Arc`.
+    fn into_concrete(self: Arc<Self>) -> Arc<RuntimeInner>;
 }
 
-#[cfg(any(not(feature = "slim-runtime-profile"), feature = "service-protocols"))]
-impl RequestOwnerFactory for RuntimeInner {
-    fn register(
-        self: Arc<Self>,
-        parent: &crate::cx::Cx,
-    ) -> Result<CallerTaskRegistration, SpawnError> {
-        CallerTaskRegistration::new(&self, parent)
+impl ErasedRuntime for RuntimeInner {
+    fn concrete(&self) -> &Self {
+        self
+    }
+
+    fn into_concrete(self: Arc<Self>) -> Arc<Self> {
+        self
     }
 }
 
-/// Weak provenance carried only by externally constructed request contexts.
+impl std::ops::Deref for dyn ErasedRuntime {
+    type Target = RuntimeInner;
+
+    fn deref(&self) -> &RuntimeInner {
+        self.concrete()
+    }
+}
+
+/// Weak provenance carried only by externally constructed request contexts. It
+/// refers to the runtime's own allocation and cannot prolong its lifetime.
 #[derive(Clone)]
 #[cfg(any(not(feature = "slim-runtime-profile"), feature = "service-protocols"))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) struct RequestRuntime(std::sync::Weak<dyn RequestOwnerFactory>);
+pub(crate) struct RequestRuntime(Weak<dyn ErasedRuntime>);
 
 #[cfg(any(not(feature = "slim-runtime-profile"), feature = "service-protocols"))]
 impl std::fmt::Debug for RequestRuntime {
@@ -8180,9 +8196,8 @@ impl std::fmt::Debug for RequestRuntime {
 #[cfg(any(not(feature = "slim-runtime-profile"), feature = "service-protocols"))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl RequestRuntime {
-    fn new(inner: &Arc<RuntimeInner>) -> Self {
-        let weak = Arc::downgrade(inner) as std::sync::Weak<dyn RequestOwnerFactory>;
-        Self(weak)
+    fn new(inner: &Arc<dyn ErasedRuntime>) -> Self {
+        Self(Arc::downgrade(inner))
     }
 
     pub(crate) fn register(
@@ -8190,7 +8205,7 @@ impl RequestRuntime {
         parent: &crate::cx::Cx,
     ) -> Result<CallerTaskRegistration, SpawnError> {
         let owner = self.0.upgrade().ok_or(SpawnError::RuntimeUnavailable)?;
-        owner.register(parent)
+        CallerTaskRegistration::new(&owner, parent)
     }
 }
 
@@ -8198,7 +8213,7 @@ impl RequestRuntime {
 /// itself stays on its caller's stack; only its ownership record is shared
 /// with workers. No ready entry or stored future is installed.
 pub(crate) struct CallerTaskRegistration {
-    inner: Arc<RuntimeInner>,
+    inner: Arc<dyn ErasedRuntime>,
     cx: crate::cx::Cx,
 }
 
@@ -8209,7 +8224,7 @@ impl CallerTaskRegistration {
         &self.cx
     }
 
-    fn new(inner: &Arc<RuntimeInner>, parent: &crate::cx::Cx) -> Result<Self, SpawnError> {
+    fn new(inner: &Arc<dyn ErasedRuntime>, parent: &crate::cx::Cx) -> Result<Self, SpawnError> {
         let spawn_guard = inner.spawn_liveness_guard()?;
         let dispatch_table = inner.scheduler.dispatch_task_table();
         let (cx, handle, result_tx, spawn_effects) = {
@@ -8530,7 +8545,8 @@ impl RuntimeInner {
                     .with_message("background_io_driver requires an attached I/O driver")
             })?;
             let shutdown = self.scheduler.shutdown_signal();
-            let runtime_handle = RuntimeHandle::weak(self);
+            let weak_runtime = Arc::downgrade(self);
+            let runtime_handle = RuntimeHandle::weak(weak_runtime);
             let mut builder =
                 std::thread::Builder::new().name(format!("{}-io", self.config.thread_name_prefix));
             if self.config.thread_stack_size > 0 {
@@ -10379,7 +10395,7 @@ fn run_future_with_budget<F: Future>(
     }
 }
 
-fn build_request_cx_from_inner(inner: &Arc<RuntimeInner>, budget: Budget) -> crate::cx::Cx {
+fn build_request_cx_from_inner(inner: &Arc<dyn ErasedRuntime>, budget: Budget) -> crate::cx::Cx {
     // br-asupersync-3lk5n2: was `TaskId::new_ephemeral()`, which
     // drew from a process-global counter and randomised the
     // request-scoped TaskId across replays + across sibling

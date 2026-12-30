@@ -46,6 +46,25 @@ pub use stack_trace::{StackTrace, capture_stack_trace};
 #[path = "../future.rs"]
 pub(crate) mod future;
 
+/// Box a deep `async fn` future behind `dyn Future + Send`.
+///
+/// Before a future can be spawned, the compiler must prove that all of it is `Send`. It
+/// walks one step per nested future and type, again in the crate of every caller, and that
+/// crate has 128 steps by default. This function makes the proof for `future` here, and the
+/// walk of the callers ends at the trait object. So a crate that spawns a transfer or a
+/// call needs no `#![recursion_limit]` (br-asupersync-lf8muy, br-asupersync-bi2462.317).
+///
+/// It costs one allocation: use it per connection, call or round, never per packet.
+#[cfg(any(
+    feature = "postgres",
+    all(feature = "full-runtime", not(target_arch = "wasm32"))
+))]
+pub(crate) fn erase_send<'a, T>(
+    future: impl std::future::Future<Output = T> + Send + 'a,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>> {
+    Box::pin(future)
+}
+
 /// A URL as it may stand in an error or a debug line: without user, password, query and fragment.
 ///
 /// It takes any text, because errors need it for URLs that do not parse. Everything before the
