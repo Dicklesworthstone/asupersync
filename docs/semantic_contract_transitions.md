@@ -81,8 +81,8 @@ Rule ID #5 (`inv.cancel.idempotence`) guarantees this is safe.
 ```
 RULE rule.cancel.acknowledge
   PRE:    task.state = CancelRequested
-          task.mask_depth = 0
-  ACTION: Task acknowledges cancellation
+          task.mask = 0
+  ACTION: Task reaches a checkpoint in a poll that no mask covers
   POST:   task.state = CancelAcknowledged
   OBS:    Task stops executing user code, begins cleanup
   LAYERS: LEAN (proved), TLA (modeled), RT (implemented)
@@ -120,20 +120,23 @@ RULE rule.cancel.finalize
 ```
 RULE rule.cancel.checkpoint_masked
   PRE:    task.state = CancelRequested OR task.state = CancelMasked
-          task.mask_depth > 0
-  ACTION: Task reaches checkpoint
-  POST:   task.mask_depth = task.mask_depth - 1
-          IF task.mask_depth = 0:
-            task.state = CancelAcknowledged
-          ELSE:
-            task.state = CancelMasked
-  OBS:    Mask depth decremented. Task continues if depth > 0.
+          task.mask > 0
+  ACTION: One poll of the task runs under a mask
+  POST:   task.mask = task.mask - 1
+          task.state = CancelMasked
+  OBS:    Every checkpoint in this poll returned Ok, however many there were
+          and even if the budget is used up. No step under a mask acknowledges.
   LAYERS: LEAN (proved), TLA (modeled), RT (implemented)
 ```
 
-**Invariant link**: #11 (`inv.cancel.mask_bounded`) guarantees mask_depth
-is bounded. #12 (`inv.cancel.mask_monotone`) guarantees mask_depth is
-monotonically non-increasing during cancel processing.
+`task.mask` is the number of coming polls that a mask still covers (glossary
+§5.3). Entering a masked section sets it, before or after the cancel request:
+`commit_section(cx, n, f)` gives n polls. The acknowledgment after the last
+masked poll is rule #2, at the first checkpoint outside a mask.
+
+**Invariant link**: #11 (`inv.cancel.mask_bounded`) guarantees that the number
+is finite. #12 (`inv.cancel.mask_monotone`) guarantees that every masked poll
+uses up one of them.
 
 ---
 

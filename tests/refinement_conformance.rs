@@ -38,8 +38,10 @@
 //!
 //! # Testable Bounds
 //!
-//! Cancellation terminates in at most MAX_MASK_DEPTH + 3 = 67 steps per task.
-//! This matches the Lean theorem `cancel_steps_testable_bound`.
+//! After a cancel request a task needs one step for each poll that its masks
+//! still cover, and then three: acknowledge, finalize, complete. This is the Lean
+//! theorem `cancel_steps_testable_bound`. `MAX_MASK_DEPTH` is another number: it
+//! limits how many masks can be nested, not how many polls they cover.
 
 #[macro_use]
 mod common;
@@ -195,7 +197,8 @@ fn refinement_spawn_preserves_existing_tasks() {
 // ============================================================================
 
 /// Validates: Lean cancel_protocol_terminates — full cancel protocol completes.
-/// Also validates cancel_steps_testable_bound — at most mask + 3 steps.
+/// The task has no mask, so these are the three steps of cancel_steps_testable_bound
+/// that remain. Masked polls are tested in `src/lab/cancel_mask_observation_tests.rs`.
 #[test]
 fn refinement_cancel_protocol_terminates() {
     init_test("refinement_cancel_protocol_terminates");
@@ -265,17 +268,6 @@ fn refinement_cancel_protocol_terminates() {
     let result = oracle.check();
     let ok = result.is_ok();
     assert_with_log!(ok, "cancel protocol terminates", true, ok);
-
-    // Verify: total steps = 3 (ack + finalize + complete) ≤ MAX_MASK_DEPTH + 3 = 67
-    // mask=0, so exactly 3 cancel-protocol steps as predicted by cancel_potential
-    let total_steps = 3u32; // ack, finalize, complete
-    let max_steps = 64 + 3; // MAX_MASK_DEPTH + 3
-    assert_with_log!(
-        total_steps <= max_steps,
-        "cancel steps within bound",
-        true,
-        total_steps <= max_steps
-    );
 
     test_complete!("refinement_cancel_protocol_terminates");
 }

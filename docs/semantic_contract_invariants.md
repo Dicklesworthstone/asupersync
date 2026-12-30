@@ -105,22 +105,29 @@ INV inv.cancel.propagates_down
 
 ```
 INV inv.cancel.mask_bounded
-  CLAUSE:  ∀ task T: T.mask_depth ∈ ℕ ∧ T.mask_depth ≤ MAX_MASK
-  SCOPE:   All states where mask_depth > 0
-  CHECK:   LEAN (proved), TLA (modeled)
-  VIOLATIONS: Unbounded mask → cancel never acknowledged → deadlock
-  NOTE:    RT uses u32 for mask_depth. MAX_MASK = 2^32 - 1.
+  CLAUSE:  ∀ task T: T.mask ∈ ℕ
+           (a masked section covers a number of polls that its caller chose)
+  SCOPE:   All states where mask > 0
+  CHECK:   LEAN (proved), TLA (modeled: taskMask ∈ 0..MAX_MASK)
+  VIOLATIONS: Endless mask → cancel never acknowledged → region close hangs
+  NOTE:    MAX_MASK bounds the TLA+ model only. The runtime has no limit for
+           the polls of a section. It limits how deep masks can be nested:
+           mask_depth ≤ MAX_MASK_DEPTH = 64, checked in release builds too.
 ```
 
 ### INV #12: `inv.cancel.mask_monotone`
 
 ```
 INV inv.cancel.mask_monotone
-  CLAUSE:  During cancel processing: mask_depth(t+1) ≤ mask_depth(t)
-           (mask_depth never increases once cancel is requested)
+  CLAUSE:  A masked poll of a cancelled task lowers mask by exactly 1.
+           Neither a checkpoint nor the cancel request changes mask.
+           (Only the program raises it: a task may enter another masked
+           section after the request, before a checkpoint outside a mask.)
   SCOPE:   States CancelRequested and CancelMasked
-  CHECK:   LEAN (proved)
-  VIOLATIONS: Non-monotone mask → cancel processing may not terminate
+  CHECK:   LEAN (proved: cancel_masked_potential_decreases,
+           masked_task_stays_requested)
+           TLA (MaskMonotoneInvariant, MaskedTaskStaysRequested)
+  VIOLATIONS: Masked poll that is not used up → cancel may never be acknowledged
 ```
 
 ---
@@ -220,9 +227,13 @@ PROG prog.cancel.drains
   CLAUSE:  ∀ task T: T.state = CancelRequested →
              ◇ (T.state = Completed)
            (Every cancelled task eventually completes)
-  SCOPE:   Liveness under fair scheduling
-  CHECK:   LEAN (proved: cancel_protocol_terminates, bounded by mask_depth + 3)
-  BOUND:   T reaches Completed within mask_depth + 3 steps
+  SCOPE:   Liveness under fair scheduling, for a task whose polls return,
+           whose masks end and which reaches a checkpoint outside a mask
+           (formal semantics, PROG-CANCEL)
+  CHECK:   LEAN (proved: cancel_protocol_terminates, exactly mask + 3 steps)
+           TLA (CancelTerminates in Asupersync_Live.cfg, for one task)
+  BOUND:   T reaches Completed within mask + 3 protocol steps, if it enters no
+           further masked section
 ```
 
 ### PROG #21: `prog.obligation.resolves`

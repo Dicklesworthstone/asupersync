@@ -67,10 +67,12 @@ Each abstraction is approved by a specific ADR decision and covered by an altern
 
 | Aspect | Runtime | TLA+ Model |
 |--------|---------|------------|
-| Mask depth range | 0..64 | 0..MAX_MASK (default 2) |
-| Overflow behavior | Runtime panics at 64 | `AssumptionEnvelopeInvariant` checks bound |
+| Polls that a masked section covers | Chosen by its caller (`commit_section`: `max_polls`) | 0..MAX_MASK (default 2) |
+| Checkpoints in a masked poll | Any number, all return `Ok` | Not modeled: `CancelMasked` is the whole poll |
+| Synchronous mask (`Cx::masked`) | Ends when its closure returns, within one poll | A section of one poll |
+| Nested masks | At most `MAX_MASK_DEPTH` = 64, then a panic | Not modeled |
 
-**Soundness**: TLA+ invariants `MaskBoundedInvariant` and `MaskMonotoneInvariant` hold for any `MAX_MASK` value. Scenario S5 extends to MAX_MASK=3 for deeper coverage.
+**Soundness**: TLC checked `MaskBoundedInvariant`, `MaskMonotoneInvariant` and `MaskedTaskStaysRequested` for MAX_MASK = 1, 2 and 3 (scenarios minimal, S1 and S5). For larger numbers of polls the Lean theorems are the evidence: `cancel_protocol_terminates` and `masked_task_stays_requested` hold for every natural number. That a program leaves its masks is a premise, not a result (`ProgramLeavesItsMasks`).
 
 **Rules affected**: #11 (mask bounded), #12 (mask monotone)
 
@@ -140,7 +142,7 @@ Each abstraction is approved by a specific ADR decision and covered by an altern
 |---------------|-------------|----------|-------|
 | `taskState[t]` | `TaskEntry.state` | `src/record/task.rs` | Direct enum correspondence |
 | `taskRegion[t]` | `TaskEntry.region_id` | `src/record/task.rs` | Single-owner invariant |
-| `taskMask[t]` | `Cx.mask_depth` | `src/cx/cx.rs` | Cancel deferral depth counter |
+| `taskMask[t]` | the remaining masked polls of `commit_section` | `src/combinator/bracket.rs` | How many coming polls a mask still covers. `Cx.mask_depth` is another number: the masks in effect right now |
 | `regionState[r]` | `RegionEntry.state` | `src/record/region.rs` | Lifecycle state enum |
 | `regionChildren[r]` | `RegionEntry.children` | `src/record/region.rs` | Task membership set |
 | `regionSubs[r]` | `RegionEntry.subregions` | `src/record/region.rs` | Region tree structure |
@@ -189,9 +191,10 @@ Each abstraction is approved by a specific ADR decision and covered by an altern
 |-------------|-----------|------------------|-----------|
 | `Spawn(t, r)` | `Step.spawn` | `region.rs:spawn()` | L176-187 |
 | `TaskRun(t)` | `Step.run` | (scheduler dispatch) | L189-195 |
-| `CancelRequest(t)` | `Step.cancelRequest` | `cancel.rs:request_cancel()` | L209-219 |
-| `CancelMasked(t)` | `Step.cancelMasked` | `cx.rs:checkpoint()` | L221-229 |
-| `CancelAcknowledge(t)` | `Step.cancelAcknowledge` | `cancel.rs:acknowledge()` | L231-244 |
+| `CancelRequest(t)` | `Step.cancelRequest` | `cancel.rs:request_cancel()` | `CancelRequest` |
+| `MaskSection(t, polls)` | `Step.maskSection` | `bracket.rs:commit_section()`, `cx.rs:masked()` | `MaskSection` |
+| `CancelMasked(t)` | `Step.cancelMasked` | `cx.rs:masked_poll()` | `CancelMasked` |
+| `CancelAcknowledge(t)` | `Step.cancelAcknowledge` | `cx.rs:checkpoint()` | `CancelAcknowledge` |
 | `CancelFinalize(t)` | `Step.cancelFinalize` | `cancel.rs:finalize()` | L246-256 |
 | `TaskComplete(t)` | `Step.complete` | `task.rs:complete()` | L258-263 |
 | `CloseBegin(r)` | `Step.closeBegin` | `region.rs:close()` | L263-270 |
@@ -217,8 +220,9 @@ Each abstraction is approved by a specific ADR decision and covered by an altern
 | `NoOrphanTasks` | #34 | `no_orphan_tasks` | Region close tests |
 | `NoLeakedObligations` | #17, #20 | `no_leaked_obligations` | Obligation lifecycle tests |
 | `CloseImpliesQuiescent` | #27 | `close_implies_quiescent` | Region close tests |
-| `MaskBoundedInvariant` | #11 | `mask_bounded` | Cancel mask tests |
-| `MaskMonotoneInvariant` | #12 | `mask_monotone` | Cancel mask tests |
+| `MaskBoundedInvariant` | #11 | `cancel_steps_testable_bound` | Cancel mask tests |
+| `MaskMonotoneInvariant` | #12 | `cancel_masked_potential_decreases` | Cancel mask tests |
+| `MaskedTaskStaysRequested` | #10 | `masked_task_stays_requested` | `src/lab/cancel_mask_observation_tests.rs` |
 | `CancelIdempotenceStructural` | #5 | `cancel_idempotent` | Cancel protocol tests |
 | `ReplyLinearityInvariant` | SINV-1 | `reply_linearity` | Spork tests |
 | `RegistryLeaseInvariant` | SINV-3 | `registry_lease` | Spork tests |
@@ -228,7 +232,7 @@ Each abstraction is approved by a specific ADR decision and covered by an altern
 
 | TLA+ Property | Canonical Rule | Lean Theorem | Checking Mode |
 |---------------|---------------|-------------|--------------|
-| `CancelTerminates` | #4 | `cancel_protocol_terminates` | Requires `LiveSpec` with `WF_vars(Next)` fairness |
+| `CancelTerminates` | #9 | `cancel_protocol_terminates` | `Asupersync_Live.cfg`: `LiveSpec`, strong fairness for `CancelAcknowledge`, weak for the two steps after it, and the premise `ProgramLeavesItsMasks` |
 
 ### 6.3 Invariants Not in TLA+ (Covered Elsewhere)
 

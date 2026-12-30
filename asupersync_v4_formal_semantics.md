@@ -315,7 +315,7 @@ TaskRecord = {
   region:   RegionId,
   state:    TaskState,
   cont:     Continuation,            // Abstract: remaining work
-  mask:     ℕ,                       // Remaining cancellation deferrals
+  mask:     ℕ,                       // How many of its coming polls a mask still covers
   waiters:  Set<TaskId>              // Tasks awaiting this one
 }
 ```
@@ -559,7 +559,7 @@ Running → CancelRequested
   guard: cancel request observed (region cancel set)
 
 CancelRequested → Cancelling
-  guard: checkpoint observed and mask = 0
+  guard: checkpoint observed in a poll that no mask covers (mask = 0)
 
 Cancelling → Finalizing
   guard: task has reached a cleanup point (cont ∈ {done(_), cancelled})
@@ -585,10 +585,13 @@ weaken or duplicate state.
 #### 3.2.3 Bounded cleanup (proof sketch)
 
 Under fair scheduling and **sufficient cleanup budgets**, every task that enters
-`CancelRequested` eventually reaches `Completed(Cancelled)`:
+`CancelRequested` eventually reaches `Completed(Cancelled)`, if its polls return
+and its masks end (the premises of PROG-CANCEL):
 
 1. `CancelRequested` tasks are prioritized (cancel lane).
-2. Each checkpoint consumes mask budget; mask is finite.
+2. Masks end: `Cx::masked` with its closure, a commit section after its
+   `max_polls` polls, a finalizer's mask with the finalizer. The next checkpoint
+   acknowledges.
 3. Cleanup work is bounded by `cleanup_budget`.
 4. Finalizers run under their budget and must terminate.
 
@@ -618,19 +621,25 @@ We present the cancellation protocol as a **deterministic automaton** over
 task-local state `(phase, reason, budget, mask)` with the following events:
 
 ```
-Event ::= Request(reason) | Checkpoint | CleanupDone | FinalizersDone
+Event ::= Request(reason) | MaskSection(n) | MaskedPoll | Checkpoint
+        | CleanupDone | FinalizersDone
 ```
+
+`MaskSection(n)`: from now on a mask covers the next `n` polls of the task.
+`MaskedPoll`: one poll under a mask is over.
 
 Transition table (deterministic):
 
 ```
 Running:
   on Request(r) -> CancelRequested(strengthen(reason, r), tighten(budget, r))
+  on MaskSection(n) -> Running with mask := n
 
 CancelRequested:
   on Request(r) -> CancelRequested(strengthen(reason, r), tighten(budget, r))
+  on MaskSection(n) -> CancelRequested(reason, budget) with mask := n
+  on MaskedPoll when mask > 0 -> CancelRequested(reason, budget) with mask := mask - 1
   on Checkpoint when mask = 0 -> Cancelling(reason, budget)
-  on Checkpoint when mask > 0 -> CancelRequested(reason, budget) with mask := mask - 1
 
 Cancelling:
   on Request(r) -> Cancelling(strengthen(reason, r), tighten(budget, r))
@@ -640,6 +649,9 @@ Finalizing:
   on Request(r) -> Finalizing(strengthen(reason, r), tighten(budget, r))
   on FinalizersDone -> Completed(Cancelled(reason))
 ```
+
+An event without a line has no transition. In particular, a `Checkpoint` when
+mask > 0 returns `Ok` and changes nothing.
 
 Budget tightening:
 
@@ -697,26 +709,37 @@ Preconditions:
 Preconditions:
   T[t].state = CancelRequested(reason, budget)
   T[t].mask > 0
-  T[t].cont = await(checkpoint)
 
 Σ —[τ]→ Σ' where:
+  // One poll of t runs under the mask. Every await(checkpoint) in it
+  // resumes with Ok(()), however many there are.
   T'[t].mask = T[t].mask - 1
-  T'[t].cont = resume(T[t].cont, Ok(()))
 ```
 
-Masking is never “free”: it consumes a finite mask budget.
-Primitives that use masking must account for it explicitly (via budgets/policy) so cancellation has a quantitative bound.
+A mask counts polls, not checkpoints, and it ends when its scope ends:
+
+- `Cx::masked(f)` covers the synchronous closure `f` and ends when `f` returns.
+- `commit_section(cx, n, f)` covers the first `n` polls of `f` (`T'[t].mask = n`).
+- An async finalizer runs masked until it ends.
+
+The step above also takes the last masked poll. It does not acknowledge: that
+takes a checkpoint outside the mask (CANCEL-ACKNOWLEDGE). The budget does not end
+a mask either. A checkpoint under a mask returns `Ok` even if the task's budget is
+used up; the first checkpoint outside the mask reports it.
+
+Masking is never “free”: a section defers a cancellation by up to `n` polls.
+Primitives that use masking must state their `n`, so that cancellation has a quantitative bound.
 
 #### Game-theoretic view [Explanatory]: cancellation as an adversarial, budgeted protocol
 
 For reasoning (and eventually mechanized proofs), it is useful to interpret cancellation as a two-player, quantitative game:
 
 * **System** chooses which runnable task to schedule and when to request cancellation.
-* **Task** chooses how it responds at checkpoints: acknowledge, or spend limited mask budget to defer.
+* **Task** chooses how it responds: acknowledge at a checkpoint, or defer for the polls that its masks still cover.
 
 Winning condition: System wins iff every cancellation request is eventually acknowledged and the task reaches a terminal state within the provided budget under fairness assumptions.
 
-This perspective turns “bounded masking” into a mathematical promise: if every primitive has a known bound on its cancellation deferrals (mask depth) and checkpoint frequency, then there exists a computable budget that makes System’s winning strategy guaranteed.
+This perspective turns “bounded masking” into a mathematical promise: if every primitive has a known bound on its cancellation deferrals (masked polls) and checkpoint frequency, then there exists a computable budget that makes System’s winning strategy guaranteed.
 
 #### CANCEL-DRAIN — Task finishes cleanup
 
@@ -1448,14 +1471,21 @@ Equivalently: once an obligation is resolved, it cannot be “resolved again” 
 
 This follows from linearity plus the `CLOSE-COMPLETE` precondition.
 
-### INV-MASK-BOUNDED: Masking is finite and monotone
+### INV-MASK-BOUNDED: A mask is finite and used up poll by poll
 
 ```
 ∀t ∈ dom(T):
-  T[t].mask ∈ ℕ  and only decreases at CHECKPOINT-MASKED
+  T[t].mask ∈ ℕ, and CHECKPOINT-MASKED lowers it by exactly one
+  Only the program raises it, by entering a masked section
 ```
 
-This ensures cancellation is not indefinitely deferrable without consuming an explicit budget.
+So one section defers a cancellation for no more than the polls it was given. A
+program that enters section after section, with no checkpoint outside a mask, can
+defer it for ever; PROG-CANCEL excludes such a program with its premises
+`masks_eventually_end` and `eventual_cancel_checkpoint`.
+
+The runtime bounds another number: at most `MAX_MASK_DEPTH` = 64 masks can be
+nested. It has no limit for the polls of a section.
 
 ### INV-DEADLINE-MONOTONE: Children can't outlive parents
 

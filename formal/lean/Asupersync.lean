@@ -111,7 +111,17 @@ inductive ObligationKind where
   | ioOp
   deriving DecidableEq, Repr
 
-/-- Task record (minimal, extend as needed). -/
+/-- Task record (minimal, extend as needed).
+
+    `mask` is the number of coming polls that a cancellation mask still covers.
+    It is not the nesting depth of the masks, and a checkpoint never changes it:
+    under a mask a checkpoint returns `Ok` however often it runs.
+
+    - `commit_section(cx, max_polls, f)` covers up to `max_polls` polls.
+    - `Cx::masked(f)` ends within one poll, when the closure returns, so no value
+      of `mask` stands for it. The model assumes that the closure returns.
+    - An asynchronous finalizer is masked until it ends. That it ends is an
+      assumption, too; `mask` is then the number of polls it still takes. -/
 structure Task (Value Error Panic : Type) where
   region : RegionId
   state : TaskState Value Error Panic
@@ -450,7 +460,21 @@ inductive Step {Value Error Panic : Type} :
             { task with state := TaskState.cancelRequested reason cleanup }) :
       Step s (Label.cancel r reason) s'
 
-  /-- CHECKPOINT-MASKED: defer cancellation by consuming one mask unit. -/
+  /-- MASK-SECTION: the task enters or leaves masked sections. From now on a mask
+      covers `polls` of its coming polls. A task can do so after the request, too:
+      nothing in the runtime forbids a second commit section before the first
+      checkpoint outside a mask. -/
+  | maskSection {s s' : State Value Error Panic} {t : TaskId} {task : Task Value Error Panic}
+      (polls : Nat)
+      (hTask : getTask s t = some task)
+      (hActive :
+        task.state = TaskState.running ∨
+        ∃ reason cleanup, task.state = TaskState.cancelRequested reason cleanup)
+      (hUpdate : s' = setTask s t { task with mask := polls }) :
+      Step s (Label.tau) s'
+
+  /-- CHECKPOINT-MASKED: one poll under a mask passes. Every checkpoint in it
+      returned `Ok`, so the task stays in `cancelRequested`. -/
   | cancelMasked {s s' : State Value Error Panic} {t : TaskId} {task : Task Value Error Panic}
       (reason : CancelReason) (cleanup : Budget)
       (hTask : getTask s t = some task)
@@ -1116,6 +1140,19 @@ theorem cancelling_from_cancel_requested {Value Error Panic : Type}
       · refine ⟨task', ?_, ?_⟩
         · simpa [getTask, setTask, hEq] using hGet
         · exact ⟨reason', cleanup', Or.inr hState'⟩
+  | maskSection polls hTask0 hActive hUpdate =>
+      rcases hCancelling with ⟨task', hGet, reason', cleanup', hState'⟩
+      rename_i tStep task
+      subst hUpdate
+      by_cases hEq : t = tStep
+      · subst hEq
+        have hEqTask : { task with mask := polls } = task' := by
+          simpa [getTask, setTask] using hGet
+        subst hEqTask
+        exact ⟨task, hTask0, reason', cleanup', Or.inr hState'⟩
+      · refine ⟨task', ?_, ?_⟩
+        · simpa [getTask, setTask, hEq] using hGet
+        · exact ⟨reason', cleanup', Or.inr hState'⟩
   | cancelAcknowledge reason0 cleanup0 hTask0 hState hMask hUpdate =>
       rcases hCancelling with ⟨task', hGet, reason', cleanup', hState'⟩
       rename_i tStep task
@@ -1170,7 +1207,7 @@ theorem cancelling_from_cancel_requested {Value Error Panic : Type}
       rcases hCancelling with ⟨task', hGet, reason, cleanup, hState⟩
       subst hUpdate
       refine ⟨task', ?_, ?_⟩
-      · simpa [getTask] using hGet
+      · simpa [getTask, setRegion] using hGet
       · exact ⟨reason, cleanup, Or.inr hState⟩
   | cancelChild reason0 cleanup0 hRegion hCancel hChild hTask0 hNotCompleted hUpdate =>
       rcases hCancelling with ⟨task', hGet, reason', cleanup', hState'⟩
@@ -1681,6 +1718,138 @@ theorem cancel_masked_step {Value Error Panic : Type}
     ?_, ?_⟩
   · exact Step.cancelMasked reason cleanup hTask hState hMask rfl
   · simp [getTask, setTask]
+
+/-- A running task can enter a masked section and be cancelled in it. So every
+    theorem below about `cancelRequested` with `mask = n` speaks about states
+    that a task reaches, not about an empty case. -/
+theorem masked_request_reachable {Value Error Panic : Type}
+    {s : State Value Error Panic} {t : TaskId} {task : Task Value Error Panic}
+    {region : Region Value Error Panic}
+    (reason : CancelReason) (cleanup : Budget) (n : Nat)
+    (hTask : getTask s t = some task)
+    (hRegion : getRegion s task.region = some region)
+    (hRunning : task.state = TaskState.running)
+    : ∃ s' s'', Step s (Label.tau) s' ∧ Step s' (Label.cancel task.region reason) s'' ∧
+        getTask s'' t =
+          some { task with mask := n, state := TaskState.cancelRequested reason cleanup } := by
+  refine ⟨setTask s t { task with mask := n }, _,
+    Step.maskSection n hTask (Or.inl hRunning) rfl,
+    Step.cancelRequest reason cleanup
+      (setTask_getTask_same s t { task with mask := n })
+      (by simpa using hRegion) rfl (Or.inr hRunning) rfl, ?_⟩
+  simp
+
+/-- Under a mask no step acknowledges a cancellation: whatever happens, the task
+    stays in `cancelRequested` with the same reason and cleanup budget. This is
+    what `commit_section` promises for its masked polls. -/
+theorem masked_task_stays_requested {Value Error Panic : Type}
+    {s s' : State Value Error Panic} {l : Label Value Error Panic}
+    {t : TaskId} {task : Task Value Error Panic}
+    {reason : CancelReason} {cleanup : Budget}
+    (hStep : Step s l s')
+    (hTask : getTask s t = some task)
+    (hState : task.state = TaskState.cancelRequested reason cleanup)
+    (hMask : task.mask > 0)
+    : ∃ task', getTask s' t = some task' ∧
+        task'.state = TaskState.cancelRequested reason cleanup := by
+  have unchanged : ∀ s1 : State Value Error Panic, s1.tasks = s.tasks →
+      ∃ task', getTask s1 t = some task' ∧
+        task'.state = TaskState.cancelRequested reason cleanup := by
+    intro s1 hTasks
+    exact ⟨task, by simpa [getTask, hTasks] using hTask, hState⟩
+  have updated : ∀ (s1 : State Value Error Panic) (t0 : TaskId) (task1 : Task Value Error Panic),
+      s1.tasks = s.tasks →
+      (t0 = t → task1.state = TaskState.cancelRequested reason cleanup) →
+      ∃ task', getTask (setTask s1 t0 task1) t = some task' ∧
+        task'.state = TaskState.cancelRequested reason cleanup := by
+    intro s1 t0 task1 hTasks hSame
+    by_cases hEq : t0 = t
+    · subst hEq
+      exact ⟨task1, by simp, hSame rfl⟩
+    · refine ⟨task, ?_, hState⟩
+      rw [setTask_getTask_other _ _ _ _ (Ne.symm hEq)]
+      simpa [getTask, hTasks] using hTask
+  have same : ∀ {t0 : TaskId} {task0 : Task Value Error Panic},
+      getTask s t0 = some task0 → t0 = t → task0 = task := by
+    intro t0 task0 hGet hEq
+    subst hEq
+    exact Option.some.inj (hGet.symm.trans hTask)
+  cases hStep with
+  | enqueue _ _ _ _ hUpdate => subst hUpdate; exact unchanged _ rfl
+  | scheduleStep _ hUpdate => subst hUpdate; exact unchanged _ rfl
+  | spawn hRegion hOpen hAbsent hUpdate =>
+    rename_i r t0 region
+    subst hUpdate
+    have hOther : t ≠ t0 := by
+      intro hEq
+      subst hEq
+      simp [hTask] at hAbsent
+    exact ⟨task, by simpa [getTask, setTask, setRegion, hOther] using hTask, hState⟩
+  | schedule hTask0 _ hCreated _ hUpdate =>
+    subst hUpdate
+    refine updated _ _ _ rfl fun hEq => ?_
+    have := same hTask0 hEq
+    subst this
+    simp [hState] at hCreated
+  | complete _ hTask0 hRunning hUpdate =>
+    subst hUpdate
+    refine updated _ _ _ rfl fun hEq => ?_
+    have := same hTask0 hEq
+    subst this
+    simp [hState] at hRunning
+  | reserve _ _ _ hUpdate => subst hUpdate; exact unchanged _ rfl
+  | commit _ _ _ _ hUpdate => subst hUpdate; exact unchanged _ rfl
+  | abort _ _ _ _ hUpdate => subst hUpdate; exact unchanged _ rfl
+  | leak _ _ _ _ _ _ _ hUpdate => subst hUpdate; exact unchanged _ rfl
+  | cancelRequest _ _ hTask0 _ _ hNotCompleted hUpdate =>
+    subst hUpdate
+    refine updated _ _ _ rfl fun hEq => ?_
+    have := same hTask0 hEq
+    subst this
+    simp [hState] at hNotCompleted
+  | maskSection _ hTask0 _ hUpdate =>
+    subst hUpdate
+    refine updated _ _ _ rfl fun hEq => ?_
+    have := same hTask0 hEq
+    subst this
+    exact hState
+  | cancelMasked _ _ hTask0 hState0 _ hUpdate =>
+    subst hUpdate
+    refine updated _ _ _ rfl fun hEq => ?_
+    have := same hTask0 hEq
+    subst this
+    exact hState0.symm.trans hState
+  | cancelAcknowledge _ _ hTask0 _ hUnmasked hUpdate =>
+    subst hUpdate
+    refine updated _ _ _ rfl fun hEq => ?_
+    have := same hTask0 hEq
+    subst this
+    omega
+  | cancelFinalize _ _ hTask0 hState0 hUpdate =>
+    subst hUpdate
+    refine updated _ _ _ rfl fun hEq => ?_
+    have := same hTask0 hEq
+    subst this
+    simp [hState] at hState0
+  | cancelComplete _ _ hTask0 hState0 hUpdate =>
+    subst hUpdate
+    refine updated _ _ _ rfl fun hEq => ?_
+    have := same hTask0 hEq
+    subst this
+    simp [hState] at hState0
+  | cancelPropagate _ _ _ _ _ hUpdate => subst hUpdate; exact unchanged _ rfl
+  | cancelChild _ _ _ _ _ hTask0 hNotCompleted hUpdate =>
+    subst hUpdate
+    refine updated _ _ _ rfl fun hEq => ?_
+    have := same hTask0 hEq
+    subst this
+    simp [hState] at hNotCompleted
+  | closeBegin _ _ hUpdate => subst hUpdate; exact unchanged _ rfl
+  | closeCancelChildren _ _ _ _ hUpdate => subst hUpdate; exact unchanged _ rfl
+  | closeChildrenDone _ _ _ _ hUpdate => subst hUpdate; exact unchanged _ rfl
+  | closeRunFinalizer _ _ _ hUpdate => subst hUpdate; exact unchanged _ rfl
+  | close _ _ _ _ _ hUpdate => subst hUpdate; exact unchanged _ rfl
+  | tick hUpdate => subst hUpdate; exact unchanged _ rfl
 
 theorem cancel_ack_step {Value Error Panic : Type}
     {s : State Value Error Panic} {t : TaskId} {task : Task Value Error Panic}
@@ -2745,6 +2914,8 @@ theorem committed_obligation_stable {Value Error Panic : Type}
     · exact ⟨ob, by simp [getObligation, setRegion, setObligation, hEq]; exact hOb, hCommitted⟩
   | cancelRequest _ _ _ _ _ _ hUpdate =>
     subst hUpdate; exact ⟨ob, by simp [getObligation, setTask, setRegion]; exact hOb, hCommitted⟩
+  | maskSection _ _ _ hUpdate =>
+    subst hUpdate; exact ⟨ob, by simp [getObligation, setTask]; exact hOb, hCommitted⟩
   | cancelMasked _ _ _ _ _ hUpdate =>
     subst hUpdate; exact ⟨ob, by simp [getObligation, setTask]; exact hOb, hCommitted⟩
   | cancelAcknowledge _ _ _ _ _ hUpdate =>
@@ -3012,6 +3183,8 @@ theorem aborted_obligation_stable {Value Error Panic : Type}
     · exact ⟨ob, by simp [getObligation, setRegion, setObligation, hEq]; exact hOb, hAborted⟩
   | cancelRequest _ _ _ _ _ _ hUpdate =>
     subst hUpdate; exact ⟨ob, by simp [getObligation, setTask, setRegion]; exact hOb, hAborted⟩
+  | maskSection _ _ _ hUpdate =>
+    subst hUpdate; exact ⟨ob, by simp [getObligation, setTask]; exact hOb, hAborted⟩
   | cancelMasked _ _ _ _ _ hUpdate =>
     subst hUpdate; exact ⟨ob, by simp [getObligation, setTask]; exact hOb, hAborted⟩
   | cancelAcknowledge _ _ _ _ _ hUpdate =>
@@ -3106,6 +3279,8 @@ theorem leaked_obligation_stable {Value Error Panic : Type}
       simpa [getObligation, setRegion, setObligation, hEq] using hOb
   | cancelRequest _ _ _ _ _ _ hUpdate =>
     subst hUpdate; exact ⟨ob, by simp [getObligation, setTask, setRegion]; exact hOb, hLeaked⟩
+  | maskSection _ _ _ hUpdate =>
+    subst hUpdate; exact ⟨ob, by simp [getObligation, setTask]; exact hOb, hLeaked⟩
   | cancelMasked _ _ _ _ _ hUpdate =>
     subst hUpdate; exact ⟨ob, by simp [getObligation, setTask]; exact hOb, hLeaked⟩
   | cancelAcknowledge _ _ _ _ _ hUpdate =>
@@ -3213,6 +3388,9 @@ theorem step_preserves_wellformed {Value Error Panic : Type}
       hTask1
       rfl
   -- Cancel protocol: task-only transitions
+  | maskSection _ hTask _ hUpdate =>
+    cases hUpdate
+    exact setTask_same_region_preserves_wellformed hWF hTask rfl
   | cancelMasked _ _ hTask _ _ hUpdate =>
     cases hUpdate
     exact setTask_same_region_preserves_wellformed hWF hTask rfl
@@ -3270,11 +3448,13 @@ theorem steps_preserve_wellformed {Value Error Panic : Type}
 
 /-- Cancellation potential: number of cancel-protocol steps remaining until
     a task reaches completed state via the cancellation path.
-    - cancelRequested: mask + 3  (mask checkpoint steps + ack + finalize + complete)
+    - cancelRequested: mask + 3  (masked polls still to come + ack + finalize + complete)
     - cancelling: 2  (finalize + complete)
     - finalizing: 1  (complete)
     - completed: 0
-    Returns none for non-cancel states (created, running). -/
+    Returns none for non-cancel states (created, running).
+    `maskSection` can raise it: the measure bounds the protocol from the last
+    masked section on, not the number of sections that a task opens. -/
 def cancel_potential {Value Error Panic : Type}
     (task : Task Value Error Panic) : Option Nat :=
   match task.state with
@@ -3359,15 +3539,16 @@ theorem cancel_potential_bounded_at_entry {Value Error Panic : Type}
 -- Budgets constrain finalizer work, not protocol progress.
 -- ==========================================================================
 
-/-- MAX_MASK_DEPTH: matches the implementation constant in src/types/task_context.rs.
-    Used to state testable bounds on cancellation steps. -/
-def maxMaskDepth : Nat := 64
-
 /-- Cancellation protocol terminates: from cancelRequested state, there exists
     a finite step sequence reaching completed(cancelled(reason)).
-    Proof by induction on mask depth; each cancelMasked step decrements mask,
-    then 3 final steps (ack → finalize → complete).
-    Total steps: exactly mask + 3. -/
+    Proof by induction on the masked polls still to come; each cancelMasked step
+    is one of them, then 3 final steps (ack → finalize → complete).
+    Total steps: exactly mask + 3.
+
+    What it assumes about the program: closures under `Cx::masked` return, masked
+    finalizers end, the task reaches a checkpoint outside a mask, and it opens
+    no masked section again and again without one. A program that does not do so
+    never acknowledges a cancellation, in the model as in the runtime. -/
 theorem cancel_protocol_terminates {Value Error Panic : Type}
     (n : Nat)
     {s : State Value Error Panic} {t : TaskId} {task : Task Value Error Panic}
@@ -3420,15 +3601,17 @@ theorem cancel_terminates_from_finalizing {Value Error Panic : Type}
   obtain ⟨s1, hStep1, hTask1⟩ := cancel_complete_step hTask hState
   exact ⟨s1, Steps.step hStep1 Steps.refl, _, hTask1, rfl⟩
 
-/-- Testable bound: any task with mask ≤ maxMaskDepth has cancel potential
-    at most maxMaskDepth + 3 = 67. Runtime tests should assert that cancel
-    protocol completes within this many steps per task. -/
+/-- Testable bound: a task whose masks cover at most `maxPolls` more polls needs
+    at most `maxPolls + 3` steps. `maxPolls` is the argument of `commit_section`,
+    chosen by the caller; the runtime has no global limit for it. (The limit
+    `MAX_MASK_DEPTH` = 64 is about nested masks, not about polls.) -/
 theorem cancel_steps_testable_bound {Value Error Panic : Type}
     {task : Task Value Error Panic}
     {reason : CancelReason} {cleanup : Budget}
     (hState : task.state = TaskState.cancelRequested reason cleanup)
-    (hBound : task.mask ≤ maxMaskDepth)
-    : ∃ n, cancel_potential task = some n ∧ n ≤ maxMaskDepth + 3 := by
+    {maxPolls : Nat}
+    (hBound : task.mask ≤ maxPolls)
+    : ∃ n, cancel_potential task = some n ∧ n ≤ maxPolls + 3 := by
   exact ⟨task.mask + 3,
     cancel_potential_bounded_at_entry hState,
     Nat.add_le_add_right hBound 3⟩
@@ -3446,7 +3629,7 @@ def global_cancel_potential {Value Error Panic : Type}
     tasks, and cancelPropagate affects at most |region.subregions| subregions.
     Combined with per-task termination, the total cancel-protocol steps for
     a region subtree is bounded by Σ_tasks(mask_i + 3), which is at most
-    |children| × (maxMaskDepth + 3) when masks are bounded. -/
+    |children| × (maxPolls + 3) when no mask covers more than maxPolls polls. -/
 theorem cancel_propagation_bounded {Value Error Panic : Type}
     {s : State Value Error Panic} {r : RegionId}
     {region : Region Value Error Panic}
@@ -3469,7 +3652,9 @@ theorem cancel_propagation_bounded {Value Error Panic : Type}
 --
 --   TaskRecord.owner           → Task.region
 --   TaskRecord.state           → Task.state (1:1 variant mapping)
---   TaskRecord.cx.mask_depth   → Task.mask
+--   (masked polls left, held by the futures of commit_section and of masked
+--    finalizers; TaskRecord.cx.mask_depth is the nesting depth within one poll)
+--                              → Task.mask
 --   TaskRecord.waiters         → Task.waiters
 --
 --   RegionRecord.state         → Region.state (1:1 variant mapping)
@@ -4538,6 +4723,9 @@ theorem step_preserves_single_owner {Value Error Panic : Type}
       hTask1
       rfl
   -- Cancel protocol: task-only transitions
+  | maskSection _ hTask _ hUpdate =>
+    cases hUpdate
+    exact setTask_same_region_preserves_single_owner hSO hTask rfl
   | cancelMasked _ _ hTask _ _ hUpdate =>
     cases hUpdate
     exact setTask_same_region_preserves_single_owner hSO hTask rfl
@@ -5169,7 +5357,7 @@ theorem close_authority_gated {Value Error Panic : Type}
     entity existence check (task, region, or obligation) as a precondition.
     This proves that no observable state change can occur without the
     model explicitly verifying an authority context.
-    Covers all 22 Step constructors by exhaustive case analysis. -/
+    Covers all 23 Step constructors by exhaustive case analysis. -/
 theorem no_ambient_effect_without_context {Value Error Panic : Type}
     {s s' : State Value Error Panic} {l : Label Value Error Panic}
     (hStep : Step s l s')
@@ -5179,10 +5367,11 @@ theorem no_ambient_effect_without_context {Value Error Panic : Type}
       (∃ (r : RegionId) (region : Region Value Error Panic), getRegion s r = some region) ∨
       (∃ (o : ObligationId) (ob : ObligationRecord), getObligation s o = some ob) := by
   cases hStep with
-  -- 11 tau-labeled constructors: contradiction with hNotTau
+  -- 12 tau-labeled constructors: contradiction with hNotTau
   | enqueue _ hTask _ _ _ => exact absurd rfl hNotTau
   | scheduleStep _ _ => exact absurd rfl hNotTau
   | schedule _ _ _ _ _ => exact absurd rfl hNotTau
+  | maskSection _ _ _ _ => exact absurd rfl hNotTau
   | cancelMasked _ _ _ _ _ _ => exact absurd rfl hNotTau
   | cancelAcknowledge _ _ _ _ _ _ => exact absurd rfl hNotTau
   | cancelFinalize _ _ _ _ _ => exact absurd rfl hNotTau

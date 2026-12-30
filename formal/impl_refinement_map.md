@@ -83,7 +83,7 @@ Current witnesses: `tests/scheduler_lane_fairness.rs::test_steal_only_from_ready
 | `CANCEL-REQUEST` (with descendant propagation) | `RuntimeState::cancel_request` (`src/runtime/state.rs:2168`); descendant traversal via `RegionRecord::subregions` | Implemented | Strengthen-over-existing handled by `CancelReason::strengthen` (`src/types/cancel.rs`). |
 | `strengthen` | `CancelReason::strengthen` + `CancelKind` ordering in `src/types/cancel.rs` | Implemented | |
 | `CANCEL-ACKNOWLEDGE` | `Cx::checkpoint` (`src/cx/cx.rs:1301`) when `mask = 0`; transitions `CancelRequested → Cancelling` | Implemented | |
-| `CHECKPOINT-MASKED` | Same `Cx::checkpoint` when mask > 0; mask decremented monotonically | Implemented | `INV-MASK-BOUNDED` enforced — see `tests/mask_bounded.rs` and oracle `src/lab/oracle/cancellation_protocol.rs`. |
+| `CHECKPOINT-MASKED` | Same `Cx::checkpoint` under a mask: returns `Ok` and changes nothing. A mask ends with its scope: `Cx::masked` with the closure, `commit_section` (`src/combinator/bracket.rs`) after its `max_polls` polls | Implemented | Lab tests in `src/lab/cancel_mask_observation_tests.rs`, oracle `src/lab/oracle/cancellation_protocol.rs`. |
 | `CANCEL-DRAIN` (Cancelling → Finalizing) | `RuntimeState::can_region_finalize` (`src/runtime/state.rs:2421`) gate; per-task transition inside `task_completed` for Cancelling tasks | Implemented | |
 | `CANCEL-FINALIZE` | `task_completed` (`src/runtime/state.rs:2446`) records `Completed(Cancelled(_))`; `MaskedFinalizer` (`src/runtime/state.rs:176`) runs locally | Implemented | |
 | Idempotence (3.2.2) | `strengthen` is associative/commutative/idempotent in `src/types/cancel.rs`; replayed `cancel_request` only tightens | Implemented | Tested in `tests/cancel_idempotence.rs` and `lab/oracle/cancellation_protocol.rs`. |
@@ -159,7 +159,7 @@ Current witnesses: `tests/scheduler_lane_fairness.rs::test_steal_only_from_ready
 | `INV-OBLIGATION-BOUNDED` | `mark_obligation_leaked` fires whenever holder completes with Reserved → state machine prevents Reserved + Completed coexistence | `src/lab/oracle/obligation_leak.rs` | Implemented |
 | `INV-OBLIGATION-LINEAR` | Absorbing terminal states enforced by `ObligationLedger` (commit/abort/leak set state once; double-resolve panics — `tests::abort_by_id_double_resolve_panics_without_pending_underflow`, ledger.rs:1580) | `src/obligation/leak_check.rs` | Implemented |
 | `INV-LEDGER-EMPTY-ON-CLOSE` | `pending_obligation_count` check before `Closed` | `src/lab/oracle/quiescence.rs` | Implemented |
-| `INV-MASK-BOUNDED` | `Cx::checkpoint` decrements monotonically; mask is `u8`/`u32` so finite | `src/lab/oracle/cancellation_protocol.rs` | Implemented |
+| `INV-MASK-BOUNDED` | `commit_section` covers exactly the polls its caller chose; `Cx::masked` ends with its closure. At most `MAX_MASK_DEPTH` = 64 masks are nested, asserted in release builds too | `src/lab/oracle/cancellation_protocol.rs` | Implemented |
 | `INV-DEADLINE-MONOTONE` | `Budget::combine` componentwise meet (`src/types/budget.rs`); child region inherits via `create_child_region` (`state.rs:1147`) | `src/lab/oracle/deadline_monotone.rs` | Implemented |
 | `INV-LOSER-DRAINED` | `Scope::race` always `join`s losers post-abort (`scope.rs:1314..1356`) | `src/lab/oracle/loser_drain.rs` | Implemented |
 | `INV-SCHED-LANES` | `enqueue` selects lane from `TaskState`; lane invariants validated in `src/runtime/scheduler/three_lane.rs` worker dispatch | `src/lab/oracle/priority_inversion.rs` | Implemented |

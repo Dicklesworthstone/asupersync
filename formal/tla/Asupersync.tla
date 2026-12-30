@@ -47,7 +47,8 @@
 \*
 \* Assumption envelope (model assumptions, not safety guarantees):
 \*   - Finite task/region/obligation sets (configurable via constants)
-\*   - Mask depth bounded by MAX_MASK (default 2 for tractable checking)
+\*   - A mask covers at most MAX_MASK coming polls (default 2 for tractable checking)
+\*   - Closures under Cx::masked return, and masked finalizers end
 \*   - CancelReason abstracted to a single symbolic value (ADR-003)
 \*   - No wall-clock/deadline modeling (abstracted away)
 \*   - Obligation kinds not distinguished (only state matters)
@@ -60,13 +61,15 @@
 \*   NoOrphanTasks:                Closed regions have no non-completed tasks (#34)
 \*   NoLeakedObligations:          Closed regions have no reserved obligations (#17, #20)
 \*   CloseImpliesQuiescent:        Closed regions are quiescent (#27)
-\*   MaskBoundedInvariant:         Mask depth always in 0..MAX_MASK (#11)
-\*   MaskMonotoneInvariant:        Non-zero mask implies cancel-processing state (#12)
+\*   MaskBoundedInvariant:         A mask covers 0..MAX_MASK coming polls (#11)
+\*   MaskMonotoneInvariant:        An acknowledged task has no masked poll left (#12)
+\*   MaskedTaskStaysRequested:     No step acknowledges a cancellation under a mask (#10)
 \*   CancelIdempotenceStructural:  Cancel only applies to Running tasks (#5)
 \*   ReplyLinearityInvariant:      Spork SINV-1 — obligations resolved on close
 \*   RegistryLeaseInvariant:       Spork SINV-3 — ledger empty on close
 \*   AssumptionEnvelopeInvariant:  Bounded model envelope for reproducible checking
-\*   CancelTerminates (TEMPORAL):  Cancel eventually reaches Completed (needs LiveSpec)
+\*   CancelTerminates (TEMPORAL):  Cancel eventually reaches Completed, if the program
+\*                                 leaves its masks (needs LiveSpec)
 \*
 \* Usage:
 \*   tlc Asupersync.tla -config Asupersync_MC.cfg -workers auto
@@ -79,7 +82,7 @@ CONSTANTS
     RegionIds,      \* Set of region identifiers, e.g. {1, 2}
     ObligationIds,  \* Set of obligation identifiers, e.g. {1}
     RootRegion,     \* Distinguished root region
-    MAX_MASK        \* Maximum mask depth for cancel deferral
+    MAX_MASK        \* Largest number of coming polls that a mask covers in the model
 
 VARIABLES
     \* ===================================================================
@@ -91,8 +94,9 @@ VARIABLES
     \* ===================================================================
     taskState,      \* TaskIds → TaskState (lifecycle position; SEM-04.2 §3.1)
     taskRegion,     \* TaskIds → RegionId (owner region; #33 single-owner)
-    taskMask,       \* TaskIds → 0..MAX_MASK (cancel deferral depth; #11 inv.cancel.mask_bounded,
-                    \*                         #12 inv.cancel.mask_monotone)
+    taskMask,       \* TaskIds → 0..MAX_MASK (coming polls that a mask still covers;
+                    \*   #11 inv.cancel.mask_bounded, #12 inv.cancel.mask_monotone).
+                    \*   Not the nesting depth of the masks, and no checkpoint changes it.
     taskAlive,      \* TaskIds → BOOLEAN (spawned flag; meaningful iff TRUE)
     \* Lifecycle counter note: Cardinality({t ∈ TaskIds : taskAlive[t]}) corresponds
     \* to the RT's live task count. The TLA+ model uses explicit membership sets
@@ -152,7 +156,7 @@ AssumptionEnvelopeInvariant ==
     /\ Cardinality(TaskIds) \in 1..3
     /\ Cardinality(RegionIds) \in 1..3
     /\ Cardinality(ObligationIds) \in 0..2
-    /\ MAX_MASK \in 1..2
+    /\ MAX_MASK \in 1..3
 
 \* ---- State Domains (canonical: docs/semantic_contract_glossary.md) ----
 
@@ -338,40 +342,55 @@ Start(t) ==
 
 \* CANCEL-REQUEST: mark a running task for cancellation (#1 rule.cancel.request)
 \* Precondition: task alive and Running (enforces #5 inv.cancel.idempotence structurally).
+\* The request leaves the mask as it is: only the program opens masked sections.
 \* CancelKind abstracted to symbolic value (ADR-003).
 \* Lean: Step.cancelRequest | Rust: src/cancel/
 CancelRequest(t) ==
     /\ taskAlive[t]
     /\ taskState[t] = "Running"
     /\ taskState' = [taskState EXCEPT ![t] = "CancelRequested"]
-    /\ taskMask' = [taskMask EXCEPT ![t] = MAX_MASK]
     /\ regionCancel' = [regionCancel EXCEPT ![taskRegion[t]] = TRUE]
-    /\ UNCHANGED <<taskRegion, taskAlive,
+    /\ UNCHANGED <<taskRegion, taskMask, taskAlive,
                    regionState, regionParent,
                    regionChildren, regionSubs, regionLedger,
                    obState, obHolder, obRegion, obAlive>>
 
-\* CANCEL-MASKED: defer cancellation by consuming one mask unit (#10 rule.cancel.checkpoint_masked)
-\* Mask decrements monotonically (#12 inv.cancel.mask_monotone); transitions to
-\* CancelAcknowledged when mask reaches 0.
-\* Lean: Step.cancelMasked | Rust: src/cancel/
+\* MASK-SECTION: the task enters or leaves masked sections; from now on a mask covers
+\* `polls` of its coming polls. For commit_section(cx, max_polls, f) that is max_polls.
+\* A masked poll before the cancel request is this action, too, with one poll fewer.
+\* A task can open a section after the request: nothing in the runtime forbids a second
+\* commit section before the first checkpoint outside a mask.
+\* Lean: Step.maskSection | Rust: src/combinator/bracket.rs (commit_section)
+MaskSection(t, polls) ==
+    /\ taskAlive[t]
+    /\ taskState[t] \in {"Running", "CancelRequested", "CancelMasked"}
+    /\ taskMask' = [taskMask EXCEPT ![t] = polls]
+    /\ UNCHANGED <<taskState, taskRegion, taskAlive,
+                   regionState, regionParent, regionCancel,
+                   regionChildren, regionSubs, regionLedger,
+                   obState, obHolder, obRegion, obAlive>>
+
+\* CANCEL-MASKED: one poll under a mask passes (#10 rule.cancel.checkpoint_masked).
+\* Every checkpoint in it returned Ok, however many there were, so the last masked poll
+\* does not acknowledge either: that takes a checkpoint outside the mask.
+\* The mask covers one poll fewer (#12 inv.cancel.mask_monotone).
+\* Lean: Step.cancelMasked | Rust: src/cx/cx.rs (checkpoint under mask_depth > 0)
 CancelMasked(t) ==
     /\ taskAlive[t]
     /\ taskState[t] \in {"CancelRequested", "CancelMasked"}
     /\ taskMask[t] > 0
     /\ taskMask' = [taskMask EXCEPT ![t] = @ - 1]
-    /\ taskState' = [taskState EXCEPT ![t] =
-        IF taskMask[t] = 1 THEN "CancelAcknowledged" ELSE "CancelMasked"]
+    /\ taskState' = [taskState EXCEPT ![t] = "CancelMasked"]
     /\ UNCHANGED <<taskRegion, taskAlive,
                    regionState, regionParent, regionCancel,
                    regionChildren, regionSubs, regionLedger,
                    obState, obHolder, obRegion, obAlive>>
 
-\* CANCEL-ACKNOWLEDGE: explicit acknowledge when mask=0 (#2 rule.cancel.acknowledge)
+\* CANCEL-ACKNOWLEDGE: a checkpoint in a poll that no mask covers (#2 rule.cancel.acknowledge)
 \* Lean: Step.cancelAcknowledge | Rust: src/cancel/
 CancelAcknowledge(t) ==
     /\ taskAlive[t]
-    /\ taskState[t] = "CancelRequested"
+    /\ taskState[t] \in {"CancelRequested", "CancelMasked"}
     /\ taskMask[t] = 0
     /\ taskState' = [taskState EXCEPT ![t] = "CancelAcknowledged"]
     /\ UNCHANGED <<taskRegion, taskMask, taskAlive,
@@ -413,9 +432,12 @@ CloseBegin(r) ==
 
 \* CLOSE-CANCEL-CHILDREN: cancel active children (#23 rule.region.close_cancel_children, #6 ADR-003)
 \* Canonical alignment:
-\*   - Newly active children (Spawned/Running) transition to CancelRequested with MAX_MASK.
-\*   - In-flight cancel states keep their existing mask depth (no reset), matching
-\*     idempotent strengthen semantics from rule #5.
+\*   - Active children (Spawned/Running) transition to CancelRequested.
+\*   - In-flight cancel states stay as they are, matching idempotent strengthen
+\*     semantics from rule #5.
+\*   - No child's mask changes: only the program opens masked sections.
+\*   - The action is possible, not forced: a region whose body returned Ok closes
+\*     without it and waits for its children (CloseChildrenDone).
 CloseCancelChildren(r) ==
     /\ regionState[r] = "Closing"
     /\ \E t \in regionChildren[r] : taskState[t] \in {"Spawned", "Running"}
@@ -424,11 +446,7 @@ CloseCancelChildren(r) ==
         IF t \in regionChildren[r] /\ taskState[t] \in {"Spawned", "Running"}
             THEN "CancelRequested"
             ELSE taskState[t]]
-    /\ taskMask' = [t \in TaskIds |->
-        IF t \in regionChildren[r] /\ taskState[t] \in {"Spawned", "Running"}
-            THEN MAX_MASK
-            ELSE taskMask[t]]
-    /\ UNCHANGED <<taskRegion, taskAlive,
+    /\ UNCHANGED <<taskRegion, taskMask, taskAlive,
                    regionState, regionParent,
                    regionChildren, regionSubs, regionLedger,
                    obState, obHolder, obRegion, obAlive>>
@@ -555,6 +573,7 @@ Next ==
     \/ \E t \in TaskIds : Start(t)
     \/ \E t \in TaskIds : Complete(t)
     \/ \E t \in TaskIds : CancelRequest(t)
+    \/ \E t \in TaskIds, polls \in 0..MAX_MASK : MaskSection(t, polls)
     \/ \E t \in TaskIds : CancelMasked(t)
     \/ \E t \in TaskIds : CancelAcknowledge(t)
     \/ \E t \in TaskIds : CancelFinalize(t)
@@ -585,14 +604,29 @@ Spec == Init /\ [][Next]_vars
 \* Spec does not include. LiveSpec documents the fairness-enabled envelope.
 \*
 \* Note: Asupersync_MC.cfg uses Spec (safety-only, no fairness clauses).
-\* To model-check liveness, use LiveSpec with PROPERTY CancelTerminates.
-CancelTerminates ==
+\* To model-check liveness, use Asupersync_Live.cfg (LiveSpec, PROPERTY CancelTerminates).
+\*
+\* ProgramLeavesItsMasks is an assumption about the program, not a guarantee of the
+\* runtime: a cancelled task gets, again and again, to a poll that no mask covers. A
+\* program that opens one masked section after the other never acknowledges.
+ProgramLeavesItsMasks ==
     \A t \in TaskIds :
-        taskAlive[t] /\ taskState[t] \in {"CancelRequested", "CancelMasked",
-                                           "CancelAcknowledged"} ~>
-            (taskState[t] = "Completed" \/ ~taskAlive[t])
+        []<>(taskState[t] \in {"CancelRequested", "CancelMasked"} => taskMask[t] = 0)
 
-LivenessFairnessAssumptions == WF_vars(Next)
+CancelTerminates ==
+    ProgramLeavesItsMasks =>
+        \A t \in TaskIds :
+            taskAlive[t] /\ taskState[t] \in {"CancelRequested", "CancelMasked",
+                                               "CancelAcknowledged"} ~>
+                (taskState[t] = "Completed" \/ ~taskAlive[t])
+
+\* A cancelled task keeps being polled. Strong fairness for the acknowledgement says that
+\* it reaches a checkpoint in some poll that no mask covers, if there are ever new ones.
+LivenessFairnessAssumptions ==
+    \A t \in TaskIds :
+        /\ SF_vars(CancelAcknowledge(t))
+        /\ WF_vars(CancelFinalize(t))
+        /\ WF_vars(CancelComplete(t))
 
 LiveSpec == Init /\ [][Next]_vars
            /\ AssumptionEnvelopeInvariant
@@ -600,22 +634,29 @@ LiveSpec == Init /\ [][Next]_vars
 
 \* ---- Canonical Mask Properties (SEM-07.1) ----
 
-\* #11 inv.cancel.mask_bounded: mask depth is always within 0..MAX_MASK.
+\* #11 inv.cancel.mask_bounded: a mask covers 0..MAX_MASK coming polls. MAX_MASK bounds
+\* the model. The runtime takes the bound of a section from its caller (max_polls).
 \* This is already part of TypeInvariant (taskMask[t] \in 0..MAX_MASK) but
 \* stated explicitly for canonical traceability.
 MaskBoundedInvariant ==
     \A t \in TaskIds : taskMask[t] \in 0..MAX_MASK
 
-\* #12 inv.cancel.mask_monotone: mask only decrements during cancel processing.
-\* Structurally enforced: CancelMasked is the only action that modifies taskMask
-\* for alive tasks in cancel states, and it always decrements by exactly 1.
-\* CancelRequest sets mask to MAX_MASK (initial assignment, not an increment
-\* of an existing cancel mask). No action ever increments an active mask.
-\* Stated as: non-zero mask implies task is in a cancel-processing state.
+\* #12 inv.cancel.mask_monotone: masked polls are used up one by one, and none is skipped.
+\* CancelMasked takes exactly one. Only the program gives more (MaskSection); neither a
+\* checkpoint nor the cancel request changes the number.
+\* Stated as: a task that acknowledged its cancellation has no masked poll left.
 MaskMonotoneInvariant ==
     \A t \in TaskIds :
-        taskAlive[t] /\ taskMask[t] > 0 =>
-            taskState[t] \in {"CancelRequested", "CancelMasked"}
+        taskAlive[t] /\ taskState[t] \in {"CancelAcknowledged", "Finalizing"} =>
+            taskMask[t] = 0
+
+\* #10 rule.cancel.checkpoint_masked: under a mask no step acknowledges a cancellation.
+\* Lean: masked_task_stays_requested
+MaskedTaskStaysRequested ==
+    [][\A t \in TaskIds :
+        taskAlive[t] /\ taskMask[t] > 0
+            /\ taskState[t] \in {"CancelRequested", "CancelMasked"} =>
+                taskState'[t] \in {"CancelRequested", "CancelMasked"}]_vars
 
 \* ---- Cancel Idempotence (#5 inv.cancel.idempotence) ----
 \*

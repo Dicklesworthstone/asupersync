@@ -86,7 +86,7 @@ capability isolation at compile time.
 | **Spawned** | Task created, not yet polled. Owned by parent region. | No |
 | **Running** | Task is executing (being polled by scheduler). | No |
 | **CancelRequested** | Cancel signal received. Task has not yet acknowledged. | No |
-| **CancelMasked** | Cancel signal received but masked (mask_depth > 0). Task continues executing until mask decrements to 0. | No |
+| **CancelMasked** | Cancel signal received while a mask covers the task's polls. Its checkpoints return `Ok`. The first checkpoint outside a mask acknowledges. | No |
 | **CancelAcknowledged** | Task has acknowledged cancellation. Cleanup begins. | No |
 | **Finalizing** | Task is running its finalizer (cleanup, resource release). | No |
 | **Completed** | Task has produced an Outcome and exited. Terminal state. | Yes |
@@ -163,19 +163,28 @@ RaceLost, ResourceUnavailable, LinkedExit) provided:
 
 ### 5.3 Masking
 
-Cancel masking allows a task to defer acknowledgment of a cancel signal.
-The mask has a bounded depth (integer >= 0). Each checkpoint decrements
-the mask. When mask reaches 0, the cancel is acknowledged.
+Cancel masking lets a task defer the acknowledgment of a cancel signal. A mask
+ends when its scope ends, not after a number of checkpoints:
+
+- `Cx::masked` ends when its closure returns.
+- `commit_section(cx, max_polls, f)` masks the first `max_polls` polls of `f`.
+- An async finalizer runs masked until it ends.
+
+Under a mask every checkpoint returns `Ok`, however many there are, also when
+the task's budget is used up. The first checkpoint outside a mask acknowledges.
 
 | Term | Definition |
 |------|-----------|
-| **mask_depth** | Integer >= 0. Number of checkpoints before cancel is acknowledged. |
+| **mask** | Integer >= 0. How many of the task's coming polls a mask still covers. `T[t].mask` in the formal semantics, `Task.mask` in Lean, `taskMask` in TLA+. |
+| **mask_depth** | Integer >= 0. The runtime's count of the masks in effect right now. Masks can be nested, up to `MAX_MASK_DEPTH` = 64. |
 | **checkpoint** | A yield point where the task checks for pending cancellation. |
-| **masked cancel** | Cancel signal received while mask_depth > 0. |
+| **masked poll** | A poll that runs under a mask. |
+| **masked cancel** | Cancel signal received while mask > 0. |
 
 **Rule IDs**: #10 (`rule.cancel.checkpoint_masked`), #11 (`inv.cancel.mask_bounded`),
 #12 (`inv.cancel.mask_monotone`)
-**Invariant**: mask_depth is monotonically non-increasing during cancel processing.
+**Invariant**: a masked poll uses up exactly one of the polls a mask covers.
+Only the program gives more, by entering another masked section.
 
 ---
 

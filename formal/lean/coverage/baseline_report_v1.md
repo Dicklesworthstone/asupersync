@@ -5,8 +5,8 @@ Machine-readable source: `formal/lean/coverage/baseline_report_v1.json`.
 
 ## Snapshot
 
-- Theorem surface: `146` total theorems (`removeObligationId_not_mem` .. `obligation_leaked_canonical_form`)
-- Step constructor coverage: `22` total, `22` covered, `0` partial, `0` missing
+- Theorem surface: `191` total theorems (`removeObligationId_not_mem` .. `no_ambient_effect_without_context`)
+- Step constructor coverage: `23` total, `23` covered, `0` partial, `0` missing
 - Invariant status: `1` fully proven, `3` partially proven, `2` unproven
 - Invariant witness linkage: `6` invariants mapped, `5` with theorem witnesses, `6` with executable checks
 - Frontier buckets: `0` errors grouped into `0` deterministic buckets (largest: `none`)

@@ -59,6 +59,10 @@ fn tla_scenario_script_supports_json_output() {
 
     assert!(script.contains("--json"), "Script must support --json flag");
     assert!(
+        script.contains(r#"-config "$SCENARIO_CFG""#) && script.contains("-deadlock"),
+        "Script must run TLC with the scenario's constants and accept finished runs"
+    );
+    assert!(
         script.contains("scenario_report.json"),
         "Script must write JSON scenario report"
     );
@@ -162,8 +166,55 @@ fn tla_spec_aligns_close_cancel_children_with_canonical_rules() {
         "CloseCancelChildren must only re-request cancel for Spawned/Running tasks"
     );
     assert!(
-        spec.contains(r"ELSE taskMask[t]"),
-        "CloseCancelChildren must preserve existing mask depth for in-flight cancel states"
+        action(&spec, "CloseCancelChildren(r)").contains("UNCHANGED <<taskRegion, taskMask,"),
+        "CloseCancelChildren must leave every mask as it is"
+    );
+}
+
+/// The definition of one action, up to the empty line behind it.
+fn action<'a>(spec: &'a str, name: &str) -> &'a str {
+    let start = spec
+        .find(&format!("\n{name} ==\n"))
+        .unwrap_or_else(|| panic!("TLA+ spec must define {name}"));
+    let body = &spec[start + 1..];
+    body.split("\n\n").next().unwrap_or(body)
+}
+
+/// A mask counts polls. Only the program opens a masked section, a masked poll takes
+/// exactly one, and it does not acknowledge the cancellation.
+#[test]
+fn tla_spec_counts_masked_polls() {
+    let spec = load_tla_spec();
+
+    assert!(
+        action(&spec, "CancelRequest(t)").contains("UNCHANGED <<taskRegion, taskMask,"),
+        "a cancel request must leave the mask as it is"
+    );
+    let masked = action(&spec, "CancelMasked(t)");
+    assert!(masked.contains("taskMask' = [taskMask EXCEPT ![t] = @ - 1]"));
+    assert!(
+        !masked.contains("CancelAcknowledged"),
+        "a masked poll must not acknowledge the cancellation"
+    );
+    assert!(action(&spec, "CancelAcknowledge(t)").contains("taskMask[t] = 0"));
+
+    let writers: Vec<&str> = spec
+        .split("\n\n")
+        .filter(|block| block.contains("/\\ taskMask' = "))
+        .filter_map(|block| block.lines().find(|line| line.ends_with(" ==")))
+        .collect();
+    assert_eq!(
+        writers,
+        [
+            "Spawn(t, r) ==",
+            "MaskSection(t, polls) ==",
+            "CancelMasked(t) =="
+        ],
+        "no other action may change a mask"
+    );
+    assert!(
+        load_tla_config().contains("PROPERTY\n    MaskedTaskStaysRequested\n"),
+        "the safety configuration must check that a masked task stays requested"
     );
 }
 
@@ -259,6 +310,13 @@ fn tla_spec_declares_fairness_assumptions_for_liveness() {
     assert!(
         spec.contains("LiveSpec"),
         "TLA+ spec must define LiveSpec with fairness assumptions"
+    );
+    let live = std::fs::read_to_string("formal/tla/Asupersync_Live.cfg")
+        .expect("failed to load the liveness config");
+    assert!(
+        live.contains("SPECIFICATION\n    LiveSpec")
+            && live.contains("PROPERTY\n    CancelTerminates"),
+        "the liveness configuration must check CancelTerminates under LiveSpec"
     );
 }
 

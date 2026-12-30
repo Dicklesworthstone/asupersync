@@ -3,7 +3,7 @@
   "inventory_id": "lean.theorem_surface.v1",
   "generated_by": "bd-3n3b2",
   "source_file": "formal/lean/Asupersync.lean",
-  "theorem_count": 185,
+  "theorem_count": 191,
   "theorems": [
     {
       "line": 188,
@@ -740,6 +740,30 @@
     {
       "line": 5157,
       "theorem": "close_authority_gated"
+    },
+    {
+      "line": 1725,
+      "theorem": "masked_request_reachable"
+    },
+    {
+      "line": 1745,
+      "theorem": "masked_task_stays_requested"
+    },
+    {
+      "line": 1964,
+      "theorem": "close_children_done_from_closing_step"
+    },
+    {
+      "line": 2002,
+      "theorem": "cancel_protocol_totality_tau"
+    },
+    {
+      "line": 2031,
+      "theorem": "close_closing_totality_step"
+    },
+    {
+      "line": 2053,
+      "theorem": "close_protocol_totality_step"
     },
     {
       "line": 5173,

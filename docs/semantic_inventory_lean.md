@@ -39,15 +39,15 @@ preservation, progress, safety, and bounded termination.
 | 6 | `inv.cancel.propagates_down` | invariant | `Step.cancelPropagate` L499–511, `Step.cancelChild` L513–528 | **Proved** | `cancelPropagate` pushes to subregions via `parentCancelledReason`. `cancelChild` marks child tasks. Both preserve WF: `step_preserves_wellformed` L3174–3257. |
 | 7 | `def.cancel.reason_kinds` | definition | `CancelKind` inductive L38–43, `CancelReason` L33–36 | **Defined** | Four variants: `explicit`, `parentCancelled`, `timeout`, `panicked`. |
 | 8 | `def.cancel.severity_ordering` | definition | `CancelKind.rank` L45–50, `strengthenReason` L52–59 | **Proved** | `strengthen_reason_rank_ge_left` L1017–1022 and `strengthen_reason_rank_ge_right` L1024–1029 prove monotonicity in both arguments. |
-| 9 | `prog.cancel.drains` | progress_property | `cancel_protocol_terminates` L3375–3400 | **Proved** | Induction on mask depth: exactly `mask + 3` steps from `cancelRequested` to `completed(cancelled)`. Also: `cancel_terminates_from_cancelling` L3402–3414 (2 steps), `cancel_terminates_from_finalizing` L3416–3425 (1 step). |
+| 9 | `prog.cancel.drains` | progress_property | `cancel_protocol_terminates` | **Proved** | Induction on the masked polls still to come: exactly `mask + 3` steps from `cancelRequested` to `completed(cancelled)`. The docstring states what the runtime must supply: closures under `Cx::masked` return, masked finalizers end, and the task reaches a checkpoint outside a mask and does not enter masked sections forever. Also: `cancel_terminates_from_cancelling` (2 steps), `cancel_terminates_from_finalizing` (1 step). |
 
 ### 2.2 Masking (domain: `cancel`)
 
 | # | concept_id | row_type | Lean Citation | Coverage | Notes |
 |---|-----------|----------|--------------|----------|-------|
-| 10 | `rule.cancel.checkpoint_masked` | transition_rule | `Step.cancelMasked` L455–467 | **Proved** | Precondition: `mask > 0`. Decrements mask, keeps `cancelRequested` state. Progress: `cancel_masked_step` L1669–1687. |
-| 11 | `inv.cancel.mask_bounded` | invariant | `cancel_steps_testable_bound` L3430–3438, `maxMaskDepth` = 64 L3368 | **Proved** | Cancel potential bounded by `maxMaskDepth + 3 = 67` when mask ≤ 64. |
-| 12 | `inv.cancel.mask_monotone` | invariant | `cancel_masked_potential_decreases` L3292–3304 | **Proved** | `cancel_potential` strictly decreases by 1 per `cancelMasked` step. Full Lyapunov function: `cancel_potential` L3282–3289. |
+| 10 | `rule.cancel.checkpoint_masked` | transition_rule | `Step.maskSection`, `Step.cancelMasked` | **Proved** | `maskSection` sets how many coming polls a mask covers, before or after the cancel request. `cancelMasked` is one masked poll: precondition `mask > 0`, lowers mask by one, keeps `cancelRequested`. `masked_task_stays_requested`: no step under a mask acknowledges. `masked_request_reachable`: a masked cancelled task can be reached. Progress: `cancel_masked_step`. |
+| 11 | `inv.cancel.mask_bounded` | invariant | `cancel_steps_testable_bound` | **Proved** | The mask is a natural number. For a mask of at most `maxPolls` polls the cancel potential is at most `maxPolls + 3`. The runtime's `MAX_MASK_DEPTH` = 64 bounds the nesting of masks, not the polls, and is not in the model. |
+| 12 | `inv.cancel.mask_monotone` | invariant | `cancel_masked_potential_decreases` | **Proved** | `cancel_potential` strictly decreases by 1 per `cancelMasked` step. Only `maskSection` can raise it. |
 
 ### 2.3 Obligations (domain: `obligation`)
 
@@ -154,7 +154,7 @@ requires constraining the scheduler, which is a separate formalization concern.
   masking (3/3), obligation (9/9), and region close (7/7) concepts have
   Lean proofs.
 - **Primary preservation theorem**: `step_preserves_wellformed` L3174–3257
-  dispatches across all 22 Step constructors — the strongest single result.
+  dispatches across all 23 Step constructors — the strongest single result.
 - **Bounded termination**: `cancel_protocol_terminates` L3375–3400 proves
   `mask + 3` bounded steps from cancelRequested to completed.
 - **Obligation state monotonicity**: Terminal states (committed/aborted/leaked)
@@ -172,7 +172,7 @@ supplementary traceability:
 | File | Content |
 |------|---------|
 | `theorem_surface_inventory.json` | 146 theorems with line numbers |
-| `step_constructor_coverage.json` | 22 constructors, all status=covered |
+| `step_constructor_coverage.json` | 23 constructors, all status=covered |
 | `invariant_status_inventory.json` | Invariant proof status tracking |
 | `invariant_theorem_test_link_map.json` | Theorem ↔ runtime test links |
 | `runtime_state_refinement_map.json` | Rust ↔ Lean field mapping |

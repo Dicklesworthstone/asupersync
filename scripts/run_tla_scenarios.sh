@@ -10,7 +10,9 @@
 # Scenarios:
 #   minimal    - 1 task, 1 region, 0 obligations (smoke test)
 #   standard   - 2 tasks, 2 regions, 1 obligation (default)
-#   full       - 3 tasks, 3 regions, 2 obligations (exhaustive)
+#   full       - 3 tasks, 3 regions, 2 obligations (exhaustive; hours)
+#
+# These are safety checks. scripts/run_model_check.sh also checks liveness.
 #
 # Output:
 #   - Exit 0 if all invariants hold
@@ -115,7 +117,22 @@ esac
 
 log "Running scenario '$SCENARIO': $DESCRIPTION"
 
-# ─── Expected invariants and liveness properties ──────────────────
+# ids 3 prints {1, 2, 3}
+ids() {
+  local out="" i
+  for ((i = 1; i <= $1; i++)); do out+="${out:+, }$i"; done
+  printf '{%s}' "$out"
+}
+
+# The checked-in configuration with the constants of this scenario.
+SCENARIO_CFG="$OUTPUT_DIR/scenario_$SCENARIO.cfg"
+sed -e "s/^    TaskIds = .*/    TaskIds = $(ids "$TASKS")/" \
+    -e "s/^    RegionIds = .*/    RegionIds = $(ids "$REGIONS")/" \
+    -e "s/^    ObligationIds = .*/    ObligationIds = $(ids "$OBLIGATIONS")/" \
+    -e "s/^    MAX_MASK = .*/    MAX_MASK = $MAX_MASK/" \
+    "$TLA_CFG" > "$SCENARIO_CFG"
+
+# ─── Expected invariants ──────────────────────────────────────────
 
 EXPECTED_INVARIANTS=(
   "TypeInvariant"
@@ -123,10 +140,9 @@ EXPECTED_INVARIANTS=(
   "NoOrphanTasks"
   "NoLeakedObligations"
   "CloseImpliesQuiescent"
-)
-
-EXPECTED_LIVENESS=(
-  "CancelTerminates"
+  "MaskBoundedInvariant"
+  "MaskMonotoneInvariant"
+  "MaskedTaskStaysRequested"
 )
 
 # ─── Run TLC ──────────────────────────────────────────────────────
@@ -136,7 +152,9 @@ RUN_START=$(date +%s%N 2>/dev/null || date +%s)
 
 TLC_OUTPUT=""
 TLC_EXIT=0
-TLC_OUTPUT=$($TLC_CMD "$TLA_SPEC" -config "$TLA_CFG" -workers auto 2>&1) || TLC_EXIT=$?
+# -deadlock: a finished run has no next step, and that is no error.
+TLC_OUTPUT=$($TLC_CMD "$TLA_SPEC" -config "$SCENARIO_CFG" -workers "${TLC_WORKERS:-auto}" \
+  -deadlock -cleanup 2>&1) || TLC_EXIT=$?
 
 RUN_END=$(date +%s%N 2>/dev/null || date +%s)
 RUN_DURATION_MS=$(( (RUN_END - RUN_START) / 1000000 ))
@@ -148,28 +166,19 @@ echo "$TLC_OUTPUT" > "$OUTPUT_DIR/tlc_raw_output.txt"
 
 # ─── Parse TLC output ────────────────────────────────────────────
 
-VIOLATIONS=()
-STATES_FOUND=0
-STATES_DISTINCT=0
-INVARIANT_VIOLATIONS=0
+# Only TLC's last summary line counts: its progress lines name states, too.
+SUMMARY=$(grep -E '^[0-9]+ states generated, [0-9]+ distinct states found' <<< "$TLC_OUTPUT" | tail -1 || true)
+STATES_FOUND=$(sed -E 's/^([0-9]+) states generated.*/\1/' <<< "${SUMMARY:-0 states generated}")
+STATES_DISTINCT=$(sed -E 's/.* ([0-9]+) distinct states found.*/\1/' <<< "${SUMMARY:- 0 distinct states found}")
 
+VIOLATIONS=()
+INVARIANT_VIOLATIONS=0
 while IFS= read -r line; do
-  # Extract state counts
-  if echo "$line" | grep -q "states found"; then
-    STATES_FOUND=$(echo "$line" | grep -oP '\d+(?= states found)' || echo 0)
+  VIOLATIONS+=("$line")
+  if [[ "$line" == *" violated"* ]]; then
+    INVARIANT_VIOLATIONS=$((INVARIANT_VIOLATIONS + 1))
   fi
-  if echo "$line" | grep -q "distinct states"; then
-    STATES_DISTINCT=$(echo "$line" | grep -oP '\d+(?= distinct states)' || echo 0)
-  fi
-  # Detect invariant violations
-  if echo "$line" | grep -q "Invariant .* is violated"; then
-    VIOLATIONS+=("$line")
-    ((INVARIANT_VIOLATIONS++)) || true
-  fi
-  if echo "$line" | grep -q "Error:"; then
-    VIOLATIONS+=("$line")
-  fi
-done <<< "$TLC_OUTPUT"
+done < <(grep -E '^Error:' <<< "$TLC_OUTPUT" || true)
 
 INVARIANTS_CHECKED=${#EXPECTED_INVARIANTS[@]}
 INVARIANTS_PASSED=$((INVARIANTS_CHECKED - INVARIANT_VIOLATIONS))
@@ -206,7 +215,7 @@ fi
 if [ "$JSON_OUTPUT" = true ]; then
   VIOLATION_JSON="["
   FIRST=true
-  for v in "${VIOLATIONS[@]}"; do
+  for v in ${VIOLATIONS[@]+"${VIOLATIONS[@]}"}; do
     if [ "$FIRST" = false ]; then VIOLATION_JSON+=","; fi
     ESCAPED=$(echo "$v" | sed 's/"/\\"/g')
     VIOLATION_JSON+="\"$ESCAPED\""
@@ -222,15 +231,6 @@ if [ "$JSON_OUTPUT" = true ]; then
     FIRST=false
   done
   INV_JSON+="]"
-
-  LIVE_JSON="["
-  FIRST=true
-  for live in "${EXPECTED_LIVENESS[@]}"; do
-    if [ "$FIRST" = false ]; then LIVE_JSON+=","; fi
-    LIVE_JSON+="\"$live\""
-    FIRST=false
-  done
-  LIVE_JSON+="]"
 
   cat > "$REPORT_FILE" <<EOF
 {
@@ -253,10 +253,10 @@ if [ "$JSON_OUTPUT" = true ]; then
   "invariants_passed": $INVARIANTS_PASSED,
   "invariants_violated": $INVARIANT_VIOLATIONS,
   "expected_invariants": $INV_JSON,
-  "expected_liveness": $LIVE_JSON,
+  "expected_liveness": [],
   "violations": $VIOLATION_JSON,
   "spec_file": "$TLA_SPEC",
-  "config_file": "$TLA_CFG",
+  "config_file": "$SCENARIO_CFG",
   "raw_output": "$OUTPUT_DIR/tlc_raw_output.txt"
 }
 EOF

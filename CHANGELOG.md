@@ -1454,6 +1454,13 @@ artifacts.
   `ParentCancelled` below `Timeout`, and it called a panic a cancel kind. The code
   is unchanged: `Ok < Err < Cancelled < Panicked`, and `ParentCancelled` ranks
   above `Timeout`. A test now compares the tables with the code and the Lean model.
+- **The specification, the Lean proof and the TLA+ model describe masks as the
+  runtime has them (`asupersync-bi2462.248`).** They said that every checkpoint
+  uses up one level of a cancellation mask. The runtime is unchanged: a mask ends
+  when its closure returns, or for `commit_section` after `max_polls` polls, and
+  every checkpoint under it returns `Ok`, also when the budget is used up.
+  `scripts/run_tla_scenarios.sh` could never report a passed scenario; it now
+  runs TLC with the constants of the scenario.
 
 ## [v0.7.0] - 2026-11-21
 

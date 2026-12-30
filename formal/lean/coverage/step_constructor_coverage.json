@@ -2,11 +2,11 @@
   "schema_version": "1.0.0",
   "coverage_id": "lean.step_constructor_coverage.v1",
   "source_file": "formal/lean/Asupersync.lean",
-  "step_constructor_count": 22,
+  "step_constructor_count": 23,
   "global_proof_backstops": ["step_preserves_wellformed", "steps_preserve_wellformed"],
   "constructors": [
     {
-      "line": 319,
+      "line": 329,
       "constructor": "enqueue",
       "rule_id": "step.enqueue",
       "status": "covered",
@@ -17,7 +17,7 @@
       ]
     },
     {
-      "line": 331,
+      "line": 341,
       "constructor": "scheduleStep",
       "rule_id": "step.scheduleStep",
       "status": "covered",
@@ -37,7 +37,7 @@
       ]
     },
     {
-      "line": 337,
+      "line": 347,
       "constructor": "spawn",
       "rule_id": "step.spawn",
       "status": "covered",
@@ -55,7 +55,7 @@
       ]
     },
     {
-      "line": 351,
+      "line": 361,
       "constructor": "schedule",
       "rule_id": "step.schedule",
       "status": "covered",
@@ -67,7 +67,7 @@
       ]
     },
     {
-      "line": 365,
+      "line": 375,
       "constructor": "complete",
       "rule_id": "step.complete",
       "status": "covered",
@@ -79,7 +79,7 @@
       ]
     },
     {
-      "line": 374,
+      "line": 384,
       "constructor": "reserve",
       "rule_id": "step.reserve",
       "status": "covered",
@@ -94,7 +94,7 @@
       ]
     },
     {
-      "line": 389,
+      "line": 399,
       "constructor": "commit",
       "rule_id": "step.commit",
       "status": "covered",
@@ -111,7 +111,7 @@
       ]
     },
     {
-      "line": 404,
+      "line": 414,
       "constructor": "abort",
       "rule_id": "step.abort",
       "status": "covered",
@@ -127,7 +127,7 @@
       ]
     },
     {
-      "line": 419,
+      "line": 429,
       "constructor": "leak",
       "rule_id": "step.leak",
       "status": "covered",
@@ -143,7 +143,7 @@
       ]
     },
     {
-      "line": 437,
+      "line": 447,
       "constructor": "cancelRequest",
       "rule_id": "step.cancelRequest",
       "status": "covered",
@@ -165,14 +165,21 @@
       ]
     },
     {
-      "line": 456,
+      "line": 467,
+      "constructor": "maskSection",
+      "rule_id": "step.maskSection",
+      "status": "covered",
+      "mapped_theorems": ["masked_request_reachable", "masked_task_stays_requested"]
+    },
+    {
+      "line": 478,
       "constructor": "cancelMasked",
       "rule_id": "step.cancelMasked",
       "status": "covered",
-      "mapped_theorems": ["cancel_masked_step", "cancel_masked_potential_decreases"]
+      "mapped_theorems": ["cancel_masked_step", "cancel_masked_potential_decreases", "masked_task_stays_requested"]
     },
     {
-      "line": 470,
+      "line": 492,
       "constructor": "cancelAcknowledge",
       "rule_id": "step.cancelAcknowledge",
       "status": "covered",
@@ -183,7 +190,7 @@
       ]
     },
     {
-      "line": 480,
+      "line": 502,
       "constructor": "cancelFinalize",
       "rule_id": "step.cancelFinalize",
       "status": "covered",
@@ -194,7 +201,7 @@
       ]
     },
     {
-      "line": 489,
+      "line": 511,
       "constructor": "cancelComplete",
       "rule_id": "step.cancelComplete",
       "status": "covered",
@@ -209,14 +216,14 @@
       ]
     },
     {
-      "line": 500,
+      "line": 522,
       "constructor": "cancelPropagate",
       "rule_id": "step.cancelPropagate",
       "status": "covered",
       "mapped_theorems": ["cancel_propagation_bounded", "cancel_label_preserves_region_structure"]
     },
     {
-      "line": 514,
+      "line": 536,
       "constructor": "cancelChild",
       "rule_id": "step.cancelChild",
       "status": "covered",
@@ -230,14 +237,14 @@
       ]
     },
     {
-      "line": 531,
+      "line": 551,
       "constructor": "closeBegin",
       "rule_id": "step.closeBegin",
       "status": "covered",
       "mapped_theorems": ["close_begin_step", "region_closing_canonical_form"]
     },
     {
-      "line": 540,
+      "line": 560,
       "constructor": "closeCancelChildren",
       "rule_id": "step.closeCancelChildren",
       "status": "covered",
@@ -250,7 +257,7 @@
       ]
     },
     {
-      "line": 558,
+      "line": 579,
       "constructor": "closeChildrenDone",
       "rule_id": "step.closeChildrenDone",
       "status": "covered",
@@ -263,14 +270,14 @@
       ]
     },
     {
-      "line": 569,
+      "line": 592,
       "constructor": "closeRunFinalizer",
       "rule_id": "step.closeRunFinalizer",
       "status": "covered",
       "mapped_theorems": ["close_run_finalizer_step"]
     },
     {
-      "line": 579,
+      "line": 602,
       "constructor": "close",
       "rule_id": "step.close",
       "status": "covered",
@@ -293,7 +300,7 @@
       ]
     },
     {
-      "line": 591,
+      "line": 614,
       "constructor": "tick",
       "rule_id": "step.tick",
       "status": "covered",
@@ -307,7 +314,7 @@
     }
   ],
   "summary": {
-    "covered": 22,
+    "covered": 23,
     "partial": 0,
     "missing": 0,
     "partial_constructors": []

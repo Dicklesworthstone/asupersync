@@ -1,11 +1,26 @@
 {
   "schema": "tla-scenario-report-v1",
-  "status": "skipped",
-  "reason": "TLC not found in PATH",
-  "tlc_available": false,
-  "scenario": null,
-  "invariants_checked": 0,
-  "invariants_passed": 0,
+  "status": "passed",
+  "tlc_available": true,
+  "tlc_exit_code": 0,
+  "scenario": "standard",
+  "description": "Standard: 2 tasks, 2 regions, 1 obligation",
+  "parameters": {
+    "tasks": 2,
+    "regions": 2,
+    "obligations": 1,
+    "max_mask": 2
+  },
+  "duration_ms": 10301,
+  "states_found": 387417,
+  "states_distinct": 58750,
+  "invariants_checked": 8,
+  "invariants_passed": 8,
   "invariants_violated": 0,
-  "violations": []
+  "expected_invariants": ["TypeInvariant","WellFormedInvariant","NoOrphanTasks","NoLeakedObligations","CloseImpliesQuiescent","MaskBoundedInvariant","MaskMonotoneInvariant","MaskedTaskStaysRequested"],
+  "expected_liveness": [],
+  "violations": [],
+  "spec_file": "formal/tla/Asupersync.tla",
+  "config_file": "formal/tla/output/scenario_standard.cfg",
+  "raw_output": "formal/tla/output/tlc_raw_output.txt"
 }

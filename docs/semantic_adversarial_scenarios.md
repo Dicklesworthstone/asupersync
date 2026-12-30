@@ -173,21 +173,21 @@ loser drain, what concrete failure would be missed?
 ```
 Scenario S4.1: Unbounded mask depth counterexample
 
-From witness W1.2: Race with masked loser works for mask <= 64.
-Oracle tests cover mask depths 0, 1, 3, 10, 64.
+From witness W1.2: a race with a masked loser completes after the loser's
+masked polls. A test covers only the numbers of polls that it tries.
 
-Attack: mask_depth = 2^32 (overflow edge case)
-  - Does the oracle test this? No — combinatorial explosion.
+Attack: commit_section(cx, u32::MAX, f) — a mask over 2^32 - 1 polls
+  - Does a test run this? No, it would take that many polls.
   - Does the Lean proof cover this? Yes — inductive argument over nat.
-  - Would overflow crash? Only if mask is stored as u32.
+  - Does the runtime refuse it? No. `max_polls` is a u32 without a limit.
+    `MAX_MASK_DEPTH` = 64 bounds the nesting of masks, not their polls.
 
-Code check: src/types/cancel.rs — mask_depth is `u32`
-  - 2^32 mask depth → 2^32 checkpoint steps to drain
-  - In practice impossible (scheduler would timeout)
-  - But the FORMAL guarantee requires handling all natural numbers
+What the proof needs in return: the loser's polls return and its masks end.
+  - A synchronous mask (`Cx::masked`) covers a closure, however many
+    checkpoints it calls. A closure that never returns is never drained.
 
 Verdict: Without Lean proof, the guarantee has a finite coverage bound.
-  The Oracle cannot test all mask depths. For charter SEM-INV-004,
+  Tests cannot try all numbers of masked polls. For charter SEM-INV-004,
   this gap is unacceptable.
 
 Rule IDs: #40 (inv.combinator.loser_drained)

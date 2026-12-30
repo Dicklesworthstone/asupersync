@@ -11,10 +11,10 @@
     "enforce_via_test": "tests/lean_theorem_rule_traceability.rs"
   },
   "traceability_summary": {
-    "row_count": 136,
-    "distinct_theorem_count": 122,
-    "distinct_rule_id_count": 22,
-    "rule_id_catalog_parity": "22/22 matched with step_constructor_coverage",
+    "row_count": 138,
+    "distinct_theorem_count": 123,
+    "distinct_rule_id_count": 23,
+    "rule_id_catalog_parity": "23/23 matched with step_constructor_coverage",
     "audit_bead": "asupersync-3cddg.6.5"
   },
   "rows": [
@@ -388,6 +388,51 @@
       ],
       "artifacts": [
         "formal/lean/Asupersync.lean:1666",
+        "formal/lean/coverage/step_constructor_coverage.json"
+      ],
+      "rule_status": "covered"
+    },
+    {
+      "theorem": "masked_task_stays_requested",
+      "theorem_line": 1745,
+      "rule_id": "step.cancelMasked",
+      "semantic_intent": "Under a mask no step acknowledges a cancellation: the task stays in cancelRequested with the same reason and budget.",
+      "assumptions": ["The task is in cancelRequested", "Its mask is greater than 0"],
+      "downstream_impact": [
+        "Feeds constructor coverage status in formal/lean/coverage/step_constructor_coverage.json"
+      ],
+      "artifacts": [
+        "formal/lean/Asupersync.lean:1745",
+        "formal/lean/coverage/step_constructor_coverage.json"
+      ],
+      "rule_status": "covered"
+    },
+    {
+      "theorem": "masked_request_reachable",
+      "theorem_line": 1725,
+      "rule_id": "step.maskSection",
+      "semantic_intent": "A running task can enter a masked section and be cancelled in it, so a masked request is a state that a task reaches.",
+      "assumptions": ["The task is running", "Its region exists"],
+      "downstream_impact": [
+        "Feeds constructor coverage status in formal/lean/coverage/step_constructor_coverage.json"
+      ],
+      "artifacts": [
+        "formal/lean/Asupersync.lean:1725",
+        "formal/lean/coverage/step_constructor_coverage.json"
+      ],
+      "rule_status": "covered"
+    },
+    {
+      "theorem": "masked_task_stays_requested",
+      "theorem_line": 1745,
+      "rule_id": "step.maskSection",
+      "semantic_intent": "Under a mask no step acknowledges a cancellation: the task stays in cancelRequested with the same reason and budget.",
+      "assumptions": ["The task is in cancelRequested", "Its mask is greater than 0"],
+      "downstream_impact": [
+        "Feeds constructor coverage status in formal/lean/coverage/step_constructor_coverage.json"
+      ],
+      "artifacts": [
+        "formal/lean/Asupersync.lean:1745",
         "formal/lean/coverage/step_constructor_coverage.json"
       ],
       "rule_status": "covered"
@@ -2226,7 +2271,7 @@
       "theorem": "no_ambient_effect_without_context",
       "theorem_line": 5173,
       "rule_id": "step.spawn",
-      "semantic_intent": "No-ambient-authority composite: every non-tau non-tick step requires entity existence witness (exhaustive over 22 constructors).",
+      "semantic_intent": "No-ambient-authority composite: every non-tau non-tick step requires entity existence witness (exhaustive over 23 constructors).",
       "assumptions": ["Step fires with non-tau non-tick label"],
       "downstream_impact": [
         "Central SEM-06.F5 theorem closing inv.authority.no_ambient",
@@ -2242,7 +2287,7 @@
       "theorem": "no_ambient_effect_without_context",
       "theorem_line": 5173,
       "rule_id": "step.commit",
-      "semantic_intent": "No-ambient-authority composite: every non-tau non-tick step requires entity existence witness (exhaustive over 22 constructors).",
+      "semantic_intent": "No-ambient-authority composite: every non-tau non-tick step requires entity existence witness (exhaustive over 23 constructors).",
       "assumptions": ["Step fires with non-tau non-tick label"],
       "downstream_impact": ["Cross-cutting authority gating coverage for commit constructor"],
       "artifacts": [
@@ -2255,7 +2300,7 @@
       "theorem": "no_ambient_effect_without_context",
       "theorem_line": 5173,
       "rule_id": "step.abort",
-      "semantic_intent": "No-ambient-authority composite: every non-tau non-tick step requires entity existence witness (exhaustive over 22 constructors).",
+      "semantic_intent": "No-ambient-authority composite: every non-tau non-tick step requires entity existence witness (exhaustive over 23 constructors).",
       "assumptions": ["Step fires with non-tau non-tick label"],
       "downstream_impact": ["Cross-cutting authority gating coverage for abort constructor"],
       "artifacts": [
@@ -2268,7 +2313,7 @@
       "theorem": "no_ambient_effect_without_context",
       "theorem_line": 5173,
       "rule_id": "step.close",
-      "semantic_intent": "No-ambient-authority composite: every non-tau non-tick step requires entity existence witness (exhaustive over 22 constructors).",
+      "semantic_intent": "No-ambient-authority composite: every non-tau non-tick step requires entity existence witness (exhaustive over 23 constructors).",
       "assumptions": ["Step fires with non-tau non-tick label"],
       "downstream_impact": ["Cross-cutting authority gating coverage for close constructor"],
       "artifacts": [

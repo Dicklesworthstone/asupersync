@@ -423,3 +423,89 @@ fn acknowledgement_before_a_persistent_finalizer_mask_is_not_rechecked_at_receip
         assert!(lab.is_quiescent());
     }
 }
+
+/// Poll, checkpoint in that poll, mask depth, and the kind of the cancellation if the
+/// checkpoint reported one.
+type CheckpointRow = (u32, u32, u32, Option<CancelKind>);
+
+const MASKED_POLLS: u32 = 8;
+const CHECKPOINTS_PER_POLL: u32 = 10;
+
+/// Runs a commit section of eight masked polls. Its future calls ten checkpoints in every
+/// poll, until one of them reports a cancellation. Returns a row for every checkpoint.
+fn checkpoints_of_a_commit_section(budget: Budget, cancel_in_poll_1: bool) -> Vec<CheckpointRow> {
+    let mut lab = mask_lab(true);
+    let root = lab.state.create_root_region(Budget::INFINITE);
+    let rows = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&rows);
+    let (task, _join) = lab
+        .state
+        .create_task(root, budget, async move {
+            let cx = Cx::current().unwrap();
+            let mut poll = 0;
+            let section = std::future::poll_fn(|poll_cx| {
+                poll += 1;
+                for checkpoint in 1..=CHECKPOINTS_PER_POLL {
+                    let depth = cx.inner.read().mask_depth;
+                    let result = cx.checkpoint();
+                    println!("poll {poll} checkpoint {checkpoint} mask depth {depth}: {result:?}");
+                    let kind = result
+                        .err()
+                        .map(|error| error.cancel_reason().expect("a cancellation").kind);
+                    observed.lock().push((poll, checkpoint, depth, kind));
+                    if kind.is_some() {
+                        return Poll::Ready(());
+                    }
+                    if cancel_in_poll_1 && (poll, checkpoint) == (1, 1) {
+                        cx.cancel_with(CancelKind::User, Some("in the first masked poll"));
+                    }
+                }
+                poll_cx.waker().wake_by_ref();
+                Poll::Pending
+            });
+            crate::combinator::commit_section(&cx, MASKED_POLLS, section).await;
+        })
+        .unwrap();
+    lab.scheduler.lock().schedule(task, 0);
+    lab.run_until_idle();
+    assert_eq!(
+        lab.oracles.cancellation_protocol.task_mask_depth(task),
+        Some(0)
+    );
+    let violations = lab.oracles.cancellation_protocol.all_violations();
+    assert!(violations.is_empty(), "{violations:?}");
+    assert!(lab.is_quiescent());
+    let rows = rows.lock();
+    rows.clone()
+}
+
+/// The rows of a mask that ends after its polls, however many checkpoints they contain.
+fn masked_polls_then(kind: CancelKind) -> Vec<CheckpointRow> {
+    let mut rows = Vec::new();
+    for poll in 1..=MASKED_POLLS {
+        for checkpoint in 1..=CHECKPOINTS_PER_POLL {
+            rows.push((poll, checkpoint, 1, None));
+        }
+    }
+    rows.push((MASKED_POLLS + 1, 1, 0, Some(kind)));
+    rows
+}
+
+/// `rule.cancel.checkpoint_masked` (#10): a mask counts polls, not checkpoints.
+#[test]
+fn a_commit_section_masks_every_checkpoint_of_its_polls() {
+    assert_eq!(
+        checkpoints_of_a_commit_section(Budget::INFINITE, true),
+        masked_polls_then(CancelKind::User)
+    );
+}
+
+/// A budget that runs out does not end a mask. The quota is used up in poll 5; the
+/// cancellation it causes is reported by the first checkpoint behind the mask.
+#[test]
+fn an_exhausted_budget_does_not_end_a_commit_section() {
+    assert_eq!(
+        checkpoints_of_a_commit_section(Budget::INFINITE.with_poll_quota(5), false),
+        masked_polls_then(CancelKind::PollQuota)
+    );
+}

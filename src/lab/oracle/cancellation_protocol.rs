@@ -247,13 +247,13 @@ pub struct ViolationStats {
     pub enforcement_mode: EnforcementMode,
 }
 
-/// Maximum number of observed polls a task may remain in `CancelRequested`
-/// before the oracle reports a missing acknowledgement.
+/// Number of polls after which a task that is still in `CancelRequested` is
+/// reported as `CancelNotAcknowledged` and not only as `CancelNotCompleted`.
 ///
-/// `CHECKPOINT-MASKED` can consume at most one unit of mask depth per cancel
-/// checkpoint, after which the next checkpoint must acknowledge cancellation.
-/// If the oracle observes more polls than this bound while the task remains in
-/// `CancelRequested`, cancellation is no longer making bounded progress.
+/// The bound does not decide whether there is a violation: every cancelled task
+/// that has not ended is one. Masked polls count too, and a masked section may
+/// legally cover more polls than this, so the report means "no acknowledgement
+/// so far", not "a mask rule was broken".
 const CANCEL_ACK_POLL_BOUND: u32 = crate::types::MAX_MASK_DEPTH + 1;
 
 /// A violation of the cancellation protocol invariant.

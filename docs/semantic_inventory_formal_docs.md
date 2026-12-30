@@ -131,7 +131,7 @@ format `DOC:<file_abbrev>:<line>` per the schema's four-layer citation spec.
 | `inv.obligation.bounded` | INV-OBLIGATION-BOUNDED: reserved obligations have live holders | FOS §5 :1089 | I4 | PV4 :361 |
 | `inv.obligation.linear` | INV-OBLIGATION-LINEAR: obligations resolve at most once | FOS §5 :1097 | I4 | PV4 :361 |
 | `inv.obligation.ledger_close` | INV-LEDGER-EMPTY-ON-CLOSE: closed regions have no reserved obligations | FOS §5 :1106 | I4 | PV4 :361 |
-| `inv.cancel.mask_bounded` | INV-MASK-BOUNDED: masking is finite and monotone | FOS §5 :1115 | I3 | PV4 :357 |
+| `inv.cancel.mask_bounded` | INV-MASK-BOUNDED: a mask is finite and used up poll by poll | FOS §5 :1115 | I3 | PV4 :357 |
 | `inv.budget.deadline_monotone` | INV-DEADLINE-MONOTONE: children can't outlive parents | FOS §5 :1124 | — | — |
 | `inv.combinator.loser_drained` | INV-LOSER-DRAINED: race losers always complete | FOS §5 :1131 | I5 | PV4 :365 |
 | `inv.scheduling.lane_consistent` | INV-SCHED-LANES: runnable tasks are lane-consistent | FOS §5 :1138 | — | — |

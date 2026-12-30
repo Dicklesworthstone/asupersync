@@ -1170,8 +1170,8 @@ struct MaskGuard<'a> {
 }
 
 impl Drop for MaskGuard<'_> {
-    /// Implements `inv.cancel.mask_monotone` (#12): mask_depth only decreases
-    /// during cancel processing. `saturating_sub` ensures no underflow.
+    /// Implements `inv.cancel.mask_monotone` (#12): a mask ends with its scope,
+    /// not after some number of checkpoints. `saturating_sub` ensures no underflow.
     fn drop(&mut self) {
         let effects = {
             let mut inner = self.inner.write();
@@ -4143,9 +4143,9 @@ impl<Caps> Cx<Caps> {
     /// responsive cancellation. Prefer short critical sections followed
     /// by a checkpoint.
     ///
-    /// Invariant `inv.cancel.mask_monotone` (#12): mask_depth is monotonically
-    /// non-increasing during cancel processing. The increment here occurs before
-    /// cancel acknowledgement; `MaskGuard::drop` decrements via `saturating_sub(1)`.
+    /// Invariant `inv.cancel.mask_monotone` (#12): the mask covers `f` until it
+    /// returns, however many checkpoints `f` calls. `mask_depth` counts the masks
+    /// that are open; `MaskGuard::drop` decrements it via `saturating_sub(1)`.
     /// Invariant `inv.cancel.mask_bounded` (#11): mask_depth <= MAX_MASK_DEPTH.
     pub fn masked<F, R>(&self, f: F) -> R
     where

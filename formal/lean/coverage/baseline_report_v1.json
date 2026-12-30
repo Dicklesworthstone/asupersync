@@ -16,13 +16,13 @@
   },
   "snapshot": {
     "theorem_surface": {
-      "theorem_count": 185,
+      "theorem_count": 191,
       "first_theorem": "removeObligationId_not_mem",
       "last_theorem": "no_ambient_effect_without_context"
     },
     "step_constructor_coverage": {
-      "step_constructor_count": 22,
-      "covered": 22,
+      "step_constructor_count": 23,
+      "covered": 23,
       "partial": 0,
       "missing": 0,
       "partial_constructors": []

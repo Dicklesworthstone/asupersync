@@ -39,21 +39,21 @@ Invariant: LoserDrained(T1, T2) holds — both in Completed state.
 **Oracle verification**: `src/lab/oracle/loser_drain.rs:155-199` checks
 `all_losers_completed_before(race_complete_time)`.
 
-### W1.2: Race with Masked Loser (Edge Case — Deep Masking)
+### W1.2: Race with Masked Loser (Edge Case — Masked Polls)
 
 ```
 Setup:
-  race(fast_task, masked_task) where masked_task has mask_depth=3
+  race(fast_task, masked_task) where masked_task is in commit_section(cx, 3, f)
 
 Schedule:
   t=0: spawn T1, T2
   t=1: T1 completes Ok
   t=2: race cancels T2
   t=3: T2.state = CancelRequested, mask=3
-  t=4: checkpoint → CancelMasked (mask=2)
-  t=5: checkpoint → CancelMasked (mask=1)
-  t=6: checkpoint → CancelMasked (mask=0)
-  t=7: checkpoint → CancelAcknowledge
+  t=4: masked poll → CancelMasked (mask=2), all its checkpoints return Ok
+  t=5: masked poll → CancelMasked (mask=1)
+  t=6: masked poll → CancelMasked (mask=0)
+  t=7: next poll, first checkpoint → CancelAcknowledge
   t=8: cleanup_done → Finalizing
   t=9: finalize_done → Completed(Cancelled)
   t=10: race completes, LoserDrained holds ✓
@@ -61,9 +61,9 @@ Schedule:
 Bounded by: mask + 3 steps (from cancel_protocol_terminates)
 ```
 
-**Why Option A (Lean proof) matters**: This scenario works for mask <= 64.
-But the proof must hold for ALL mask depths. Runtime testing can only cover
-finite cases; the Lean proof covers the inductive argument.
+**Why Option A (Lean proof) matters**: A test shows this for the numbers of
+masked polls that it runs. The caller of a section can choose any number, so the
+proof must hold for ALL of them; the Lean proof covers the inductive argument.
 
 ### W1.3: Counterexample — What Happens Without Loser Drain
 

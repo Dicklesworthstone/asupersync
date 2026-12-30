@@ -38,7 +38,7 @@ fn preservation_constructor_coverage_is_total() {
             .pointer("/summary/covered")
             .and_then(Value::as_u64)
             .expect("summary.covered must be numeric"),
-        22
+        23
     );
     assert_eq!(
         coverage

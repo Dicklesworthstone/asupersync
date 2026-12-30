@@ -70,7 +70,7 @@ Sections are classified as:
 | §3.2 Cancellation Protocol | 429-548 | `rule.cancel.request` (#1), `rule.cancel.acknowledge` (#2), `rule.cancel.drain` (#3), `rule.cancel.finalize` (#4), `inv.cancel.idempotence` (#5), `inv.cancel.propagates_down` (#6), `rule.cancel.checkpoint_masked` (#10), `inv.cancel.mask_bounded` (#11), `inv.cancel.mask_monotone` (#12) | Normative | Complete cancellation protocol |
 | §3.2 CANCEL-REQUEST | 549-563 | `rule.cancel.request` (#1), `inv.cancel.propagates_down` (#6) | Normative | Strengthen + propagate to descendants |
 | §3.2 CANCEL-ACKNOWLEDGE | 575-586 | `rule.cancel.acknowledge` (#2) | Normative | Checkpoint with mask=0 → Cancelling |
-| §3.2 CHECKPOINT-MASKED | 588-602 | `rule.cancel.checkpoint_masked` (#10), `inv.cancel.mask_bounded` (#11), `inv.cancel.mask_monotone` (#12) | Normative | Mask decrement, bounded deferral |
+| §3.2 CHECKPOINT-MASKED | 588-602 | `rule.cancel.checkpoint_masked` (#10), `inv.cancel.mask_bounded` (#11), `inv.cancel.mask_monotone` (#12) | Normative | One masked poll; its checkpoints return Ok |
 | §3.2 CANCEL-DRAIN | 615-624 | `rule.cancel.drain` (#3) | Normative | Cleanup done → Finalizing |
 | §3.2 CANCEL-FINALIZE | 626-636 | `rule.cancel.finalize` (#4) | Normative | Finalizers done → Completed(Cancelled) |
 | §3.2.2 Idempotence | 467-477 | `inv.cancel.idempotence` (#5) | Normative | cancel;cancel ≃ cancel(strengthen) |
@@ -109,7 +109,7 @@ Sections are classified as:
 | INV-OBLIGATION-BOUNDED | 1089-1095 | `inv.obligation.bounded` (#19) | Normative | Reserved obligations have live holders |
 | INV-OBLIGATION-LINEAR | 1097-1104 | `inv.obligation.linear` (#18) | Normative | Resolved states are absorbing |
 | INV-LEDGER-EMPTY-ON-CLOSE | 1106-1113 | `inv.obligation.ledger_empty_on_close` (#20) | Normative | Closed regions have no reserved obligations |
-| INV-MASK-BOUNDED | 1115-1122 | `inv.cancel.mask_bounded` (#11), `inv.cancel.mask_monotone` (#12) | Normative | Mask is finite and only decreases |
+| INV-MASK-BOUNDED | 1115-1122 | `inv.cancel.mask_bounded` (#11), `inv.cancel.mask_monotone` (#12) | Normative | A mask is finite and used up poll by poll |
 | INV-DEADLINE-MONOTONE | 1124-1129 | `inv.cancel.mask_bounded` (#11) | Normative | Children deadlines ≤ parent deadlines |
 | INV-LOSER-DRAINED | 1131-1136 | `inv.combinator.loser_drained` (#40) | Normative | Race losers always complete |
 

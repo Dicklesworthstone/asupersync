@@ -41,15 +41,15 @@ Legend for alignment status:
 | 6 | `inv.cancel.propagates_down` | A | A | A | **M** | **Missing-TLA** | I2 | TLA has no CancelPropagate/CancelChild actions. RT uses symbol_cancel propagation, LEAN has cancelPropagate+cancelChild Step constructors. |
 | 7 | `def.cancel.reason_kinds` | A | A | A | Ab | **Abstracted-TLA** | I2 | RT: 11 variants. DOC: 5 variants. LEAN: 5 variants. TLA: BOOLEAN. **DOC↔RT divergent**: DOC/LEAN have 5 kinds vs RT's 11 (RT adds Deadline, PollQuota, CostBudget, RaceLost, ResourceUnavailable, LinkedExit). |
 | 8 | `def.cancel.severity_ordering` | A | A | A | Ab | **Abstracted-TLA** | I2 | RT: 6-level severity. DOC: 4-level. LEAN: 4-level rank. TLA: not encoded. **DOC↔RT minor divergence**: RT has finer granularity. |
-| 9 | `prog.cancel.drains` | A | A | A | M | **Missing-TLA** | I1 | TLA has no liveness checking (safety-only spec). RT: budget-bounded. LEAN: cancel_protocol_terminates with mask+3 bound. |
+| 9 | `prog.cancel.drains` | A | A | A | A | **Aligned** | — | LEAN: `cancel_protocol_terminates`, mask+3 steps. TLA: `CancelTerminates` in `Asupersync_Live.cfg`, for one task. RT: budget-bounded. All of them assume that the task's masks end and that it reaches a checkpoint outside a mask. |
 
 ### 2.2 Masking (domain: `cancel`)
 
 | # | concept_id | RT | DOC | LEAN | TLA | Alignment | Impact | Notes |
 |---|-----------|-----|-----|------|-----|-----------|--------|-------|
-| 10 | `rule.cancel.checkpoint_masked` | A | A | A | A | **Aligned** | — | All 4 layers: mask>0 decrements mask. |
-| 11 | `inv.cancel.mask_bounded` | A | A | A | A | **Aligned** | — | RT: MAX_MASK_DEPTH. LEAN: maxMaskDepth=64. TLA: MAX_MASK=2 (smaller for model-checking). Same structure. |
-| 12 | `inv.cancel.mask_monotone` | A | A | A | A | **Aligned** | — | All layers: mask only decremented by checkpoint, monotone decrease. |
+| 10 | `rule.cancel.checkpoint_masked` | A | A | A | A | **Aligned** | — | A mask counts polls. Checkpoints under it return Ok and change nothing. Until 2026-12-28 DOC, LEAN and TLA lowered the mask at each checkpoint, which the runtime never did (`asupersync-bi2462.248`). |
+| 11 | `inv.cancel.mask_bounded` | A | A | A | A | **Aligned** | — | LEAN: a natural number. TLA: 0..MAX_MASK (2) to keep the model small. RT: the caller of a section chooses its polls; `MAX_MASK_DEPTH` = 64 bounds the nesting, which the models do not have. |
+| 12 | `inv.cancel.mask_monotone` | A | A | A | A | **Aligned** | — | A masked poll uses up one of the polls a mask covers. Only the program raises the number, by entering a masked section. |
 
 ### 2.3 Obligations (domain: `obligation`)
 
@@ -125,11 +125,12 @@ Legend for alignment status:
 
 | Status | Count | Concepts |
 |--------|-------|---------|
-| **Fully Aligned** (all 4 layers) | 24 | #1-4, 10-20, 22-24, 26, 33-36 |
-| **Aligned RT+DOC+LEAN, TLA abstracted** | 7 | #5, 7, 8, 29, 30, 32, 45 |
-| **Aligned RT+DOC+LEAN, TLA missing** | 5 | #6, 9, 25, 28, 31 |
-| **Aligned RT+DOC, partial/missing formal** | 5 | #21, 27, 40, 46, 47 |
-| **Aligned RT+DOC only** | 6 | #37-39, 41-43 |
+| **Fully Aligned** (all 4 layers) | 24 | #1-4, 9-20, 22-24, 26, 33-36 |
+| **Aligned RT+DOC+LEAN, TLA abstracted** | 6 | #5, 7, 8, 29, 30, 32 |
+| **Aligned RT+DOC+LEAN, TLA partial** | 2 | #21, 27 |
+| **Aligned RT+DOC+LEAN, TLA missing** | 4 | #6, 25, 28, 31 |
+| **Aligned RT+DOC, LEAN partial, TLA missing** | 3 | #40, 45, 46 |
+| **Aligned RT+DOC only** | 8 | #37-39, 41-44, 47 |
 | **Total** | **47** | |
 
 ### Per-Layer Coverage
@@ -138,8 +139,10 @@ Legend for alignment status:
 |-------|------|--------------------|---------|-----------|
 | RT | 47 | 0 | 0 | 100% |
 | DOC | 47 | 0 | 0 | 100% |
-| LEAN | 30 | 6 | 11 | 76.6% |
-| TLA | 16 | 9 | 22 | 53.2% |
+| LEAN | 36 | 3 | 8 | 76.6% |
+| TLA | 24 | 8 | 15 | 51.1% |
+
+Both tables are counted from the rows of section 2. Coverage counts full rows only.
 
 ## 4. Hotspot Index
 

@@ -7,6 +7,50 @@ const THEOREM_INVENTORY_JSON: &str =
     include_str!("../formal/lean/coverage/theorem_surface_inventory.json");
 const STEP_COVERAGE_JSON: &str =
     include_str!("../formal/lean/coverage/step_constructor_coverage.json");
+const LEAN_MODEL: &str = include_str!("../formal/lean/Asupersync.lean");
+
+/// The first word behind `prefix`, for each line that begins with it.
+fn names_behind<'a>(lines: impl Iterator<Item = &'a str>, prefix: &str) -> BTreeSet<&'a str> {
+    lines
+        .filter_map(|line| line.strip_prefix(prefix)?.split_whitespace().next())
+        .collect()
+}
+
+#[test]
+fn theorem_inventory_names_every_theorem_of_the_model() {
+    let inventory: Value =
+        serde_json::from_str(THEOREM_INVENTORY_JSON).expect("theorem inventory must parse");
+    let listed = inventory["theorems"]
+        .as_array()
+        .expect("theorems must be an array")
+        .iter()
+        .filter_map(|entry| entry["theorem"].as_str())
+        .collect::<BTreeSet<_>>();
+    let mut proved = names_behind(LEAN_MODEL.lines(), "theorem ");
+    proved.extend(names_behind(LEAN_MODEL.lines(), "lemma "));
+    assert!(!proved.is_empty());
+    assert_eq!(listed, proved);
+}
+
+#[test]
+fn step_coverage_names_every_constructor_of_the_model() {
+    let coverage: Value =
+        serde_json::from_str(STEP_COVERAGE_JSON).expect("step coverage must parse");
+    let listed = coverage["constructors"]
+        .as_array()
+        .expect("constructors must be an array")
+        .iter()
+        .filter_map(|entry| entry["constructor"].as_str())
+        .collect::<BTreeSet<_>>();
+    let step = LEAN_MODEL
+        .lines()
+        .skip_while(|line| !line.starts_with("inductive Step "))
+        .skip(1)
+        .take_while(|line| line.is_empty() || line.starts_with(' '));
+    let constructors = names_behind(step, "  | ");
+    assert!(!constructors.is_empty());
+    assert_eq!(listed, constructors);
+}
 
 #[test]
 fn theorem_inventory_is_well_formed() {
@@ -285,7 +329,10 @@ fn step_constructor_coverage_is_consistent() {
         .get("constructors")
         .and_then(Value::as_array)
         .expect("constructors must be an array");
-    assert_eq!(constructors.len(), 22, "Step should have 22 constructors");
+    assert_eq!(
+        coverage["step_constructor_count"].as_u64(),
+        Some(constructors.len() as u64)
+    );
 
     let names = constructors
         .iter()

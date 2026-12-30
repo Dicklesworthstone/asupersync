@@ -16,8 +16,12 @@ This document defines the TLC model-check scenario set, parameter bounds, expect
 ## 2. Model Overview
 
 **Spec file**: `formal/tla/Asupersync.tla`
-**Config file**: `formal/tla/Asupersync_MC.cfg`
-**Runner script**: `scripts/run_model_check.sh`
+**Config files**: `formal/tla/Asupersync_MC.cfg` (safety), `formal/tla/Asupersync_Live.cfg` (liveness)
+**Runner scripts**: `scripts/run_model_check.sh` (safety and liveness), `scripts/run_tla_scenarios.sh` (safety, with a choice of constants)
+
+The state counts below were measured on 2026-12-28 with TLC v1.8.0. A complete
+search of the same model gives the same count on every machine. The times come
+from two workers on a heavily loaded Mac, so they are only a rough guide.
 
 The TLA+ model covers three interacting state machines:
 1. **Task lifecycle**: Spawned → Running → [CancelRequested → CancelMasked → CancelAcknowledged → Finalizing →] Completed
@@ -38,21 +42,21 @@ The TLA+ model covers three interacting state machines:
 | RegionIds | {1, 2} | Two regions enable parent/child nesting |
 | ObligationIds | {1} | One obligation exercises full lifecycle |
 | RootRegion | 1 | Designates region 1 as root |
-| MAX_MASK | 2 | Minimum depth for nested cancel masking |
+| MAX_MASK | 2 | A masked section can cover two polls, so a cancel can arrive before, between and after them |
 
 **Expected outcome**:
 - Status: PASS (0 violations)
-- Approximate state space: ~14,000 distinct states
-- Runtime: < 30 seconds on 4 workers
+- State space: 58,750 distinct states, 387,417 generated
+- Liveness (`Asupersync_Live.cfg`, one task): PASS, 54 distinct states
 
 **Reproduction command**:
 ```bash
-TLC_WORKERS=auto TLC_DEPTH=100 scripts/run_model_check.sh --ci
+TLA_TOOLS_JAR=/path/to/tla2tools.jar scripts/run_model_check.sh --ci
 ```
 
 **Output artifacts**:
 - `formal/tla/output/result.json` — structured result
-- `formal/tla/output/tlc_*.log` — full TLC output log
+- `formal/tla/output/tlc_*.log`, `tlc_*_live.log` — full TLC output logs
 
 ### 3.2 Scenario S2: Extended Task Set
 
@@ -64,19 +68,14 @@ TLC_WORKERS=auto TLC_DEPTH=100 scripts/run_model_check.sh --ci
 | RegionIds | {1, 2} | Same two-region nesting |
 | ObligationIds | {1} | Same single obligation |
 | RootRegion | 1 | Same root |
-| MAX_MASK | 2 | Same mask depth |
+| MAX_MASK | 2 | Same mask bound |
 
 **Expected outcome**:
 - Status: PASS (0 violations)
-- Approximate state space: ~100,000-500,000 distinct states
-- Runtime: 1-5 minutes on 4 workers
+- State space: 2,053,464 distinct states, 19,515,601 generated
+- Runtime: about 5 minutes
 
-**Reproduction**:
-```bash
-# Create a modified config file or override constants via TLC CLI:
-TLC_CONSTANTS="TaskIds={1,2,3} RegionIds={1,2} ObligationIds={1} RootRegion=1 MAX_MASK=2" \
-  scripts/run_model_check.sh
-```
+**Reproduction**: §7.3, with the constants of this table.
 
 ### 3.3 Scenario S3: Extended Region Set
 
@@ -88,12 +87,14 @@ TLC_CONSTANTS="TaskIds={1,2,3} RegionIds={1,2} ObligationIds={1} RootRegion=1 MA
 | RegionIds | {1, 2, 3} | Three regions enable root→child→grandchild |
 | ObligationIds | {1} | Same single obligation |
 | RootRegion | 1 | Same root |
-| MAX_MASK | 2 | Same mask depth |
+| MAX_MASK | 2 | Same mask bound |
 
 **Expected outcome**:
 - Status: PASS (0 violations)
-- Approximate state space: ~50,000-200,000 distinct states
-- Runtime: 1-3 minutes on 4 workers
+- State space: 1,322,522 distinct states, 9,613,166 generated
+- Runtime: about 3 minutes
+
+**Reproduction**: §7.3, with the constants of this table.
 
 ### 3.4 Scenario S4: Extended Obligations
 
@@ -105,16 +106,18 @@ TLC_CONSTANTS="TaskIds={1,2,3} RegionIds={1,2} ObligationIds={1} RootRegion=1 MA
 | RegionIds | {1, 2} | Same two regions |
 | ObligationIds | {1, 2} | Two obligations exercise concurrent lifecycle |
 | RootRegion | 1 | Same root |
-| MAX_MASK | 2 | Same mask depth |
+| MAX_MASK | 2 | Same mask bound |
 
 **Expected outcome**:
 - Status: PASS (0 violations)
-- Approximate state space: ~50,000-200,000 distinct states
-- Runtime: 1-3 minutes on 4 workers
+- State space: 424,626 distinct states, 3,044,773 generated
+- Runtime: about 1 minute
 
-### 3.5 Scenario S5: Deep Mask
+**Reproduction**: §7.3, with the constants of this table.
 
-**Purpose**: Extended mask depth for nested cancel masking correctness.
+### 3.5 Scenario S5: Longer Masks
+
+**Purpose**: Masked sections of up to three polls.
 
 | Parameter | Value | Rationale |
 |-----------|-------|-----------|
@@ -122,12 +125,14 @@ TLC_CONSTANTS="TaskIds={1,2,3} RegionIds={1,2} ObligationIds={1} RootRegion=1 MA
 | RegionIds | {1, 2} | Same two regions |
 | ObligationIds | {1} | Same single obligation |
 | RootRegion | 1 | Same root |
-| MAX_MASK | 3 | Deeper nesting exercises mask overflow bounds |
+| MAX_MASK | 3 | The largest value that `AssumptionEnvelopeInvariant` admits |
 
 **Expected outcome**:
 - Status: PASS (0 violations)
-- Approximate state space: ~20,000-50,000 distinct states
-- Runtime: < 1 minute on 4 workers
+- State space: 92,778 distinct states, 726,491 generated
+- Runtime: less than 1 minute
+
+**Reproduction**: §7.3, with the constants of this table.
 
 ### 3.6 Scenario S6: Full (Stress)
 
@@ -139,20 +144,15 @@ TLC_CONSTANTS="TaskIds={1,2,3} RegionIds={1,2} ObligationIds={1} RootRegion=1 MA
 | RegionIds | {1, 2, 3} | Three regions |
 | ObligationIds | {1, 2} | Two obligations |
 | RootRegion | 1 | Same root |
-| MAX_MASK | 3 | Deep mask |
+| MAX_MASK | 3 | Longer masks |
 
 **Expected outcome**:
-- Status: PASS (0 violations)
-- Approximate state space: 1M-10M distinct states
-- Runtime: 10-60 minutes on 8 workers
-- Bounded by 10M state space limit
+- Status: PASS (0 violations). This is an expectation: no complete run of S6 is recorded.
+- State space and runtime: not measured. S2 and S3 each enlarge one set and have
+  1.3 and 2.1 million states, so expect far more than that and hours of runtime.
 
-**Reproduction**:
-```bash
-TLC_WORKERS=8 TLC_DEPTH=200 \
-  TLC_CONSTANTS="TaskIds={1,2,3} RegionIds={1,2,3} ObligationIds={1,2} RootRegion=1 MAX_MASK=3" \
-  scripts/run_model_check.sh
-```
+**Reproduction**: `scripts/run_tla_scenarios.sh --scenario full` is close to it
+(MAX_MASK = 2). For MAX_MASK = 3 see §7.3.
 
 ---
 
@@ -173,6 +173,7 @@ All scenarios check the same invariant set:
 | ReplyLinearityInvariant | SINV-1 (spork) | Safety |
 | RegistryLeaseInvariant | SINV-3 (spork) | Safety |
 | AssumptionEnvelopeInvariant | (model assumption check) | Meta |
+| MaskedTaskStaysRequested | #10 (rule.cancel.checkpoint_masked) | Action property: no step under a mask acknowledges |
 
 ### 4.1 Temporal Property (Liveness)
 
@@ -180,14 +181,16 @@ All scenarios check the same invariant set:
 |----------|---------------|------|
 | CancelTerminates | #4 (rule.cancel.eventually_ack) | Liveness |
 
-**Note**: Liveness checking requires `LiveSpec` with `WF_vars(Next)` fairness. This is defined in the spec but not checked in the default `Asupersync_MC.cfg` (safety-only configuration). To check liveness:
+`scripts/run_model_check.sh` checks it after the safety configuration, with
+`formal/tla/Asupersync_Live.cfg` (`SPECIFICATION LiveSpec`, one task, one region,
+no obligation, MAX_MASK = 2).
 
-```
-SPECIFICATION LiveSpec
-PROPERTY CancelTerminates
-```
-
-Liveness checking significantly increases state space and runtime.
+`LiveSpec` is an assumption about the scheduler: a cancelled task gets its steps
+(strong fairness for the acknowledgement, weak fairness for the two steps after
+it). `CancelTerminates` has one premise about the program,
+`ProgramLeavesItsMasks`: the task gets to a poll that no mask covers, again and
+again. Without this premise the property is false. A program that opens one masked
+section after the other never acknowledges.
 
 ---
 
@@ -200,7 +203,7 @@ The model operates under bounded assumptions (not safety guarantees):
 | Finite task set | TaskIds constant | No dynamic task creation |
 | Finite region set | RegionIds constant | No dynamic region nesting |
 | Finite obligation set | ObligationIds constant | No dynamic obligation spawning |
-| Mask depth bounded | MAX_MASK constant | No unbounded cancel mask nesting |
+| Mask depth bounded | MAX_MASK constant | A masked section covers at most 3 polls. In the runtime its caller chooses the number |
 | Single cancel reason | ADR-003 | No cancel kind distinction |
 | No wall-clock time | Abstracted | No deadline/timeout modeling |
 | No obligation kinds | Abstracted | Only state transitions matter |
@@ -228,13 +231,15 @@ The `AssumptionEnvelopeInvariant` validates that model execution stays within th
 
 ### 7.1 Prerequisites
 
-- TLC model checker (Java-based)
+- TLC model checker (Java-based): `tla2tools.jar` from the [TLA+ releases](https://github.com/tlaplus/tlaplus/releases).
+  `run_model_check.sh` finds it through `TLA_TOOLS_JAR`, `run_tla_scenarios.sh` through `TLC_JAR`.
+  Without TLC both scripts report `skipped` and exit 0. That is not a result.
 - `scripts/run_model_check.sh` in PATH or run from project root
 
 ### 7.2 Running Scenarios
 
 ```bash
-# S1 (CI default — runs automatically)
+# S1, safety and liveness
 scripts/run_model_check.sh --ci
 
 # Validate result
@@ -242,18 +247,39 @@ cat formal/tla/output/result.json
 
 # Run scenario validation tests (no TLC required)
 rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_semantic_tla_docs cargo test --test semantic_tla_scenarios -- --nocapture
-scripts/run_tla_scenarios.sh --json
+
+# Safety with other constants:
+#   minimal   1 task, 1 region, 0 obligations, MAX_MASK 1 (42 distinct states)
+#   standard  the constants of S1 (default)
+#   full      3 tasks, 3 regions, 2 obligations, MAX_MASK 2 (not measured)
+scripts/run_tla_scenarios.sh --json --scenario minimal
 ```
 
-### 7.3 Output Validation
+### 7.3 Running S2 to S6
+
+No script has these constants. Copy the configuration, change its `CONSTANTS`
+block and run TLC on it from the project root:
+
+```bash
+cp formal/tla/Asupersync_MC.cfg "${TMPDIR:-/tmp}/S2.cfg"
+# edit TaskIds, RegionIds, ObligationIds and MAX_MASK in the copy
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -workers auto -deadlock \
+  -metadir "${TMPDIR:-/tmp}/tlc-states" -config "${TMPDIR:-/tmp}/S2.cfg" formal/tla/Asupersync.tla
+```
+
+`-deadlock` tells TLC that a state without a next step is no error: a run in which
+everything is closed ends there. `-metadir` keeps TLC's files out of the project.
+
+### 7.4 Output Validation
 
 After any TLC run, verify:
 1. `formal/tla/output/result.json` has `"status": "pass"` and `"violations": 0`.
-2. State space is within expected bounds (see scenario tables above).
+2. The number of distinct states is the one of the scenario above. A changed
+   model has another number: measure it and update the scenario.
 3. All listed invariants are in `invariants_checked` array.
 4. Log file exists at `formal/tla/output/tlc_*.log`.
 
-### 7.4 Failure Diagnosis
+### 7.5 Failure Diagnosis
 
 If a scenario fails:
 1. Check the TLC log for the counterexample trace.
@@ -280,5 +306,5 @@ Additional structural coverage:
 - Task lifecycle transitions: All scenarios
 - Region lifecycle transitions: All scenarios (S3 adds 3-level nesting)
 - Obligation lifecycle transitions: S4 adds concurrent obligation coverage
-- Cancel mask nesting: S5 adds deeper mask coverage
+- Masked polls: S5 adds sections of three polls
 - Cancel interleaving: S2 adds 3-task race coverage

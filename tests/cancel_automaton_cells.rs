@@ -2,19 +2,22 @@
 //! (bead asupersync-7ntvjs).
 //!
 //! `asupersync_v4_formal_semantics.md` §3.2.5 specifies a deterministic
-//! automaton over `(phase, reason, budget, mask)` driven by four events:
+//! automaton over `(phase, reason, budget, mask)` driven by six events:
 //!
-//!     Event ::= Request(reason) | Checkpoint | CleanupDone | FinalizersDone
+//!     Event ::= Request(reason) | MaskSection(n) | MaskedPoll | Checkpoint
+//!             | CleanupDone | FinalizersDone
 //!
-//! The full transition table has twelve cells — one per
+//! The full transition table has 24 cells — one per
 //! (Running, CancelRequested, Cancelling, Finalizing) × Event combination.
-//! Most are no-ops or invalid; the spec lists eight legal transitions plus
+//! Most are no-ops or invalid; the spec lists ten legal transitions plus
 //! the implicit "ignore" cells. This file exercises every cell and asserts:
 //!
 //!   1. Legal cells produce exactly the spec's target phase.
 //!   2. `Request` is idempotent and only ever **strengthens** the reason
 //!      and **tightens** the budget (monotonicity of the protocol).
-//!   3. `mask` only ever decreases (INV-MASK-BOUNDED).
+//!   3. A masked poll lowers `mask` by one, only `MaskSection` raises it, and a
+//!      checkpoint under a mask changes nothing (INV-MASK-BOUNDED). That the
+//!      runtime does the same is shown in `src/lab/cancel_mask_observation_tests.rs`.
 //!   4. Non-applicable events on a phase are no-ops (the implementation
 //!      may panic or error, but the abstract automaton stutters).
 //!
@@ -59,6 +62,10 @@ impl AutomatonState {
 #[derive(Debug, Clone)]
 enum Event {
     Request(CancelReason),
+    /// From now on a mask covers this many of the task's coming polls.
+    MaskSection(u32),
+    /// One poll under a mask is over.
+    MaskedPoll,
     Checkpoint,
     CleanupDone,
     FinalizersDone,
@@ -77,6 +84,12 @@ fn step(state: &AutomatonState, event: &Event) -> Option<AutomatonState> {
             next.budget = next.budget.meet(Budget::MINIMAL);
             Some(next)
         }
+        // Running × MaskSection -> Running with the new mask
+        // CancelRequested × MaskSection -> CancelRequested with the new mask
+        (Phase::Running | Phase::CancelRequested, Event::MaskSection(polls)) => {
+            next.mask = *polls;
+            Some(next)
+        }
         // CancelRequested × Request -> CancelRequested (strengthen + tighten)
         (Phase::CancelRequested, Event::Request(r)) => {
             apply_request(&mut next, r);
@@ -87,8 +100,8 @@ fn step(state: &AutomatonState, event: &Event) -> Option<AutomatonState> {
             next.phase = Phase::Cancelling;
             Some(next)
         }
-        // CancelRequested × Checkpoint when mask>0 -> CancelRequested with mask--
-        (Phase::CancelRequested, Event::Checkpoint) => {
+        // CancelRequested × MaskedPoll when mask>0 -> CancelRequested with mask--
+        (Phase::CancelRequested, Event::MaskedPoll) if state.mask > 0 => {
             next.mask = state.mask - 1;
             Some(next)
         }
@@ -148,7 +161,7 @@ fn r_shutdown() -> CancelReason {
     CancelReason::new(CancelKind::Shutdown)
 }
 
-// === Cells 1–8: legal transitions =========================================
+// === Cells 1–10: legal transitions ========================================
 
 #[test]
 fn cell_running_request_advances_to_cancel_requested() {
@@ -188,23 +201,49 @@ fn cell_cancel_requested_checkpoint_mask_zero_advances_to_cancelling() {
 }
 
 #[test]
-fn cell_cancel_requested_checkpoint_mask_pos_decrements_only() {
+fn cell_cancel_requested_masked_poll_decrements_only() {
     let mut s = AutomatonState::fresh(3);
     s = step(&s, &Event::Request(r_user())).unwrap();
     assert_eq!(s.mask, 3);
 
     let mut current = s;
     for expected in [2u32, 1, 0] {
-        let n = step(&current, &Event::Checkpoint).expect("legal cell");
-        assert_eq!(n.phase, Phase::CancelRequested, "phase stays masked");
-        assert_eq!(n.mask, expected, "mask decrements monotonically");
+        // Every checkpoint of a masked poll returns Ok and changes nothing.
+        for _ in 0..10 {
+            assert!(step(&current, &Event::Checkpoint).is_none());
+        }
+        let n = step(&current, &Event::MaskedPoll).expect("legal cell");
+        assert_eq!(
+            n.phase,
+            Phase::CancelRequested,
+            "no masked poll acknowledges"
+        );
+        assert_eq!(n.mask, expected, "a masked poll uses up one");
         current = n;
     }
+    assert!(
+        step(&current, &Event::MaskedPoll).is_none(),
+        "no mask, no masked poll"
+    );
 
-    // Once mask is exhausted, the next Checkpoint advances to Cancelling.
+    // The first Checkpoint outside the mask advances to Cancelling.
     let advance = step(&current, &Event::Checkpoint).expect("legal cell");
     assert_eq!(advance.phase, Phase::Cancelling);
     assert_eq!(advance.mask, 0);
+}
+
+#[test]
+fn cells_running_and_cancel_requested_mask_section_covers_the_next_polls() {
+    let running = step(&AutomatonState::fresh(0), &Event::MaskSection(4)).expect("legal cell");
+    assert_eq!(running.phase, Phase::Running);
+    assert_eq!(running.mask, 4);
+
+    // A request does not touch the mask, and a second section can follow it.
+    let requested = step(&running, &Event::Request(r_user())).unwrap();
+    assert_eq!(requested.mask, 4);
+    let again = step(&requested, &Event::MaskSection(7)).expect("legal cell");
+    assert_eq!(again.phase, Phase::CancelRequested);
+    assert_eq!(again.mask, 7);
 }
 
 #[test]
@@ -277,6 +316,18 @@ fn stutter_running_checkpoint_is_noop() {
         step(&s, &Event::Checkpoint).is_none(),
         "Checkpoint on Running has no transition"
     );
+}
+
+#[test]
+fn stutter_mask_events_after_the_acknowledgment_are_noops() {
+    let mut s = AutomatonState::fresh(0);
+    s = step(&s, &Event::Request(r_user())).unwrap();
+    s = step(&s, &Event::Checkpoint).unwrap();
+    let finalizing = step(&s, &Event::CleanupDone).unwrap();
+    for state in [s, finalizing] {
+        assert!(step(&state, &Event::MaskSection(3)).is_none());
+        assert!(step(&state, &Event::MaskedPoll).is_none());
+    }
 }
 
 #[test]
@@ -402,6 +453,8 @@ fn property_terminal_phase_is_absorbing() {
 
     for ev in [
         Event::Request(r_shutdown()),
+        Event::MaskSection(1),
+        Event::MaskedPoll,
         Event::Checkpoint,
         Event::CleanupDone,
         Event::FinalizersDone,
@@ -411,44 +464,54 @@ fn property_terminal_phase_is_absorbing() {
 }
 
 #[test]
-fn property_mask_never_increases() {
-    // Across any reachable trace, mask is monotone non-increasing.
-    let mut s = AutomatonState::fresh(5);
+fn property_only_masked_polls_use_up_a_mask() {
+    // Across any reachable trace: MaskSection sets the mask, MaskedPoll takes one,
+    // and every other event leaves it alone.
+    let mut s = AutomatonState::fresh(0);
     let trace = vec![
+        Event::MaskSection(3),
         Event::Request(r_user()),
-        Event::Checkpoint,
-        Event::Checkpoint,
+        Event::Checkpoint, // masked: Ok
+        Event::MaskedPoll,
         Event::Request(r_failfast()),
-        Event::Checkpoint,
-        Event::Checkpoint,
-        Event::Checkpoint,
-        Event::Checkpoint, // pushes through to Cancelling
+        Event::Checkpoint, // masked: Ok
+        Event::MaskedPoll,
+        Event::MaskSection(2), // a second section after the request
+        Event::MaskedPoll,
+        Event::MaskedPoll,
+        Event::Checkpoint, // outside a mask: Cancelling
         Event::CleanupDone,
         Event::FinalizersDone,
     ];
-    let mut last_mask = s.mask;
+    let mut acknowledged_with = None;
     for ev in trace {
-        if let Some(next) = step(&s, &ev) {
-            assert!(
-                next.mask <= last_mask,
-                "mask regressed: was {last_mask}, now {}",
-                next.mask
-            );
-            last_mask = next.mask;
-            s = next;
+        let mask = s.mask;
+        let Some(next) = step(&s, &ev) else {
+            assert!(matches!(ev, Event::Checkpoint) && mask > 0, "{ev:?}");
+            continue;
+        };
+        let expected = match ev {
+            Event::MaskSection(polls) => polls,
+            Event::MaskedPoll => mask - 1,
+            _ => mask,
+        };
+        assert_eq!(next.mask, expected, "after {ev:?}");
+        if next.phase == Phase::Cancelling && s.phase == Phase::CancelRequested {
+            acknowledged_with = Some(mask);
         }
+        s = next;
     }
+    assert_eq!(acknowledged_with, Some(0), "no acknowledgment under a mask");
     assert_eq!(s.phase, Phase::Completed);
 }
 
 #[test]
 fn property_full_state_table_size_matches_spec() {
-    // §3.2.5 lists 4 input phases × 4 events = 16 (phase, event) cells.
-    // Of those, 7 (phase, event) pairs are legal transitions and 9 are
-    // stutter no-ops. The CancelRequested×Checkpoint cell branches on
-    // mask (mask=0 → Cancelling; mask>0 → CancelRequested with mask--),
-    // bringing the total **distinct legal transitions** to 8 — verified
-    // separately below.
+    // §3.2.5 lists 4 input phases × 6 events = 24 (phase, event) cells.
+    // Of those, 10 (phase, event) pairs are legal transitions and 14 are
+    // stutter no-ops. Two of the ten depend on the mask: a Checkpoint
+    // acknowledges only at mask=0, and a MaskedPoll exists only at mask>0.
+    // So a cell counts as legal when it is legal with or without a mask.
     let phase_builders: Vec<fn() -> AutomatonState> = vec![
         || AutomatonState::fresh(0),
         || {
@@ -469,6 +532,8 @@ fn property_full_state_table_size_matches_spec() {
     ];
     let events_under_test = vec![
         Event::Request(r_user()),
+        Event::MaskSection(2),
+        Event::MaskedPoll,
         Event::Checkpoint,
         Event::CleanupDone,
         Event::FinalizersDone,
@@ -478,26 +543,17 @@ fn property_full_state_table_size_matches_spec() {
     let mut stutter = 0;
     for build in &phase_builders {
         for ev in &events_under_test {
-            let s = build();
-            if step(&s, ev).is_some() {
+            let unmasked = build();
+            let mut masked = build();
+            masked.mask = 2;
+            if step(&unmasked, ev).is_some() || step(&masked, ev).is_some() {
                 legal += 1;
             } else {
                 stutter += 1;
             }
         }
     }
-    assert_eq!(legal, 7, "7 legal (phase, event) cells per spec §3.2.5");
-    assert_eq!(stutter, 9, "9 stutter cells per spec §3.2.5");
-    assert_eq!(legal + stutter, 16);
-
-    // Distinct legal transition count: legal (phase, event) cells (7)
-    // plus the mask>0 branch of CancelRequested×Checkpoint (1) = 8.
-    let masked = {
-        let mut s = AutomatonState::fresh(2);
-        s = step(&s, &Event::Request(r_user())).unwrap();
-        let n = step(&s, &Event::Checkpoint).expect("masked branch legal");
-        // Distinct from the mask=0 branch: stays in CancelRequested.
-        n.phase == Phase::CancelRequested && n.mask == s.mask - 1
-    };
-    assert!(masked, "mask>0 Checkpoint branch is a distinct transition");
+    assert_eq!(legal, 10, "10 legal (phase, event) cells per spec §3.2.5");
+    assert_eq!(stutter, 14, "14 stutter cells per spec §3.2.5");
+    assert_eq!(legal + stutter, 24);
 }

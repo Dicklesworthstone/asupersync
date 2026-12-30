@@ -100,23 +100,26 @@ Source base: `src/` (~377K lines, 499 files)
 
 ### rule.cancel.checkpoint_masked
 
-- **Intent**: Checkpoint defers cancel acknowledgement while mask depth > 0.
-- **Primary citation**: `src/record/task.rs:685` (acknowledge_cancel checks mask_depth == 0).
-- **Mask increment**: `src/record/task.rs:920` (`fn increment_mask`), assertion at line 924 checking `MAX_MASK_DEPTH`.
-- **Mask decrement**: `src/record/task.rs:908` (`fn decrement_mask`).
-- **Oracle tracking**: `src/lab/oracle/cancellation_protocol.rs:414` (`on_mask_enter`), line 433 (`on_mask_exit`).
+- **Intent**: A checkpoint under a mask returns `Ok`. A mask ends with its scope, not after a number of checkpoints.
+- **Primary citation**: `src/cx/cx.rs`, `Cx::checkpoint` (acknowledges only if `cancel_requested` and `mask_depth == 0`).
+- **Synchronous mask**: `Cx::masked` in `src/cx/cx.rs`. `MaskGuard` lowers the depth when the closure returns or panics.
+- **Mask over polls**: `Cx::masked_poll` in `src/cx/cx.rs` raises the depth during one poll. `commit_section` and `try_commit_section` in `src/combinator/bracket.rs` use it for the first `max_polls` polls.
+- **Record helpers**: `increment_mask` and `decrement_mask` in `src/record/task.rs` are called by unit tests only.
+- **Oracle tracking**: `on_mask_enter` and `on_mask_exit` in `src/lab/oracle/cancellation_protocol.rs`.
+- **Lab tests**: `src/lab/cancel_mask_observation_tests.rs` (every checkpoint of eight masked polls, also with a used-up poll budget).
 
 ### inv.cancel.mask_bounded
 
-- **Intent**: Mask depth cannot exceed MAX_MASK_DEPTH.
-- **Primary citation**: `src/record/task.rs:924` (assertion in `increment_mask`).
-- **Oracle violation**: `src/lab/oracle/cancellation_protocol.rs:113-127` (`MaskDepthExceeded`).
+- **Intent**: Masks end, and at most `MAX_MASK_DEPTH` = 64 of them are nested.
+- **Primary citation**: the assertions in `Cx::masked` and `Cx::masked_poll`, `src/cx/cx.rs`. They are active in release builds.
+- **Not limited**: the polls of a section. Its caller chooses `max_polls`.
+- **Oracle violation**: `MaskDepthExceeded` in `src/lab/oracle/cancellation_protocol.rs`.
 
 ### inv.cancel.mask_monotone
 
-- **Intent**: Mask entry/exit pairs are properly nested (LIFO discipline).
-- **Primary citation**: `src/record/task.rs:908-925` (increment/decrement with bounds checking).
-- **Oracle violation**: `src/lab/oracle/cancellation_protocol.rs:99-111` (`CancelAckWhileMasked`).
+- **Intent**: Mask entry/exit pairs are properly nested (LIFO discipline), and neither a checkpoint nor a cancel request changes the depth.
+- **Primary citation**: `MaskGuard` in `src/cx/cx.rs`.
+- **Oracle violation**: `CancelAckWhileMasked` in `src/lab/oracle/cancellation_protocol.rs`.
 
 ---
 
