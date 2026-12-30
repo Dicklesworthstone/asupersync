@@ -1334,12 +1334,6 @@ mod changed_chunks_and_donors {
             }
         }
 
-        /// The bytes of the sender until now.
-        pub(super) fn so_far(&self) -> usize {
-            let arrivals = self.arrivals.lock().unwrap();
-            arrivals.iter().map(|&(_, length)| length).sum()
-        }
-
         /// All bytes of the sender, and the most of them that came within `DELAY`.
         pub(super) fn finish(mut self) -> (usize, usize) {
             self.stopped.store(true, Ordering::Relaxed);
@@ -2345,11 +2339,25 @@ mod repeats {
     /// Enough that half of it takes the recorder's delay several times.
     const PART: usize = 16 << 20;
 
+    /// The size of each file, if the source is a directory.
+    const ENTRY: usize = 1 << 20;
+
+    /// What a repeated command sent.
+    #[derive(Debug)]
+    struct Again {
+        /// The part of the source that the receiver asked for.
+        source: usize,
+        /// All bytes on the wire, with those that were sent more than once.
+        wire: usize,
+    }
+
     /// A transfer over QUIC with `--resume` on both sides, that is interrupted.
     struct Interrupted<'a> {
         pair: Pair<'a>,
         source: PathBuf,
         inbox: PathBuf,
+        /// The receiver saves the source in chunks of this size, one after the other.
+        chunk: usize,
     }
 
     impl<'a> Interrupted<'a> {
@@ -2357,7 +2365,7 @@ mod repeats {
             let source = root.join("source/payload");
             let bytes = noise(PART, 21);
             if directory {
-                for (number, bytes) in bytes.chunks(1 << 20).enumerate() {
+                for (number, bytes) in bytes.chunks(ENTRY).enumerate() {
                     write(&source.join(format!("{number:02}")), bytes);
                 }
             } else {
@@ -2373,6 +2381,8 @@ mod repeats {
                 },
                 source,
                 inbox: root.join("inbox"),
+                // Of a directory it saves whole files.
+                chunk: if directory { ENTRY } else { 256 << 10 },
             }
         }
 
@@ -2388,15 +2398,33 @@ mod repeats {
             (sender, recorder)
         }
 
-        /// A sender when half of the source has left it.
+        /// How much of the source the receiver has in the file from which it goes on. The last
+        /// chunk of it may still lack its entry in the journal, and then it does not count.
+        fn saved(&self) -> usize {
+            let Ok(entries) = std::fs::read_dir(&self.inbox) else {
+                return 0;
+            };
+            entries
+                .map(|entry| entry.unwrap())
+                .filter(|entry| {
+                    let name = entry.file_name();
+                    name.to_string_lossy().starts_with(".atp-quic-resume-")
+                })
+                .filter_map(|entry| std::fs::metadata(entry.path().join("payload")).ok())
+                .map(|payload| usize::try_from(payload.len()).unwrap())
+                .sum()
+        }
+
+        /// A sender when the receiver has saved half of the source. How much has left the sender
+        /// says little: with a slow disk it sends some of it more than once.
         fn half_way(&self, to: SocketAddr) -> (Peer, Recorder) {
             let (mut sender, recorder) = self.send(to);
             let started = Instant::now();
-            while recorder.so_far() < PART / 2 {
+            while self.saved() < PART / 2 {
                 let running = started.elapsed() < STEP_LIMIT && sender.is_running();
                 if !running {
                     sender.seen.extend(sender.lines.try_iter());
-                    panic!("{} bytes: {:#?}", recorder.so_far(), sender.seen);
+                    panic!("{} bytes: {:#?}", self.saved(), sender.seen);
                 }
                 thread::sleep(Duration::from_millis(2));
             }
@@ -2406,7 +2434,7 @@ mod repeats {
 
         /// The same command again. Afterwards the inbox has the source, and of each receiver that
         /// was killed the directory where it put the files together.
-        fn completes(&self, receiver: &mut Peer, to: SocketAddr, killed: usize) -> usize {
+        fn completes(&self, receiver: &mut Peer, to: SocketAddr, killed: usize) -> Again {
             let (mut sender, recorder) = self.send(to);
             let sent = sender.event("atp_send");
             sender.finish();
@@ -2420,13 +2448,28 @@ mod repeats {
             let left = left.keys().filter(|name| !name.contains('/')).count();
             assert_eq!(left, killed);
             assert_eq!(arrived, copy_of(&self.source));
-            recorder.finish().0
+            Again {
+                source: usize::try_from(sent["bytes_sent"].as_u64().unwrap()).unwrap(),
+                wire: recorder.finish().0,
+            }
         }
 
-        fn row(&self, step: &str, first: usize, again: usize, started: Instant) {
+        /// What was under way when a process was killed is sent again, and what had been saved is
+        /// not.
+        fn assert_only_the_rest(&self, again: &Again, saved: usize) {
+            let most = PART - saved + self.chunk;
+            assert!(again.source <= most, "{again:?}, {saved} saved");
+            // The report of the sender is not enough: the wire carries what it says, and not
+            // everything.
+            let wire = again.source..PART;
+            assert!(wire.contains(&again.wire), "{again:?}, {saved} saved");
+        }
+
+        fn row(&self, step: &str, first: usize, saved: usize, again: &Again, started: Instant) {
             let observed = json!({
                 "transport": "quic", "digest": digest(&copy_of(&self.source)),
-                "bytes_file": PART, "bytes_wire_before": first, "bytes_wire": again,
+                "bytes_file": PART, "bytes_wire_before": first, "bytes_saved": saved,
+                "bytes_sent": again.source, "bytes_wire": again.wire,
             });
             INTERRUPTED.row(step, &observed, started);
         }
@@ -2435,11 +2478,6 @@ mod repeats {
     fn end(peer: &mut Peer) {
         peer.child.kill().unwrap();
         peer.child.wait().unwrap();
-    }
-
-    /// What was under way when a process was killed is sent again, and what had arrived is not.
-    fn assert_only_the_rest(again: usize) {
-        assert!((PART / 4..PART / 4 * 3).contains(&again), "{again} bytes");
     }
 
     /// The receiver is a service, and only the command of the sender is repeated.
@@ -2456,13 +2494,16 @@ mod repeats {
                 .pair
                 .listen(&transfer.inbox, &["--listen", &port], &["--resume"]);
         let (mut sender, recorder) = transfer.half_way(address);
+        // The receiver may still save what is on its way.
+        let saved = transfer.saved();
         end(&mut sender);
         let first = recorder.finish().0;
         let again = transfer.completes(&mut service, address, 0);
         assert!(service.is_running(), "{:#?}", service.seen);
-        assert_only_the_rest(again);
+        transfer.assert_only_the_rest(&again, saved);
+        assert!(first + again.source >= PART, "{first} and {again:?}");
         let step = format!("{what}: the sender is killed, and the service goes on");
-        transfer.row(&step, first, again, started);
+        transfer.row(&step, first, saved, &again, started);
     }
 
     #[test]
@@ -2483,19 +2524,18 @@ mod repeats {
         let (mut receiver, address) = transfer.receive();
         let (sender, recorder) = transfer.half_way(address);
         end(&mut receiver);
+        let saved = transfer.saved();
         // The sender finds out by itself, and not only after minutes.
         sender.fail();
         let first = recorder.finish().0;
         let (mut receiver, address) = transfer.receive();
         let again = transfer.completes(&mut receiver, address, 1);
         receiver.finish();
-        assert_only_the_rest(again);
-        transfer.row(
-            &format!("{what}: the receiver is killed"),
-            first,
-            again,
-            started,
-        );
+        transfer.assert_only_the_rest(&again, saved);
+        // Nobody saved anything between the two receivers.
+        assert!(again.source >= PART - saved, "{again:?}, {saved} saved");
+        let step = format!("{what}: the receiver is killed");
+        transfer.row(&step, first, saved, &again, started);
     }
 
     #[test]
@@ -2517,6 +2557,7 @@ mod repeats {
         let transfer = Interrupted::plant(scratch.path(), &identities, false);
         let (mut abandoned, address) = transfer.receive();
         let (mut sender, recorder) = transfer.half_way(address);
+        let saved = transfer.saved();
         end(&mut sender);
         let first = recorder.finish().0;
         let (mut receiver, address) = transfer.receive();
@@ -2524,9 +2565,10 @@ mod repeats {
         let again = transfer.completes(&mut receiver, address, 0);
         receiver.finish();
         abandoned.fail();
-        assert_only_the_rest(again);
+        transfer.assert_only_the_rest(&again, saved);
+        assert!(first + again.source >= PART, "{first} and {again:?}");
         let step = "a file: the sender is killed, and its receiver still waits";
-        transfer.row(step, first, again, started);
+        transfer.row(step, first, saved, &again, started);
     }
 
     /// The control: it is the saved state that saves the bytes.
@@ -2541,13 +2583,14 @@ mod repeats {
         end(&mut receiver);
         end(&mut sender);
         let first = recorder.finish().0;
+        let saved = transfer.saved();
         // Outside of the inbox nobody looks for it.
         let entries: Vec<PathBuf> = std::fs::read_dir(&transfer.inbox)
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .collect();
-        let saved = |path: &&PathBuf| path.to_string_lossy().contains("/.atp-quic-resume-");
-        assert_eq!(entries.iter().filter(saved).count(), 1, "{entries:?}");
+        let state = |path: &&PathBuf| path.to_string_lossy().contains("/.atp-quic-resume-");
+        assert_eq!(entries.iter().filter(state).count(), 1, "{entries:?}");
         for (number, entry) in entries.iter().enumerate() {
             let away = scratch.path().join(format!("away-{number}"));
             std::fs::rename(entry, away).unwrap();
@@ -2555,8 +2598,9 @@ mod repeats {
         let (mut receiver, address) = transfer.receive();
         let again = transfer.completes(&mut receiver, address, 0);
         receiver.finish();
-        assert!(again >= PART, "{again} bytes");
+        assert_eq!(again.source, PART, "{again:?}");
+        assert!(again.wire >= PART, "{again:?}");
         let step = "a file: the receiver is killed, and its saved state is gone";
-        transfer.row(step, first, again, started);
+        transfer.row(step, first, saved, &again, started);
     }
 }
