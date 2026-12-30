@@ -154,6 +154,12 @@ The MySQL client overwrites password-derived buffers with `zeroize::Zeroizing`
 now, like the PostgreSQL client, instead of volatile writes of its own. The
 inventory has 148 rows and 1,099 operations.
 
+`asupersync-builtin-quic-db-i74f9h.2` removed the row of
+`src/database/postgres_tests.rs`. The test of an invalid `SSL_CERT_FILE` changed
+the environment of the whole test process, which other tests read at the same
+time. It gives the variable to a process of its own now and needs no `unsafe`.
+The inventory has 147 rows and 1,095 operations.
+
 ## Row Schema
 
 Each `sites[]` row must include:

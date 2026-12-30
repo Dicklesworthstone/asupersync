@@ -573,9 +573,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "tls")]
-    static POSTGRES_SSL_CERT_FILE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn init_test(name: &str) {
         crate::test_utils::init_test_logging();
         tracing::info!(test = %name, "starting postgres test");
@@ -1436,36 +1433,33 @@ mod tests {
         }
     }
 
+    /// Every new TLS connection of this process reads the variable, those of other tests too. So this
+    /// test starts itself once more as a process of its own, and only that one has the variable.
     #[cfg(feature = "tls")]
     #[test]
-    #[allow(unsafe_code)]
     fn postgres_tls_connector_reports_invalid_ssl_cert_file() {
-        let _guard = POSTGRES_SSL_CERT_FILE_ENV_LOCK
-            .lock()
-            .expect("env lock poisoned");
-        let previous = std::env::var_os("SSL_CERT_FILE");
-        // SAFETY: this test holds a process-wide mutex for SSL_CERT_FILE.
-        unsafe { std::env::set_var("SSL_CERT_FILE", "/definitely/not/a/postgres-ca.pem") };
-
-        let result = PgConnection::build_postgres_tls_connector(&PgTlsOptions::default());
-
-        match previous {
-            Some(value) => {
-                // SAFETY: this test holds a process-wide mutex for SSL_CERT_FILE.
-                unsafe { std::env::set_var("SSL_CERT_FILE", value) };
+        const NOWHERE: &str = "/definitely/not/a/postgres-ca.pem";
+        if std::env::var("SSL_CERT_FILE").is_ok_and(|path| path == NOWHERE) {
+            match PgConnection::build_postgres_tls_connector(&PgTlsOptions::default()) {
+                Err(PgError::Tls(msg)) => assert!(
+                    msg.contains("SSL_CERT_FILE") && msg.contains(NOWHERE),
+                    "got: {msg}"
+                ),
+                other => panic!("expected SSL_CERT_FILE TLS error, got {other:?}"),
             }
-            None => {
-                // SAFETY: this test holds a process-wide mutex for SSL_CERT_FILE.
-                unsafe { std::env::remove_var("SSL_CERT_FILE") };
-            }
+            return;
         }
-
-        match result {
-            Err(PgError::Tls(msg)) => {
-                assert!(msg.contains("SSL_CERT_FILE"), "got: {msg}");
-            }
-            other => panic!("expected SSL_CERT_FILE TLS error, got {other:?}"),
-        }
+        let (_, module) = module_path!().split_once("::").expect("a module");
+        let name = format!("{module}::postgres_tls_connector_reports_invalid_ssl_cert_file");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", &name, "--nocapture"])
+            .env("SSL_CERT_FILE", NOWHERE)
+            .output()
+            .expect("run this test with the variable");
+        let said = [output.stdout, output.stderr].concat();
+        let said = String::from_utf8_lossy(&said);
+        assert!(output.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "it did not run: {said}");
     }
 
     /// SCRAM channel-binding preference audit test.
