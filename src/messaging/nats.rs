@@ -534,7 +534,7 @@ impl NatsConfig {
         } else if let Some(url) = url.strip_prefix("tls://") {
             (url, true)
         } else {
-            return Err(NatsError::InvalidUrl(url.to_string()));
+            return Err(NatsError::InvalidUrl(crate::util::url_without_secrets(url)));
         };
 
         let mut config = Self::default();
@@ -3986,8 +3986,8 @@ impl NatsServerPool {
                 "NATS server pool exceeds 32 endpoints including the primary".to_string(),
             ));
         }
-        // Check before parsing, which can otherwise echo a credential-bearing
-        // malformed URL in InvalidUrl. Pool Debug contains addresses only.
+        // Check before parsing, whose errors name the host and the port. Pool Debug
+        // contains addresses only.
         let invalid = || NatsError::InvalidUrl("invalid NATS fallback endpoint".to_string());
         if url.len() > 1024 || url.contains('@') {
             return Err(invalid());

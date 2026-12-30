@@ -18,6 +18,14 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Errors about a URL no longer show its password (`asupersync-bi2462.344`)**: a NATS, HTTP or
+    proxy URL with a missing or wrong scheme came back whole in the error, with user, password and
+    query. A proxy password with an unescaped `/`, `?` or `#` was quoted up to that character as an
+    invalid port. The errors now show `***` in these places and still name the scheme and the host.
+    The `Debug` output of `HttpClientConfig`, `HttpClientBuilder` and `ClientRequestBuilder` hides
+    the proxy credentials and the values of `Authorization`, `Cookie` and `Proxy-Authorization`. The
+    fetch and browser transport policies in `io` hide them the same way. Which URLs are accepted is
+    unchanged. v0.4.3 to v0.7.0 print them.
   - **Ready work gets its step also when tasks are cancelled while they are queued
     (`asupersync-bi2462.340`)**: a `Send` task that was cancelled in a ready queue kept its entry
     there. When the cancel lane had reached its limit, the step owed to ready work went to that

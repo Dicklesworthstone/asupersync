@@ -4368,6 +4368,22 @@ fn test_config_invalid_url() {
 }
 
 #[test]
+fn an_invalid_url_error_hides_the_credentials() {
+    for (url, shown) in [
+        ("alice:tulip@nats.internal:4222", "***@nats.internal:4222"),
+        ("tulip@nats.internal:4222", "***@nats.internal:4222"),
+        (
+            "http://alice:tulip@nats.internal",
+            "http://***@nats.internal",
+        ),
+    ] {
+        let error = NatsConfig::from_url(url).expect_err("the scheme is not nats:// or tls://");
+        assert_eq!(error.to_string(), format!("Invalid NATS URL: {shown}"));
+        assert!(!format!("{error:?}").contains("tulip"), "{error:?}");
+    }
+}
+
+#[test]
 fn test_config_invalid_port() {
     let result = NatsConfig::from_url("nats://localhost:notaport");
     assert!(matches!(result, Err(NatsError::InvalidUrl(_))));

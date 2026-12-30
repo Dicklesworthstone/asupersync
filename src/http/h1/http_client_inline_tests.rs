@@ -290,6 +290,90 @@ fn environment_proxy_errors_and_debug_never_disclose_captured_passwords() {
     assert_eq!(client.pool_stats().total_connections, 0);
 }
 
+fn assert_hides_password(url: &str, error: &ClientError, named: &str) {
+    let shown = format!("{error} {error:?}");
+    assert!(shown.contains(named), "{url}: {shown}");
+    assert!(
+        !shown.contains("tulip") && !shown.contains("orchid"),
+        "{url}: {shown}"
+    );
+}
+
+#[test]
+fn errors_about_a_configured_proxy_hide_its_password() {
+    for (url, named) in [
+        ("alice:tulip@proxy:3128", "***@proxy:3128"),
+        (
+            "socks5h://alice:tulip@proxy:1080",
+            "socks5h://***@proxy:1080",
+        ),
+        ("http:///alice:tulip@proxy", "http://***@proxy"),
+        ("http://@proxy/?tulip", "http://***@proxy/?***"),
+        // The password is `tulip/orchid`, and so on: the host part ends inside it.
+        ("http://alice:tulip/orchid@proxy:3128", "invalid port"),
+        ("socks5://alice:tulip#orchid@proxy:1080", "invalid port"),
+        ("http://alice:x@y:tulip?orchid@proxy:3128", "invalid port"),
+    ] {
+        let error = parse_proxy_endpoint(url).expect_err(url);
+        assert_hides_password(url, &error, named);
+    }
+    // Without a sign of credentials the message still quotes what is wrong.
+    let error = parse_proxy_endpoint("http://proxy:31z8/").expect_err("not a port");
+    assert_eq!(error.to_string(), "invalid URL: invalid port: 31z8");
+}
+
+#[test]
+fn errors_about_a_request_url_hide_its_password() {
+    for (url, named) in [
+        ("alice:tulip@example.com/file", "***@example.com/file"),
+        (
+            "ftp://alice:tulip@example.com/file?token=orchid",
+            "ftp://***@example.com/file?***",
+        ),
+        ("https://alice:tulip/orchid@example.com", "invalid port"),
+        ("https://[::1]:tulip/orchid@example.com", "invalid port"),
+    ] {
+        let error = ParsedUrl::parse(url).expect_err(url);
+        assert_hides_password(url, &error, named);
+    }
+}
+
+#[test]
+fn debug_of_client_settings_hides_credentials_and_nothing_else() {
+    let builder = HttpClient::builder()
+        .proxy("http://alice:tulip@proxy:3128")
+        .default_header("authorization", "Bearer orchid")
+        .default_header("X-Team", "gardeners");
+    let builder_shown = format!("{builder:?}");
+    let client = builder.build();
+    let config_shown = format!("{:?}", client.config);
+    for shown in [&builder_shown, &config_shown] {
+        assert!(
+            !shown.contains("tulip") && !shown.contains("orchid"),
+            "{shown}"
+        );
+        for part in [
+            r#"proxy_url: Some("http://***@proxy:3128")"#,
+            r#"default_headers: [("authorization", "***"), ("X-Team", "gardeners")]"#,
+            "cookie_store: false",
+            "max_body_size: None",
+        ] {
+            assert!(shown.contains(part), "{part} is missing in {shown}");
+        }
+    }
+
+    let request = client
+        .get("https://example.com/")
+        .bearer_auth("orchid")
+        .header("X-Team", "gardeners");
+    let request_shown = format!("{request:?}");
+    assert!(!request_shown.contains("orchid"), "{request_shown}");
+    assert!(
+        request_shown.contains(r#"[("Authorization", "***"), ("X-Team", "gardeners")]"#),
+        "{request_shown}"
+    );
+}
+
 // =========================================================================
 // URL parsing
 // =========================================================================

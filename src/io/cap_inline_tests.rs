@@ -200,6 +200,21 @@ fn fetch_authority_rejects_invalid_url() {
 }
 
 #[test]
+fn an_invalid_url_refusal_hides_credentials_and_query() {
+    let url = "alice:tulip@example.com/file?token=orchid";
+    let shown = "***@example.com/file?***".to_owned();
+    assert_eq!(
+        FetchAuthority::default().authorize(&FetchRequest::new(FetchMethod::Get, url)),
+        Err(FetchPolicyError::InvalidUrl(shown.clone()))
+    );
+    let request = BrowserTransportRequest::new(BrowserTransportKind::WebSocket, url);
+    assert_eq!(
+        strict_transport_cap(BrowserTransportSupport::FULL, false).authorize(&request),
+        Err(BrowserTransportPolicyError::InvalidUrl(shown))
+    );
+}
+
+#[test]
 fn fetch_authority_uses_browser_special_url_authority_boundaries() {
     let authority = FetchAuthority::deny_all()
         .grant_origin("https://api.example.com")

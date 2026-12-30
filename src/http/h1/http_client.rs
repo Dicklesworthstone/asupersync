@@ -50,6 +50,7 @@ use crate::net::tcp::stream::TcpStream;
 #[cfg(feature = "tls")]
 use crate::tls::{TlsConnector, TlsConnectorBuilder, TlsStream};
 use crate::types::Time;
+use crate::util::url_without_secrets;
 use base64::Engine;
 use memchr::memmem;
 use parking_lot::Mutex;
@@ -533,15 +534,16 @@ impl ParsedUrl {
             (Scheme::Http, rest)
         } else {
             return Err(ClientError::InvalidUrl(format!(
-                "unsupported scheme in: {url}"
+                "unsupported scheme in: {}",
+                url_without_secrets(url)
             )));
         };
 
         // RFC 3986: authority ends at the first '/', '?', or '#'.
         let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
+        let (authority, after_authority) = rest.split_at(authority_end);
         // The fragment is for the client and is never sent (RFC 9110 §7.1).
-        let path_and_query = rest[authority_end..].split('#').next().unwrap_or_default();
+        let path_and_query = after_authority.split('#').next().unwrap_or_default();
         // An empty path is sent as "/" (RFC 9112 §3.2.1).
         let path = if path_and_query.is_empty() {
             "/".to_owned()
@@ -578,7 +580,8 @@ impl ParsedUrl {
             let host_str = &authority[..=bracket_end];
             let rest = &authority[bracket_end.saturating_add(1)..];
             if let Some(port_str) = rest.strip_prefix(':') {
-                let port = parse_explicit_port(port_str)?;
+                let port = parse_explicit_port(port_str)
+                    .map_err(|error| host_port_error(error, after_authority))?;
                 (host_str.to_owned(), port)
             } else if rest.is_empty() {
                 let default_port = match scheme {
@@ -599,7 +602,8 @@ impl ParsedUrl {
             (authority.to_owned(), default_port)
         } else if let Some(i) = authority.rfind(':') {
             let port_str = &authority[i.saturating_add(1)..];
-            let port = parse_explicit_port(port_str)?;
+            let port = parse_explicit_port(port_str)
+                .map_err(|error| host_port_error(error, after_authority))?;
             (authority[..i].to_owned(), port)
         } else {
             let default_port = match scheme {
@@ -1277,7 +1281,10 @@ impl HttpClientBuilder {
 }
 
 /// Configuration for the HTTP client.
-#[derive(Debug, Clone)]
+///
+/// Its `Debug` output hides the credentials in [`Self::proxy_url`] and in the
+/// `Authorization`, `Cookie` and `Proxy-Authorization` default headers.
+#[derive(Clone)]
 pub struct HttpClientConfig {
     /// Connection pool configuration.
     pub pool_config: PoolConfig,
@@ -1335,6 +1342,64 @@ pub struct HttpClientConfig {
     /// When `None`, host lookups fall back to the system resolver via
     /// `net::happy_eyeballs::connect_resolved`. (asupersync-lfhzhl)
     dns_resolver: Option<crate::net::dns::Resolver>,
+}
+
+impl std::fmt::Debug for HttpClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // No `..` here: whoever adds a field decides whether it can hold a secret.
+        let Self {
+            pool_config,
+            redirect_policy,
+            retry_policy,
+            user_agent,
+            default_headers,
+            cookie_store,
+            proxy_url,
+            proxy_environment,
+            max_body_size,
+            request_timeout,
+            #[cfg(feature = "tls")]
+            tls_root_certificates,
+            time_getter,
+            response_decompression,
+            pool_wait_timeout,
+            dns_resolver,
+        } = self;
+        let mut shown = f.debug_struct("HttpClientConfig");
+        shown
+            .field("pool_config", pool_config)
+            .field("redirect_policy", redirect_policy)
+            .field("retry_policy", retry_policy)
+            .field("user_agent", user_agent)
+            .field("default_headers", &ShownHeaders(default_headers))
+            .field("cookie_store", cookie_store)
+            .field("proxy_url", &proxy_url.as_deref().map(url_without_secrets))
+            .field("proxy_environment", proxy_environment)
+            .field("max_body_size", max_body_size)
+            .field("request_timeout", request_timeout);
+        #[cfg(feature = "tls")]
+        shown.field("tls_root_certificates", tls_root_certificates);
+        shown
+            .field("time_getter", time_getter)
+            .field("response_decompression", response_decompression)
+            .field("pool_wait_timeout", pool_wait_timeout)
+            .field("dns_resolver", dns_resolver)
+            .finish()
+    }
+}
+
+/// Header fields for `Debug` output, without the values that authenticate the caller.
+struct ShownHeaders<'a>(&'a [(String, String)]);
+
+impl std::fmt::Debug for ShownHeaders<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(name, value)| {
+                let secret = is_sensitive_redirect_header(name);
+                (name, if secret { "***" } else { value.as_str() })
+            }))
+            .finish()
+    }
 }
 
 impl Default for HttpClientConfig {
@@ -1441,7 +1506,7 @@ impl std::fmt::Debug for ClientRequestBuilder<'_> {
         f.debug_struct("ClientRequestBuilder")
             .field("method", &self.method)
             .field("url", &self.url)
-            .field("headers", &self.headers)
+            .field("headers", &ShownHeaders(&self.headers))
             .field("body_len", &self.body.len())
             .field("timeout", &self.timeout)
             .finish_non_exhaustive()
@@ -3028,8 +3093,8 @@ impl HttpClient {
     fn parse_selected_proxy(&self, url: &str) -> Result<ProxyEndpoint, ClientError> {
         parse_proxy_endpoint(url).map_err(|error| {
             if self.uses_environment_proxy() {
-                // Legacy parser errors can embed the whole URL, including a
-                // password captured from the caller's environment.
+                // The parser hides credentials but names the host, which here came
+                // from the caller's environment and not from a call.
                 ClientError::ProxyError("invalid proxy URL in supplied environment".into())
             } else {
                 error
@@ -4334,16 +4399,18 @@ fn parse_proxy_endpoint(proxy_url: &str) -> Result<ProxyEndpoint, ClientError> {
         (ProxyScheme::Socks5, rest)
     } else {
         return Err(ClientError::InvalidUrl(format!(
-            "unsupported proxy scheme in: {proxy_url}"
+            "unsupported proxy scheme in: {}",
+            url_without_secrets(proxy_url)
         )));
     };
 
     // RFC 3986: authority ends at the first '/', '?', or '#'.
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
+    let (authority, after_authority) = rest.split_at(authority_end);
     if authority.is_empty() {
         return Err(ClientError::InvalidUrl(format!(
-            "proxy URL missing authority: {proxy_url}"
+            "proxy URL missing authority: {}",
+            url_without_secrets(proxy_url)
         )));
     }
     if contains_ctl_or_whitespace(authority) {
@@ -4363,14 +4430,16 @@ fn parse_proxy_endpoint(proxy_url: &str) -> Result<ProxyEndpoint, ClientError> {
         ProxyScheme::Https => 443,
         ProxyScheme::Socks5 => 1080,
     };
-    let (host, port) = parse_host_port(host_port, default_port)?;
+    let (host, port) = parse_host_port(host_port, default_port)
+        .map_err(|error| host_port_error(error, after_authority))?;
 
     let credentials = match userinfo {
         None => None,
         Some(userinfo) => {
             if userinfo.is_empty() {
                 return Err(ClientError::InvalidUrl(format!(
-                    "proxy URL has empty credentials: {proxy_url}"
+                    "proxy URL has empty credentials: {}",
+                    url_without_secrets(proxy_url)
                 )));
             }
             match scheme {
@@ -4446,6 +4515,19 @@ fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
     }
 
     Ok((authority.to_owned(), default_port))
+}
+
+/// The error for the host and port of a URL, without a part of its password.
+///
+/// An unescaped `/`, `?` or `#` in a password ends the authority early. The text after the `:` is
+/// then the start of the password and not a port. An `@` further on in the URL gives that away.
+fn host_port_error(error: ClientError, after_authority: &str) -> ClientError {
+    if after_authority.contains('@') {
+        return ClientError::InvalidUrl(
+            "invalid port, or credentials with an unescaped '/', '?' or '#'".into(),
+        );
+    }
+    error
 }
 
 fn parse_explicit_port(port: &str) -> Result<u16, ClientError> {

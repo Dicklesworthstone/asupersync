@@ -11,6 +11,7 @@
 //! [`IoCapabilityDenied`](crate::cx::IoCapabilityDenied) without it.
 
 use crate::sync::atomic::{AtomicU64, Ordering};
+use crate::util::url_without_secrets;
 use std::fmt::Debug;
 use std::io;
 
@@ -251,7 +252,7 @@ impl FetchAuthority {
     pub fn authorize(&self, request: &FetchRequest) -> Result<(), FetchPolicyError> {
         let origin = request
             .origin()
-            .ok_or_else(|| FetchPolicyError::InvalidUrl(request.url.clone()))?;
+            .ok_or_else(|| FetchPolicyError::InvalidUrl(url_without_secrets(&request.url)))?;
 
         let origin_allowed = self
             .allowed_origins
@@ -1989,8 +1990,10 @@ impl TransportIoCap for BrowserTransportIoCap {
         &self,
         request: &BrowserTransportRequest,
     ) -> Result<(), BrowserTransportPolicyError> {
-        let (scheme, origin, host) = parse_browser_transport_url(&request.url)
-            .ok_or_else(|| BrowserTransportPolicyError::InvalidUrl(request.url.clone()))?;
+        let (scheme, origin, host) =
+            parse_browser_transport_url(&request.url).ok_or_else(|| {
+                BrowserTransportPolicyError::InvalidUrl(url_without_secrets(&request.url))
+            })?;
 
         if !self.support.supports(request.kind) {
             return Err(BrowserTransportPolicyError::UnsupportedKind(request.kind));
