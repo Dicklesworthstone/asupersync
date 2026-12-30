@@ -354,11 +354,13 @@ fn a_caller_that_cannot_store_the_file_does_not_use_the_share_up() {
     assert_eq!(names_in(&inbox), ["notes.txt"]);
 }
 
+/// The service drops a caller that does not say who it is, but only after five seconds. A file that
+/// arrives before that has not waited for it, and this holds on a machine of any speed.
 #[test]
 fn a_silent_caller_and_a_slow_one_hold_nobody_up() {
     let fixture = Fixture::new();
     let seed = fixture.seed(&fixture.file("large.bin", &vec![1; 4 << 20]), 0);
-    let silent = TcpStream::connect(fixture.service.addr()).expect("connect");
+    let small = fixture.seed(&fixture.file("small.bin", b"small"), 0);
     let idle = fixture.session("carol");
     // Takes the header and one piece, then no more: the service waits for it with a full socket.
     let mut slow = fixture.session("bob");
@@ -369,14 +371,27 @@ fn a_silent_caller_and_a_slow_one_hold_nobody_up() {
         let _: DiscoveryResponse = header.expect("a header");
         session.send(cx, &true).await.expect("send");
     });
-    let started = Instant::now();
-    let receipt = fixture
-        .client("carol")
+    fixture.wait_for_downloads(1);
+    let carol = fixture.client("carol");
+    let overtaken = (0..5).any(|round| {
+        let mut silent = TcpStream::connect(fixture.service.addr()).expect("connect");
+        let inbox = fixture.inbox(&format!("inbox {round}"));
+        let receipt = carol.fetch_object_verified(&small, &inbox, false);
+        assert_eq!(receipt.expect("the small file").bytes_received, 5);
+        silent.set_nonblocking(true).expect("a socket option");
+        // After the greeting comes nothing yet, or the end if the service has dropped it.
+        let rest = silent.read_to_end(&mut Vec::new());
+        rest.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+    });
+    assert!(overtaken, "each file came after the silent caller was gone");
+    // The same file as the slow one, which still has its place before and after.
+    fixture.wait_for_downloads(1);
+    let receipt = carol
         .fetch_object_verified(&seed, &fixture.inbox("inbox"), false)
         .expect("the file");
     assert_eq!(receipt.bytes_received, 4 << 20);
-    assert!(started.elapsed() < Duration::from_secs(5), "{started:?}");
-    drop((silent, idle, slow));
+    fixture.wait_for_downloads(1);
+    drop((idle, slow));
 }
 
 #[test]
