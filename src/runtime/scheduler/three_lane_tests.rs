@@ -2364,6 +2364,131 @@ fn test_inject_cancel_promotes_ready_task() {
     );
 }
 
+/// The step that a full cancel lane owes to ready work must not go to a
+/// cancelled task whose old entry is still in a ready queue, whichever queue
+/// that is. The entry can be the only one of its task, so the task still gets
+/// its turn (br-asupersync-bi2462.340).
+#[test]
+fn a_step_owed_to_ready_work_skips_a_cancelled_task_in_every_ready_queue() {
+    /// Queues the cancelled task and behind it the live one.
+    type Fill = fn(&ThreeLaneWorker, &ThreeLaneWorker, TaskId, TaskId);
+    let queues: [(&str, Fill); 5] = [
+        ("the global lane", |worker, _, cancelled, live| {
+            worker.global.inject_ready(cancelled, 50);
+            worker.global.inject_ready(live, 50);
+        }),
+        // Its owner takes the newest entry first.
+        ("the fast queue", |worker, _, cancelled, live| {
+            worker.fast_queue.push(live);
+            worker.fast_queue.push(cancelled);
+        }),
+        ("the local scheduler", |worker, _, cancelled, live| {
+            worker.local.lock().schedule(cancelled, 60);
+            worker.local.lock().schedule(live, 50);
+        }),
+        ("the LIFO slot", |worker, _, cancelled, live| {
+            let slot = &worker.coordinator.lifo_slots[worker.id];
+            slot.priority.store(50, Ordering::Relaxed);
+            slot.task.store(
+                lifo_word(cancelled).expect("a slot word"),
+                Ordering::Relaxed,
+            );
+            worker.global.inject_ready(live, 50);
+        }),
+        // A thief takes the oldest entry first.
+        ("the queue of another worker", |_, peer, cancelled, live| {
+            peer.fast_queue.push(cancelled);
+            peer.fast_queue.push(live);
+        }),
+    ];
+    for (name, fill) in queues {
+        let state = Arc::new(ContendedMutex::new("runtime_state", RuntimeState::new()));
+        let (cancelled, live) = {
+            let mut guard = state.lock().expect("lock");
+            let region = guard.create_root_region(Budget::INFINITE);
+            let mut task = || {
+                let (task, _handle) = guard
+                    .create_task(region, Budget::INFINITE, async {})
+                    .expect("create task");
+                task
+            };
+            let tasks = (task(), task());
+            let inner = guard
+                .task(tasks.0)
+                .and_then(|record| record.cx_inner.clone())
+                .expect("the context of the cancelled task");
+            let mut inner = inner.write();
+            inner.set_cancel_requested(true);
+            inner.cancel_reason = Some(CancelReason::user("cancelled while it was queued"));
+            tasks
+        };
+        let mut scheduler = ThreeLaneScheduler::new_with_cancel_limit(2, &state, 2);
+        let flood = [1, 2, 3].map(|index| TaskId::new_for_test(9_000 + index, 1));
+        for task in flood {
+            scheduler.inject_cancel(task, 100);
+        }
+        let mut workers = scheduler.take_workers();
+        let peer = workers.pop().expect("the second worker");
+        let mut worker = workers.pop().expect("the first worker");
+        fill(&worker, &peer, cancelled, live);
+
+        let order: Vec<_> = std::iter::from_fn(|| worker.next_task()).take(9).collect();
+        assert_eq!(
+            order,
+            [flood[0], flood[1], live, flood[2], cancelled],
+            "{name}: the third step belongs to the live task {live:?}, and {cancelled:?} still runs"
+        );
+    }
+}
+
+/// A task that finished in the cancel lane can still have an entry in a ready
+/// queue. The step that goes to it polls nothing, so ready work is still owed
+/// one (br-asupersync-bi2462.340).
+#[test]
+fn a_step_that_finds_a_finished_task_is_still_owed_to_ready_work() {
+    let state = Arc::new(ContendedMutex::new("runtime_state", RuntimeState::new()));
+    let live = {
+        let mut guard = state.lock().expect("lock");
+        let region = guard.create_root_region(Budget::INFINITE);
+        let (task, _handle) = guard
+            .create_task(region, Budget::INFINITE, async {})
+            .expect("create task");
+        task
+    };
+    let mut scheduler = ThreeLaneScheduler::new_with_cancel_limit(1, &state, 2);
+    let flood = [1, 2, 3, 4].map(|index| TaskId::new_for_test(9_000 + index, 1));
+    for task in flood {
+        scheduler.inject_cancel(task, 100);
+    }
+    let finished = [5, 6].map(|index| TaskId::new_for_test(9_000 + index, 1));
+    for task in finished {
+        scheduler.inject_ready(task, 50);
+    }
+    scheduler.inject_ready(live, 50);
+    let mut worker = scheduler.take_workers().remove(0);
+
+    let mut order = Vec::new();
+    while order.len() < 9
+        && let Some(task) = worker.next_task()
+    {
+        worker.execute(task);
+        order.push(task);
+    }
+    assert_eq!(
+        order,
+        [
+            flood[0],
+            flood[1],
+            finished[0],
+            finished[1],
+            live,
+            flood[2],
+            flood[3]
+        ],
+        "the live task {live:?} gets the step that the finished tasks did not use"
+    );
+}
+
 #[test]
 fn test_inject_ready_promotes_not_due_timed_task_without_duplicate() {
     let state = Arc::new(ContendedMutex::new("runtime_state", RuntimeState::new()));

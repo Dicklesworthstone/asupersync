@@ -3147,6 +3147,7 @@ impl ThreeLaneScheduler {
                 empty_backoff: 0,
                 busy_turns_since_io: 0,
                 cancel_streak: 0,
+                owed_after_streak: 0,
                 ready_dispatch_streak: 0,
                 browser_ready_handoff_limit,
                 cancel_streak_limit,
@@ -4005,10 +4006,12 @@ impl ThreeLaneScheduler {
         //
         // To avoid a duplicate dispatch (the same task firing from both the
         // cancel and the timed lane), we drop any pending timed entry for this
-        // task. The ready lane is FIFO and dispatched after cancel; its stale
-        // entry is harmless because the dispatcher consumes wake_state on the
-        // cancel pop. The whole sequence runs under the task-table lock so the
-        // notify/inject pair stays atomic against concurrent injectors.
+        // task. An entry in a ready queue stays, because taking it out would be
+        // a search. It costs the task one more poll, and it cannot use a step
+        // that a full cancel lane owes to other work: see
+        // `ThreeLaneWorker::gives_step_back`. The whole sequence runs under the
+        // task-table lock so the notify/inject pair stays atomic against
+        // concurrent injectors.
         self.with_task_table_ref(|tt| {
             if let Some(record) = tt.task(task) {
                 record.wake_state.notify();
@@ -4654,6 +4657,9 @@ pub struct ThreeLaneWorker {
     busy_turns_since_io: usize,
     /// Number of consecutive cancel-lane dispatches.
     cancel_streak: usize,
+    /// The cancel streak that reached the limit while the current dispatch step
+    /// is owed to other work. 0: no step is owed.
+    owed_after_streak: usize,
     /// Number of consecutive ready-lane dispatches.
     ready_dispatch_streak: usize,
     /// Browser-style ready dispatch burst limit before yielding host turn.
@@ -8826,6 +8832,7 @@ impl ThreeLaneWorker {
             self.preemption_metrics.max_effective_limit_observed = effective_limit;
         }
         let check_cancel = self.cancel_streak < effective_limit;
+        self.owed_after_streak = if check_cancel { 0 } else { self.cancel_streak };
         if !check_cancel {
             self.preemption_metrics.fairness_yields += 1;
         }
@@ -8937,7 +8944,10 @@ impl ThreeLaneWorker {
         }
 
         // ── PHASE 4: Steal from other workers ────────────────────────
-        if let Some(task) = self.try_steal() {
+        while let Some(task) = self.try_steal() {
+            if self.gives_step_back(task) {
+                continue;
+            }
             self.record_ready_dispatch();
             return Some(self.dispatch_with_adaptive_epoch(task));
         }
@@ -9051,6 +9061,9 @@ impl ThreeLaneWorker {
             self.lifo_streak = 0;
             return None;
         };
+        if self.gives_step_back(task) {
+            return None;
+        }
         if self.lifo_streak >= MAX_LIFO_DISPATCHES {
             self.lifo_streak = 0;
             self.global.inject_ready(task, priority);
@@ -9075,6 +9088,68 @@ impl ThreeLaneWorker {
         }
     }
 
+    /// Whether `task`, just taken from a ready queue, leaves this step to the
+    /// next entry. A `Send` task that is cancelled while it is queued as ready
+    /// keeps that entry. When the cancel lane has reached its limit, the step
+    /// is owed to other work, and `task` goes back to the cancel lane. It is
+    /// never dropped: after a wake that raced with the cancellation this can be
+    /// its only entry (br-asupersync-bi2462.340).
+    #[inline]
+    fn gives_step_back(&self, task: TaskId) -> bool {
+        self.owed_after_streak > 0 && self.return_to_cancel_lane(task)
+    }
+
+    /// Called when the dispatched task had no future to poll: it has finished,
+    /// or another worker polls it. A step that was owed to other work has not
+    /// been used then and stays owed.
+    fn keep_owed_step(&mut self) {
+        if self.owed_after_streak > 0 {
+            self.cancel_streak = self.owed_after_streak;
+        }
+    }
+
+    /// Queues `task` in the global cancel lane if its cancellation has been
+    /// requested. `false` for any other task and for a local (`!Send`) one,
+    /// whose old ready entry [`LocalReadyQueueInner::tombstone`] removes.
+    fn return_to_cancel_lane(&self, task: TaskId) -> bool {
+        let found = self.with_task_table_ref(|tt| {
+            let record = tt.task(task).filter(|record| !record.is_local())?;
+            Some((record.cx_inner.clone()?, record.sched_priority))
+        });
+        let Some((inner, mut priority)) = found else {
+            return false;
+        };
+        {
+            let guard = inner.read();
+            if !guard.cancel_requested {
+                return false;
+            }
+            if let Some(reason) = guard.cancel_reason.as_ref() {
+                priority = reason.cleanup_budget().priority;
+            }
+        }
+        // This worker may now poll another task for a long time. Entries that
+        // are in the lane already have had a wake of their own.
+        let first = !self.global.has_cancel_work();
+        self.global.inject_cancel(task, priority);
+        if first {
+            self.coordinator.wake_one();
+        }
+        true
+    }
+
+    /// Takes the next task from the ready lane of this worker's local
+    /// scheduler that keeps its step (see [`Self::gives_step_back`]).
+    fn pop_heap_ready_task(&mut self) -> Option<TaskId> {
+        loop {
+            let rng_hint = self.rng.next_u64();
+            let task = self.local.lock().pop_ready_only_with_hint(rng_hint)?;
+            if !self.gives_step_back(task) {
+                return Some(task);
+            }
+        }
+    }
+
     fn try_phase3_ready_work(&mut self) -> Option<TaskId> {
         // ── PHASE 3: Fast ready paths (no PriorityScheduler lock) ────
         // Check local_ready first (highest priority: non-stealable local tasks),
@@ -9094,34 +9169,38 @@ impl ThreeLaneWorker {
 
         if should_prioritize_local {
             // Check local work first to break stolen work streak
-            let rng_hint = self.rng.next_u64();
-            let local_task = {
-                let mut local = self.local.lock();
-                local.pop_ready_only_with_hint(rng_hint)
-            };
-            if let Some(task) = local_task {
+            if let Some(task) = self.pop_heap_ready_task() {
                 self.record_ready_dispatch();
                 self.fast_queue_dispatch_streak = 0; // Reset stolen work streak
                 return Some(self.dispatch_with_adaptive_epoch(task));
             }
         }
 
-        // Check fast_queue (stolen work) if fairness allows it or local was empty
-        if let Some(task) = self.fast_queue.pop() {
-            if let Some(blocked_local_task) = self.peek_blocked_local_ready_for_inversion() {
-                let dispatched_priority = self.task_sched_priority(task);
-                self.record_ready_priority_inversion(
-                    Some(blocked_local_task),
-                    task,
-                    dispatched_priority,
-                );
+        loop {
+            // Check fast_queue (stolen work) if fairness allows it or local was empty
+            if let Some(task) = self.fast_queue.pop() {
+                if self.gives_step_back(task) {
+                    continue;
+                }
+                if let Some(blocked_local_task) = self.peek_blocked_local_ready_for_inversion() {
+                    let dispatched_priority = self.task_sched_priority(task);
+                    self.record_ready_priority_inversion(
+                        Some(blocked_local_task),
+                        task,
+                        dispatched_priority,
+                    );
+                }
+                self.record_ready_dispatch();
+                self.fast_queue_dispatch_streak += 1; // Track stolen work streak
+                return Some(self.dispatch_with_adaptive_epoch(task));
             }
-            self.record_ready_dispatch();
-            self.fast_queue_dispatch_streak += 1; // Track stolen work streak
-            return Some(self.dispatch_with_adaptive_epoch(task));
-        }
 
-        if let Some(pt) = self.take_global_ready_task() {
+            let Some(pt) = self.take_global_ready_task() else {
+                break;
+            };
+            if self.gives_step_back(pt.task) {
+                continue;
+            }
             if let Some(blocked_local_task) = self.peek_blocked_local_ready_for_inversion() {
                 self.record_ready_priority_inversion(
                     Some(blocked_local_task),
@@ -9137,12 +9216,7 @@ impl ThreeLaneWorker {
         // ── PHASE 3b: Local Ready Lane (fallback) ────────────────────
         // All fast paths returned nothing. Check local ready as final fallback.
         if !should_prioritize_local {
-            let rng_hint = self.rng.next_u64();
-            let local_task = {
-                let mut local = self.local.lock();
-                local.pop_ready_only_with_hint(rng_hint)
-            };
-            if let Some(task) = local_task {
+            if let Some(task) = self.pop_heap_ready_task() {
                 self.record_ready_dispatch();
                 self.fast_queue_dispatch_streak = 0; // Reset stolen work streak
                 return Some(self.dispatch_with_adaptive_epoch(task));
@@ -10390,6 +10464,7 @@ impl ThreeLaneWorker {
                     if stranded_local {
                         self.note_stranded_local_task(task_id);
                     }
+                    self.keep_owed_step();
                     return;
                 };
                 let record_info = self.with_task_table(|tt| {

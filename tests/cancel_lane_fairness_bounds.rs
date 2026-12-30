@@ -269,52 +269,66 @@ async fn one_more_poll() {
     .await;
 }
 
-/// Fills the cancel lane of a runtime with one worker and keeps it full. Returns the largest number
-/// of polls of cancelled tasks between two polls of a task that is always ready.
-fn longest_cancel_run(builder: RuntimeBuilder) -> usize {
-    const TASKS: usize = 40;
-    const CLEANUP_POLLS: usize = 100;
+/// The tasks that are cancelled.
+#[derive(Clone, Copy, Debug)]
+struct Flood {
+    tasks: usize,
+    /// Each task is queued as ready when it is cancelled, and that entry stays. Otherwise nothing
+    /// has woken it, and only the cancel lane holds it then.
+    queued: bool,
+    cleanup_polls: usize,
+}
 
+/// Fills the cancel lane of a runtime with one worker. Returns the largest number of polls of
+/// cancelled tasks between two polls of a task that is always ready.
+fn longest_cancel_run(builder: RuntimeBuilder, flood: Flood) -> usize {
+    let Flood {
+        tasks,
+        queued,
+        cleanup_polls,
+    } = flood;
     let runtime = builder.worker_threads(1).build().expect("a runtime");
-    runtime.block_on(runtime.handle().spawn(async {
+    runtime.block_on(runtime.handle().spawn(async move {
         let cx = Cx::current().expect("the context of this task");
         let started = Arc::new(AtomicUsize::new(0));
         let finished = Arc::new(AtomicUsize::new(0));
         let run = Arc::new(AtomicUsize::new(0));
         let mut flood = Vec::new();
-        for _ in 0..TASKS {
+        for _ in 0..tasks {
             let started = Arc::clone(&started);
             let finished = Arc::clone(&finished);
             let run = Arc::clone(&run);
             let task = cx.spawn(move |cx| async move {
                 started.fetch_add(1, Ordering::SeqCst);
-                // Parked until the abort, so that only the cancel lane holds this task then. One
-                // that is cancelled while it is queued as ready keeps its place in that queue and
-                // takes a step of the ready work with it (asupersync-bi2462.340).
-                std::future::poll_fn(|_| match cx.checkpoint() {
-                    Ok(()) => std::task::Poll::Pending,
+                std::future::poll_fn(|context| match cx.checkpoint() {
+                    Ok(()) => {
+                        if queued {
+                            context.waker().wake_by_ref();
+                        }
+                        std::task::Poll::Pending
+                    }
                     Err(_) => std::task::Poll::Ready(()),
                 })
                 .await;
-                for _ in 0..CLEANUP_POLLS {
+                for _ in 0..cleanup_polls {
                     run.fetch_add(1, Ordering::SeqCst);
                     one_more_poll().await;
                 }
+                run.fetch_add(1, Ordering::SeqCst);
                 finished.fetch_add(1, Ordering::SeqCst);
             });
             flood.push(task.expect("a task of the flood"));
         }
         // An abort before its first poll would end a task without its cleanup. With one worker, a
-        // task that has started has also parked before this one looks again.
-        while started.load(Ordering::SeqCst) < TASKS {
+        // task that has started is parked or queued before this one looks again.
+        while started.load(Ordering::SeqCst) < tasks {
             one_more_poll().await;
         }
         for task in &flood {
             task.abort();
         }
-        // As long as none has finished, all of them are in the cancel lane.
         let mut longest = 0;
-        while finished.load(Ordering::SeqCst) == 0 {
+        while finished.load(Ordering::SeqCst) < tasks {
             one_more_poll().await;
             longest = longest.max(run.swap(0, Ordering::SeqCst));
         }
@@ -325,8 +339,7 @@ fn longest_cancel_run(builder: RuntimeBuilder) -> usize {
     }))
 }
 
-#[test]
-fn a_cancel_flood_on_a_runtime_leaves_ready_work_its_step() {
+fn check_cancel_flood(flood: Flood) {
     let threads = RuntimeBuilder::multi_thread;
     let mut measured = Vec::new();
     for (name, builder, limit) in [
@@ -342,8 +355,10 @@ fn a_cancel_flood_on_a_runtime_leaves_ready_work_its_step() {
         // The governor may double the limit while it drains.
         ("governor", threads().enable_governor(true), 32),
     ] {
-        let longest = longest_cancel_run(builder);
-        println!("CANCEL_RUN {name}: {longest} polls of cancelled tasks in a row, limit {limit}");
+        let longest = longest_cancel_run(builder, flood);
+        println!(
+            "CANCEL_RUN {name}: {longest} polls of cancelled tasks in a row, limit {limit}, {flood:?}"
+        );
         measured.push((name, longest, limit));
     }
     for (name, longest, limit) in measured {
@@ -352,6 +367,119 @@ fn a_cancel_flood_on_a_runtime_leaves_ready_work_its_step() {
             "{name}: ready work waited for {longest} polls of cancelled tasks, the limit is {limit}"
         );
         assert!(longest > 1, "{name}: the cancel lane was never full");
+    }
+}
+
+#[test]
+fn a_cancel_flood_on_a_runtime_leaves_ready_work_its_step() {
+    check_cancel_flood(Flood {
+        tasks: 40,
+        queued: false,
+        cleanup_polls: 100,
+    });
+}
+
+/// The old ready entries of the cancelled tasks are in front of the ready work, and a poll of them
+/// is one more poll of a cancelled task (asupersync-bi2462.340).
+#[test]
+fn a_flood_of_tasks_cancelled_while_queued_leaves_ready_work_its_step() {
+    check_cancel_flood(Flood {
+        tasks: 40,
+        queued: true,
+        cleanup_polls: 100,
+    });
+}
+
+/// These tasks end at their first poll after the abort. Their old entries stay, and there is
+/// nothing left to poll behind them (asupersync-bi2462.340).
+#[test]
+fn a_flood_of_tasks_that_end_at_once_leaves_ready_work_its_step() {
+    check_cancel_flood(Flood {
+        tasks: 400,
+        queued: true,
+        cleanup_polls: 0,
+    });
+}
+
+/// Another thread wakes the tasks while they are cancelled, and the cancel lane may take only one
+/// step at a time. Every task still runs to the end of its cleanup (asupersync-bi2462.340).
+#[test]
+fn no_task_is_lost_when_a_wake_races_with_its_cancellation() {
+    const ROUNDS: usize = 200;
+    const TASKS: usize = 16;
+
+    for workers in [1, 2] {
+        let (done, ended) = std::sync::mpsc::channel();
+        // On a thread of its own, so that a lost task fails this test and does not hang it.
+        std::thread::spawn(move || {
+            let runtime = RuntimeBuilder::multi_thread()
+                .worker_threads(workers)
+                .cancel_lane_max_streak(1)
+                .build()
+                .expect("a runtime");
+            let wakers = Arc::new(std::sync::Mutex::new(Vec::<std::task::Waker>::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let waking = {
+                let (wakers, stop) = (Arc::clone(&wakers), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        let current = wakers.lock().unwrap().clone();
+                        for waker in current {
+                            waker.wake();
+                        }
+                        std::thread::yield_now();
+                    }
+                })
+            };
+            let finished = runtime.block_on(runtime.handle().spawn(async move {
+                let cx = Cx::current().expect("the context of this task");
+                let finished = Arc::new(AtomicUsize::new(0));
+                for _ in 0..ROUNDS {
+                    let started = Arc::new(AtomicUsize::new(0));
+                    let mut flood = Vec::new();
+                    for _ in 0..TASKS {
+                        let (started, finished) = (Arc::clone(&started), Arc::clone(&finished));
+                        let wakers = Arc::clone(&wakers);
+                        let task = cx.spawn(move |cx| async move {
+                            let mut first = true;
+                            std::future::poll_fn(|context| match cx.checkpoint() {
+                                Ok(()) => {
+                                    if std::mem::take(&mut first) {
+                                        wakers.lock().unwrap().push(context.waker().clone());
+                                        started.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    std::task::Poll::Pending
+                                }
+                                Err(_) => std::task::Poll::Ready(()),
+                            })
+                            .await;
+                            one_more_poll().await;
+                            finished.fetch_add(1, Ordering::SeqCst);
+                        });
+                        flood.push(task.expect("a task of the flood"));
+                    }
+                    while started.load(Ordering::SeqCst) < TASKS {
+                        one_more_poll().await;
+                    }
+                    for task in &flood {
+                        task.abort();
+                        one_more_poll().await;
+                    }
+                    for mut task in flood {
+                        task.join(&cx).await.expect("the cleanup ran to its end");
+                    }
+                    wakers.lock().unwrap().clear();
+                }
+                finished.load(Ordering::SeqCst)
+            }));
+            stop.store(true, Ordering::SeqCst);
+            waking.join().expect("the waking thread");
+            let _ = done.send(finished);
+        });
+        let finished = ended
+            .recv_timeout(Duration::from_secs(120))
+            .unwrap_or_else(|error| panic!("{workers} workers: a task was lost: {error}"));
+        assert_eq!(finished, ROUNDS * TASKS, "{workers} workers");
     }
 }
 

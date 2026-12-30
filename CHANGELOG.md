@@ -18,6 +18,12 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Ready work gets its step also when tasks are cancelled while they are queued
+    (`asupersync-bi2462.340`)**: a `Send` task that was cancelled in a ready queue kept its entry
+    there. When the cancel lane had reached its limit, the step owed to ready work went to that
+    entry, so live tasks behind 40 such tasks waited for 696 polls of cancelled tasks instead of
+    16. Such an entry now goes back to the cancel lane, and a step that finds nothing to poll is
+    still owed. v0.4.3 to v0.7.0 have the same code.
   - **The MySQL client has no `unsafe` code of its own any more
     (`asupersync-builtin-quic-db-i74f9h.6`)**: it overwrites password-derived buffers with the
     `zeroize` crate, which the feature already brought along.
