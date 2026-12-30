@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 /// As in `scripts/nats_jetstream_broker_parity_proof_runner.sh`.
-const VERSION: &str = "v2.12.5";
+const VERSION: &str = "v2.15.4";
 const USER_AGENT: &str = "asupersync-agent (+https://github.com/Dicklesworthstone/asupersync)";
 
 /// Operating system, architecture, platform and digest, from the `SHA256SUMS` of the release.
@@ -18,19 +18,19 @@ const RELEASES: [(&str, &str, &str, &str); 3] = [
         "linux",
         "x86_64",
         "linux-amd64",
-        "f1967bea3fbf6c86273f1a2edf5be65165d795716ae1ac2a14824f19cdc35c20",
+        "f18e89a0646174fef4eae3ba9f6e8bec96f277657f089f1c2e6b51d3f37b9d85",
     ),
     (
         "linux",
         "aarch64",
         "linux-arm64",
-        "85caf0500b011a31b105fb04992cb350236e2d5935a4d2ea7cc1efe9203aafc2",
+        "8ce448e40add804c5ed7be3fffe6d0e821d62afe4206c3241dad5c1266434d93",
     ),
     (
         "macos",
         "aarch64",
         "darwin-arm64",
-        "6cc6e14a6d80944ec6b130165882525e530de81e0196294446058a57b169962b",
+        "d66e8400b8451259f3908b7098e3df59942de32266503c71ae04132b381de783",
     ),
 ];
 

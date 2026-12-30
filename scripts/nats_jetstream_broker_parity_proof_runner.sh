@@ -131,7 +131,7 @@ print_nats_server_version() {
 }
 
 download_nats_server() {
-  local version_tag="${NATS_SERVER_VERSION:-v2.12.5}"
+  local version_tag="${NATS_SERVER_VERSION:-v2.15.4}"
   local os arch platform archive root url dest bin
   os="$(uname -s)"
   arch="$(uname -m)"

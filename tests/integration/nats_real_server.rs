@@ -1451,13 +1451,13 @@ mod bi2462_204_1_given_up_requests_e2e {
     }
 
     #[test]
-    #[ignore = "downloads nats-server v2.12.5 unless NATS_SERVER_BIN names one"]
+    #[ignore = "downloads the pinned nats-server unless NATS_SERVER_BIN names one"]
     fn e2e_svc10_a_client_outlives_the_requests_it_gives_up() {
         judge(Calls::Requests);
     }
 
     #[test]
-    #[ignore = "downloads nats-server v2.12.5 unless NATS_SERVER_BIN names one"]
+    #[ignore = "downloads the pinned nats-server unless NATS_SERVER_BIN names one"]
     fn e2e_svc10_a_client_outlives_the_confirmations_it_gives_up() {
         judge(Calls::Confirmations);
     }
