@@ -1,5 +1,6 @@
 use super::*;
-use std::net::TcpStream;
+use socket2::{Domain, Socket, Type};
+use std::net::{TcpListener, TcpStream};
 use std::sync::Barrier;
 use std::thread;
 use std::time::Instant;
@@ -50,6 +51,42 @@ impl Fixture {
     /// A session that is driven by hand.
     fn session(&self, label: &str) -> BlockingSession {
         BlockingSession::open(&self.client(label).target, TIMEOUT).expect("a session")
+    }
+
+    /// A download of `label` that stops after its first bytes, and the number of its place. The
+    /// service cannot get rid of the rest: how much a system keeps for a caller that has stopped
+    /// reading differs, so this one goes through a socket that takes little.
+    fn stalled_download(&self, label: &str, uri: &str) -> (BlockingSession, u64) {
+        const LITTLE: usize = 16 * 1024;
+        let way = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut client = self.client(label);
+        client.target.endpoint = way.local_addr().expect("an address").to_string();
+        let service = Socket::new(Domain::IPV4, Type::STREAM, None).expect("a socket");
+        // Before it connects, for then the system does not enlarge it.
+        service.set_recv_buffer_size(LITTLE).expect("little room");
+        let addr = self.service.addr().into();
+        service.connect(&addr).expect("connect");
+        thread::spawn(move || {
+            let (caller, _) = way.accept().expect("the caller");
+            let service = TcpStream::from(service);
+            let answers = service.try_clone().expect("a socket");
+            let mut to_caller = caller.try_clone().expect("a socket");
+            thread::spawn(move || io::copy(&mut answers.take(LITTLE as u64), &mut to_caller));
+            // Until the caller is gone.
+            let _ = io::copy(&mut &caller, &mut &service);
+        });
+        let mut slow = BlockingSession::open(&client.target, TIMEOUT).expect("a session");
+        slow.run(async |cx, session| {
+            let uri = uri.to_owned();
+            let fetch = DiscoveryRequest::ResolveAndFetch { uri };
+            session.send(cx, &fetch).await.expect("send");
+            let header = session.receive_message(cx, TIMEOUT, MAX_ANSWER_BYTES).await;
+            let _: DiscoveryResponse = header.expect("a header");
+            session.send(cx, &true).await.expect("send");
+        });
+        let state = self.service.shared.state.lock();
+        let place = state.downloads.last_key_value();
+        (slow, *place.expect("a place").0)
     }
 
     fn file(&self, name: &str, content: &[u8]) -> PathBuf {
@@ -354,44 +391,37 @@ fn a_caller_that_cannot_store_the_file_does_not_use_the_share_up() {
     assert_eq!(names_in(&inbox), ["notes.txt"]);
 }
 
-/// The service drops a caller that does not say who it is, but only after five seconds. A file that
-/// arrives before that has not waited for it, and this holds on a machine of any speed.
+/// The service gives up a caller that does not say who it is, but only after five seconds, and one
+/// that has stopped reading after ten. Files that arrive before that have waited for neither, and
+/// this holds on a machine of any speed.
 #[test]
 fn a_silent_caller_and_a_slow_one_hold_nobody_up() {
+    const LARGE: usize = 8 << 20;
     let fixture = Fixture::new();
-    let seed = fixture.seed(&fixture.file("large.bin", &vec![1; 4 << 20]), 0);
+    let large = fixture.seed(&fixture.file("large.bin", &vec![1; LARGE]), 0);
     let small = fixture.seed(&fixture.file("small.bin", b"small"), 0);
     let idle = fixture.session("carol");
-    // Takes the header and one piece, then no more: the service waits for it with a full socket.
-    let mut slow = fixture.session("bob");
-    slow.run(async |cx, session| {
-        let fetch = DiscoveryRequest::ResolveAndFetch { uri: seed.clone() };
-        session.send(cx, &fetch).await.expect("send");
-        let header = session.receive_message(cx, TIMEOUT, MAX_ANSWER_BYTES).await;
-        let _: DiscoveryResponse = header.expect("a header");
-        session.send(cx, &true).await.expect("send");
-    });
-    fixture.wait_for_downloads(1);
     let carol = fixture.client("carol");
     let overtaken = (0..5).any(|round| {
+        let (slow, place) = fixture.stalled_download("bob", &large);
         let mut silent = TcpStream::connect(fixture.service.addr()).expect("connect");
         let inbox = fixture.inbox(&format!("inbox {round}"));
         let receipt = carol.fetch_object_verified(&small, &inbox, false);
         assert_eq!(receipt.expect("the small file").bytes_received, 5);
         silent.set_nonblocking(true).expect("a socket option");
-        // After the greeting comes nothing yet, or the end if the service has dropped it.
+        // After the greeting comes nothing yet, or the end if the service has given it up.
         let rest = silent.read_to_end(&mut Vec::new());
-        rest.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+        let silent_waits = rest.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock);
+        // The same file as the slow one.
+        let receipt = carol.fetch_object_verified(&large, &inbox, false);
+        assert_eq!(receipt.expect("the file").bytes_received, LARGE as u64);
+        let state = fixture.service.shared.state.lock();
+        let slow_waits = state.downloads.contains_key(&place);
+        drop((state, slow));
+        silent_waits && slow_waits
     });
-    assert!(overtaken, "each file came after the silent caller was gone");
-    // The same file as the slow one, which still has its place before and after.
-    fixture.wait_for_downloads(1);
-    let receipt = carol
-        .fetch_object_verified(&seed, &fixture.inbox("inbox"), false)
-        .expect("the file");
-    assert_eq!(receipt.bytes_received, 4 << 20);
-    fixture.wait_for_downloads(1);
-    drop((idle, slow));
+    assert!(overtaken, "each time one of the two was gone first");
+    drop(idle);
 }
 
 #[test]
