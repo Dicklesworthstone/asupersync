@@ -52,6 +52,10 @@ const CLASSIFIED: &[(&str, &str)] = &[
         "shared dispatcher retirement",
     ),
     ("src/runtime/mod.rs", "public re-export"),
+    (
+        "src/trace/event.rs",
+        "trace records about registrations; owns none",
+    ),
 ];
 
 fn registration_paths(root: &Path, directory: &Path, found: &mut BTreeSet<String>) {

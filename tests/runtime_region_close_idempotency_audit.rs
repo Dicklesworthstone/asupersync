@@ -95,7 +95,7 @@
 //!      if region.begin_close_without_subscriber(Some(region_reason.clone())) {
 //!          // ... emit RegionCloseBegin trace
 //!      } else if region.state() != RegionState::Closed {
-//!          region.strengthen_cancel_reason(region_reason);
+//!          region.strengthen_cancel_reason(region_reason.clone());
 //!      }
 //!      ```
 //!      The else-branch handles repeated cancel_request
@@ -386,9 +386,8 @@ fn cancel_request_falls_back_to_strengthen_when_begin_close_returns_false() {
     assert!(
         source.contains("if region.begin_close_without_subscriber(Some(region_reason.clone())) {")
             && source.contains(
-                "} else if region.state() != crate::record::region::RegionState::Closed {"
-            )
-            && source.contains("region.strengthen_cancel_reason(region_reason);"),
+                "} else if region.state() != crate::record::region::RegionState::Closed {\n                    region.strengthen_cancel_reason(region_reason.clone());"
+            ),
         "REGRESSION: cancel_request first pass no longer \
          falls back to strengthen_cancel_reason when \
          the callback-free close transition returns false. Repeated cancels with \
@@ -403,31 +402,51 @@ fn complete_close_enforces_structural_quiescence_before_final_transition() {
     // checks children, tasks, obligations, finalizers, and pending spawns.
     // Finalizers moved to a separate lock in 70a87ebf65; unapplied
     // obligations joined this gate in 81c81b4c72. Both still block close.
+    // The checks are in complete_close_inner, which the runtime's own close
+    // path shares.
     let source = read("src/record/region.rs");
-
-    let fn_marker = "pub fn complete_close(&self) -> bool {";
-    let start = source.find(fn_marker).expect("complete_close fn");
-    let body_end = source[start..]
-        .find("\n    }\n")
-        .expect("complete_close close");
-    let body = &source[start..start + body_end];
-
+    let fn_body = |fn_marker: &str| {
+        let start = source
+            .find(fn_marker)
+            .unwrap_or_else(|| panic!("missing {fn_marker}"));
+        let end = source[start..].find("\n    }\n").expect("fn close");
+        &source[start..start + end]
+    };
     assert!(
-        body.contains("inner.children.is_empty()")
-            && body.contains("inner.tasks.is_empty()")
-            && body.contains("inner.pending_obligations == 0")
-            && body.contains("inner.unapplied_obligations == 0")
-            && body.contains("self.finalizers.read().is_empty()")
-            && body.contains("self.pending_spawns.count() == 0"),
+        fn_body("pub fn complete_close(&self) -> bool {")
+            .contains("let Some(wakes) = self.complete_close_deferred_wakes() else {\n            return false;\n        };")
+            && fn_body("fn complete_close_deferred_wakes(&self)")
+                .contains("self.complete_close_inner(None)"),
+        "REGRESSION: complete_close no longer goes through \
+         complete_close_inner.",
+    );
+    let body = fn_body("fn complete_close_inner(");
+
+    // One refusal for all six, and nothing before it changes the region.
+    let gate = body
+        .find("if !(inner.children.is_empty()\n")
+        .expect("quiescence gate");
+    let refusal = gate
+        + body[gate..]
+            .find("{\n            return None;\n        }")
+            .expect("quiescence refusal");
+    let gate = &body[gate..refusal];
+    assert!(
+        gate.contains("&& inner.tasks.is_empty()\n")
+            && gate.contains("&& inner.pending_obligations == 0\n")
+            && gate.contains("&& inner.unapplied_obligations == 0\n")
+            && gate.contains("&& self.finalizers.read().is_empty()\n")
+            && gate.contains("&& self.pending_spawns.count() == 0)\n")
+            && !gate.contains("||"),
         "REGRESSION: complete_close no longer enforces \
          structural quiescence (children/tasks/obligations/\
          finalizers/pending spawns all empty). A region could be Closed \
          while live work persists.",
     );
 
-    // The transition is also CAS-protected.
+    // The transition is also CAS-protected, and comes after the gate.
     assert!(
-        body.contains(".transition(RegionState::Finalizing, RegionState::Closed)"),
+        body[refusal..].contains(".transition(RegionState::Finalizing, RegionState::Closed)"),
         "REGRESSION: complete_close no longer uses atomic \
          transition for the Finalizing → Closed flip. \
          Repeated complete_close calls would race.",

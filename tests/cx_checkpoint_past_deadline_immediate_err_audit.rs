@@ -283,7 +283,9 @@ fn checkpoint_slow_path_publishes_deadline_self_cancel_with_release() {
         body.contains("if let Some((reason, _, _)) = &budget_exhaustion {")
             && body.contains("inner.set_cancel_requested(true);")
             && task_context.contains("self.publish_cancel_requested(value);")
-            && task_context.contains(".store(value, std::sync::atomic::Ordering::Release);"),
+            && task_context.contains(
+                ".cancellation\n            .store(value, crate::sync::atomic::Ordering::Release);"
+            ),
         "REGRESSION: checkpoint slow path no longer publishes \
          the budget-exhaustion self-cancel. Past-deadline is \
          detected once but not converted to a structural \

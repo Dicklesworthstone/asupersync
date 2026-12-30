@@ -174,7 +174,9 @@ fn checkpoint_fast_path_queries_stable_cancellation_envelope_first() {
         .find("let cancelled = guard.is_cancel_requested();")
         .expect("stable cancellation query in checkpoint body");
     assert!(
-        task_context.contains("self.fast_cancel.load(std::sync::atomic::Ordering::Acquire)"),
+        task_context.contains(
+            ".fast_cancel\n                .load(crate::sync::atomic::Ordering::Acquire)"
+        ),
         "REGRESSION: compatibility-aware cancellation query no longer uses Acquire ordering"
     );
 
@@ -356,8 +358,11 @@ fn checkpoint_acquire_release_pairing_documented() {
     );
 
     assert!(
-        task_context.contains("self.fast_cancel.load(std::sync::atomic::Ordering::Acquire)")
-            && task_context.contains(".store(value, std::sync::atomic::Ordering::Release)"),
+        task_context.contains(
+            ".fast_cancel\n                .load(crate::sync::atomic::Ordering::Acquire)"
+        ) && task_context.contains(
+            ".cancellation\n            .store(value, crate::sync::atomic::Ordering::Release);"
+        ),
         "REGRESSION: the compatibility-aware cancellation query/publisher \
          no longer uses an Acquire/Release pair. Cancel propagation across \
          threads is no longer guaranteed.",

@@ -247,8 +247,8 @@ fn scope_region_with_budget_calls_create_child_region_for_arena_alloc() {
     assert!(
         body.contains("state.create_child_region_with_capability_budget_and_priority(")
             && body.contains("self.region,")
-            && body.contains("admission.budget,")
-            && body.contains("admission.capability_budget,")
+            && body.contains("self.budget.meet(admission.budget),")
+            && body.contains("self.capability_budget.meet(admission.capability_budget),")
             && body.contains("admission.priority,"),
         "REGRESSION: Scope::region child-admission path no \
          longer calls create_child_region_with_capability_\
@@ -353,7 +353,7 @@ fn scope_region_outcome_drives_post_close_action() {
     let body = &source[start..safe_end];
 
     assert!(
-        body.contains("Outcome::Ok(_) => {")
+        body.contains("Outcome::Ok(_) => state.region(child_region)")
             && body.contains("Outcome::Cancelled(reason) => {")
             && body.contains("Outcome::Err(_) | Outcome::Panicked(_) => {"),
         "REGRESSION: region_with_child_admission no longer \
@@ -414,7 +414,7 @@ fn region_runner_drop_cancels_child_only_for_scope_region_path() {
             && body.contains("state.defer_cancel_dispatch(effects);")
             && !body.contains(".dispatch()")
             && !body.contains("wake_by_ref(")
-            && body.contains("region.begin_close(None);")
+            && body.contains("region.begin_close(None)")
             && body.contains("state.advance_region_state(self.child_region);"),
         "REGRESSION: RegionRunner::Drop no longer cleans up \
          the child region through the deferred effects queue. Dropping a region future before \

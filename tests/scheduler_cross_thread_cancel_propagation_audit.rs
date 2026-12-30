@@ -134,8 +134,8 @@ fn cx_inner_cancellation_envelope_is_stable_arc_for_cross_thread_sharing() {
     let source = read("src/types/task_context.rs");
 
     assert!(
-        source.contains("pub(crate) type CxCancellationState = std::sync::atomic::AtomicBool;",)
-            && source.contains("pub fast_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>",)
+        source.contains("pub(crate) type CxCancellationState = crate::sync::atomic::AtomicBool;",)
+            && source.contains("pub fast_cancel: std::sync::Arc<crate::sync::atomic::AtomicBool>",)
             && source.contains("cancellation: std::sync::Arc<CxCancellationState>,")
             && source.contains("let fast_cancel = std::sync::Arc::clone(&cancellation);")
             && source.contains("pub(crate) fn cancellation_state(&self)")
@@ -158,7 +158,9 @@ fn request_cancel_with_budget_publishes_stable_envelope_with_release() {
     assert!(
         source.contains("guard.set_cancel_requested(true);")
             && task_context.contains("self.publish_cancel_requested(value);")
-            && task_context.contains(".store(value, std::sync::atomic::Ordering::Release);"),
+            && task_context.contains(
+                ".cancellation\n            .store(value, crate::sync::atomic::Ordering::Release);"
+            ),
         "REGRESSION: task.rs request_cancel_with_budget no \
          longer publishes stable cancellation with Release ordering. \
          Without it, a task on worker-A may never observe a \
@@ -167,6 +169,7 @@ fn request_cancel_with_budget_publishes_stable_envelope_with_release() {
 
     // Forbid Relaxed publication.
     let suspect_relaxed = [
+        ".store(value, crate::sync::atomic::Ordering::Relaxed)",
         ".store(value, std::sync::atomic::Ordering::Relaxed)",
         ".store(value, Ordering::Relaxed)",
     ];
@@ -192,7 +195,9 @@ fn cx_checkpoint_observes_stable_envelope_with_acquire_load() {
 
     assert!(
         source.contains("let cancelled = guard.is_cancel_requested();")
-            && task_context.contains("self.fast_cancel.load(std::sync::atomic::Ordering::Acquire)"),
+            && task_context.contains(
+                ".fast_cancel\n                .load(crate::sync::atomic::Ordering::Acquire)"
+            ),
         "REGRESSION: cx.checkpoint() no longer reads stable cancellation \
          with Acquire ordering. Without it, the Release-Acquire \
          pair is broken — cross-thread cancel propagation has \

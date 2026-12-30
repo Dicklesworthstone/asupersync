@@ -138,8 +138,9 @@ fn cx_checkpoint_fast_path_queries_stable_envelope_with_acquire() {
 
     assert!(
         source.contains("let cancelled = guard.is_cancel_requested();")
+            && task_context.contains("self.cancel_requested\n            || self\n")
             && task_context.contains(
-                "self.cancel_requested || self.fast_cancel.load(std::sync::atomic::Ordering::Acquire)",
+                ".fast_cancel\n                .load(crate::sync::atomic::Ordering::Acquire)",
             ),
         "REGRESSION: cx.checkpoint() no longer reads \
          the stable cancellation envelope with Acquire ordering. Without it, the \

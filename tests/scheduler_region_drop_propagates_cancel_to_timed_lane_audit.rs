@@ -335,7 +335,9 @@ fn cx_checkpoint_observes_cancel_via_stable_envelope() {
 
     assert!(
         body.contains("let cancelled = guard.is_cancel_requested();")
-            && task_context.contains("self.fast_cancel.load(std::sync::atomic::Ordering::Acquire)"),
+            && task_context.contains(
+                ".fast_cancel\n                .load(crate::sync::atomic::Ordering::Acquire)"
+            ),
         "REGRESSION: cx.checkpoint() no longer reads the \
          stable cancellation envelope with Acquire ordering. This is \
          the path that observes the cancel request set by \
@@ -371,7 +373,9 @@ fn request_cancel_with_budget_publishes_stable_envelope_release() {
         assert!(
             body.contains("guard.set_cancel_requested(true);")
                 && task_context.contains("self.publish_cancel_requested(value);")
-                && task_context.contains(".store(value, std::sync::atomic::Ordering::Release);"),
+                && task_context.contains(
+                    ".cancellation\n            .store(value, crate::sync::atomic::Ordering::Release);"
+                ),
             "REGRESSION: request_cancel_with_budget no longer \
              publishes cancellation with Release ordering. \
              Without the release-acquire pair, the task's \

@@ -231,7 +231,9 @@ fn checkpoint_slow_path_publishes_self_cancel_on_exhaustion() {
             && task_context.contains("pub(crate) fn set_cancel_requested(&mut self, value: bool)")
             && task_context.contains("self.cancel_requested = value;")
             && task_context.contains("self.publish_cancel_requested(value);")
-            && task_context.contains(".store(value, std::sync::atomic::Ordering::Release);"),
+            && task_context.contains(
+                ".cancellation\n            .store(value, crate::sync::atomic::Ordering::Release);"
+            ),
         "REGRESSION: checkpoint slow path no longer publishes \
          the self-cancel on budget exhaustion. The exhaustion \
          is detected once but not converted into a structural \

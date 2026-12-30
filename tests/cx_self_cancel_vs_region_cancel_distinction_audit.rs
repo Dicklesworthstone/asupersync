@@ -262,16 +262,22 @@ fn cx_cancel_with_self_cancel_path_exists() {
 
 #[test]
 fn cancel_with_only_mutates_self_inner_not_region_tree() {
-    // Pin: cancel_with's body mutates self.inner.write()
-    // — ONE CxInner. It does NOT walk the region tree.
+    // Pin: cancel_with mutates self.inner.write() — ONE
+    // CxInner. It does NOT walk the region tree. The write
+    // sits in publish_local_cancellation, so both bodies count.
     let source = read("src/cx/cx.rs");
-
-    let fn_marker = "pub fn cancel_with(&self, kind: CancelKind, message: Option<&'static str>) {";
-    let pos = source.find(fn_marker).expect("cancel_with fn");
-    let body_window = &source[pos..pos + 1500];
+    let body = |marker: &str| {
+        let start = source.find(marker).expect(marker);
+        let end = source[start..].find("\n    }\n").expect(marker);
+        &source[start..start + end]
+    };
+    let cancel_with =
+        body("pub fn cancel_with(&self, kind: CancelKind, message: Option<&'static str>) {");
+    let publish = body("fn publish_local_cancellation(");
 
     assert!(
-        body_window.contains("self.inner.write()"),
+        cancel_with.contains("self.publish_local_cancellation(")
+            && publish.contains("self.inner.write()"),
         "REGRESSION: cancel_with no longer acquires \
          self.inner.write(). The per-Cx mutation path \
          is broken.",
@@ -284,7 +290,7 @@ fn cancel_with_only_mutates_self_inner_not_region_tree() {
     ];
     for pat in &suspect_propagation {
         assert!(
-            !body_window.contains(pat),
+            !cancel_with.contains(pat) && !publish.contains(pat),
             "REGRESSION: cancel_with body contains \
              `{pat}` — self-cancel is now propagating to \
              siblings/descendants. The per-task isolation \

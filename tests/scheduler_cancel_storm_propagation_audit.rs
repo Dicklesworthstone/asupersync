@@ -124,7 +124,9 @@ fn request_cancel_with_budget_avoids_global_task_or_region_scans() {
     assert!(
         body.contains("guard.set_cancel_requested(true);")
             && task_context.contains("self.publish_cancel_requested(value);")
-            && task_context.contains(".store(value, std::sync::atomic::Ordering::Release);")
+            && task_context.contains(
+                ".cancellation\n            .store(value, crate::sync::atomic::Ordering::Release);"
+            )
             && body.contains("guard.cancel_waker_snapshot()"),
         "REGRESSION: request_cancel_with_budget no longer \
          exposes the stable cancellation Release publisher and explicit \
@@ -218,7 +220,7 @@ fn cancellation_envelope_is_stable_arc_for_single_release_publish() {
     let source = read("src/types/task_context.rs");
 
     assert!(
-        source.contains("pub(crate) type CxCancellationState = std::sync::atomic::AtomicBool;",)
+        source.contains("pub(crate) type CxCancellationState = crate::sync::atomic::AtomicBool;",)
             && source.contains("cancellation: std::sync::Arc<CxCancellationState>,")
             && source.contains("std::sync::Arc::clone(&self.cancellation)"),
         "REGRESSION: CxInner cancellation is no longer a private stable \

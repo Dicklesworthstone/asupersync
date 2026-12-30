@@ -338,8 +338,15 @@ fn catch_unwind_err_arm_disables_adaptive_epoch_credit_on_panic() {
     // wrong reason.
     let source = read("src/runtime/scheduler/three_lane.rs");
 
-    let err_marker = "Err(payload) => {";
-    let pos = source.find(err_marker).expect("Err arm marker");
+    // The file has other `Err(payload)` arms, so look behind
+    // the flag's declaration in the worker's execute().
+    let flag = source
+        .find("let mut credit_adaptive_epoch = true;")
+        .expect("credit_adaptive_epoch declaration");
+    let pos = flag
+        + source[flag..]
+            .find("Err(payload) => {")
+            .expect("Err arm marker");
     let window_end = (pos + 4000).min(source.len());
     let safe_end = source
         .char_indices()
@@ -437,16 +444,12 @@ fn factory_panic_path_resumes_unwind_only_after_region_cleanup() {
         .find("std::panic::resume_unwind(payload);")
         .expect("factory-panic resume_unwind");
 
-    // Look at the ~3000 bytes BEFORE resume_unwind for the
-    // cleanup sequence (~60 lines back covers the full
-    // pre-resume cleanup chain at scope.rs:905-938).
-    let cleanup_start = resume_idx.saturating_sub(3000);
-    let safe_start = source
-        .char_indices()
-        .map(|(i, _)| i)
-        .find(|&i| i >= cleanup_start)
-        .unwrap_or(cleanup_start);
-    let preamble = &source[safe_start..resume_idx];
+    // Look at everything the function does BEFORE
+    // resume_unwind.
+    let fn_start = source[..resume_idx]
+        .rfind("async fn region_with_child_admission<P2, F, Fut, T, Caps>(")
+        .expect("region_with_child_admission fn");
+    let preamble = &source[fn_start..resume_idx];
 
     assert!(
         preamble
@@ -461,7 +464,7 @@ fn factory_panic_path_resumes_unwind_only_after_region_cleanup() {
     );
 
     assert!(
-        preamble.contains("region.begin_close(None);"),
+        preamble.contains("region.begin_close(None)"),
         "REGRESSION: factory-panic path no longer transitions \
          the child region to Closing before resume_unwind. \
          The region remains Open during unwind — invariant \

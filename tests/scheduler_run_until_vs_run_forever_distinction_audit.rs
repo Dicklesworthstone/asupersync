@@ -211,10 +211,13 @@ fn run_once_dispatches_exactly_one_task_and_returns_bool() {
     let body_end = source[start..].find("\n    }\n").expect("run_once close");
     let body = &source[start..start + body_end];
 
+    // It takes one task (looking once more after it queued
+    // finalizers) and executes in one place, then returns.
     assert!(
-        body.contains("if let Some(task) = self.next_task() {")
-            && body.contains("self.execute(task);")
-            && body.contains("return true;"),
+        body.contains("let task = self.next_task().or_else(|| {")
+            && body.contains("if let Some(task) = task {\n            self.execute(task);\n")
+            && body.matches("self.execute(").count() == 1
+            && body[body.find("self.execute(").unwrap_or(0)..].contains("return true;"),
         "REGRESSION: run_once no longer dispatches a single \
          task and returns true. Either it returns false \
          spuriously or it dispatches multiple tasks — \
@@ -222,7 +225,7 @@ fn run_once_dispatches_exactly_one_task_and_returns_bool() {
     );
 
     // Forbid loops in run_once that would dispatch multiple.
-    let suspect_multiple_dispatch = ["while let Some(task) = self.next_task()", "loop {"];
+    let suspect_multiple_dispatch = ["while ", "loop {"];
     for pat in &suspect_multiple_dispatch {
         assert!(
             !body.contains(pat),

@@ -15,7 +15,8 @@
 //!   its layer:
 //!
 //!   1. **`TaskHandle` drop alone — DETACHED** (task continues
-//!      running). TaskHandle has NO Drop impl. Dropping the
+//!      running). TaskHandle's Drop impl only clears the waker
+//!      an unfinished join left behind. Dropping the
 //!      handle without joining lets the spawned task keep
 //!      running until completion. This matches asupersyncs
 //!      documented "spawn-then-detach" pattern for fire-
@@ -46,20 +47,16 @@
 //!
 //!   The chain:
 //!
-//!   1. **TaskHandle struct has no Drop impl** (runtime/
-//!      task_handle.rs:62-71): four fields (task_id,
-//!      receiver, inner, terminal_consumed). No Drop fires
-//!      when TaskHandle is dropped. Detached.
+//!   1. **TaskHandle::Drop requests no cancellation** (runtime/
+//!      task_handle.rs): it calls `clear_waker` on the handle's
+//!      retirement barrier and nothing else. Detached.
 //!
-//!   2. **JoinFuture::Drop aborts unless defused** (task_handle.rs:
-//!      337-353):
+//!   2. **JoinFuture::Drop aborts unless defused** (runtime/
+//!      task_handle.rs):
 //!      ```ignore
-//!      impl<T> Drop for JoinFuture<'_, T> {
+//!      impl<T, Caps> Drop for JoinFuture<'_, T, Caps> {
 //!          fn drop(&mut self) {
-//!              if !*self.terminal_state && !self.drop_abort_defused {
-//!                  if self.inner.receiver_finished() {
-//!                      return;
-//!                  }
+//!              if !*self.terminal_state && !self.drop_abort_defused && !self.inner.receiver_finished() {
 //!                  if let Some(reason) = self.drop_reason.take() {
 //!                      self.abort_with_reason(reason);
 //!                  } else {
@@ -75,8 +72,8 @@
 //!      landed in the channel and should not receive a spurious
 //!      cancel reason.
 //!
-//!   3. **RegionRunner::Drop cancels region** (cx/scope.rs:
-//!      181-192):
+//!   3. **RegionRunner::Drop cancels region** (cx/scope.rs,
+//!      without the trace record of the close):
 //!      ```ignore
 //!      impl<Fut> Drop for RegionRunner<'_, Fut> {
 //!          fn drop(&mut self) {
@@ -128,7 +125,7 @@
 //! docstring or behavioral test).
 //!
 //! A regression that:
-//!   - added a Drop impl to TaskHandle that aborts the
+//!   - made TaskHandle's Drop impl abort the
 //:     task (would conflate handle-drop with active-cancel
 //!     — fire-and-forget tasks would be cancelled when the
 //!     parent stops holding the handle),
@@ -153,29 +150,39 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(&path).expect("read source file")
 }
 
+const JOIN_FUTURE_DROP: &str = "impl<T, Caps> Drop for JoinFuture<'_, T, Caps> {";
+
 #[test]
-fn task_handle_has_no_drop_impl_detached_semantics() {
-    // Pin (link 1): TaskHandle has no `impl Drop for
-    // TaskHandle`. Dropping the handle without joining is
-    // a no-op — the task continues running.
+fn task_handle_drop_only_clears_its_waker_and_detaches() {
+    // Pin (link 1): dropping the handle without joining
+    // leaves the task running. The Drop impl clears the
+    // waker of an unfinished join and has no path to a
+    // cancellation request.
     let source = read("src/runtime/task_handle.rs");
 
-    let suspect_drop_impls = [
-        "impl<T> Drop for TaskHandle<T> {",
-        "impl Drop for TaskHandle {",
-    ];
-    for pat in &suspect_drop_impls {
+    let start = source
+        .find("impl<T> Drop for TaskHandle<T> {")
+        .expect("TaskHandle Drop impl");
+    let body_end = source[start..]
+        .find("\n}\n")
+        .expect("TaskHandle Drop close");
+    let body = &source[start..start + body_end];
+
+    assert!(
+        body.contains("active.clear_waker();"),
+        "REGRESSION: TaskHandle::Drop no longer clears the \
+         waker that an unfinished join left on the barrier.",
+    );
+    for pat in ["abort", "cancel", "enqueue"] {
         assert!(
-            !source.contains(pat),
-            "REGRESSION: TaskHandle now has a Drop impl \
-             (`{pat}`). The detached-on-drop semantic is \
+            !body.contains(pat),
+            "REGRESSION: TaskHandle::Drop now names `{pat}`. \
+             The detached-on-drop semantic is \
              broken — fire-and-forget tasks would be \
              cancelled when the parent drops the handle.",
         );
     }
 
-    // Confirm TaskHandle is just a struct definition with
-    // no Drop.
     assert!(
         source.contains("pub struct TaskHandle<T> {"),
         "REGRESSION: TaskHandle struct is gone. The handle-\
@@ -191,7 +198,7 @@ fn join_future_has_drop_impl_that_aborts_unless_defused() {
     let source = read("src/runtime/task_handle.rs");
 
     assert!(
-        source.contains("impl<T> Drop for JoinFuture<'_, T> {"),
+        source.contains(JOIN_FUTURE_DROP),
         "REGRESSION: JoinFuture::Drop impl is gone. \
          handle.join(cx).await is no longer cancel-safe — \
          dropping the await orphans the task.",
@@ -205,8 +212,7 @@ fn join_future_drop_checks_terminal_state_before_aborting() {
     // dont stamp a spurious cancel reason.
     let source = read("src/runtime/task_handle.rs");
 
-    let impl_marker = "impl<T> Drop for JoinFuture<'_, T> {";
-    let start = source.find(impl_marker).expect("JoinFuture Drop impl");
+    let start = source.find(JOIN_FUTURE_DROP).expect("JoinFuture Drop impl");
     let body_end = source[start..]
         .find("\n}\n")
         .expect("JoinFuture Drop close");
@@ -228,8 +234,7 @@ fn join_future_drop_checks_drop_abort_defused_for_internal_combinators() {
     // first_ok) defuse to take ownership of the result.
     let source = read("src/runtime/task_handle.rs");
 
-    let impl_marker = "impl<T> Drop for JoinFuture<'_, T> {";
-    let start = source.find(impl_marker).expect("JoinFuture Drop impl");
+    let start = source.find(JOIN_FUTURE_DROP).expect("JoinFuture Drop impl");
     let body_end = source[start..]
         .find("\n}\n")
         .expect("JoinFuture Drop close");
@@ -257,18 +262,17 @@ fn join_future_drop_checks_drop_abort_defused_for_internal_combinators() {
 fn join_future_drop_checks_receiver_finished_before_stamping_abort() {
     // Pin (link 2 guard c): JoinFuture::Drop checks
     // self.inner.receiver_finished(). If the result
-    // already landed, return without stamping.
+    // already landed, nothing is stamped.
     let source = read("src/runtime/task_handle.rs");
 
-    let impl_marker = "impl<T> Drop for JoinFuture<'_, T> {";
-    let start = source.find(impl_marker).expect("JoinFuture Drop impl");
+    let start = source.find(JOIN_FUTURE_DROP).expect("JoinFuture Drop impl");
     let body_end = source[start..]
         .find("\n}\n")
         .expect("JoinFuture Drop close");
     let body = &source[start..start + body_end];
 
     assert!(
-        body.contains("if self.inner.receiver_finished() {") && body.contains("return;"),
+        body.contains("&& !self.inner.receiver_finished() {"),
         "REGRESSION: JoinFuture::Drop no longer checks \
          receiver_finished. A late-drop after the result \
          landed would silently overwrite the success \
@@ -284,8 +288,7 @@ fn join_future_drop_uses_drop_reason_when_available_else_user_abort() {
     // is User-kind for documented JoinFuture-drop case.
     let source = read("src/runtime/task_handle.rs");
 
-    let impl_marker = "impl<T> Drop for JoinFuture<'_, T> {";
-    let start = source.find(impl_marker).expect("JoinFuture Drop impl");
+    let start = source.find(JOIN_FUTURE_DROP).expect("JoinFuture Drop impl");
     let body_end = source[start..]
         .find("\n}\n")
         .expect("JoinFuture Drop close");
@@ -332,7 +335,7 @@ fn region_runner_drop_cancels_child_region_for_structured_concurrency() {
     );
 
     assert!(
-        body.contains("region.begin_close(None);"),
+        body.contains("region.begin_close(None)"),
         "REGRESSION: RegionRunner::Drop no longer transitions \
          the region to Closing. Region stays Open under \
          pre-completion drop.",
@@ -428,7 +431,7 @@ fn join_future_struct_has_terminal_state_drop_abort_defused_drop_reason_fields()
     // documented Drop semantics.
     let source = read("src/runtime/task_handle.rs");
 
-    let struct_marker = "pub struct JoinFuture<'a, T> {";
+    let struct_marker = "pub struct JoinFuture<'a, T, Caps = crate::cx::cap::All> {";
     let start = source.find(struct_marker).expect("JoinFuture struct");
     let body_end = source[start..].find("\n}\n").expect("JoinFuture close");
     let body = &source[start..start + body_end];

@@ -216,7 +216,10 @@ fn descendant_propagation_does_not_strip_parent_message() {
     // E2 S4c-2c-ii/iv (br-asupersync-m9wsza): anchor at the core.
     let fn_marker = "fn cancel_request_in(";
     let pos = source.find(fn_marker).expect("cancel_request_in core");
-    let body_window = &source[pos..pos + 8000];
+    let body_end = source[pos..]
+        .find("\n    }\n")
+        .expect("cancel_request_in close");
+    let body_window = &source[pos..pos + body_end];
 
     assert!(
         body_window.contains("with_cause_limited(parent_reason"),
@@ -228,7 +231,9 @@ fn descendant_propagation_does_not_strip_parent_message() {
     // Parent's reason is cloned (`r.clone()`) into the
     // chain map — preserves the message.
     assert!(
-        body_window.contains("Some(r) => r.clone()"),
+        body_window.contains(
+            "let parent_reason = match region_reasons.get(&parent_id) {\n                    Some((r, _)) => r.clone(),"
+        ),
         "REGRESSION: parent's reason no longer cloned into \
          the chain map. Message propagation broken.",
     );

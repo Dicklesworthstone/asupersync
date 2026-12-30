@@ -359,13 +359,10 @@ fn spawn_local_schedules_via_worker_local_queue_non_stealable() {
     let start = source
         .find(fn_marker)
         .expect("drain_local_spawn_admissions fn");
-    let window_end = (start + 5000).min(source.len());
-    let safe_end = source
-        .char_indices()
-        .map(|(i, _)| i)
-        .rfind(|&i| i <= window_end)
-        .unwrap_or(window_end);
-    let body = &source[start..safe_end];
+    let body_end = source[start..]
+        .find("\n    }\n")
+        .expect("drain_local_spawn_admissions close");
+    let body = &source[start..start + body_end];
 
     assert!(
         body.contains("crate::runtime::local::store_local_task(task_id, stored);")

@@ -15,6 +15,10 @@
 //!   no bounded capacity, no rejection on saturation, and no
 //!   panic. The only non-queue path is post-shutdown, which
 //!   returns an already-cancelled handle (graceful, no panic).
+//!   A caller can opt into a limit with `BlockingAdmissionPolicy`
+//!   (`with_config_and_policies`); a full pool of that kind
+//!   returns the same cancelled handle. This audit is about the
+//!   default, `BlockingAdmissionPolicy::Unbounded`.
 //!
 //!   Audit chain:
 //!
@@ -35,14 +39,13 @@
 //!      `notify_one()` so an idle thread can pick up the task,
 //!      and returns the handle.
 //!
-//!   3. **`try_enqueue_task`** (blocking_pool.rs:629-637)
+//!   3. **`try_enqueue_task`**, with the default admission policy,
 //!      ALWAYS pushes to the queue unless shutdown:
 //!        ```ignore
 //!        fn try_enqueue_task(inner, task) -> bool {
 //!            let _guard = inner.mutex.lock();
-//!            if inner.shutdown.load(Acquire) { return false; }
-//!            inner.queue.push(task);
-//!            inner.pending_count.fetch_add(1, Relaxed);
+//!            if inner.admission.refusal(inner, None).is_some() { return false; }
+//!            enqueue_task_locked(inner, task); // counts it, then queue.push(task)
 //!            true
 //!        }
 //!        ```
@@ -148,36 +151,77 @@ fn blocking_pool_uses_unbounded_segqueue_for_task_storage() {
 #[test]
 fn try_enqueue_task_pushes_unconditionally_unless_shutdown() {
     // Pin AUDIT-CRITICAL: try_enqueue_task pushes to the
-    // queue unless the pool is shutdown. There is NO
-    // capacity check, NO retry loop, NO panic. The only
-    // false-return is the shutdown branch.
+    // queue unless the pool's admission policy refuses, and
+    // the default policy refuses only after shutdown. There
+    // is NO capacity check here, NO retry loop, NO panic.
+    // saturated_pool_queues_overflow_spawns_without_panic
+    // and spawn_after_shutdown_returns_cancelled_handle_no_panic
+    // below run both cases.
     let source = read_blocking_pool_source();
-
-    let fn_marker =
-        "fn try_enqueue_task(inner: &Arc<BlockingPoolInner>, task: BlockingTask) -> bool {";
-    let start = source.find(fn_marker).expect("try_enqueue_task fn");
-    let body_end = source[start..]
-        .find("\n}\n")
-        .expect("try_enqueue_task close");
-    let body = &source[start..start + body_end];
+    let fn_body = |fn_marker: &str| {
+        let start = source
+            .find(fn_marker)
+            .unwrap_or_else(|| panic!("missing {fn_marker}"));
+        let end = source[start..].find("\n}\n").expect("fn close");
+        &source[start..start + end]
+    };
+    let body = fn_body(
+        "fn try_enqueue_task(inner: &Arc<BlockingPoolInner>, task: BlockingTask) -> bool {",
+    );
+    let push = fn_body("fn enqueue_task_locked(inner: &BlockingPoolInner, task: BlockingTask) {");
 
     assert!(
-        body.contains("inner.queue.push(task);"),
+        body.contains("enqueue_task_locked(inner, task);\n    true")
+            && push.ends_with("inner.queue.push(task);"),
         "REGRESSION: try_enqueue_task no longer pushes via \
          inner.queue.push(task). Without the unconditional \
          push, saturated pools would have to apply some \
-         other policy.\n\nfn body:\n{body}",
+         other policy.\n\nfn bodies:\n{body}\n{push}",
     );
 
-    // The only false-return is the shutdown branch.
+    // The only false-return is the policy's refusal.
     assert!(
-        body.contains("if inner.shutdown.load(Ordering::Acquire) {")
-            && body.contains("return false;"),
-        "REGRESSION: try_enqueue_task no longer has the \
-         shutdown guard `if inner.shutdown.load(Acquire) {{ \
-         return false; }}`. This is the ONLY legitimate \
-         false-return — it's how post-shutdown spawns get \
-         gracefully rejected.",
+        body.contains(
+            "if inner.admission.refusal(inner, None).is_some() {\n        return false;\n    }"
+        ) && body.matches("return").count() == 1,
+        "REGRESSION: try_enqueue_task no longer returns false \
+         exactly when the admission policy refuses. That is the \
+         ONLY legitimate false-return — it's how post-shutdown \
+         spawns get gracefully rejected.\n\nfn body:\n{body}",
+    );
+
+    // Pools get the policy that never refuses for lack of room
+    // unless their creator asks for a limit.
+    let constructor = source
+        .find("pub fn with_config_and_queue_policy(")
+        .expect("explicit-policy constructor");
+    let constructor_end = source[constructor..]
+        .find("\n    }\n")
+        .expect("explicit-policy constructor close");
+    assert!(
+        source[constructor..constructor + constructor_end]
+            .contains("BlockingAdmissionPolicy::Unbounded,"),
+        "REGRESSION: the constructors without an admission \
+         policy no longer create an unbounded pool.",
+    );
+    let admission =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/runtime/blocking_admission.rs");
+    let admission = std::fs::read_to_string(admission).expect("read blocking_admission.rs");
+    let refusal = admission
+        .find("pub(super) fn refusal(")
+        .expect("BlockingAdmission::refusal");
+    let refusal_end = admission[refusal..]
+        .find("\n    }\n")
+        .expect("refusal close");
+    let refusal = &admission[refusal..refusal + refusal_end];
+    assert!(
+        refusal.contains(
+            "if inner.shutdown.load(Ordering::Acquire) {\n            return Some(BlockingSpawnErrorKind::Shutdown);\n        }"
+        ) && refusal.contains(
+            "BlockingAdmissionPolicy::Unbounded | BlockingAdmissionPolicy::Forbidden => {}\n        }\n        None"
+        ) && refusal.matches("Unbounded").count() == 1,
+        "REGRESSION: an unbounded pool can refuse work for \
+         another reason than its shutdown.\n\nfn body:\n{refusal}",
     );
 
     // Forbid capacity / saturation rejection logic.
@@ -190,7 +234,7 @@ fn try_enqueue_task_pushes_unconditionally_unless_shutdown() {
     ];
     for pat in &suspect_rejection_patterns {
         assert!(
-            !body.contains(pat),
+            !body.contains(pat) && !push.contains(pat),
             "REGRESSION: try_enqueue_task now contains \
              `{pat}` — a saturation-based rejection. The \
              audit invariant requires queue-without-\

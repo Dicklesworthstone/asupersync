@@ -196,11 +196,12 @@ fn checkpoint_fast_path_reads_cancel_via_acquire_load() {
     assert!(
         body.contains("let cancelled = guard.is_cancel_requested();")
             && task_context.contains("pub(crate) fn is_cancel_requested(&self) -> bool")
+            && task_context.contains("self.cancel_requested\n            || self\n")
             && task_context.contains(
-                "self.cancel_requested || self.fast_cancel.load(std::sync::atomic::Ordering::Acquire)"
+                ".fast_cancel\n                .load(crate::sync::atomic::Ordering::Acquire)"
             )
             && set_body.contains(
-                "self.fast_cancel\n            .store(value, std::sync::atomic::Ordering::Release);"
+                ".fast_cancel\n            .store(value, crate::sync::atomic::Ordering::Release);"
             ),
         "REGRESSION: fast-path cancel check no longer uses \
          Acquire ordering. A concurrently-set cancel may \

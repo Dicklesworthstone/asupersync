@@ -186,9 +186,12 @@ fn sleep_poll_with_time_uses_exact_nanosecond_comparison() {
     // `now >= self.deadline` — an exact nanosecond comparison.
     // A regression to `now / 1ms >= deadline / 1ms` would
     // round both sides, eliminating the sub-ms fast path.
+    // The comparison is in poll_with_observed_time, which
+    // poll_with_time and Future::poll both call.
     let source = read("src/time/sleep.rs");
 
-    let fn_marker = "pub fn poll_with_time(&self, now: Time) -> Poll<()> {";
+    let fn_marker =
+        "fn poll_with_observed_time(&self, now: Time, explicit_clock: bool) -> Poll<()> {";
     let start = source.find(fn_marker).expect("poll_with_time fn");
     let body_end = source[start..]
         .find("\n    }\n")

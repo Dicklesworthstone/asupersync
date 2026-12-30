@@ -259,7 +259,9 @@ fn checkpoint_sets_cancel_state_on_exhaustion() {
     assert!(
         body_window.contains("inner.set_cancel_requested(true);")
             && task_context.contains("self.publish_cancel_requested(value);")
-            && task_context.contains(".store(value, std::sync::atomic::Ordering::Release);"),
+            && task_context.contains(
+                ".cancellation\n            .store(value, crate::sync::atomic::Ordering::Release);"
+            ),
         "REGRESSION: checkpoint no longer sets cancel state \
          on budget exhaustion. Exhausted budgets won't \
          produce Err.",

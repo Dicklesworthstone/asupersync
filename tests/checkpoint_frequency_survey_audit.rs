@@ -44,26 +44,26 @@
 //!
 //! ┌──────────────────────────────────────────────────────┐
 //! │ 4. jetstream.rs::Consumer::pull_with_timeout         │
-//! │    (src/messaging/jetstream.rs:1295)                 │
-//! │    `cx.checkpoint()?` at fn entry.                   │
-//! │    Outer loop yields via `client.process(cx).await`. │
-//! │    Inner while loop drains ≤MAX_PULL_BATCH (1024)    │
-//! │    cached messages — sub-millisecond at typical      │
-//! │    payload sizes.                                    │
+//! │    (src/messaging/jetstream.rs, jetstream_pull.rs)   │
+//! │    `nats_io` checks for cancellation before any      │
+//! │    admission, and again on every poll of each        │
+//! │    message it waits for.                             │
+//! │    At most MAX_PULL_BATCH (1024) messages per call.  │
 //! │    Verdict: SOUND.                                   │
 //! └──────────────────────────────────────────────────────┘
 //!
 //! ┌──────────────────────────────────────────────────────┐
 //! │ 5. kafka.rs::Producer::send                          │
-//! │    (src/messaging/kafka.rs:1366)                     │
-//! │    `cx.checkpoint()?` at fn entry.                   │
+//! │    (src/messaging/kafka.rs)                          │
+//! │    `cx.checkpoint()?` is the first statement of      │
+//! │    `send_request`, which every send method calls.    │
 //! │    Single-message send; no compute-heavy loop.       │
 //! │    Verdict: SOUND.                                   │
 //! └──────────────────────────────────────────────────────┘
 //!
 //! ┌──────────────────────────────────────────────────────┐
 //! │ 6. http/h1/server.rs::serve_with_peer_addr           │
-//! │    (src/http/h1/server.rs:486)                       │
+//! │    (src/http/h1/server.rs, serve_connection_using)   │
 //! │    `Cx::with_current(|cx| cx.checkpoint().is_err())` │
 //! │    at the top of EVERY per-request loop iteration.   │
 //! │    Per-request granularity matches the natural unit  │
@@ -117,6 +117,24 @@ use std::path::PathBuf;
 fn read(rel: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
     std::fs::read_to_string(&path).expect("read source file")
+}
+
+/// The method that starts at the first `marker`.
+fn method<'a>(source: &'a str, marker: &str) -> &'a str {
+    let start = source
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing {marker}"));
+    let end = source[start..].find("\n    }\n").expect("method close");
+    &source[start..start + end]
+}
+
+/// The free function that starts at the first `marker`.
+fn function<'a>(source: &'a str, marker: &str) -> &'a str {
+    let start = source
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing {marker}"));
+    let end = source[start..].find("\n}\n").expect("function close");
+    &source[start..start + end]
 }
 
 #[test]
@@ -229,40 +247,69 @@ fn sqlite_blocking_pool_pattern_documented() {
 fn jetstream_pull_with_timeout_checkpoints_at_entry() {
     let source = read("src/messaging/jetstream.rs");
 
-    let fn_marker = "pub async fn pull_with_timeout(";
-    let pos = source.find(fn_marker).expect("pull_with_timeout fn");
-    let body = &source[pos..pos + 600];
-
+    // pull_with_timeout -> pull_with_options -> reserve_immediate_pull,
+    // whose first statement is the checkpoint: nats_io around no work.
+    let options = method(&source, "pub async fn pull_with_options(");
+    let reserve = method(&source, "async fn reserve_immediate_pull(");
+    let entry = reserve
+        .find("super::nats::nats_io(cx, async { Ok::<(), NatsError>(()) }).await?;")
+        .unwrap_or(usize::MAX);
     assert!(
-        body.contains("cx.checkpoint().map_err(|_| NatsError::Cancelled)?;"),
+        method(&source, "pub async fn pull_with_timeout(").contains("self.pull_with_options(")
+            && options.find(".await").is_some_and(|first| {
+                options[..first]
+                    .trim_end()
+                    .ends_with(".reserve_immediate_pull(cx, options, total_deadline)")
+            })
+            && reserve
+                .find("options.validate()?;")
+                .is_some_and(|work| entry < work),
         "REGRESSION: jetstream::pull_with_timeout no longer \
          checkpoints at entry. Long pulls cannot observe \
          pre-existing cancel.",
     );
 
+    // nats_io checks for cancellation each time it is polled,
+    // before it polls the work.
+    let nats = read("src/messaging/nats.rs");
+    let nats_io = function(&nats, "pub(super) async fn nats_io<T, E>(");
+    let check = nats_io
+        .find("if nats_checkpoint(cx).is_err()")
+        .unwrap_or(usize::MAX);
+    assert!(
+        function(&nats, "fn nats_checkpoint(")
+            .contains("cx.checkpoint().map_err(|_| NatsError::Cancelled)")
+            && nats_io
+                .find("future.as_mut().poll(task_cx)")
+                .is_some_and(|work| check < work),
+        "REGRESSION: nats_io no longer checkpoints before it \
+         polls transport work.",
+    );
+
     // The pull loop must be bounded by MAX_PULL_BATCH.
     assert!(
-        source.contains("MAX_PULL_BATCH"),
+        source.contains("if batch > MAX_PULL_BATCH {"),
         "REGRESSION: MAX_PULL_BATCH bound is gone. Pull \
          loop is now unbounded — could run for many ms \
          without yielding.",
     );
 
-    // The pull loop must yield via client.process(cx) +
-    // an .await (in either the timeout-at branch or the
-    // direct .await branch).
-    let pull_outer_loop_pos = source[pos..]
-        .find("loop {\n            if !pull_state.is_active() {")
-        .expect("pull outer loop")
-        + pos;
-    let loop_body = &source[pull_outer_loop_pos..pull_outer_loop_pos + 4000];
+    // The pull loop must wait for each event under nats_io.
+    let pull = read("src/messaging/jetstream_pull.rs");
+    let next = method(&pull, "pub async fn next(&mut self, cx: &Cx)");
+    let loop_body = &next[next
+        .find("while self.pull_state.is_active() {")
+        .expect("pull loop")..];
+    let event = function(&source, "async fn next_pull_event(");
     assert!(
-        loop_body.contains("client.process(cx)"),
-        "REGRESSION: jetstream pull loop no longer calls \
-         client.process(cx) — the cooperative pump is gone.",
+        loop_body.contains("let receive = next_pull_event(")
+            && event.contains("super::nats::nats_io(cx, async {")
+            && event.contains("client.next_subscription_event(cx, subscription)"),
+        "REGRESSION: jetstream pull loop no longer drives the \
+         client under nats_io — the cooperative pump is gone.",
     );
     assert!(
-        loop_body.contains(".await"),
+        loop_body.contains("receive.await"),
         "REGRESSION: jetstream pull loop no longer awaits \
          a Future — no cooperative yield point.",
     );
@@ -272,13 +319,15 @@ fn jetstream_pull_with_timeout_checkpoints_at_entry() {
 fn kafka_send_checkpoints_at_entry() {
     let source = read("src/messaging/kafka.rs");
 
-    let fn_marker = "pub async fn send(";
-    // First occurrence — the producer's send method.
-    let pos = source.find(fn_marker).expect("kafka send fn");
-    let body = &source[pos..pos + 400];
-
+    // First occurrences — the producer's methods. send ->
+    // send_nullable -> send_request, which checkpoints first.
     assert!(
-        body.contains("cx.checkpoint().map_err(|_| KafkaError::Cancelled)?;"),
+        method(&source, "pub async fn send(")
+            .contains("self.send_nullable(cx, topic, key, Some(payload), partition)")
+            && method(&source, "pub async fn send_nullable(").contains("self.send_request(")
+            && method(&source, "async fn send_request(").contains(
+                "-> Result<RecordMetadata, KafkaError> {\n        cx.checkpoint().map_err(|_| KafkaError::Cancelled)?;"
+            ),
         "REGRESSION: kafka::Producer::send no longer \
          checkpoints at entry.",
     );
@@ -288,9 +337,21 @@ fn kafka_send_checkpoints_at_entry() {
 fn h1_server_serve_loop_checkpoints_per_request() {
     let source = read("src/http/h1/server.rs");
 
-    let fn_marker = "pub async fn serve_with_peer_addr<T>(";
-    let pos = source.find(fn_marker).expect("serve_with_peer_addr fn");
-    let body = &source[pos..pos + 4000];
+    // The loop is in serve_connection_using.
+    assert!(
+        method(&source, "pub async fn serve_with_peer_addr<T>(")
+            .contains(".serve_connection_with_peer_addr(io, peer_addr, UpgradeAdmission::Refused)")
+            && method(&source, "async fn serve_connection_with_peer_addr<T>(")
+                .contains("self.serve_connection_using("),
+        "REGRESSION: serve_with_peer_addr no longer runs the \
+         audited request loop.",
+    );
+    let serve = method(&source, "async fn serve_connection_using<");
+    let start = serve.find("\n        loop {\n").expect("request loop");
+    let end = serve[start..]
+        .find("state.phase = ConnectionPhase::Reading;")
+        .expect("start of the next request");
+    let body = &serve[start..start + end];
 
     // Loop body must contain a checkpoint call near the top
     // of each iteration (gated by Cx::with_current to handle
@@ -304,7 +365,9 @@ fn h1_server_serve_loop_checkpoints_per_request() {
 
     // The loop must explicitly break on Closing phase.
     assert!(
-        body.contains("ConnectionPhase::Closing"),
+        body.contains(
+            "if owner_cancelled || polling_cancelled {\n                state.phase = ConnectionPhase::Closing;\n                break;"
+        ),
         "REGRESSION: h1 server loop no longer transitions \
          to Closing phase on cancel. The cancel-bail path \
          is broken.",

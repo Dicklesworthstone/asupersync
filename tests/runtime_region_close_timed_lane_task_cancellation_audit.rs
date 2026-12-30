@@ -177,7 +177,9 @@ fn request_cancel_with_budget_publishes_stable_envelope_release() {
     assert!(
         source.contains("guard.set_cancel_requested(true);")
             && task_context.contains("self.publish_cancel_requested(value);")
-            && task_context.contains(".store(value, std::sync::atomic::Ordering::Release);"),
+            && task_context.contains(
+                ".cancellation\n            .store(value, crate::sync::atomic::Ordering::Release);"
+            ),
         "REGRESSION: task.rs request_cancel_with_budget no \
          longer publishes the stable cancellation envelope with Release ordering. \
          Without it, the worker thread executing a timed-lane \
@@ -286,7 +288,9 @@ fn cx_checkpoint_observes_stable_envelope_with_acquire() {
 
     assert!(
         source.contains("let cancelled = guard.is_cancel_requested();")
-            && task_context.contains("self.fast_cancel.load(std::sync::atomic::Ordering::Acquire)"),
+            && task_context.contains(
+                ".fast_cancel\n                .load(crate::sync::atomic::Ordering::Acquire)"
+            ),
         "REGRESSION: cx.checkpoint() no longer reads \
          stable cancellation publication with Acquire ordering. Without it, the \
          Release-Acquire pair is broken — a task in the timed \

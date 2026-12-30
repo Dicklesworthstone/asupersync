@@ -288,8 +288,9 @@ fn region_subtree_processes_depth_ascending_for_chain_lookup() {
     // the tnk8ny fallback fires for every descendant.
     let source = read("src/runtime/state.rs");
 
+    // The map also holds the cleanup budget that children inherit.
     assert!(
-        source.contains("region_reasons.insert(rid, region_reason.clone());"),
+        source.contains("region_reasons.insert(rid, (region_reason.clone(), cleanup_budget));"),
         "REGRESSION: cancel-region-subtree no longer stores \
          each region's reason for child chain building. \
          Descendants can't find their parent's reason in the \

@@ -489,13 +489,20 @@ fn probe_08_kqueue_reactor_is_platform_gated() {
     let lines: Vec<&str> = mod_rs.lines().collect();
     for (i, line) in lines.iter().enumerate() {
         if line.contains("pub mod kqueue") {
-            // Look back for cfg gate
-            let start = i.saturating_sub(5);
-            let has_bsd_gate = lines[start..=i].iter().any(|l| {
-                l.contains("target_os = \"macos\"") || l.contains("target_os = \"freebsd\"")
-            });
+            // The attribute directly above the declaration, however many
+            // lines it takes.
+            let start = lines[..i]
+                .iter()
+                .rposition(|l| l.starts_with("#[cfg("))
+                .expect("cfg gate above pub mod kqueue");
+            let gate = lines[start..i].concat();
             assert!(
-                has_bsd_gate,
+                gate.ends_with(")]")
+                    && gate.matches("#[").count() == 1
+                    && gate.contains("target_os = \"macos\"")
+                    && gate.contains("target_os = \"freebsd\"")
+                    && !gate.contains("target_os = \"linux\"")
+                    && !gate.contains("not("),
                 "pub mod kqueue at line {} missing BSD platform cfg gate",
                 i + 1
             );

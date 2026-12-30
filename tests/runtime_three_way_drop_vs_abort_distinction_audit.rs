@@ -45,8 +45,8 @@
 //!   - requests cancel via fast_cancel.store(true, Release)
 //!     on the underlying CxInner
 //!
-//! Path 5: **`Drop` for `TaskHandle`** — NO custom Drop
-//!   impl exists. Pinned in
+//! Path 5: **`Drop` for `TaskHandle`** — only clears the
+//!   waker of an unfinished join. Pinned in
 //!   `runtime_join_handle_drop_lifecycle_audit.rs`. Bare
 //!   drop of TaskHandle = detach (TaskHandle holds
 //!   `Weak<CxInner>` so does not extend task lifetime
@@ -66,9 +66,9 @@
 //!   - "abort_on_drop is explicit" → JoinFuture::Drop
 //!     (the `.join()` future, not a handle)
 //!   - "bare drop should detach" → JoinHandle / TaskHandle
-//!     drop (no custom Drop impl)
+//!     drop (neither requests cancellation)
 //!
-//! ── Why NO custom Drop on JoinHandle/TaskHandle ─────────
+//! ── Why JoinHandle/TaskHandle drop does not abort ───────
 //!
 //! If JoinHandle had abort-on-drop semantics by default,
 //! every `_ = handle;` discard would silently cancel a
@@ -102,7 +102,7 @@
 //!
 //! Prior audits pin specific behaviors of this lifecycle:
 //!   - tests/runtime_join_handle_drop_lifecycle_audit.rs
-//!     (TaskHandle no Drop; JoinFuture aborts on drop;
+//!     (TaskHandle detaches; JoinFuture aborts on drop;
 //!     defuse path; receiver_finished short-circuit;
 //!     drop_reason precedence)
 //!   - tests/runtime_join_handle_no_separable_abort_handle_audit.rs
@@ -232,18 +232,28 @@ fn task_handle_has_explicit_abort_method() {
     );
 }
 
+const JOIN_FUTURE_DROP: &str = "impl<T, Caps> Drop for JoinFuture<'_, T, Caps> {";
+
 #[test]
-fn task_handle_has_no_custom_drop_impl() {
-    // Pin: TaskHandle itself has NO custom Drop impl.
+fn task_handle_drop_does_not_abort() {
+    // Pin: TaskHandle's Drop impl only clears wakers.
     // Bare drop = detach.
     let source = read("src/runtime/task_handle.rs");
 
+    let pos = source
+        .find("impl<T> Drop for TaskHandle<T> {")
+        .expect("TaskHandle Drop impl");
+    let body_end = source[pos..].find("\n}\n").expect("TaskHandle Drop close");
+    let body = &source[pos..pos + body_end];
+
     assert!(
-        !source.contains("impl<T> Drop for TaskHandle<T>")
-            && !source.contains("impl Drop for TaskHandle<T>"),
-        "REGRESSION: TaskHandle now has a custom Drop impl. \
-         Bare drop is no longer detach — every dropped \
-         TaskHandle now triggers some action.",
+        body.contains(".clear_waker();")
+            && !body.contains("abort")
+            && !body.contains("cancel")
+            && !body.contains("enqueue"),
+        "REGRESSION: TaskHandle::Drop does more than clear a \
+         waker. Bare drop is no longer detach — a dropped \
+         TaskHandle may now cancel its task.",
     );
 }
 
@@ -257,14 +267,13 @@ fn join_future_has_drop_impl_that_aborts() {
     let source = read("src/runtime/task_handle.rs");
 
     assert!(
-        source.contains("impl<T> Drop for JoinFuture<'_, T> {"),
+        source.contains(JOIN_FUTURE_DROP),
         "REGRESSION: JoinFuture::Drop impl is gone. The \
          cancel-safe-await contract is broken — interrupted \
          awaits will leak the underlying task.",
     );
 
-    let impl_marker = "impl<T> Drop for JoinFuture<'_, T> {";
-    let pos = source.find(impl_marker).expect("JoinFuture Drop impl");
+    let pos = source.find(JOIN_FUTURE_DROP).expect("JoinFuture Drop impl");
     let body_end = source[pos..].find("\n}\n").expect("JoinFuture Drop close");
     let body = &source[pos..pos + body_end];
 
@@ -275,7 +284,7 @@ fn join_future_has_drop_impl_that_aborts() {
     );
 
     assert!(
-        body.contains("if !*self.terminal_state && !self.drop_abort_defused {"),
+        body.contains("if !*self.terminal_state && !self.drop_abort_defused && "),
         "REGRESSION: JoinFuture::Drop no longer checks the \
          terminal_state and drop_abort_defused gates. The \
          abort path may now fire on completed/defused \
@@ -291,12 +300,12 @@ fn join_future_drop_short_circuits_when_receiver_finished() {
     // cancel on a task whose result was already produced.
     let source = read("src/runtime/task_handle.rs");
 
-    let impl_marker = "impl<T> Drop for JoinFuture<'_, T> {";
-    let pos = source.find(impl_marker).expect("JoinFuture Drop impl");
-    let body = &source[pos..pos + 1500];
+    let pos = source.find(JOIN_FUTURE_DROP).expect("JoinFuture Drop impl");
+    let body_end = source[pos..].find("\n}\n").expect("JoinFuture Drop close");
+    let body = &source[pos..pos + body_end];
 
     assert!(
-        body.contains("self.inner.receiver_finished()"),
+        body.contains("&& !self.inner.receiver_finished() {"),
         "REGRESSION: JoinFuture::Drop no longer checks \
          receiver_finished. Spurious cancel reasons may \
          be stamped on already-completed tasks.",
@@ -310,9 +319,9 @@ fn join_future_drop_uses_drop_reason_when_present() {
     // (e.g., RaceLost), use it instead of generic "abort".
     let source = read("src/runtime/task_handle.rs");
 
-    let impl_marker = "impl<T> Drop for JoinFuture<'_, T> {";
-    let pos = source.find(impl_marker).expect("JoinFuture Drop impl");
-    let body = &source[pos..pos + 1500];
+    let pos = source.find(JOIN_FUTURE_DROP).expect("JoinFuture Drop impl");
+    let body_end = source[pos..].find("\n}\n").expect("JoinFuture Drop close");
+    let body = &source[pos..pos + body_end];
 
     assert!(
         body.contains("if let Some(reason) = self.drop_reason.take()")

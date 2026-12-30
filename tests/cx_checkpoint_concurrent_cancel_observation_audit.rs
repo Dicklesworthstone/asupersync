@@ -174,8 +174,9 @@ fn checkpoint_fast_path_uses_acquire_load_for_cross_thread_visibility() {
     assert!(
         body.contains("let cancelled = guard.is_cancel_requested();")
             && task_context.contains("pub(crate) fn is_cancel_requested(&self) -> bool")
+            && task_context.contains("self.cancel_requested\n            || self\n")
             && task_context.contains(
-                "self.cancel_requested || self.fast_cancel.load(std::sync::atomic::Ordering::Acquire)"
+                ".fast_cancel\n                .load(crate::sync::atomic::Ordering::Acquire)"
             ),
         "REGRESSION: fast-path cancel check no longer uses \
          Acquire ordering. The Release-Acquire pair is \
@@ -196,7 +197,9 @@ fn cancel_publisher_uses_release_store_for_cross_thread_visibility() {
     assert!(
         source.contains("guard.set_cancel_requested(true);")
             && task_context.contains("self.publish_cancel_requested(value);")
-            && task_context.contains(".store(value, std::sync::atomic::Ordering::Release);"),
+            && task_context.contains(
+                ".cancellation\n            .store(value, crate::sync::atomic::Ordering::Release);"
+            ),
         "REGRESSION: request_cancel_with_budget no longer \
          publishes cancellation with Release ordering. The \
          Release-Acquire pair is broken — checkpoint readers \
@@ -213,8 +216,8 @@ fn cancellation_envelope_is_stable_arc_atomic_for_cross_thread_sharing() {
     let source = read("src/types/task_context.rs");
 
     assert!(
-        source.contains("pub(crate) type CxCancellationState = std::sync::atomic::AtomicBool;")
-            && source.contains("pub fast_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,")
+        source.contains("pub(crate) type CxCancellationState = crate::sync::atomic::AtomicBool;")
+            && source.contains("pub fast_cancel: std::sync::Arc<crate::sync::atomic::AtomicBool>,")
             && source.contains("cancellation: std::sync::Arc<CxCancellationState>,")
             && source.contains("let fast_cancel = std::sync::Arc::clone(&cancellation);")
             && source.contains("pub(crate) fn cancellation_state(&self)")

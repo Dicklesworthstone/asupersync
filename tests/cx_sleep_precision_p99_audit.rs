@@ -250,10 +250,13 @@ fn sleep_poll_with_time_uses_inclusive_now_geq_deadline_check() {
     // Pin (link 4): Sleep::poll_with_time uses now >=
     // deadline (inclusive). Without this, a timer firing
     // at exactly the deadline tick would not complete the
-    // sleep — one-tick lateness.
+    // sleep — one-tick lateness. The comparison is in
+    // poll_with_observed_time, which poll_with_time and
+    // Future::poll both call.
     let source = read("src/time/sleep.rs");
 
-    let fn_marker = "pub fn poll_with_time(&self, now: Time) -> Poll<()> {";
+    let fn_marker =
+        "fn poll_with_observed_time(&self, now: Time, explicit_clock: bool) -> Poll<()> {";
     let start = source.find(fn_marker).expect("poll_with_time fn");
     let body_end = source[start..]
         .find("\n    }\n")

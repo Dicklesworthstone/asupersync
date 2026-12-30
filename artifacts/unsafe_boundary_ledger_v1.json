@@ -6042,27 +6042,27 @@
         },
         {
           "kind": "unsafe_block",
-          "line": 481,
+          "line": 484,
           "pattern": "let counter = unsafe { &*(data as *const CounterData) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 486,
+          "line": 489,
           "pattern": "let counter = unsafe { Box::from_raw(data as *mut CounterData) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 490,
+          "line": 493,
           "pattern": "let counter = unsafe { &*(data as *const CounterData) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 494,
+          "line": 497,
           "pattern": "let _ = unsafe { Box::from_raw(data as *mut CounterData) };"
         },
         {
           "kind": "unsafe_block",
-          "line": 500,
+          "line": 503,
           "pattern": "unsafe { Waker::from_raw(raw) }"
         }
       ]

@@ -382,7 +382,9 @@ fn checkpoint_slow_path_publishes_cancel_via_release_on_exhaustion() {
     assert!(
         body.contains("inner.set_cancel_requested(true);")
             && task_context.contains("self.publish_cancel_requested(value);")
-            && task_context.contains(".store(value, std::sync::atomic::Ordering::Release);"),
+            && task_context.contains(
+                ".cancellation\n            .store(value, crate::sync::atomic::Ordering::Release);"
+            ),
         "REGRESSION: checkpoint slow path no longer \
          publishes cancellation with Release on budget \
          exhaustion. Subsequent fast-path checks could \

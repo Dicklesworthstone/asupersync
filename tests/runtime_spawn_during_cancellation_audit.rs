@@ -184,31 +184,33 @@ fn create_task_maps_admission_closed_to_spawn_error_region_closed() {
     // The rollback MUST happen before the error return. Since E1.2
     // (br-asupersync-sched-hot-path-perf-bt4y5f.2.2) the rollback is the
     // target-aware mirror of `recycle_task`: the record is recycled from
-    // whichever task table minted it (`remove_and_recycle_task`), and the
-    // cancel-protocol validator entry is retired alongside it.
-    let admission_pos = source
-        .find("AdmissionError::Closed => SpawnError::RegionClosed(region),")
-        .expect("admission match arm");
-    let pre_admission = &source[..admission_pos];
+    // whichever task table minted it (`remove_and_recycle_task_at`), and the
+    // cancel-protocol validator entry is retired alongside it. Every place
+    // that maps the error does this.
+    for (admission_pos, _) in
+        source.match_indices("AdmissionError::Closed => SpawnError::RegionClosed(region),")
+    {
+        // What runs between the failed admission and the match arm must
+        // contain the rollback recycle call. remove_and_recycle_task_at
+        // removes the partial task record and returns the slot to the pool.
+        let failure = source[..admission_pos]
+            .rfind("if let Err(err) = admission {")
+            .expect("failed admission");
+        let rollback_window = &source[failure..admission_pos];
 
-    // The chars preceding the match arm should contain the rollback
-    // recycle call. remove_and_recycle_task removes the partial task
-    // record and returns the slot to the pool.
-    let rollback_window_start = pre_admission.len().saturating_sub(500);
-    let rollback_window = &pre_admission[rollback_window_start..];
-
-    assert!(
-        rollback_window.contains(".remove_and_recycle_task(task_id)")
-            && rollback_window
-                .contains("self.cancel_protocol_validator.lock().remove_task(task_id)"),
-        "REGRESSION: the admission-failure path no longer recycles \
-         the partially minted task record (and retires its validator \
-         entry) before returning \
-         SpawnError::RegionClosed. Without rollback, a \
-         partial task record is left in the task table — \
-         observable as a leaked task in diagnostics.\n\n\
-         rollback window:\n{rollback_window}",
-    );
+        assert!(
+            rollback_window.contains(".remove_and_recycle_task_at(task_id, trace_now);")
+                && rollback_window
+                    .contains("self.cancel_protocol_validator.lock().remove_task(task_id)"),
+            "REGRESSION: the admission-failure path no longer recycles \
+             the partially minted task record (and retires its validator \
+             entry) before returning \
+             SpawnError::RegionClosed. Without rollback, a \
+             partial task record is left in the task table — \
+             observable as a leaked task in diagnostics.\n\n\
+             rollback window:\n{rollback_window}",
+        );
+    }
 }
 
 #[test]

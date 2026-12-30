@@ -183,15 +183,18 @@ fn region_add_task_uses_vec_push_for_amortized_o_one() {
     // check was a linear Vec::contains, so a spawn into a region
     // holding N tasks cost O(N); members are now indexed by a
     // hash map once a region grows past a small threshold.
+    // TaskMembership is Membership<TaskId>; child regions use
+    // the same type.
     let source = read("src/record/region.rs");
 
     assert!(
-        source.contains("inner.tasks.push_absent(task);"),
+        source.contains("inner.tasks.push_absent(task);")
+            && source.contains("type TaskMembership = Membership<TaskId>;"),
         "REGRESSION: RegionRecord::add_task no longer appends \
          through TaskMembership::push_absent.",
     );
 
-    let push_marker = "fn push_absent(&mut self, task: TaskId) {";
+    let push_marker = "fn push_absent(&mut self, task: Id) {";
     let start = source
         .find(push_marker)
         .expect("TaskMembership::push_absent");
@@ -209,7 +212,7 @@ fn region_add_task_uses_vec_push_for_amortized_o_one() {
          regression.",
     );
 
-    let position_marker = "fn position(&self, task: TaskId) -> Option<usize> {";
+    let position_marker = "fn position(&self, task: Id) -> Option<usize> {";
     let start = source
         .find(position_marker)
         .expect("TaskMembership::position");

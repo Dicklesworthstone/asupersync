@@ -269,7 +269,9 @@ fn checkpoint_slow_path_publishes_stable_cancel_on_exhaustion() {
     assert!(
         body.contains("inner.set_cancel_requested(true);")
             && task_context.contains("self.publish_cancel_requested(value);")
-            && task_context.contains(".store(value, std::sync::atomic::Ordering::Release);"),
+            && task_context.contains(
+                ".cancellation\n            .store(value, crate::sync::atomic::Ordering::Release);"
+            ),
         "REGRESSION: Cx::checkpoint no longer stores \
          cancellation with Release ordering on exhaustion. \
          Without this, the fast path won't observe the latched \

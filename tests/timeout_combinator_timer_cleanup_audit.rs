@@ -137,7 +137,8 @@ fn sleep_drop_impl_cancels_registered_timer() {
 
     assert!(
         body.contains("self.cancel_active_registration();")
-            && cancel_body.contains("self.take_active_registration()")
+            && cancel_body.contains("self.cancel_active_registration_with_clock(true);")
+            && cancel_body.contains("self.take_active_registration(advance_clock)")
             && take_body.contains("state.timer_handle.take()")
             && take_body.contains("state.timer_driver.take()"),
         "REGRESSION: Sleep::Drop no longer takes timer_handle \
@@ -191,19 +192,13 @@ fn sleep_poll_ready_branch_cancels_timer_immediately() {
     // the future is dropped.
     let source = read("src/time/sleep.rs");
 
-    let body = source_between(
+    let public = source_between(
         &source,
         "pub fn poll_with_time(&self, now: Time) -> Poll<()> {",
-        "\n    pub(crate) fn poll_ready_with_time",
+        "\n    }\n",
     );
-
-    let helper_marker =
-        "fn complete_ready_registration(&self, now: Time, timer_driver: Option<TimerDriverHandle>)";
-    let helper_start = source
-        .find(helper_marker)
-        .expect("complete_ready_registration helper");
-    let helper_end = (helper_start + 1200).min(source.len());
-    let helper_body = &source[helper_start..helper_end];
+    let body = source_between(&source, "fn poll_with_observed_time(", "\n    }\n");
+    let helper_body = source_between(&source, "fn complete_ready_registration(", "\n    }\n");
     let take_body = source_between(
         &source,
         "fn take_active_registration(",
@@ -211,8 +206,11 @@ fn sleep_poll_ready_branch_cancels_timer_immediately() {
     );
 
     assert!(
-        body.contains("self.complete_ready_registration(now, self.timer_driver_for_poll())")
-            && helper_body.contains("self.take_active_registration()")
+        public.contains("self.poll_with_observed_time(now, false)")
+            && body.contains(
+                "self.complete_ready_registration(now, self.timer_driver_for_poll(), explicit_clock);\n            Poll::Ready(())"
+            )
+            && helper_body.contains("self.take_active_registration(true)")
             && take_body.contains("state.timer_handle.take()")
             && helper_body.contains("driver.cancel(&handle)"),
         "REGRESSION: Sleep::poll_with_time Ready branch no longer \

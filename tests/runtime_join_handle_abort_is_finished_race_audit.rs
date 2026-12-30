@@ -192,7 +192,9 @@ fn task_handle_abort_with_reason_publishes_via_release_store() {
             && source.contains("strengthen_cancel_reason_locked(&mut lock, &strongest_requested);")
             && source.contains("lock.set_cancel_requested(true);")
             && task_context.contains("self.publish_cancel_requested(value);")
-            && task_context.contains(".store(value, std::sync::atomic::Ordering::Release);"),
+            && task_context.contains(
+                ".cancellation\n            .store(value, crate::sync::atomic::Ordering::Release);"
+            ),
         "REGRESSION: abort_with_reason no longer publishes \
          through the admission gate and cancel_requested + \
          fast_cancel.store(Release). \
@@ -276,7 +278,7 @@ fn is_finished_checks_terminal_consumed_or_receiver_ready_or_closed() {
 
     assert!(
         compact.contains(
-            "self.terminal_consumed||(self.barrier.is_open()&&(self.receiver.is_ready()||self.receiver.is_closed()))"
+            "self.terminal_consumed||(self.active_barrier().is_open()&&(self.receiver.is_ready()||self.receiver.is_closed()))"
         ),
         "REGRESSION: is_finished body changed. Either it \
          now over-reports finished (e.g., returns true on \
@@ -379,7 +381,8 @@ fn join_future_completes_via_receiver_recv_uninterruptible_after_abort() {
     // cancellation error or a scope-preserved return value.
     let source = read("src/runtime/task_handle.rs");
 
-    let fn_marker = "pub fn join<'a>(&'a mut self, _cx: &'a Cx) -> JoinFuture<'a, T> {";
+    let fn_marker =
+        "pub fn join<'a, Caps>(&'a mut self, cx: &'a Cx<Caps>) -> JoinFuture<'a, T, Caps> {";
     let start = source.find(fn_marker).expect("TaskHandle::join fn");
     let body_end = source[start..]
         .find("\n    }\n")
@@ -405,7 +408,7 @@ fn stable_cancellation_envelope_is_shared_for_cross_thread_propagation() {
     let source = read("src/types/task_context.rs");
 
     assert!(
-        source.contains("pub(crate) type CxCancellationState = std::sync::atomic::AtomicBool;",)
+        source.contains("pub(crate) type CxCancellationState = crate::sync::atomic::AtomicBool;",)
             && source.contains("cancellation: std::sync::Arc<CxCancellationState>,")
             && source.contains("std::sync::Arc::clone(&self.cancellation)"),
         "REGRESSION: CxInner cancellation is no longer a private \

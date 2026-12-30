@@ -21,12 +21,14 @@
 //!   2. **`IoRegistration::drop`** (io_driver.rs:865-887):
 //!      runs as `self.registration: Option<IoRegistration>`
 //!      drops as part of TcpStream's struct drop. The Drop
-//!      impl eagerly deregisters from the reactor:
+//!      impl calls `retire_on_drop`, which eagerly
+//!      deregisters from the reactor:
 //!
 //!        ```ignore
 //!        if let Some(driver) = self.driver.upgrade() {
-//!            let mut guard = driver.lock();
-//!            let _ = guard.deregister(self.token);
+//!            let mut guard = lock_for_mutation(&driver, ..);
+//!            self.wake_polling_reactor();
+//!            guard.deregister_observed(self.token, &mut trace)
 //!        }
 //!        ```
 //!
@@ -97,15 +99,31 @@ fn read_udp_source() -> String {
     std::fs::read_to_string(&path).expect("read net/udp.rs")
 }
 
-/// The synchronous deregister call in `IoRegistration::drop`. Since
-/// br-asupersync-9kb866 it is `deregister_detached`, which removes the token
+/// The synchronous deregister call in `IoRegistration::drop`. It calls
+/// `deregister_detached` (br-asupersync-9kb866), which removes the token
 /// from the reactor and the waker slab under the driver lock exactly as
 /// `deregister` does, and hands the removed waker back so it drops after the
-/// lock is released.
-const DROP_DEREGISTER_CALLS: [&str; 2] = [
-    "guard.deregister_detached(self.token)",
-    "guard.deregister(self.token)",
-];
+/// lock is released. Around that call it only records a trace event.
+const DROP_DEREGISTER_CALL: &str = "guard.deregister_observed(self.token, &mut trace)";
+
+/// What dropping an `IoRegistration` runs: `Drop::drop`, then the helper that
+/// it calls for a normal drop and for one whose trace clock panicked.
+fn registration_drop_bodies(source: &str) -> (&str, &str) {
+    let drop_body = {
+        let start = source
+            .find("impl Drop for IoRegistration {")
+            .expect("impl Drop for IoRegistration");
+        let end = source[start..].find("\n}\n").expect("Drop impl close");
+        &source[start..start + end]
+    };
+    assert!(
+        drop_body.contains("Ok(trace) => self.retire_on_drop(trace),")
+            && drop_body.contains("self.retire_on_drop(IoRegistrationTraceGuard::default());"),
+        "REGRESSION: IoRegistration::drop no longer retires the \
+         registration itself on both paths.\n\nimpl body:\n{drop_body}",
+    );
+    (drop_body, fn_body_global(source, "fn retire_on_drop("))
+}
 
 fn fn_body_global<'a>(source: &'a str, fn_marker: &str) -> &'a str {
     let start = source.find(fn_marker).expect("function marker");
@@ -118,27 +136,24 @@ fn fn_body_global<'a>(source: &'a str, fn_marker: &str) -> &'a str {
 #[test]
 fn io_registration_drop_eagerly_deregisters() {
     // Pin AUDIT-CRITICAL: IoRegistration::drop synchronously
-    // calls driver.deregister(self.token) — NOT push to a
+    // deregisters its token — NOT push to a
     // deferred-cleanup queue. A regression to a deferred path
     // would mean FDs stay registered past the user-visible
     // drop boundary.
     let source = read_io_driver_source();
-
-    let impl_marker = "impl Drop for IoRegistration {";
-    let start = source
-        .find(impl_marker)
-        .expect("impl Drop for IoRegistration");
-    let end_rel = source[start..].find("\n}\n").expect("Drop impl close");
-    let body = &source[start..start + end_rel];
+    let (drop_body, body) = registration_drop_bodies(&source);
 
     assert!(
-        DROP_DEREGISTER_CALLS.iter().any(|call| body.contains(call)),
-        "REGRESSION: IoRegistration::drop no longer calls \
-         `guard.deregister_detached(self.token)` (or \
-         `guard.deregister(self.token)`) directly. A regression \
+        body.contains(DROP_DEREGISTER_CALL)
+            && fn_body_global(&source, "fn deregister_observed(")
+                .contains("let result = self.deregister_detached(token);")
+            && fn_body_global(&source, "fn deregister_detached(")
+                .contains("let result = self.reactor.deregister(token);"),
+        "REGRESSION: IoRegistration::drop no longer \
+         deregisters its token from the reactor directly. A regression \
          to a deferred cleanup queue would let FDs stay \
          registered past the user-visible drop, breaking the \
-         eager-close discipline.\n\nimpl body:\n{body}",
+         eager-close discipline.\n\nbody:\n{body}",
     );
 
     // The Drop impl must NOT contain queue-like patterns that
@@ -153,11 +168,11 @@ fn io_registration_drop_eagerly_deregisters() {
     ];
     for pat in &suspect_deferred_patterns {
         assert!(
-            !body.contains(pat),
+            !drop_body.contains(pat) && !body.contains(pat),
             "REGRESSION: IoRegistration::drop now contains \
              `{pat}` — looks like a deferred cleanup path. \
              The eager-close discipline requires synchronous \
-             deregister.\n\nimpl body:\n{body}",
+             deregister.\n\nimpl body:\n{drop_body}\n{body}",
         );
     }
 }
@@ -170,11 +185,7 @@ fn io_registration_drop_wakes_reactor_for_immediate_visibility() {
     // deregistration immediately rather than on its next
     // polling cycle.
     let source = read_io_driver_source();
-
-    let impl_marker = "impl Drop for IoRegistration {";
-    let start = source.find(impl_marker).expect("impl Drop");
-    let end_rel = source[start..].find("\n}\n").expect("Drop impl close");
-    let body = &source[start..start + end_rel];
+    let (_, body) = registration_drop_bodies(&source);
 
     assert!(
         body.contains("self.wake_polling_reactor();"),
@@ -189,11 +200,7 @@ fn io_registration_drop_wakes_reactor_for_immediate_visibility() {
     // Defense-in-depth: wake must come BEFORE deregister so
     // the reactor wakes BEFORE its registration view changes.
     let wake_pos = body.find("self.wake_polling_reactor()").expect("wake call");
-    let deregister_pos = DROP_DEREGISTER_CALLS
-        .iter()
-        .filter_map(|call| body.find(call))
-        .min()
-        .expect("deregister call");
+    let deregister_pos = body.find(DROP_DEREGISTER_CALL).expect("deregister call");
     assert!(
         wake_pos < deregister_pos,
         "REGRESSION: wake_polling_reactor now runs AFTER \

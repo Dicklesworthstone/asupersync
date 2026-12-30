@@ -200,7 +200,7 @@ fn cx_masked_returns_value_uses_mask_guard_for_decrement() {
 
     assert!(
         body.contains("inner.mask_depth += 1;")
-            && body.contains("let _guard = MaskGuard { inner: &self.inner };"),
+            && body.contains("let _guard = MaskGuard {\n            inner: &self.inner,\n"),
         "REGRESSION: Cx::masked no longer increments \
          mask_depth + sets up MaskGuard. Either the mask \
          doesn't apply (no critical-section protection) or \
@@ -335,7 +335,7 @@ fn region_runner_drop_cancels_child_region_if_dropped_pre_completion() {
     );
 
     assert!(
-        body.contains("region.begin_close(None);")
+        body.contains("region.begin_close(None)")
             && body.contains("state.advance_region_state(self.child_region);"),
         "REGRESSION: RegionRunner::drop no longer transitions \
          the region to Closing + advances state. Even if \

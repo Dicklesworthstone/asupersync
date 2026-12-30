@@ -2356,6 +2356,8 @@ fn cx_cancel_with_publishes_via_same_stable_envelope_as_abort() {
     // SAME fast_cancel.store(true, Release) mechanism as
     // TaskHandle::abort. The ONLY differences are the
     // reason kind/message and the handle access pattern.
+    // The publication itself is in publish_local_cancellation,
+    // to which cancel_with hands the reason to record.
     let source = read("src/cx/cx.rs");
     let task_context = read("src/types/task_context.rs");
 
@@ -2364,6 +2366,20 @@ fn cx_cancel_with_publishes_via_same_stable_envelope_as_abort() {
     let body_end = source[start..]
         .find("\n    }\n")
         .expect("cancel_with close");
+    assert!(
+        source[start..start + body_end]
+            .contains("self.publish_local_cancellation(|region, task| {"),
+        "REGRESSION: Cx::cancel_with no longer publishes \
+         through publish_local_cancellation.",
+    );
+
+    let fn_marker = "fn publish_local_cancellation(";
+    let start = source
+        .find(fn_marker)
+        .expect("publish_local_cancellation fn");
+    let body_end = source[start..]
+        .find("\n    }\n")
+        .expect("publish_local_cancellation close");
     let body = &source[start..start + body_end];
 
     assert!(

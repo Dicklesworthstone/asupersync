@@ -259,10 +259,13 @@ fn sleep_poll_with_time_returns_ready_when_now_geq_deadline() {
     // Pin (link 2): Sleep::poll_with_time returns Ready
     // when now >= deadline (inclusive). For sleep(0) where
     // deadline = now, the first poll returns Ready
-    // immediately — no yield.
+    // immediately — no yield. The comparison is in
+    // poll_with_observed_time, which poll_with_time and
+    // Future::poll both call.
     let source = read("src/time/sleep.rs");
 
-    let fn_marker = "pub fn poll_with_time(&self, now: Time) -> Poll<()> {";
+    let fn_marker =
+        "fn poll_with_observed_time(&self, now: Time, explicit_clock: bool) -> Poll<()> {";
     let start = source.find(fn_marker).expect("Sleep::poll_with_time fn");
     let body_end = source[start..]
         .find("\n    }\n")

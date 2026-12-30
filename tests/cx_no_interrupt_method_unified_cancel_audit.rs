@@ -221,7 +221,21 @@ fn cancel_with_and_cancel_fast_use_same_underlying_mechanism() {
     let cw_pos = source.find(cancel_with_marker).expect("cancel_with fn");
     let cf_pos = source.find(cancel_fast_marker).expect("cancel_fast fn");
 
-    let cw_body = &source[cw_pos..cw_pos + 1500];
+    // cancel_with builds the reason and hands it to
+    // publish_local_cancellation, which changes the state.
+    let cw_end = source[cw_pos..].find("\n    }\n").expect("cancel_with end");
+    assert!(
+        source[cw_pos..cw_pos + cw_end].contains("self.publish_local_cancellation("),
+        "REGRESSION: cancel_with no longer goes through \
+         publish_local_cancellation.",
+    );
+    let publish_pos = source
+        .find("fn publish_local_cancellation(")
+        .expect("publish_local_cancellation fn");
+    let publish_end = source[publish_pos..]
+        .find("\n    }\n")
+        .expect("publish_local_cancellation end");
+    let cw_body = &source[publish_pos..publish_pos + publish_end];
     let cf_body = &source[cf_pos..cf_pos + 1500];
 
     let common_ops = ["inner.set_cancel_requested(true);", "inner.cancel_reason"];
@@ -245,7 +259,9 @@ fn cancel_with_and_cancel_fast_use_same_underlying_mechanism() {
         task_context.contains("pub(crate) fn set_cancel_requested(&mut self, value: bool)")
             && task_context.contains("self.cancel_requested = value;")
             && task_context.contains("self.publish_cancel_requested(value);")
-            && task_context.contains(".store(value, std::sync::atomic::Ordering::Release);"),
+            && task_context.contains(
+                ".cancellation\n            .store(value, crate::sync::atomic::Ordering::Release);"
+            ),
         "REGRESSION: the unified cancellation setter no longer pairs lock-backed state with \
          Release-ordered publication"
     );

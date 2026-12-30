@@ -10,15 +10,16 @@
 //!
 //! ── The critical check ──────────────────────────────────
 //!
-//! `src/time/sleep.rs` defines `poll_with_time`:
+//! `src/time/sleep.rs` defines `poll_with_time`, which
+//! calls `poll_with_observed_time`:
 //!
 //! ```ignore
-//! pub fn poll_with_time(&self, now: Time) -> Poll<()> {
+//! fn poll_with_observed_time(&self, now: Time, explicit_clock: bool) -> Poll<()> {
 //!     assert!(!self.completed.load(Acquire), "Sleep polled after completion");
 //!     self.polled.store(true, Relaxed);
-//!     if self.ready.swap(false, AcqRel) || now >= self.deadline {
+//!     if self.take_elapsed_wake(now, explicit_clock) || now >= self.deadline {
 //!         self.completed.store(true, Release);
-//!         self.complete_ready_registration(now, self.timer_driver_for_poll());
+//!         self.complete_ready_registration(now, self.timer_driver_for_poll(), explicit_clock);
 //!         Poll::Ready(())
 //!     } else {
 //!         Poll::Pending
@@ -68,8 +69,8 @@
 //!
 //! ── No timer registration on immediate Ready ────────────
 //!
-//! The `Future::poll` impl delegates to `poll_with_time`.
-//! `poll_with_time` clears any registered timer before returning
+//! `poll_with_time` and the `Future::poll` impl share
+//! `poll_with_observed_time`. It clears any registered timer before returning
 //! Ready, but for the
 //! already-past case NO TIMER WAS EVER REGISTERED — the
 //! Ready return happens BEFORE the registration block
@@ -109,6 +110,25 @@ fn source_between<'a>(source: &'a str, start_marker: &str, end_marker: &str) -> 
     &source[start..end]
 }
 
+/// The body that decides readiness. `poll_with_time` must do
+/// nothing but call it.
+fn poll_with_time_body(source: &str) -> &str {
+    let public = source_between(
+        source,
+        "pub fn poll_with_time(&self, now: Time) -> Poll<()> {",
+        "\n    }\n",
+    );
+    assert!(
+        public.ends_with("{\n        self.poll_with_observed_time(now, false)"),
+        "poll_with_time no longer just calls poll_with_observed_time:\n{public}",
+    );
+    source_between(
+        source,
+        "fn poll_with_observed_time(&self, now: Time, explicit_clock: bool) -> Poll<()> {",
+        "\n    }\n",
+    )
+}
+
 #[test]
 fn sleep_poll_with_time_uses_geq_predicate_for_past_deadline() {
     // Pin: the critical predicate `now >= self.deadline`
@@ -116,13 +136,7 @@ fn sleep_poll_with_time_uses_geq_predicate_for_past_deadline() {
     // greater-than would cause the boundary case
     // `now == deadline` (e.g., Duration::ZERO) to hang.
     let source = read("src/time/sleep.rs");
-
-    let fn_marker = "pub fn poll_with_time(&self, now: Time) -> Poll<()> {";
-    let pos = source.find(fn_marker).expect("poll_with_time fn");
-    let body_end = source[pos..]
-        .find("\n    }\n")
-        .expect("poll_with_time close");
-    let body = &source[pos..pos + body_end];
+    let body = poll_with_time_body(&source);
 
     assert!(
         body.contains("now >= self.deadline"),
@@ -146,13 +160,7 @@ fn sleep_poll_with_time_returns_ready_synchronously_no_waker() {
     // waker, NOT spawn a fallback thread, NOT register a
     // timer. It must be a synchronous Ready return.
     let source = read("src/time/sleep.rs");
-
-    let fn_marker = "pub fn poll_with_time(&self, now: Time) -> Poll<()> {";
-    let pos = source.find(fn_marker).expect("poll_with_time fn");
-    let body_end = source[pos..]
-        .find("\n    }\n")
-        .expect("poll_with_time close");
-    let body = &source[pos..pos + body_end];
+    let body = poll_with_time_body(&source);
 
     let suspect_calls = [
         ".register(",
@@ -179,17 +187,12 @@ fn sleep_completed_flag_set_before_returning_ready() {
     // top of poll_with_time. Without this, polling-after-
     // completion silently succeeds — a fail-OPEN behavior.
     let source = read("src/time/sleep.rs");
-
-    let fn_marker = "pub fn poll_with_time(&self, now: Time) -> Poll<()> {";
-    let pos = source.find(fn_marker).expect("poll_with_time fn");
-    let body_end = source[pos..]
-        .find("\n    }\n")
-        .expect("poll_with_time close");
-    let body = &source[pos..pos + body_end];
+    let body = poll_with_time_body(&source);
 
     assert!(
-        body.contains("self.completed")
-            && body.contains(".store(true, std::sync::atomic::Ordering::Release);"),
+        body.contains(
+            "self.completed\n                .store(true, crate::sync::atomic::Ordering::Release);"
+        ),
         "REGRESSION: poll_with_time no longer sets \
          self.completed = true with Release ordering. The \
          polling-after-completion fail-closed guard is \
@@ -199,7 +202,8 @@ fn sleep_completed_flag_set_before_returning_ready() {
 
 #[test]
 fn sleep_main_poll_delegates_to_poll_with_time() {
-    // Pin: Future::poll delegates to poll_with_time. If
+    // Pin: Future::poll (through poll_inner) asks the same
+    // function as poll_with_time. If
     // it had its own past-deadline logic that diverged
     // from poll_with_time, we'd have two code paths to
     // audit.
@@ -209,7 +213,9 @@ fn sleep_main_poll_delegates_to_poll_with_time() {
     let body_window = source_between(&source, fn_marker, "\n}\n\nimpl Drop for Sleep");
 
     assert!(
-        body_window.contains("self.poll_with_time(now)"),
+        body_window.contains("self.get_mut().poll_inner(cx, true, None)")
+            && body_window.contains("self.poll_with_observed_time(now, explicit_now.is_some())")
+            && !body_window.contains("now >= self.deadline"),
         "REGRESSION: Sleep::Future::poll no longer \
          delegates to poll_with_time. Two code paths now \
          exist; past-deadline behavior must be re-verified.",
@@ -226,20 +232,9 @@ fn sleep_ready_branch_cancels_timer_handle_if_any() {
     // lives in a helper, and the Ready branch must route through it.
     let source = read("src/time/sleep.rs");
 
-    let fn_marker = "pub fn poll_with_time(&self, now: Time) -> Poll<()> {";
-    let body_window = source_between(
-        &source,
-        fn_marker,
-        "\n    pub(crate) fn poll_ready_with_time",
-    );
+    let body_window = poll_with_time_body(&source);
 
-    let helper_marker =
-        "fn complete_ready_registration(&self, now: Time, timer_driver: Option<TimerDriverHandle>)";
-    let helper_window = source_between(
-        &source,
-        helper_marker,
-        "\n    /// Returns whether this sleep uses a custom time source.",
-    );
+    let helper_window = source_between(&source, "fn complete_ready_registration(", "\n    }\n");
     let take_window = source_between(
         &source,
         "fn take_active_registration(",
@@ -247,8 +242,9 @@ fn sleep_ready_branch_cancels_timer_handle_if_any() {
     );
 
     assert!(
-        body_window.contains("self.complete_ready_registration(now, self.timer_driver_for_poll())")
-            && helper_window.contains("self.take_active_registration()")
+        body_window.contains(
+            "self.complete_ready_registration(now, self.timer_driver_for_poll(), explicit_clock);"
+        ) && helper_window.contains("self.take_active_registration(true)")
             && take_window.contains("state.timer_handle.take()")
             && helper_window.contains("driver.cancel(&handle)"),
         "REGRESSION: Sleep::poll_with_time Ready branch no \
@@ -269,7 +265,7 @@ fn sleep_ready_branch_runs_before_pending_branch_setup() {
     let body_window = source_between(&source, fn_marker, "\n}\n\nimpl Drop for Sleep");
 
     assert!(
-        body_window.contains("match self.poll_with_time(now) {")
+        body_window.contains("match self.poll_with_observed_time(now, explicit_now.is_some()) {")
             && body_window.contains("Poll::Ready(()) => Poll::Ready(()),")
             && body_window.contains("Poll::Pending => {"),
         "REGRESSION: Sleep::Future::poll no longer dispatches \
@@ -322,7 +318,10 @@ fn sleep_struct_has_completed_flag_for_post_ready_assert() {
     let source = read("src/time/sleep.rs");
 
     assert!(
-        source.contains("completed: std::sync::atomic::AtomicBool,"),
+        source.contains("completed: crate::sync::atomic::AtomicBool,")
+            && poll_with_time_body(&source).contains(
+                "!self.completed.load(crate::sync::atomic::Ordering::Acquire),\n            \"Sleep polled after completion\""
+            ),
         "REGRESSION: Sleep::completed field is gone. The \
          post-completion repoll fail-closed assert is \
          broken.",
