@@ -155,11 +155,18 @@ RULE rule.region.close_begin
 ```
 RULE rule.region.close_cancel_children
   PRE:    region.state = Closing
-  ACTION: Send CancelKind::ParentCancelled to all non-Completed children
+  ACTION: Send region.cancel to all non-Completed tasks of the region, and
+          CancelKind::ParentCancelled to its subregions
   POST:   ∀ child ∈ region.tasks:
             IF child.state ≠ Completed:
               child.state = CancelRequested
-              child.cancel_kind = strengthen(child.cancel_kind, ParentCancelled)
+              child.cancel_kind = strengthen(child.cancel_kind, region.cancel)
+          ∀ sub ∈ region.subregions:
+            sub.cancel = strengthen(sub.cancel, ParentCancelled)
+  NOTE:   The rule needs a region.cancel. `ChildRegion::close` always sets one;
+          `Scope::region` does after a body that failed, panicked or was
+          cancelled. After a body that returned Ok, `Scope::region` cancels
+          nothing and waits for the children to end.
   OBS:    All active children receive cancel signal
   LAYERS: LEAN (proved), TLA (modeled), RT (implemented)
 ```

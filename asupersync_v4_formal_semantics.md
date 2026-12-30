@@ -764,17 +764,32 @@ Preconditions:
 Preconditions:
   R[r].state = Closing
   ∃t ∈ R[r].children: T[t].state ∉ {Completed(_)}
+  The close has a reason
 
-Σ —[cancel(r, implicit_close)]→ Σ' where:
+Σ —[cancel(r, reason)]→ Σ' where:
   R'[r].state = Draining
-  // CANCEL-REQUEST applied to all non-complete children
+  // CANCEL-REQUEST(r, reason) applied to all non-complete children: the tasks of
+  // r get `reason`, its subregions and their tasks get ParentCancelled
 ```
+
+Closing alone is no reason to cancel. In the runtime:
+
+- An explicit close of an owned child region (`ChildRegion::close`) has the
+  reason `User`.
+- `Scope::region` has the reason `FailFast` after a body that failed or
+  panicked, and the reason of the body after a cancelled one.
+- `Scope::region` has none after a body that returned `Ok`. This rule does not
+  apply then: the region waits for its children.
+
+The runtime also uses the state `Draining` for less than this rule does. A
+closing region enters it while it has open subregions, cancelled or not. A region
+that only waits for its own tasks stays in `Closing`.
 
 #### CLOSE-CHILDREN-DONE — All children terminated
 
 ```
 Preconditions:
-  R[r].state = Draining
+  R[r].state ∈ {Closing, Draining}
   ∀t ∈ R[r].children: T[t].state = Completed(_)
   ∀r' ∈ R[r].subregions: R[r'].state = Closed(_)
 
@@ -1387,8 +1402,8 @@ These must hold in all reachable states:
 #### Proof sketch (region close ⇒ quiescence)
 
 1. `CLOSE-BEGIN` moves a region into `Closing`.
-2. `CLOSE-CANCEL-CHILDREN` forces cancellation for all non-complete children and
-   transitions to `Draining`.
+2. `CLOSE-CANCEL-CHILDREN` cancels all non-complete children, if the close has a
+   reason to. Otherwise the region waits for them.
 3. `CLOSE-CHILDREN-DONE` has the **guard** that all child tasks are completed and
    all subregions are closed before the region can enter `Finalizing`.
 4. `CLOSE-COMPLETE` is only enabled after finalizers are exhausted **and**

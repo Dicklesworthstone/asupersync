@@ -86,9 +86,15 @@ INV inv.cancel.idempotence
 
 ```
 INV inv.cancel.propagates_down
-  CLAUSE:  cancel(region R) → ∀ child T ∈ R.tasks:
-             T.state ≠ Completed → cancel(T, ParentCancelled)
-  SCOPE:   Region close triggers child cancellation
+  CLAUSE:  cancel(region R, reason) →
+             ∀ task T ∈ R.tasks:
+               T.state ≠ Completed → cancel(T, reason)
+             ∧ ∀ region S ∈ R.subregions: cancel(S, ParentCancelled)
+  SCOPE:   Cancelling a region reaches its tasks and its descendant regions
+  NOTE:    The tasks of R get R's own reason. A descendant region gets
+           ParentCancelled, with its parent's reason as the cause, and hands
+           that on to its own tasks. RT exception: a branch of a race nested in a
+           cancelled race branch keeps the reason of the outer branch.
   CHECK:   LEAN (proved: cancelPropagate L499-511, cancelChild L513-528)
            TLA absent (ADR-003: accepted abstraction)
   ADR:     ADR-003

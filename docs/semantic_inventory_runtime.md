@@ -204,9 +204,10 @@ Source base: `src/` (~377K lines, 499 files)
 
 ### rule.region.close_cancel_children
 
-- **Intent**: Cancel all children when region is closing, transitioning Closing to Draining.
-- **Primary citation**: `src/record/region.rs:731-742` (`fn begin_drain`).
-- **Behavior**: Transitions Closing to Draining. Children receive ParentCancelled.
+- **Intent**: Cancel all children when a region closes with a reason to cancel them.
+- **Primary citation**: `src/runtime/state.rs` (`fn cancel_request`), called by `Scope::region` (`src/cx/scope.rs`) and for `ChildRegion::close` by the scheduler.
+- **State**: `fn begin_drain` (Closing to Draining, `src/record/region.rs`) runs while a closing region has open subregions, cancelled or not. A region that only waits for its tasks stays in Closing.
+- **Behavior**: The region's tasks receive the region's own reason; descendant regions and their tasks receive ParentCancelled (`cancel_request_in` in `src/runtime/state.rs`).
 
 ### rule.region.close_children_done
 

@@ -70,7 +70,7 @@ Legend for alignment status:
 | # | concept_id | RT | DOC | LEAN | TLA | Alignment | Impact | Notes |
 |---|-----------|-----|-----|------|-----|-----------|--------|-------|
 | 22 | `rule.region.close_begin` | A | A | A | A | **Aligned** | — | All 4 layers: Open→Closing. |
-| 23 | `rule.region.close_cancel_children` | A | A | A | A | **Aligned** | — | All layers: cancel children, Closing→Draining. |
+| 23 | `rule.region.close_cancel_children` | A | A | A | A | **Aligned** | — | All layers: cancel children. LEAN: always Closing→Draining. RT: Draining only while subregions are open. TLA has no Draining. |
 | 24 | `rule.region.close_children_done` | A | A | A | A | **Aligned** | — | All layers: guard on children completed + subs closed. |
 | 25 | `rule.region.close_run_finalizer` | A | A | A | **M** | **Missing-TLA** | I2 | TLA skips finalizer step entirely. RT/DOC/LEAN all model LIFO finalizer execution. |
 | 26 | `rule.region.close_complete` | A | A | A | A | **Aligned** | — | All layers: Finalizing→Closed with quiescence guard. |

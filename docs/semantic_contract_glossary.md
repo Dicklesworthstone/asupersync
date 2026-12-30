@@ -36,7 +36,8 @@ exactly one Outcome.
 ### 2.2 Region
 
 A scope-bounded container for tasks. Regions form a tree (no cycles). Closing
-a region cancels all children and waits for quiescence before completing.
+a region waits for quiescence before completing. `ChildRegion::close` first cancels
+what is still running; so does `Scope::region`, unless its body returned Ok.
 
 **Rule IDs**: #22-28, #35 (`def.ownership.region_tree`)
 **RT term**: `RegionHandle` (`src/record/region.rs`)
