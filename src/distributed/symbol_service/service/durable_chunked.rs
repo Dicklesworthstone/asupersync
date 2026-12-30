@@ -874,6 +874,63 @@ mod tests {
     }
 
     #[test]
+    fn a_poisoned_journal_refuses_the_next_chunk_and_frees_its_upload() {
+        let (path, file) = linked_file();
+        let store = Arc::new(
+            DurableSymbolReplicaStore::create(
+                file,
+                "replica",
+                AuthKey::from_seed(42),
+                AuthKey::from_seed(99),
+                limits(),
+            )
+            .unwrap(),
+        );
+        let service = DurableChunkedSymbolService::new(
+            Arc::clone(&store),
+            SymbolChunkedLimits::new(128, 2, 8192, 2, 8192, Duration::from_secs(60)).unwrap(),
+        );
+        let batch = batch();
+        let peer = NodeId::new("origin");
+        let first = stage_for(&service, &peer, &batch, 77, Time::ZERO);
+        // The second upload has begun and still has to send everything.
+        let second = Upload {
+            attempt: 78,
+            ..first
+        };
+        command(&service, BEGIN, second).unwrap();
+        assert_eq!(service.stats().uploads, 2);
+
+        // As above: a foreign byte makes the commit fail after it began to write.
+        let mut external = OpenOptions::new().append(true).open(&path).unwrap();
+        external.write_all(&[1]).unwrap();
+        assert_eq!(
+            command(&service, COMMIT, first),
+            Err(SymbolStoreError::StorageUnavailable)
+        );
+        assert_eq!(store.status(), JournalStatus::Poisoned);
+        assert_eq!(service.stats().uploads, 1);
+
+        let mut body = upload_body(second);
+        body.extend_from_slice(&0u64.to_le_bytes());
+        body.extend_from_slice(&batch.as_ref()[..128]);
+        let chunk = service.inner.handle(
+            &peer,
+            Time::ZERO,
+            &request(CHUNK, "replica", &body).unwrap(),
+        );
+        assert_eq!(chunk, Err(SymbolStoreError::StorageUnavailable));
+        assert_eq!(
+            service.stats(),
+            SymbolStagingStats {
+                uploads: 0,
+                reserved_bytes: 0,
+                received_bytes: 0
+            }
+        );
+    }
+
+    #[test]
     fn dropped_chunked_handler_keeps_credit_until_queued_worker_retires_without_committing() {
         for workers in [1, 2] {
             let (_, file) = linked_file();

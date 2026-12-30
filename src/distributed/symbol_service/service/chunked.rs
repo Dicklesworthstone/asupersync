@@ -252,6 +252,14 @@ impl ChunkedBackend {
         }
     }
 
+    fn is_poisoned(&self) -> bool {
+        match self {
+            Self::Memory(_) => false,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Durable(store) => store.is_poisoned(),
+        }
+    }
+
     fn put(
         &self,
         peer: &NodeId,
@@ -417,6 +425,11 @@ impl ChunkedSymbolService {
                 continue;
             }
             return match operation {
+                BEGIN | CHUNK if self.store.is_poisoned() => {
+                    // No COMMIT can succeed any more. Do not take the rest of the upload.
+                    state.remove(&id);
+                    Err(SymbolStoreError::StorageUnavailable)
+                }
                 BEGIN => {
                     if body.len() != 68 {
                         return Err(SymbolStoreError::TrailingData);

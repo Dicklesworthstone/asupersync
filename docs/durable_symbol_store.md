@@ -89,6 +89,8 @@ BEGIN performs its committed-batch lookup outside the staging mutex and then
 rechecks staging state, so a slow journal lookup does not monopolize staging
 stats, expiry, or another upload's progress. Saturating the bounded request
 capacity still refuses; no retry loop or fairness guarantee is introduced.
+Once a failed append has poisoned the journal, BEGIN and CHUNK refuse at once and
+release the reservation of their upload.
 
 Both durable adapters preserve a completed outcome through their local dispatch
 and ordinary native task completion after observing late cancellation. Listener

@@ -18,6 +18,10 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A symbol replica whose journal failed no longer takes the rest of an upload
+    (`asupersync-p2gmw0`)**: after a failed append the durable store refuses every COMMIT, but the
+    chunked service went on taking chunks for uploads that had begun. BEGIN and CHUNK now refuse
+    with `StorageUnavailable` and release the reservation of the upload.
   - **A journal can be reopened while another thread starts a child process (`asupersync-ebka79`)**:
     the durable journals lock their file, and the lock ended when the file was closed. A child
     between its fork and its exec still has every open file of its parent, so a journal that was

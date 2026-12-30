@@ -31,6 +31,7 @@ use std::fmt;
 use std::fs::{File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 8] = b"ASUPJNL\0";
@@ -117,6 +118,8 @@ pub struct DurableSymbolReplicaStore {
     replica: String,
     batch_limits: SymbolBatchLimits,
     state: Mutex<Journal<LockedFile>>,
+    // Follows `state.status`, for readers that must not wait behind a disk commit.
+    poisoned: AtomicBool,
 }
 
 impl fmt::Debug for DurableSymbolReplicaStore {
@@ -149,6 +152,7 @@ impl DurableSymbolReplicaStore {
             replica,
             batch_limits: limits.batch,
             state: Mutex::new(journal),
+            poisoned: AtomicBool::new(false),
         })
     }
 
@@ -174,6 +178,7 @@ impl DurableSymbolReplicaStore {
             replica,
             batch_limits: limits.batch,
             state: Mutex::new(journal),
+            poisoned: AtomicBool::new(false),
         })
     }
 
@@ -222,7 +227,17 @@ impl DurableSymbolReplicaStore {
         peer: &NodeId,
         bytes: &[u8],
     ) -> Result<Arc<EncodedSymbolBatch>, DurableSymbolError> {
-        self.state.lock().put(peer, bytes)
+        let mut state = self.state.lock();
+        let result = state.put(peer, bytes);
+        if state.status == JournalStatus::Poisoned {
+            self.poisoned.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    // A poisoned owner never becomes writable again.
+    pub(super) fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
     }
 
     /// Retrieve an exact committed batch from the admitted origin's namespace.
