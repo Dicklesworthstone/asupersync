@@ -18,6 +18,32 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Multipart: a cancelled request stops its upload (`asupersync-bi2462.204.2`)**: if a request
+    was cancelled while its handler read a form, `StreamingMultipart` returned the right error, but
+    the server took the body for one that the handler had dropped, and went on reading for up to 8
+    frames, 512 KiB or half a second. It now stops at once, whether the parser waited for bytes or
+    worked on those it had. v0.5.0 to v0.7.0 have the same code.
+  - **A request keeps the reason of its own cancellation (`asupersync-bi2462.204.2`)**: on the owned
+    HTTP/1 and HTTP/2 paths, a request that was cancelled while its handler was being polled could
+    end up with `ParentCancelled` instead of the reason it was given, `User` for example. Its handler
+    and its body writer then saw a lost connection. v0.6.0 to v0.7.0 have the same code.
+  - **ATP over QUIC: a receiver acknowledges while it saves (`asupersync-bi2462.347`)**: as long as
+    the receiver waited for its disk, it acknowledged only every 200 ms. The sender took that for a
+    loss and sent data again that was still on its way. The receiver now acknowledges within about
+    20 ms. v0.5.0 to v0.7.0 have the same code.
+  - **ATP transfer service (experimental): a cancel reaches a busy receiver
+    (`asupersync-bi2462.349`)**: a receiver that did not hear of a cancel within a second never heard
+    of it, and neither did the receiver of an interrupted transfer. The service now tells it
+    afterwards, in up to four attempts within two minutes.
+  - **Servers and clients build without a warning at rustc's default recursion limit
+    (`asupersync-bi2462.317`)**: a crate that spawned a task with an HTTP listener, a gRPC call, a
+    remote call or a PostgreSQL connection could get `recursion_depth_exceeding_limit`, some only in
+    a build and not in `cargo check`. That is an error under `-D warnings`, and rustc will make it
+    one for everybody. The help was `#![recursion_limit = "256"]` in each such crate. The library now
+    ends these searches itself. It costs one more allocation for a new PostgreSQL connection, for
+    the reset of a pooled one, for the connection of a streaming gRPC call, for a call of the symbol
+    service, for an HTTP/1 request with a produced response, and for an HTTP/2 request on the
+    listeners that do not own their requests. No public type changes.
   - **Errors about a URL no longer show its password (`asupersync-bi2462.344`)**: a NATS, HTTP or
     proxy URL with a missing or wrong scheme came back whole in the error, with user, password and
     query. A proxy password with an unescaped `/`, `?` or `#` was quoted up to that character as an
