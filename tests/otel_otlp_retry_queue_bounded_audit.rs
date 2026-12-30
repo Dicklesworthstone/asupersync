@@ -96,8 +96,8 @@ fn otlp_struct_body(source: &str) -> &str {
 }
 
 fn send_otlp_protobuf_body(source: &str) -> &str {
-    // Both public acknowledgement APIs share this bounded transport loop.
-    let marker = "async fn send_otlp_protobuf_response_body(";
+    // Every public send and the acknowledged queue share this bounded transport loop.
+    let marker = "async fn send_otlp_protobuf_response_body_checked(";
     let mut pos = source
         .find(marker)
         .expect("shared OTLP retry loop must exist");
@@ -376,20 +376,44 @@ fn retry_loop_increments_count_on_every_iteration() {
 
 #[test]
 fn retry_delay_is_capped_at_max_retry_delay() {
-    // Pin: the delay is bounded by max_retry_delay via
-    // cmp::min. A regression that removed the cap would let
-    // exponential backoff grow without bound (still bounded
-    // total iterations by max_retries, but each sleep could
-    // become arbitrarily large — effectively a different
-    // class of resource exhaustion: thread/task time).
+    // Pin: the delay is bounded by max_retry_delay, for a
+    // Retry-After of the collector and for the backoff. A
+    // regression that removed the cap would let exponential
+    // backoff grow without bound (still bounded total
+    // iterations by max_retries, but each sleep could become
+    // arbitrarily large — effectively a different class of
+    // resource exhaustion: thread/task time).
     let source = read_otel_source();
     let body = send_otlp_protobuf_body(&source);
 
     assert!(
-        body.contains("cmp::min(") && body.contains("self.max_retry_delay"),
+        body.contains("cmp::min(retry_after, self.max_retry_delay)")
+            && body
+                .contains("bounded_otlp_retry_delay(current_delay, jitter, self.max_retry_delay)")
+            && body.contains("next_otlp_retry_delay(current_delay, self.max_retry_delay)"),
         "REGRESSION: retry delay is no longer capped at \
-         self.max_retry_delay via cmp::min. Exponential \
-         backoff without a cap can produce arbitrarily large \
-         per-retry sleeps.\n\nfn body:\n{body}",
+         self.max_retry_delay. Exponential backoff without a \
+         cap can produce arbitrarily large per-retry \
+         sleeps.\n\nfn body:\n{body}",
+    );
+    for helper in [
+        "    current.saturating_add(jitter).min(maximum)\n}\n",
+        "    current.saturating_mul(2).min(maximum)\n}\n",
+    ] {
+        assert!(
+            source.contains(helper),
+            "REGRESSION: a backoff helper no longer applies its maximum: `{helper}`",
+        );
+    }
+
+    // Only the acknowledged queue honors a longer Retry-After. It passes a
+    // total deadline, and that ends the wait.
+    assert!(
+        body.contains("let strict_collector = acknowledged_deadline.is_some();")
+            && body.contains(
+                "if strict_collector {\n                            retry_after\n                        } else {"
+            ),
+        "REGRESSION: the uncapped Retry-After is no longer limited to \
+         callers with a total deadline.\n\nfn body:\n{body}",
     );
 }

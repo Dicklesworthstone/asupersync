@@ -328,22 +328,29 @@ fn region_with_budget_pins_pinned_fut_after_factory_succeeds() {
 
 #[test]
 fn catch_unwind_holds_inner_future_until_dropped() {
-    // Pin (link 1): CatchUnwind owns its inner future via
-    // #[pin] projection. The inner is alive until
-    // CatchUnwind itself is dropped.
+    // Pin (link 1): CatchUnwind owns its inner future and polls
+    // it in place through a pin projection. The inner is alive
+    // until CatchUnwind itself is dropped.
     let source = read("src/cx/scope.rs");
 
-    let struct_marker = "pub(crate) struct CatchUnwind<F> {";
-    let start = source.find(struct_marker).expect("CatchUnwind struct");
-    let body_end = source[start..].find("\n}\n").expect("CatchUnwind close");
-    let body = &source[start..start + body_end];
+    let start = source
+        .find("pub(crate) struct CatchUnwind<F> {\n    pub(crate) inner: F,\n}\n")
+        .expect("CatchUnwind owns its inner future and nothing else");
+    let body = &source[start..];
+    let poll_end = body.find("\n    }\n}\n").expect("CatchUnwind::poll close");
 
     assert!(
-        body.contains("#[pin]\n    pub(crate) inner: F,"),
-        "REGRESSION: CatchUnwind.inner field is no longer \
-         pin-projected. Without #[pin], the inner future \
-         would not be safely pinnable — breaks the \
-         structural pinning contract.",
+        body[..poll_end].contains("self.map_unchecked_mut(|this| &mut this.inner)"),
+        "REGRESSION: CatchUnwind::poll no longer projects the \
+         pin to its inner future. Moving the inner future out \
+         before CatchUnwind is dropped breaks the structural \
+         pinning contract.",
+    );
+    assert!(
+        !source.contains("Drop for CatchUnwind<"),
+        "REGRESSION: CatchUnwind has a Drop impl. The inner \
+         future is structurally pinned, so a destructor must \
+         not touch it, and it must be dropped in place.",
     );
 }
 
@@ -370,7 +377,7 @@ fn region_runner_drop_cancels_child_when_dropped_pre_completion() {
             && body.contains("state.defer_cancel_dispatch(effects);")
             && !body.contains(".dispatch()")
             && !body.contains("wake_by_ref(")
-            && body.contains("region.begin_close(None);"),
+            && body.contains("region.begin_close(None).then_some(parent)"),
         "REGRESSION: RegionRunner::Drop no longer captures and defers \
          the child region's auxiliary cancellation observers/Wakers. \
          This pin makes no claim about later region-close/finalizer callbacks. \
@@ -399,7 +406,9 @@ fn region_close_future_await_blocks_until_quiescence() {
     let body = &source[start..start + body_end];
 
     assert!(
-        body.contains("state: Arc<parking_lot::Mutex<crate::record::region::RegionCloseState>>"),
+        body.contains(
+            "state: Arc<crate::sync::pl::Mutex<crate::record::region::RegionCloseState>>"
+        ),
         "REGRESSION: RegionCloseFuture state field changed. \
          The Mutex<RegionCloseState> is what synchronizes \
          the await with the close transition.",

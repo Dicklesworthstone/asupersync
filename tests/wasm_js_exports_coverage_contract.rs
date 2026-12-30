@@ -291,8 +291,7 @@ fn browser_runtime_constructor_derives_initial_ladder_from_options_when_omitted(
             "healthPolicy: this.healthPolicy,",
             "healthScopeKey: this.healthScopeKey,",
             "now: this.now,",
-            "this.diagnostics = createBrowserSdkDiagnostics(",
-            "initialExecutionLadder,",
+            "this.diagnostics = createBrowserSdkDiagnostics(consumerVersion, initialExecutionLadder);",
         ],
         "BrowserRuntime constructor must derive the initial ladder from caller options when no precomputed ladder is supplied",
     );
@@ -668,21 +667,68 @@ fn browser_indexeddb_namespace_operations_use_exact_key_ranges() {
         !content.contains("store.getAllKeys()"),
         "IndexedDB namespace listing must never materialize the shared object store"
     );
+    // Each namespace has two paths: the storage methods, and the transaction
+    // that the storage policies and the artifact store use.
+    let range = "indexedDbNamespaceRange(namespace, storage.globalObject)";
+    for (call, arguments, message) in [
+        (
+            "store.getAllKeys(",
+            &["namespaceRange", range][..],
+            "both IndexedDB namespace listing paths must use an exact key range",
+        ),
+        (
+            "store.count(",
+            &["namespaceRange", "range", range][..],
+            "IndexedDB namespace counts must use an exact key range",
+        ),
+        (
+            "store.delete(",
+            &["namespaceRange", "range", "storageKey", "key(value)"][..],
+            "IndexedDB deletes must name the exact raw-key range or one key",
+        ),
+        (
+            "store.clear(",
+            &[][..],
+            "IndexedDB namespace clear must never empty the shared object store",
+        ),
+    ] {
+        let mut found: Vec<&str> = content
+            .match_indices(call)
+            .map(|(at, _)| {
+                let rest = &content[at + call.len()..];
+                &rest[..rest.find(");").expect("the end of the call")]
+            })
+            .collect();
+        found.sort_unstable();
+        let mut expected = arguments.to_vec();
+        expected.sort_unstable();
+        assert_eq!(found, expected, "{message}");
+    }
     assert_eq!(
-        content.matches("store.getAllKeys(namespaceRange)").count(),
+        content
+            .matches(
+                "const namespaceRange = indexedDbNamespaceRange(normalizedNamespace, this.globalObject);"
+            )
+            .count(),
         2,
-        "both IndexedDB namespace listing paths must use an exact key range"
+        "the storage methods must build the range from the normalized namespace"
     );
-    assert_eq!(
-        content.matches("store.count(namespaceRange)").count(),
-        2,
-        "both IndexedDB namespace clear paths must count inside their write transaction"
-    );
-    assert_eq!(
-        content.matches("store.delete(namespaceRange)").count(),
-        2,
-        "both IndexedDB namespace clear paths must delete the exact raw-key range"
-    );
+    for (clear, end) in [
+        (
+            "  async clearNamespace(namespace: string): Promise<number> {",
+            "const storage = browserLocalStorage(this.globalObject);",
+        ),
+        (
+            "          clear(consume) {\n            const range = indexedDbNamespaceRange(namespace, storage.globalObject);",
+            "\n          },\n",
+        ),
+    ] {
+        assert_markers_in_order(
+            slice_between(&content, clear, end),
+            &["store.count(", "store.delete("],
+            "both IndexedDB namespace clear paths must count inside their write transaction",
+        );
+    }
     for marker in [
         "return keyRange.bound(prefix, upperBound, false, true);",
         "new ctor(\"utf-8\", { fatal: true })",
@@ -753,7 +799,7 @@ fn browser_storage_rejects_ill_formed_utf16_aliases() {
         "assertWellFormedBrowserStorageString(namespace, \"namespace\");",
         "assertWellFormedBrowserStorageString(key, \"key\");",
         "assertWellFormedBrowserStorageString(id, \"segment\");",
-        "const requestedId = request.id === undefined",
+        "request.id === undefined ? undefined : normalizeBrowserArtifactId(request.id);",
     ] {
         assert!(
             browser.contains(marker),
@@ -776,22 +822,21 @@ fn browser_storage_rejects_ill_formed_utf16_aliases() {
     for (method, validation, io) in [
         (
             "async persistArtifact(",
-            "const requestedId = request.id === undefined",
-            "const index = await this.readIndex(\"persist\");",
+            "request.id === undefined ? undefined : normalizeBrowserArtifactId(request.id);",
+            "return this.transaction(\"persist\", \"readwrite\",",
         ),
         (
             "async exportArtifact(id: string)",
             "const normalizedId = normalizeBrowserArtifactId(id);",
-            "const index = await this.readIndex(\"export\");",
+            "await this.transaction<",
         ),
         (
             "async deleteArtifact(id: string)",
             "const normalizedId = normalizeBrowserArtifactId(id);",
-            "const index = await this.readIndex(\"delete\");",
+            "return this.transaction(\"delete\", \"readwrite\",",
         ),
     ] {
-        let method_start = browser.find(method).expect("artifact method");
-        let method_body = &browser[method_start..];
+        let method_body = slice_between(&browser, method, "\n  }\n");
         assert!(
             method_body.find(validation).expect("artifact validation")
                 < method_body.find(io).expect("artifact storage I/O"),
@@ -964,33 +1009,57 @@ fn browser_src_index_preserves_webtransport_cleanup_order() {
     let content = read_source("packages/browser/src/index.ts");
 
     assert!(
-        content.contains("const ready = Promise.all([reader, writer]).then(() => undefined);"),
+        content.contains(
+            "state.ready = Promise.all([state.reader, state.writer]).then(([reader, writer]) => {\n    if (!reader || !writer) throw "
+        ),
         "WebTransport readiness must wait for datagram reader/writer acquisition"
     );
 
-    let reader_cancel = content
-        .find("reader.cancel?.(reason)")
-        .expect("reader cleanup must cancel before releasing the lock");
-    let reader_release = content
-        .find("reader.releaseLock?.();")
-        .expect("reader cleanup must release the lock");
-    assert!(
-        reader_cancel < reader_release,
-        "reader cleanup must cancel before releasing the lock"
+    let cleanup = slice_between(&content, "function cleanupWebTransportState(\n", "\n}\n");
+    assert_markers_in_order(
+        cleanup,
+        &[
+            "const cancelReader = async (): Promise<void> => {",
+            "await Reflect.apply(cancel, reader, [reason]);",
+            "const abortWriter = async (): Promise<void> => {",
+            "await writer.abort(reason ?? \"WebTransport session closed.\");",
+            "Promise.all([cancelReader(), abortWriter()]).then(async () => {",
+            "await Promise.all([...state.datagramOperations]);",
+            "releaseWebTransportDatagramLocks(state);",
+            "finish();",
+        ],
+        "WebTransport cleanup must cancel the reader, abort the writer and wait for running operations before it releases the locks",
+    );
+    assert_eq!(
+        cleanup
+            .matches("releaseWebTransportDatagramLocks(state);")
+            .count(),
+        1,
+        "WebTransport cleanup must release the datagram locks in one place"
     );
 
-    let writer_abort = content
-        .find("writer.abort?.(reason)")
-        .expect("writer cleanup must abort with a reason before releasing the lock");
-    let writer_close = content
-        .find("writer.close?.()")
-        .expect("writer cleanup must close without a reason before releasing the lock");
-    let writer_release = content
-        .find("writer.releaseLock?.();")
-        .expect("writer cleanup must release the lock");
-    assert!(
-        writer_abort < writer_release && writer_close < writer_release,
-        "writer cleanup must close or abort before releasing the lock"
+    // The only other release is the retry of a cleanup that has reported a failure.
+    assert_eq!(
+        content
+            .matches("releaseWebTransportDatagramLocks(state);")
+            .count(),
+        2,
+        "a new place releases the datagram locks: show that no operation still uses them"
+    );
+    assert_markers_in_order(
+        slice_between(&content, "function retireWebTransportAsync(\n", "\n}\n"),
+        &[
+            "if (!cleanup.reported) {",
+            "receipt = await cleanup.receipt;",
+            "} else {",
+            "releaseWebTransportDatagramLocks(state);",
+        ],
+        "only a retry may release the datagram locks outside of the cleanup",
+    );
+    assert_eq!(
+        content.matches("lock.releaseLock();").count(),
+        1,
+        "the datagram locks must be released in releaseWebTransportDatagramLocks only"
     );
 }
 
@@ -1302,7 +1371,7 @@ fn browser_native_stream_helpers_fail_closed_and_pin_lifecycle_semantics() {
         "async read(): Promise<Uint8Array | null>",
         "async readAll(): Promise<Uint8Array>",
         "async write(chunk: BrowserNativeStreamChunk): Promise<number>",
-        "await this.writer.ready;",
+        "await this.waiters.wait(this.writer.ready, () =>",
         "releaseLock(): void",
         "\"read_limit_exceeded\"",
         "\"write_limit_exceeded\"",
@@ -1315,8 +1384,18 @@ fn browser_native_stream_helpers_fail_closed_and_pin_lifecycle_semantics() {
             "browser native stream lifecycle marker missing: {marker}"
         );
     }
+    assert_markers_in_order(
+        &src,
+        &[
+            "await this.waiters.wait(this.writer.ready, () =>",
+            "this.ensureOpen(\"write\");",
+            "await this.waiters.wait(this.writer.write(bytes), () =>",
+            "this.bytesWrittenValue += byteLength;",
+        ],
+        "a browser native write must wait for the host, check the state again, and count only written bytes",
+    );
 
-    let stream_src = read_source("src/io/browser_stream.rs");
+    let stream_src = read_source("src/io/browser_stream_inline_tests.rs");
     for marker in [
         "readable_stream_cancel_produces_error",
         "writable_stream_abort_transitions_to_errored",
@@ -1328,7 +1407,7 @@ fn browser_native_stream_helpers_fail_closed_and_pin_lifecycle_semantics() {
         "stream_io_cap_writable_bridge_updates_bytes_and_close_stats",
     ] {
         assert!(
-            stream_src.contains(marker),
+            stream_src.contains(&format!("#[test]\nfn {marker}() {{\n")),
             "Rust browser stream substrate test marker missing: {marker}"
         );
     }
@@ -1382,19 +1461,46 @@ fn browser_core_webtransport_terminal_paths_close_and_retire_host_state() {
     for marker in [
         "function isTerminalOutcome(outcome) {",
         "\"read_closed\",",
-        "function failWebTransportState(state, error, message, reason) {",
-        "failWebTransportState(state, error, \"datagram read failed\", \"read_failure\");",
-        "failWebTransportState(state, error, \"session closed with error\", \"session_closed_error\");",
-        "closeHostWebTransportState(state, closeReason);",
-        "closeHostWebTransportState(state, reason);",
-        "if (isTerminalOutcome(result)) {",
-        "INFLIGHT_WEBTRANSPORTS.delete(sessionKey);",
+        "`webtransport datagram read failed: ${errorMessage(error)}`,\n          ),\n          \"read_failure\",",
+        "`webtransport session closed with error: ${errorMessage(error)}`,\n        ),\n        \"session_closed_error\",",
+        "closeHostWebTransportState(state, reason);\n    INFLIGHT_WEBTRANSPORTS.delete(sessionKey);",
+        "if (isTerminalOutcome(result)) {\n    INFLIGHT_WEBTRANSPORTS.delete(sessionKey);",
     ] {
         assert!(
             content.contains(marker),
             "browser-core WebTransport cleanup marker missing: {marker}"
         );
     }
+    assert_markers_in_order(
+        slice_between(
+            &content,
+            "function settleHostWebTransportState(state, outcome, closeReason = undefined) {",
+            "\n}\n",
+        ),
+        &[
+            "state.settled = true;",
+            "closeHostWebTransportState(state, closeReason, outcome);",
+            "state.terminalOutcome = task_join(state.taskHandle, outcome, state.consumerVersion);",
+            "queueWebTransportOutcome(state, state.terminalOutcome, { terminal: true });",
+        ],
+        "a terminal WebTransport path must close the host, then join the task, then report",
+    );
+    assert_markers_in_order(
+        slice_between(
+            &content,
+            "function closeHostWebTransportState(state, reason = undefined, outcome = undefined) {",
+            "\n}\n",
+        ),
+        &[
+            "state.closed = true;",
+            "state.reader.cancel(",
+            "state.reader.releaseLock();",
+            "state.writer.close()",
+            "state.writer.releaseLock();",
+            "state.transport.close(",
+        ],
+        "closing a WebTransport session must release the datagram locks and the transport",
+    );
 }
 
 #[test]
@@ -1437,9 +1543,10 @@ fn browser_core_types_pin_truthful_handle_kind_aliases_for_request_surfaces() {
         "export type RuntimeHandleLike = RuntimeHandle | RuntimeHandleRef;",
         "export type RegionHandleLike = RegionHandle | RegionHandleRef;",
         "export type TaskHandleLike = TaskHandle | TaskHandleRef;",
+        "export type FetchHandleLike = FetchHandle | FetchHandleRef;",
         "parent: RuntimeHandleLike | RegionHandleLike;",
         "scope: RegionHandleLike;",
-        "task: TaskHandleLike;",
+        "task: TaskHandleLike | FetchHandleLike;",
         "socket: TaskHandleLike;",
         "session: TaskHandleLike;",
         "constructor(rawHandle: RuntimeHandleRef);",

@@ -201,8 +201,28 @@ fn sse_module_has_no_async_or_stream_imports() {
          checkpointing request cancellation.",
     );
 
+    // The second reviewed exception (691fab361): the private `SseBodySender`
+    // names the future that its transport's own `send_bytes` returns. The
+    // module still implements and boxes no future itself.
+    let sender_future = "-> impl Future<Output = Result<(), HttpError>> + Send + 'a";
+    let other_futures: Vec<&str> = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("std::future::") || line.contains("Future<"))
+        .filter(|line| {
+            *line != "use std::future::Future;"
+                && !line.contains("std::future::poll_fn(|task_cx| self.poll_prepare_next_event")
+                && !line.contains(sender_future)
+        })
+        .collect();
+    assert!(
+        other_futures.is_empty(),
+        "REGRESSION: sse.rs uses futures beyond the reviewed ones: \
+         {other_futures:?}. Verify the code is request-region owned and \
+         cancel-aware before allowing this dependency.",
+    );
+
     let suspect_imports = [
-        "use std::future::",
         "use std::pin::",
         "use crate::channel::",
         "use crate::sync::watch",

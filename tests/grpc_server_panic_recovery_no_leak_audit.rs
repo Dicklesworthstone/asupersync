@@ -6,18 +6,18 @@
 //!
 //! Audit findings:
 //!
-//!   (a) **`dispatch_unary` does NOT use `catch_unwind`.**
-//!       `grep -rnE 'catch_unwind|AssertUnwindSafe' src/grpc/`
-//!       returns ZERO hits. Handler panics propagate UP the
-//!       await chain past the gRPC layer. The catch_unwind
-//!       boundary lives in the runtime's panic-isolation
-//!       (`src/runtime/panic_isolation.rs`) and is applied at
-//!       the SCHEDULER layer, not at the gRPC dispatcher.
+//!   (a) **Every `catch_unwind` in src/grpc/ is known.** The
+//!       server-streaming and the duplex adapter catch a panic of
+//!       the handler or its stream and answer INTERNAL with a
+//!       fixed text. The other catches finish cleanup and throw
+//!       the same payload on with `resume_unwind`.
+//!       `dispatch_unary` itself does not catch: a handler panic
+//!       goes up the await chain, and the scoped request reports
+//!       the region's `Panicked` outcome, again with a fixed text.
 //!
 //!   (b) **The gRPC layer does NOT construct a Status from a
-//!       panic payload.** Because (a) holds, there is no
-//!       gRPC-layer code path that does
-//!       `Status::internal(format!("{:?}", panic_payload))` —
+//!       panic payload.** There is no gRPC-layer code path that
+//!       does `Status::internal(format!("{:?}", panic_payload))` —
 //!       which would be the canonical info-leak class
 //!       (panic-payload Display can include arbitrary user
 //!       data, file paths, secrets-in-locals, etc).
@@ -38,24 +38,51 @@
 //!       (br-asupersync-uk2vsg, audited tick #161).
 //!
 //! Regression tests below pin (a) and (b) at the production
-//! code surface so a future commit that adds `catch_unwind`
+//! code surface so a future commit that adds a `catch_unwind`
 //! inside `src/grpc/` (e.g. to make `dispatch_unary` panic-
 //! safe in-band) will trip a test and force an intentional
-//! re-audit of the message-construction path.
+//! re-audit of the message-construction path. They read source
+//! text. What a caller gets after a real panic is shown in
+//! src/grpc/server/ by
+//! `native_service_panics_become_internal_and_the_same_connection_recovers`,
+//! `native_registered_duplex_panics_become_internal_and_the_connection_recovers`
+//! and `panics_override_response`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-const SCAN_FILES: &[&str] = &[
-    "grpc/server.rs",
-    "grpc/streaming.rs",
-    "grpc/codec.rs",
-    "grpc/web.rs",
-    "grpc/interceptor.rs",
-    "grpc/status.rs",
-    "grpc/client.rs",
-    "grpc/health.rs",
-    "grpc/reflection.rs",
-];
+/// Every production source of src/grpc/ with its path below src/.
+fn production_sources() -> BTreeMap<String, String> {
+    fn collect(folder: &Path, prefix: &str, sources: &mut BTreeMap<String, String>) {
+        for entry in std::fs::read_dir(folder).expect("read a folder of src/grpc") {
+            let path = entry.expect("an entry of src/grpc").path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let relative = format!("{prefix}/{name}");
+            if path.is_dir() {
+                if name != "tests" {
+                    collect(&path, &relative, sources);
+                }
+            } else if path.extension().is_some_and(|extension| extension == "rs")
+                && name != "tests.rs"
+                && !name.ends_with("_tests.rs")
+            {
+                let source = std::fs::read_to_string(&path).expect("read a gRPC source");
+                sources.insert(relative, source);
+            }
+        }
+    }
+
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/grpc");
+    let mut sources = BTreeMap::new();
+    collect(&folder, "grpc", &mut sources);
+    for known in ["grpc/server.rs", "grpc/server/duplex.rs", "grpc/status.rs"] {
+        assert!(
+            sources.contains_key(known),
+            "the scan does not reach {known}"
+        );
+    }
+    sources
+}
 
 fn is_comment_line(line: &str) -> bool {
     let trimmed = line.trim_start();
@@ -63,28 +90,54 @@ fn is_comment_line(line: &str) -> bool {
 }
 
 #[test]
-fn no_catch_unwind_in_grpc_subsystem_production_code() {
-    // Pin (a): `catch_unwind` and `AssertUnwindSafe` are
-    // absent from src/grpc/ production code. The catch
-    // boundary lives in the runtime layer; the gRPC layer
-    // propagates panics naturally.
+fn every_catch_unwind_in_grpc_production_code_is_classified() {
+    // Pin (a): each catch either answers with a fixed text or
+    // throws the payload on. A new catch_unwind in dispatch_unary
+    // (or anywhere else in src/grpc/) trips this pin and forces
+    // the new code path to be considered alongside the info-leak
+    // audit — every catch_unwind that constructs a Status must
+    // use a static or sanitized message.
     //
-    // A future commit that added catch_unwind to dispatch_unary
-    // (or anywhere else in src/grpc/) would trip this pin and
-    // force the new code path to be considered alongside the
-    // info-leak audit — every catch_unwind that constructs a
-    // Status must use a static or sanitized message.
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let src_root = Path::new(manifest_dir).join("src");
+    // (file, lines with a catch, what happens to the payload)
+    let classified: &[(&str, usize, &[&str])] = &[
+        (
+            "grpc/client.rs",
+            1,
+            &["            std::panic::resume_unwind(payload);\n        }\n    }\n}\n"],
+        ),
+        (
+            "grpc/health.rs",
+            2,
+            &[
+                "if let Some(payload) = first_panic {\n            std::panic::resume_unwind(payload);",
+            ],
+        ),
+        (
+            "grpc/protobuf_wire.rs",
+            2,
+            &[
+                "                std::panic::resume_unwind(payload);\n            }\n        };\n",
+                "            Err(payload) => std::panic::resume_unwind(payload),\n",
+            ],
+        ),
+        (
+            "grpc/server/duplex.rs",
+            1,
+            &["Err(_) => Err(Status::internal(\"gRPC duplex handler or stream panicked\")),"],
+        ),
+        (
+            "grpc/server/server_streaming.rs",
+            1,
+            &["Err(_payload) => {\n                    \
+               cx.trace(\"grpc.server_stream.panicked\");\n                    \
+               Err(Status::internal(\"gRPC server stream panicked\"))\n"],
+        ),
+    ];
 
-    let mut hits: Vec<(String, usize, String)> = Vec::new();
+    let sources = production_sources();
+    let mut hits: Vec<(&str, usize, String)> = Vec::new();
 
-    for relative in SCAN_FILES {
-        let path = src_root.join(relative);
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
+    for (relative, content) in &sources {
         for (idx, line) in content.lines().enumerate() {
             if is_comment_line(line) {
                 continue;
@@ -105,29 +158,56 @@ fn no_catch_unwind_in_grpc_subsystem_production_code() {
                 }
                 prev = ch;
             }
-            for tok in ["catch_unwind", "AssertUnwindSafe", "FutureUnwind"] {
-                if stripped.contains(tok) {
-                    hits.push((relative.to_string(), idx + 1, stripped.trim().to_string()));
-                }
+            if ["catch_unwind", "AssertUnwindSafe", "CatchUnwind"]
+                .iter()
+                .any(|tok| stripped.contains(tok))
+            {
+                hits.push((relative.as_str(), idx + 1, stripped.trim().to_string()));
             }
         }
     }
 
-    if !hits.is_empty() {
+    let mut found: BTreeMap<&str, usize> = BTreeMap::new();
+    for (file, _, _) in &hits {
+        *found.entry(*file).or_default() += 1;
+    }
+    let expected: BTreeMap<&str, usize> = classified
+        .iter()
+        .map(|(file, catches, _)| (*file, *catches))
+        .collect();
+    if found != expected {
         let mut report = String::new();
         report.push_str(
-            "tick #173 audit pin: catch_unwind / AssertUnwindSafe found \
-             in src/grpc/ production code. The gRPC layer's panic-recovery \
-             posture is 'propagate, don't catch' — the catch boundary \
-             lives in src/runtime/panic_isolation.rs. Adding a catch in \
-             src/grpc/ requires re-auditing the Status-message construction \
-             path to ensure no panic-payload info leak. Hits:\n",
+            "tick #173 audit pin: the catch_unwind / AssertUnwindSafe lines in \
+             src/grpc/ production code are not the classified ones. A new catch \
+             requires re-auditing the Status-message construction path to \
+             ensure no panic-payload info leak. Hits:\n",
         );
         for (file, line_no, line) in &hits {
             report.push_str(&format!("  src/{file}:{line_no} — {line}\n"));
         }
         panic!("{report}");
     }
+
+    for (file, _, dispositions) in classified {
+        for disposition in *dispositions {
+            assert!(
+                sources[*file].contains(disposition),
+                "tick #173 audit pin: src/{file} catches a panic and no longer \
+                 treats its payload like this:\n{disposition}",
+            );
+        }
+    }
+
+    // The scoped request catches nothing itself, but it gets the text of the
+    // panic from the region. The text goes to the trace, never to the peer.
+    assert!(
+        sources["grpc/server.rs"].contains(
+            "Err(Status::internal(\"gRPC request or cleanup panicked\"))\n            }\n"
+        ),
+        "tick #173 audit pin: a panicked scoped request no longer answers with \
+         the fixed text",
+    );
 }
 
 #[test]
@@ -141,9 +221,6 @@ fn no_panic_payload_format_in_status_construction() {
     // catch a future regression that added a catch_unwind in
     // src/runtime/ and translated to a Status using a leaky
     // format string here in src/grpc/.
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let src_root = Path::new(manifest_dir).join("src");
-
     const LEAK_TOKENS: &[&str] = &[
         "panic_payload",
         "PanicPayload",
@@ -154,13 +231,7 @@ fn no_panic_payload_format_in_status_construction() {
 
     let mut hits: Vec<(String, usize, String)> = Vec::new();
 
-    for relative in SCAN_FILES {
-        let path = src_root.join(relative);
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-
+    for (relative, content) in &production_sources() {
         let lines: Vec<&str> = content.lines().collect();
         for (idx, line) in lines.iter().enumerate() {
             if is_comment_line(line) {
@@ -220,19 +291,10 @@ fn no_panic_payload_format_in_status_construction() {
 
 #[test]
 fn handler_panic_outside_catch_unwind_boundary_propagates() {
-    // Pin (a) behavioral: when the gRPC dispatcher would
-    // invoke a handler that panics, the panic is NOT caught
-    // inside src/grpc/. We verify by directly calling a
-    // closure-style "handler" that panics and observing that
-    // catch_unwind at the test boundary catches it (proving
-    // the gRPC layer didn't catch in between).
-    //
-    // The test is a structural pin: dispatch_unary INLINES
-    // the handler future into its own future, so the panic
-    // unwinds through dispatch_unary unchanged. (We can't
-    // easily exercise dispatch_unary inline without spinning
-    // up a full async runtime, so we pin the simpler property:
-    // a closure-style sync handler-shaped panic propagates.)
+    // Why the pins above matter: whoever catches a panic can
+    // read the text that the handler put into it. This test
+    // calls no gRPC code, so it says nothing about the gRPC
+    // layer; the native tests named at the top do that.
     use std::panic::AssertUnwindSafe;
 
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -251,10 +313,7 @@ fn handler_panic_outside_catch_unwind_boundary_propagates() {
     };
     // Pin: the panic payload IS recoverable here at the test's
     // catch_unwind boundary. The audit point is that the gRPC
-    // layer must NOT do this catch and must NOT construct a
-    // Status using `payload_str`. The runtime's
-    // panic_isolation layer is the right place; it produces a
-    // PanicContext that is NOT propagated as wire bytes.
+    // layer must NOT construct a Status using `payload_str`.
     assert!(
         payload_str.contains("handler exploded"),
         "test sanity: panic payload contains the message",

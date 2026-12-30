@@ -15,8 +15,9 @@
 //!       that reaches this timeout exits immediately because expiry is
 //!       classified as non-retryable.
 //!
-//!   (b) **`drive_otlp_request_with_timeout` owns and pins the HTTP request**
-//!       inside `send_request_with_compression`. The helper uses the caller's
+//!   (b) **`drive_otlp_request_with_deadline` owns and pins the HTTP request**
+//!       inside `send_request_with_compression_checked`, directly or through
+//!       `drive_otlp_request_with_timeout`. The helper uses the caller's
 //!       `Cx` timer driver, polls the request before its deadline sleeper, and
 //!       keeps both futures on its own stack. When it returns on timeout or
 //!       cancellation, dropping that stack frame drops the pinned HTTP request
@@ -107,31 +108,57 @@ fn send_request_with_compression_uses_cx_driven_timeout() {
     // deterministic runtimes on the wrong clock.
     let source = read_otel_source();
 
-    let fn_marker = "async fn send_request_with_compression(";
+    let fn_marker = "async fn send_request_with_compression_checked(";
     let start = source
         .find(fn_marker)
-        .expect("send_request_with_compression fn");
+        .expect("send_request_with_compression_checked fn");
     let body_end = source[start..]
         .find("\n    }\n")
-        .expect("send_request_with_compression close");
+        .expect("send_request_with_compression_checked close");
     let body = &source[start..start + body_end];
 
-    assert!(
-        body.contains("drive_otlp_request_with_timeout(cx, self.timeout, async {"),
-        "REGRESSION: send_request_with_compression no longer routes the HTTP \
-         request through `drive_otlp_request_with_timeout(cx, self.timeout, ...)`. \
-         The helper is the cancellation, timer-capability, and drop-on-expiry \
-         boundary for the in-flight request body.\n\nfn body:\n{body}",
+    // Both ways out must use `self.timeout` (the configured value), not a
+    // hardcoded constant: it is the operator's `with_timeout(...)`.
+    let calls: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("drive_otlp_request_with_"))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "drive_otlp_request_with_deadline(cx, self.timeout, acknowledged_deadline, request)",
+            "drive_otlp_request_with_timeout(cx, self.timeout, request).await",
+        ],
+        "REGRESSION: the HTTP request no longer goes through the timeout \
+         helper with `self.timeout`. The helper is the cancellation, \
+         timer-capability, and drop-on-expiry boundary for the in-flight \
+         request body.\n\nfn body:\n{body}",
     );
+    assert_eq!(
+        body.matches("client\n                    .request(cx, Method::Post")
+            .count(),
+        1,
+        "REGRESSION: the request is sent in more than one place, or outside \
+         of the future that the timeout helper owns.\n\nfn body:\n{body}",
+    );
+}
 
-    // The wrapper must use `self.timeout` (the configured
-    // value), not a hardcoded constant.
+/// The helper that drives a request. The variant without a total deadline
+/// must only delegate to it.
+fn timeout_helper(source: &str) -> &str {
     assert!(
-        body.contains("self.timeout"),
-        "REGRESSION: timeout duration is no longer derived from \
-         self.timeout. A hardcoded constant would ignore the \
-         operator's `with_timeout(...)` configuration.",
+        source
+            .contains("    drive_otlp_request_with_deadline(cx, timeout, None, future).await\n}\n"),
+        "REGRESSION: `drive_otlp_request_with_timeout` has a body of its own",
     );
+    let start = source
+        .find("async fn drive_otlp_request_with_deadline<F>(")
+        .expect("drive_otlp_request_with_deadline fn");
+    let end = source[start..]
+        .find("\n}\n")
+        .expect("drive_otlp_request_with_deadline close");
+    &source[start..start + end]
 }
 
 #[test]
@@ -143,20 +170,17 @@ fn timeout_helper_returns_non_retryable_timeout() {
     // a timeout from a single-batch drop into an N-times
     // memory amplifier.
     let source = read_otel_source();
+    let body = timeout_helper(&source);
 
-    let fn_marker = "async fn drive_otlp_request_with_timeout<F>(";
-    let start = source
-        .find(fn_marker)
-        .expect("drive_otlp_request_with_timeout fn");
-    let body_end = source[start..]
-        .find("\n}\n")
-        .expect("drive_otlp_request_with_timeout close");
-    let body = &source[start..start + body_end];
-
-    // The timeout map_err must produce non_retryable, NOT
+    // Every timeout must produce non_retryable, NOT
     // retryable. Look for the canonical pattern.
+    let timeouts = body.matches("\"OTLP request timeout\"").count();
     assert!(
-        body.contains("Poll::Ready(Err(OtlpError::non_retryable(\"OTLP request timeout\")))"),
+        timeouts > 0
+            && timeouts
+                == body
+                    .matches("Poll::Ready(Err(OtlpError::non_retryable(\"OTLP request timeout\")))")
+                    .count(),
         "REGRESSION: the Cx-driven timeout helper no longer returns the canonical \
          non-retryable OTLP timeout. If the timeout now maps to a Retryable \
          error, the retry loop would re-enter for each timeout \
@@ -180,13 +204,7 @@ fn timeout_helper_returns_non_retryable_timeout() {
 #[test]
 fn otlp_timeout_helper_pins_the_request_on_its_stack() {
     let source = read_otel_source();
-    let start = source
-        .find("async fn drive_otlp_request_with_timeout<F>(")
-        .expect("drive_otlp_request_with_timeout fn");
-    let end = source[start..]
-        .find("\n}\n")
-        .expect("drive_otlp_request_with_timeout close");
-    let body = &source[start..start + end];
+    let body = timeout_helper(&source);
 
     assert!(
         body.contains("let mut future = pin!(future);")
@@ -201,13 +219,7 @@ fn otlp_timeout_helper_pins_the_request_on_its_stack() {
 #[test]
 fn otlp_timeout_helper_checks_cancellation_and_clears_its_waker() {
     let source = read_otel_source();
-    let start = source
-        .find("async fn drive_otlp_request_with_timeout<F>(")
-        .expect("drive_otlp_request_with_timeout fn");
-    let end = source[start..]
-        .find("\n}\n")
-        .expect("drive_otlp_request_with_timeout close");
-    let body = &source[start..start + end];
+    let body = timeout_helper(&source);
 
     assert!(
         body.contains("cancel_waker.refresh(task_cx.waker());")
@@ -229,7 +241,7 @@ fn retry_loop_returns_immediately_on_non_retryable_timeout() {
 
     let impl_marker = "impl OtlpHttpExporter {";
     let impl_start = source.find(impl_marker).expect("OtlpHttpExporter impl");
-    let fn_marker = "async fn send_otlp_protobuf_response_body(";
+    let fn_marker = "async fn send_otlp_protobuf_response_body_checked(";
     let pos = source[impl_start..]
         .find(fn_marker)
         .map(|offset| impl_start + offset)
@@ -286,13 +298,7 @@ fn retry_loop_returns_immediately_on_non_retryable_timeout() {
 #[test]
 fn otlp_timeout_helper_uses_the_cx_timer_driver() {
     let source = read_otel_source();
-    let start = source
-        .find("async fn drive_otlp_request_with_timeout<F>(")
-        .expect("drive_otlp_request_with_timeout fn");
-    let end = source[start..]
-        .find("\n}\n")
-        .expect("drive_otlp_request_with_timeout close");
-    let body = &source[start..start + end];
+    let body = timeout_helper(&source);
 
     assert!(
         body.contains("let timer_driver = cx.timer_driver();")

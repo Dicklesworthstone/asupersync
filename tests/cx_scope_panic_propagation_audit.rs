@@ -159,17 +159,26 @@ fn child_admission_body(source: &str) -> &str {
     &source[start..body_end]
 }
 
+fn catch_unwind_poll(source: &str) -> &str {
+    let start = source
+        .find("impl<F: Future> Future for CatchUnwind<F> {")
+        .expect("CatchUnwind impl");
+    let end = source[start..].find("\n}\n").expect("CatchUnwind close");
+    &source[start..start + end]
+}
+
 #[test]
 fn catch_unwind_future_wraps_inner_with_pin_project() {
     // Pin (link 1): CatchUnwind is the structural panic
-    // boundary inside scopes. The pin_project lets
-    // CatchUnwind project to the inner future safely.
+    // boundary inside scopes. Its pin projection lets it
+    // poll the inner future in place.
     let source = read("src/cx/scope.rs");
 
     assert!(
-        source.contains("pub(crate) struct CatchUnwind<F> {")
-            && source.contains("#[pin]\n    pub(crate) inner: F,"),
-        "REGRESSION: CatchUnwind struct or its pin-project \
+        source.contains("pub(crate) struct CatchUnwind<F> {\n    pub(crate) inner: F,\n}\n")
+            && catch_unwind_poll(&source)
+                .contains("self.map_unchecked_mut(|this| &mut this.inner)"),
+        "REGRESSION: CatchUnwind struct or its pin projection \
          is gone. Without it, scope panics escape the await \
          chain and crash the worker thread.",
     );
@@ -183,7 +192,9 @@ fn catch_unwind_poll_uses_assert_unwind_safe_for_future_compatibility() {
     let source = read("src/cx/scope.rs");
 
     assert!(
-        source.contains("std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {"),
+        catch_unwind_poll(&source).contains(
+            "std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.as_mut().poll(cx)))"
+        ),
         "REGRESSION: CatchUnwind no longer uses \
          catch_unwind(AssertUnwindSafe(...)) for the inner \
          poll. Panics during poll either escape (crash \
@@ -277,11 +288,17 @@ fn region_with_budget_panicked_outcome_triggers_fail_fast_cleanup() {
     let source = read("src/cx/scope.rs");
     let body = child_admission_body(&source);
 
+    // Only the arm of the failed outcomes. The factory-panic path and the
+    // other arms contain some of the same lines.
+    let arm = body
+        .split_once("Outcome::Err(_) | Outcome::Panicked(_) => {")
+        .and_then(|(_, rest)| rest.split_once("\n        };\n"))
+        .map(|(arm, _)| arm)
+        .expect("the arm for Err and Panicked");
     assert!(
-        body.contains("Outcome::Err(_) | Outcome::Panicked(_) => {")
-            && body.contains("let reason = CancelReason::fail_fast().with_region(child_region);")
-            && body.contains("let effects = state.cancel_request(child_region, &reason, None);")
-            && body.contains("state.defer_cancel_dispatch(effects);")
+        arm.contains("let reason = CancelReason::fail_fast().with_region(child_region);")
+            && arm.contains("let effects = state.cancel_request(child_region, &reason, None);")
+            && arm.contains("state.defer_cancel_dispatch(effects);")
             && !body.contains(".dispatch()")
             && !body.contains("wake_by_ref("),
         "REGRESSION: Panicked outcome no longer triggers \
@@ -293,7 +310,7 @@ fn region_with_budget_panicked_outcome_triggers_fail_fast_cleanup() {
 
     // begin_close fires too.
     assert!(
-        body.contains("region.begin_close(None);"),
+        arm.contains("region.begin_close(None).then_some(parent)"),
         "REGRESSION: Panicked branch no longer calls \
          begin_close. Region stays Open — close-quiescence \
          violated.",
@@ -372,7 +389,7 @@ fn region_runner_drop_cancels_child_region_on_pre_completion_drop() {
             && body.contains("state.defer_cancel_dispatch(effects);")
             && !body.contains(".dispatch()")
             && !body.contains("wake_by_ref(")
-            && body.contains("region.begin_close(None);")
+            && body.contains("region.begin_close(None).then_some(parent)")
             && body.contains("state.advance_region_state(self.child_region);"),
         "REGRESSION: RegionRunner::drop no longer cleans up \
          the child region on pre-completion drop. Dropping \
@@ -404,21 +421,16 @@ fn factory_panic_path_uses_resume_unwind_only_after_region_cleanup() {
     // cancellation observers/Wakers are explicitly suppressed. This pin does
     // not claim that unrelated finalizer/close callbacks inside state advance
     // are callback-free.
-    let resume_idx = source
-        .find("std::panic::resume_unwind(payload);")
-        .expect("resume_unwind call");
-    let cleanup_window_start = resume_idx.saturating_sub(3000);
-    let safe_start = source
-        .char_indices()
-        .map(|(i, _)| i)
-        .find(|&i| i >= cleanup_window_start)
-        .unwrap_or(cleanup_window_start);
-    let preamble = &source[safe_start..resume_idx];
+    let preamble = child_admission_body(&source)
+        .split_once("let fut = match fut_result {")
+        .and_then(|(_, rest)| rest.split_once("std::panic::resume_unwind(payload);"))
+        .map(|(preamble, _)| preamble)
+        .expect("the factory-panic path ends in resume_unwind");
 
     assert!(
         preamble
             .contains("let cancel_effects = state.cancel_request(child_region, &reason, None);")
-            && preamble.contains("region.begin_close(None);")
+            && preamble.contains("region.begin_close(None).then_some(parent)")
             && preamble.contains("state.advance_region_state(child_region);")
             && preamble.contains("let (_, cancel_wakes) = cancel_effects.into_parts();")
             && preamble.contains("cancel_wakes.suppress();"),

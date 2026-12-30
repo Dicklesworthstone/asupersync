@@ -421,7 +421,9 @@ fn task_handle_join_returns_per_handle_join_future_for_independence() {
     let source = read("src/runtime/task_handle.rs");
 
     assert!(
-        source.contains("pub fn join<'a>(&'a mut self, _cx: &'a Cx) -> JoinFuture<'a, T> {"),
+        source.contains(
+            "pub fn join<'a, Caps>(&'a mut self, cx: &'a Cx<Caps>) -> JoinFuture<'a, T, Caps> {"
+        ),
         "REGRESSION: TaskHandle::join signature changed. \
          If it now returns a different type that combines \
          multiple handles, join_all's per-handle \

@@ -336,7 +336,7 @@ fn join_future_drop_reason_carries_race_loser_attribution() {
     // CancelReason::user("abort") — wrong attribution.
     let source = read("src/runtime/task_handle.rs");
 
-    let fn_marker = "pub fn join_with_drop_reason<'a>(";
+    let fn_marker = "pub fn join_with_drop_reason<'a, Caps>(";
     let start = source.find(fn_marker).expect("join_with_drop_reason fn");
     let body_end = source[start..]
         .find("\n    }\n")
@@ -359,7 +359,7 @@ fn join_future_drop_uses_drop_reason_for_attribution() {
     // attribution propagates.
     let source = read("src/runtime/task_handle.rs");
 
-    let impl_marker = "impl<T> Drop for JoinFuture<'_, T> {";
+    let impl_marker = "impl<T, Caps> Drop for JoinFuture<'_, T, Caps> {";
     let start = source.find(impl_marker).expect("JoinFuture Drop");
     let body_end = source[start..]
         .find("\n}\n")

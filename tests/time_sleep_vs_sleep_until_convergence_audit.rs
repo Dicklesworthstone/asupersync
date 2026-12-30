@@ -219,14 +219,15 @@ fn sleep_after_constructor_delegates_to_sleep_new() {
     // fields (which would mean a struct-literal divergence
     // from Sleep::new). Struct-literal divergence would
     // surface as field-init lines like `time_getter: None,`
-    // or `polled: std::sync::atomic::AtomicBool::new(false),`
+    // or `polled: crate::sync::atomic::AtomicBool::new(false),`
     // appearing INSIDE Sleep::after's body.
     let divergence_signals = [
         "time_getter: None,",
         "bound_timer_driver: None,",
-        "polled: std::sync::atomic::AtomicBool::new(false),",
-        "completed: std::sync::atomic::AtomicBool::new(false),",
+        "polled: crate::sync::atomic::AtomicBool::new(false),",
+        "completed: crate::sync::atomic::AtomicBool::new(false),",
         "ready: Arc::new(AtomicBool::new(false)),",
+        "partial_ready: None,",
         "timer_handle: None,",
         "timer_driver: None,",
     ];
@@ -294,9 +295,10 @@ fn sleep_new_initializes_canonical_state() {
         "deadline,",
         "time_getter: None,",
         "bound_timer_driver: None,",
-        "polled: std::sync::atomic::AtomicBool::new(false),",
-        "completed: std::sync::atomic::AtomicBool::new(false),",
+        "polled: crate::sync::atomic::AtomicBool::new(false),",
+        "completed: crate::sync::atomic::AtomicBool::new(false),",
         "ready: Arc::new(AtomicBool::new(false)),",
+        "partial_ready: None,",
         "waker: None,",
         "fallback: None,",
         "zombie_fallbacks: Vec::new(),",
