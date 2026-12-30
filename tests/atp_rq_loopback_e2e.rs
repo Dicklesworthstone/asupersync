@@ -33,11 +33,40 @@ use asupersync::security::SecurityContext;
 const PROFILE_TRANSFER_BYTES: usize = 1024 * 1024 * 1024;
 const PROFILE_PEAK_RSS_GROWTH_CEILING: u64 = 64 * 1024 * 1024;
 
-fn unique_tmp(label: &str) -> PathBuf {
+/// The folder of one test. It goes away with this value, also when the test fails.
+struct TestDir(PathBuf);
+
+impl std::ops::Deref for TestDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("test folder {} stays: {error}", self.0.display());
+        }
+    }
+}
+
+/// A new path in the temporary folder, with symbolic links in front of it resolved.
+fn unique_path(label: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!("atp_rq_e2e_{label}_{}_{nanos}", std::process::id()))
+    std::env::temp_dir()
+        .canonicalize()
+        .expect("resolve the temporary folder")
+        .join(format!("atp_rq_e2e_{label}_{}_{nanos}", std::process::id()))
+}
+
+fn unique_tmp(label: &str) -> TestDir {
+    TestDir(unique_path(label))
 }
 
 #[cfg(unix)]
@@ -282,8 +311,6 @@ fn run_sender_with_options(
 #[test]
 fn bandwidth_cap_covers_source_stream_fragments() {
     let root = unique_tmp("bandwidth_source_stream");
-    std::fs::create_dir_all(&root).unwrap();
-    let root = std::fs::canonicalize(root).unwrap();
     let destination = root.join("destination");
     std::fs::create_dir_all(&destination).unwrap();
     let source = root.join("payload.bin");
@@ -319,8 +346,6 @@ fn bandwidth_cap_covers_source_stream_fragments() {
 #[test]
 fn bandwidth_cap_is_aggregate_across_udp_fanout_and_repair_rounds() {
     let root = unique_tmp("bandwidth_udp_repair");
-    std::fs::create_dir_all(&root).unwrap();
-    let root = std::fs::canonicalize(root).unwrap();
     let destination = root.join("destination");
     std::fs::create_dir_all(&destination).unwrap();
     let source = root.join("payload.bin");
@@ -970,8 +995,9 @@ fn bonded_special_entry_proves_and_sprays_zero_symbols() {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
-    let src_dir = PathBuf::from("/tmp").join(format!("asb-sock-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&src_dir).expect("create special-entry source root");
+    let src_dir =
+        TestDir(PathBuf::from("/tmp").join(format!("asb-sock-{}-{nanos}", std::process::id())));
+    std::fs::create_dir_all(&*src_dir).expect("create special-entry source root");
     let socket_path = src_dir.join("control.sock");
     let _socket_listener = StdUnixListener::bind(&socket_path).expect("bind source unix socket");
     let udp_sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind UDP sink");
@@ -983,7 +1009,7 @@ fn bonded_special_entry_proves_and_sprays_zero_symbols() {
         .enable_platform_reactor(true)
         .build()
         .expect("bonded special-entry runtime");
-    let source_root = src_dir.clone();
+    let source_root = src_dir.to_path_buf();
     let (descriptor, report) = runtime
         .block_on(runtime.handle().spawn(async move {
             let cx = Cx::current().expect("bonded special-entry cx");
@@ -1270,7 +1296,8 @@ fn deterministic_merkle_root_across_runs() {
 #[test]
 #[ignore = "1 GiB F2.2 RSS profile; run explicitly, not in default e2e suite"]
 fn one_gib_roundtrip_is_byte_identical_and_bounded_memory() {
-    let root = unique_tmp("profile");
+    // This one keeps its files on purpose, see the end. Remove the 2 GiB by hand.
+    let root = unique_path("profile");
     let src_dir = root.join("src");
     let dst_dir = root.join("dst");
     std::fs::create_dir_all(&src_dir).unwrap();

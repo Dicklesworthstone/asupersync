@@ -51,7 +51,7 @@ fn strict_sender(
     }))
 }
 
-fn fixture(label: &str) -> (PathBuf, PathBuf, Vec<u8>, Vec<u8>) {
+fn fixture(label: &str) -> (TestDir, PathBuf, PathBuf, Vec<u8>, Vec<u8>) {
     let root = unique_tmp(label);
     let source_dir = root.join("source");
     let destination = root.join("destination");
@@ -64,7 +64,7 @@ fn fixture(label: &str) -> (PathBuf, PathBuf, Vec<u8>, Vec<u8>) {
     let source = source_dir.join("payload.bin");
     std::fs::write(&source, &payload).unwrap();
     std::fs::write(destination.join("payload.bin"), &original).unwrap();
-    (source, destination, payload, original)
+    (root, source, destination, payload, original)
 }
 
 #[derive(Clone)]
@@ -208,7 +208,7 @@ fn strict_receiver(
 #[test]
 fn strict_full_object_roundtrips_with_loss_and_existing_legacy_mode_still_works() {
     for drop_one_in in [0, 3] {
-        let (source, destination, payload, _) = fixture("strict_roundtrip");
+        let (_root, source, destination, payload, _) = fixture("strict_roundtrip");
         let (receiver_addr, receiver) = strict_receiver(destination.clone(), strict_config(0));
         let (addr, relay, _) = proxy(receiver_addr, RelayAction::Pass);
         let send = strict_sender(addr, source, strict_config(drop_one_in)).unwrap();
@@ -226,7 +226,7 @@ fn strict_full_object_roundtrips_with_loss_and_existing_legacy_mode_still_works(
         );
     }
 
-    let (source, destination, payload, _) = fixture("legacy_roundtrip");
+    let (_root, source, destination, payload, _) = fixture("legacy_roundtrip");
     let (addr, receiver) = spawn_receiver(destination.clone(), strict_config(0));
     let send = run_sender(addr, source, strict_config(0)).unwrap();
     assert!(receiver.join().unwrap().unwrap().committed);
@@ -335,7 +335,7 @@ fn authenticated_directory_reuse_rechecks_contents_and_negotiates_with_older_pee
 
 #[test]
 fn strict_control_refuses_legacy_selection_and_preserves_signed_noop() {
-    let (source, destination, payload, original) = fixture("strict_legacy_refusal");
+    let (_root, source, destination, payload, original) = fixture("strict_legacy_refusal");
     let (addr, receiver) = spawn_receiver(destination.clone(), strict_config(0));
     assert!(matches!(
         strict_sender(addr, source.clone(), strict_config(0)),
@@ -367,7 +367,7 @@ fn strict_control_rejects_real_mitm_round_feedback_and_proof_tampering() {
         FrameType::ObjectRequest,
         FrameType::Proof,
     ] {
-        let (source, destination, payload, original) = fixture("strict_mitm");
+        let (_root, source, destination, payload, original) = fixture("strict_mitm");
         let (receiver_addr, receiver) = strict_receiver(destination.clone(), strict_config(0));
         let (addr, relay, attacked) = proxy(receiver_addr, RelayAction::Tamper(target));
         let send = strict_sender(addr, source, strict_config(3));
@@ -407,7 +407,7 @@ fn strict_control_rejects_real_mitm_round_feedback_and_proof_tampering() {
 
 #[test]
 fn strict_control_rejects_a_genuine_completion_replayed_into_a_fresh_session() {
-    let (source, destination, payload, original) = fixture("strict_session_replay");
+    let (_root, source, destination, payload, original) = fixture("strict_session_replay");
     let captured = Arc::new(Mutex::new(None));
     let (receiver_addr, receiver) = strict_receiver(destination.clone(), strict_config(0));
     let (addr, relay, observed) = proxy(

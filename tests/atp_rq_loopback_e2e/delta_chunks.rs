@@ -117,7 +117,7 @@ fn payload(chunks: usize, tail: usize) -> Vec<u8> {
         .collect()
 }
 
-fn first_copy_fixture(label: &str, source_bytes: &[u8]) -> (PathBuf, PathBuf) {
+fn first_copy_fixture(label: &str, source_bytes: &[u8]) -> (TestDir, PathBuf, PathBuf) {
     let root = unique_tmp(label);
     let source_dir = root.join("source");
     let destination = root.join("destination");
@@ -125,13 +125,13 @@ fn first_copy_fixture(label: &str, source_bytes: &[u8]) -> (PathBuf, PathBuf) {
     std::fs::create_dir_all(&destination).unwrap();
     let source = source_dir.join("payload.bin");
     std::fs::write(&source, source_bytes).unwrap();
-    (source, destination)
+    (root, source, destination)
 }
 
-fn fixture(label: &str, source_bytes: &[u8], baseline: &[u8]) -> (PathBuf, PathBuf) {
-    let (source, destination) = first_copy_fixture(label, source_bytes);
+fn fixture(label: &str, source_bytes: &[u8], baseline: &[u8]) -> (TestDir, PathBuf, PathBuf) {
+    let (root, source, destination) = first_copy_fixture(label, source_bytes);
     std::fs::write(destination.join("payload.bin"), baseline).unwrap();
-    (source, destination)
+    (root, source, destination)
 }
 
 fn assert_clean_destination(destination: &Path, expected: &[u8]) {
@@ -168,7 +168,7 @@ fn small_edit_transmits_only_its_changed_chunk() {
     let baseline = payload(3, 16_519);
     let mut updated = baseline.clone();
     updated[CHUNK_BYTES + 71] ^= 0xA5;
-    let (source, destination) = fixture("delta_small_edit", &updated, &baseline);
+    let (_root, source, destination) = fixture("delta_small_edit", &updated, &baseline);
     let (receiver_addr, receive) = receiver(destination.clone());
     let (addr, relay, _, data_payload_bytes) = proxy(receiver_addr, Attack::Pass);
     let sent = sender(addr, source, config()).unwrap();
@@ -188,7 +188,7 @@ fn small_edit_transmits_only_its_changed_chunk() {
 fn append_transmits_only_the_new_tail() {
     let baseline = payload(2, 0);
     let updated = payload(2, 16_519);
-    let (source, destination) = fixture("delta_append", &updated, &baseline);
+    let (_root, source, destination) = fixture("delta_append", &updated, &baseline);
     let (addr, receive) = receiver(destination.clone());
     let sent = sender(addr, source, config()).unwrap();
     let received = receive.join().unwrap().unwrap();
@@ -217,7 +217,7 @@ fn repeated_new_chunks_cross_the_wire_once_and_fill_every_destination_offset() {
             &[0x44; 37],
         ]
         .concat();
-        let (source, destination) = fixture("delta_repeated_append", &updated, &baseline);
+        let (_root, source, destination) = fixture("delta_repeated_append", &updated, &baseline);
         let (receiver_addr, receive) = match mode {
             SenderMode::Cdc => cdc_receiver(destination.clone()),
             _ => receiver(destination.clone()),
@@ -249,7 +249,7 @@ fn first_copy_sends_each_repeated_chunk_once_without_a_matching_baseline() {
         let repeated = vec![0x22; chunk_bytes];
         let updated = [repeated.as_slice(), &repeated, &repeated, &[0x44; 37]].concat();
         for baseline in [None, Some(vec![0x55; chunk_bytes])] {
-            let (source, destination) = first_copy_fixture("delta_first_copy", &updated);
+            let (_root, source, destination) = first_copy_fixture("delta_first_copy", &updated);
             if let Some(bytes) = baseline {
                 std::fs::write(destination.join("payload.bin"), bytes).unwrap();
             }
@@ -275,7 +275,7 @@ fn first_copy_sends_each_repeated_chunk_once_without_a_matching_baseline() {
 fn bandwidth_cap_paces_only_transferred_authenticated_delta_frames() {
     let baseline = payload(2, 0);
     let updated = payload(2, 16_519);
-    let (source, destination) = fixture("delta_bandwidth", &updated, &baseline);
+    let (_root, source, destination) = fixture("delta_bandwidth", &updated, &baseline);
     let source = std::fs::canonicalize(source).unwrap();
     let destination = std::fs::canonicalize(destination).unwrap();
     let (addr, receive) = receiver(destination.clone());
@@ -309,7 +309,7 @@ fn reordered_and_repeated_chunks_reconstruct_at_their_new_offsets() {
     updated.extend_from_slice(&baseline[2 * CHUNK_BYTES..3 * CHUNK_BYTES]);
     updated.extend_from_slice(&baseline[..CHUNK_BYTES]);
     updated.extend_from_slice(&baseline[..CHUNK_BYTES]);
-    let (source, destination) = fixture("delta_reordered", &updated, &baseline);
+    let (_root, source, destination) = fixture("delta_reordered", &updated, &baseline);
     let (addr, receive) = receiver(destination.clone());
     let sent = sender(addr, source, config()).unwrap();
     let received = receive.join().unwrap().unwrap();
@@ -546,7 +546,7 @@ fn changed_chunk_offer_data_and_completion_tampering_preserve_the_original_desti
         let baseline = payload(2, 0);
         let mut updated = baseline.clone();
         updated[CHUNK_BYTES + 11] ^= 0x5A;
-        let (source, destination) = fixture("delta_tamper", &updated, &baseline);
+        let (_root, source, destination) = fixture("delta_tamper", &updated, &baseline);
         let (receiver_addr, receive) = receiver(destination.clone());
         let (addr, relay, observed, _) = proxy(receiver_addr, attack);
         let sent = sender(addr, source, config());
@@ -567,7 +567,7 @@ fn interrupted_changed_chunk_does_not_publish_partial_reconstruction() {
     let baseline = payload(2, 0);
     let mut updated = baseline.clone();
     updated[CHUNK_BYTES + 11] ^= 0x5A;
-    let (source, destination) = fixture("delta_interrupted", &updated, &baseline);
+    let (_root, source, destination) = fixture("delta_interrupted", &updated, &baseline);
     let (receiver_addr, receive) = receiver(destination.clone());
     let (addr, relay, observed, _) = proxy(receiver_addr, Attack::InterruptData);
     let sent = sender(addr, source, config());
@@ -584,7 +584,7 @@ fn opting_in_preserves_full_transfer_fallback_for_prior_authenticated_peers() {
     let mut updated = baseline.clone();
     updated[CHUNK_BYTES + 11] ^= 0x5A;
     for new_sender in [true, false] {
-        let (source, destination) = fixture("delta_legacy", &updated, &baseline);
+        let (_root, source, destination) = fixture("delta_legacy", &updated, &baseline);
         let (addr, receive) = if new_sender {
             spawn_receiver_with_options(
                 destination.clone(),
@@ -613,7 +613,7 @@ fn changed_chunk_sender_refuses_completely_legacy_full_object_control() {
     let baseline = payload(2, 0);
     let mut updated = baseline.clone();
     updated[CHUNK_BYTES + 11] ^= 0x5A;
-    let (source, destination) = fixture("delta_legacy_refusal", &updated, &baseline);
+    let (_root, source, destination) = fixture("delta_legacy_refusal", &updated, &baseline);
     let (addr, receive) = spawn_receiver(destination.clone(), config());
     let sent = sender(addr, source, config());
     let received = receive.join().unwrap();
@@ -627,7 +627,7 @@ fn stripping_the_optional_offer_preserves_authenticated_full_object_fallback() {
     let baseline = payload(2, 0);
     let mut updated = baseline.clone();
     updated[CHUNK_BYTES + 11] ^= 0x5A;
-    let (source, destination) = fixture("delta_stripped_offer", &updated, &baseline);
+    let (_root, source, destination) = fixture("delta_stripped_offer", &updated, &baseline);
     let (receiver_addr, receive) = receiver(destination.clone());
     let (addr, relay, observed, data_payload_bytes) = proxy(receiver_addr, Attack::StripOffer);
     let sent = sender(addr, source, config()).unwrap();
@@ -648,7 +648,7 @@ fn source_and_reused_baseline_changes_after_the_signed_request_prevent_commit() 
         let baseline = payload(2, 0);
         let mut updated = baseline.clone();
         updated[CHUNK_BYTES + 11] ^= 0x5A;
-        let (source, destination) = fixture("delta_mutated_file", &updated, &baseline);
+        let (_root, source, destination) = fixture("delta_mutated_file", &updated, &baseline);
         // This range belongs to an unrequested/reused chunk. Checking only the
         // remote missing subset would overlook either of these mutations.
         let offset = 17;
@@ -731,7 +731,7 @@ fn cdc_insertions_and_deletions_reuse_the_shifted_tail_on_the_actual_wire() {
         }
         let mut wire_bytes = Vec::new();
         for mode in [SenderMode::Fixed, SenderMode::Cdc] {
-            let (source, destination) = fixture("cdc_shift", &updated, &baseline);
+            let (_root, source, destination) = fixture("cdc_shift", &updated, &baseline);
             let (receiver_addr, receive) = cdc_receiver(destination.clone());
             let schema = if matches!(mode, SenderMode::Cdc) {
                 CDC_SCHEMA
@@ -786,7 +786,7 @@ fn cdc_reordered_and_repeated_chunks_reconstruct_without_object_data() {
         &baseline[..chunk_bytes],
     ]
     .concat();
-    let (source, destination) = fixture("cdc_reordered", &updated, &baseline);
+    let (_root, source, destination) = fixture("cdc_reordered", &updated, &baseline);
     let (receiver_addr, receive) = cdc_receiver(destination.clone());
     let (addr, relay, observed, data) =
         proxy(receiver_addr, Attack::ObserveRequestMode("delta_chunks"));
@@ -808,7 +808,7 @@ fn cdc_negotiation_interoperates_with_prior_fixed_and_authenticated_full_surface
     let mut updated = baseline.clone();
     updated[CHUNK_BYTES + 71] ^= 0x5a;
     for case in 0..3 {
-        let (source, destination) = fixture("cdc_prior_peer", &updated, &baseline);
+        let (_root, source, destination) = fixture("cdc_prior_peer", &updated, &baseline);
         let (receiver_addr, receive) = spawn_receiver_with_options(
             destination.clone(),
             config(),
@@ -851,7 +851,7 @@ fn stripped_cdc_capabilities_select_authenticated_fixed_chunk_fallback() {
     let mut updated = baseline.clone();
     updated[CHUNK_BYTES + 71] ^= 0x5a;
     for attack in [Attack::StripCdcHello, Attack::StripCdcAck] {
-        let (source, destination) = fixture("cdc_strip", &updated, &baseline);
+        let (_root, source, destination) = fixture("cdc_strip", &updated, &baseline);
         let (receiver_addr, receive) = cdc_receiver(destination.clone());
         let (addr, relay, observed, data) = proxy(receiver_addr, attack);
         let sent = sender_with_mode(addr, source, config(), SenderMode::Cdc).unwrap();
@@ -870,7 +870,7 @@ fn forged_cdc_capabilities_are_rejected_before_any_object_data_or_installation()
     let mut updated = baseline.clone();
     updated[CHUNK_BYTES + 71] ^= 0x5a;
     for tamper_ack in [false, true] {
-        let (source, destination) = fixture("cdc_forged_capability", &updated, &baseline);
+        let (_root, source, destination) = fixture("cdc_forged_capability", &updated, &baseline);
         let (receiver_addr, receive) = cdc_receiver(destination.clone());
         let attack = if tamper_ack {
             Attack::TamperCdcAck
@@ -900,7 +900,7 @@ fn cdc_revalidates_unrequested_source_and_reused_baseline_ranges() {
     let mut updated = baseline.clone();
     updated[CHUNK_BYTES + 71] ^= 0x5a;
     for mutate_source in [true, false] {
-        let (source, destination) = fixture("cdc_mutated_range", &updated, &baseline);
+        let (_root, source, destination) = fixture("cdc_mutated_range", &updated, &baseline);
         let offset = 17;
         let byte = baseline[offset] ^ 0x33;
         let path = if mutate_source {
@@ -947,7 +947,7 @@ fn cdc_interrupted_payload_preserves_prior_file_and_retires_staging() {
     let baseline = cdc_payload(2 * CHUNK_BYTES);
     let mut updated = baseline.clone();
     updated[CHUNK_BYTES + 71] ^= 0x5a;
-    let (source, destination) = fixture("cdc_interrupted", &updated, &baseline);
+    let (_root, source, destination) = fixture("cdc_interrupted", &updated, &baseline);
     let (receiver_addr, receive) = cdc_receiver(destination.clone());
     let (addr, relay, observed, _) = proxy(receiver_addr, Attack::InterruptData);
     let sent = sender_with_mode(addr, source, config(), SenderMode::Cdc);
@@ -967,7 +967,7 @@ fn cdc_manifest_supports_verified_noop_and_authenticated_full_fallback() {
         } else {
             b"unrelated old file"
         };
-        let (source, destination) = fixture("cdc_terminal_modes", &updated, baseline);
+        let (_root, source, destination) = fixture("cdc_terminal_modes", &updated, baseline);
         let (receiver_addr, receive) = cdc_receiver(destination.clone());
         let mode = if same {
             "already_in_sync"
@@ -996,7 +996,7 @@ fn cdc_manifest_supports_verified_noop_and_authenticated_full_fallback() {
 #[test]
 fn oversized_cdc_baseline_uses_authenticated_full_fallback() {
     let updated = cdc_payload(128 * 1024 + 9);
-    let (source, destination) = fixture("cdc_large_baseline", &updated, b"old file");
+    let (_root, source, destination) = fixture("cdc_large_baseline", &updated, b"old file");
     // This sparse baseline passes the receiver's transfer-size policy but
     // exceeds CDC's independent 4096-chunk / 16 KiB minimum policy bound.
     // The receiver must select full transfer before building a baseline index.
