@@ -18,6 +18,17 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Text of an ATP peer cannot act on the terminal (`asupersync-nnm3gw`)**: errors that quote a
+    peer reached stderr as the peer had written them, so it could send escape sequences to the
+    operator's terminal or forge a line such as `atp: committed transfer`. `atp`,
+    `asupersync atp serve`, `CliError::human_format` and the trace lines of the QUIC and RQ
+    transports now escape control characters, overrides of the text direction and Unicode line
+    separators. Of a message with several lines, `atp failed:` indents all but the first. JSON
+    output is unchanged. New: `transport_common::printable_line` and `printable_text`.
+  - **A QUIC sender learns that an unchanged copy could not be confirmed (`asupersync-nnm3gw`)**:
+    when the receiver had answered "already in sync" and its file changed before the final proof,
+    it dropped the connection without a word, and the sender waited for its idle timeout (360 s by
+    default). The receiver now refuses with a reason, as it does at the other steps.
   - **A WebSocket peer learns why its connection failed (`asupersync-5aioka`)**: when the peer broke
     the protocol, `recv` returned the error and the connection ended without a word. The client, the
     server and the split halves now send a Close frame first, with 1002, 1007 or 1009 (RFC 6455

@@ -57,7 +57,7 @@ pub use multisource::{
 };
 pub use progress::{
     PlanEntry, PlanError, ProgressSnapshot, TransferPlan, TransferProgress, plan_transfer,
-    plan_transfer_filtered,
+    plan_transfer_filtered, printable_line, printable_text,
 };
 pub use streaming::{
     EntryDigest, SourceEntry, StagedEntryReceive, StreamingError, collect_entries,

@@ -10350,11 +10350,11 @@ mod tests {
     /// terminal escapes or line breaks into stderr; ordinary text is unchanged.
     #[test]
     fn progress_lines_escape_peer_control_characters() {
-        let reason = "receiver refused the manifest: x\u{1b}[2J\r\n[atp-quic] forged";
+        let reason = "receiver refused the manifest: x\u{1b}[2J\r\n[atp-quic] forged\u{202e}";
         let line = escape_line_controls(format_args!("receiver: transfer refused: {reason}"));
         assert_eq!(
             line,
-            "receiver: transfer refused: receiver refused the manifest: x\\u{1b}[2J\\r\\n[atp-quic] forged"
+            "receiver: transfer refused: receiver refused the manifest: x\\u{1b}[2J\\r\\n[atp-quic] forged\\u{202e}"
         );
         assert!(!line.chars().any(char::is_control), "{line:?}");
         let plain = escape_line_controls(format_args!(

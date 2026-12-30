@@ -172,19 +172,7 @@ pub(crate) fn quic_progress(args: std::fmt::Arguments<'_>) {
 /// terminal escape sequences or forge extra lines into the other side's stderr
 /// (br-asupersync-nnm3gw review item 4).
 fn escape_line_controls(args: std::fmt::Arguments<'_>) -> String {
-    let line = args.to_string();
-    if !line.chars().any(char::is_control) {
-        return line;
-    }
-    let mut escaped = String::with_capacity(line.len() + 8);
-    for c in line.chars() {
-        if c.is_control() {
-            escaped.extend(c.escape_default());
-        } else {
-            escaped.push(c);
-        }
-    }
-    escaped
+    crate::net::atp::transport_common::printable_line(&args.to_string()).into_owned()
 }
 
 // Reuse the manifest / receipt / report wire+value types so QUIC and TCP share

@@ -4,6 +4,7 @@
 //! with human-friendly formatting.
 
 use super::exit::ExitCode;
+use crate::net::atp::transport_common::{printable_line, printable_text};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -94,6 +95,8 @@ impl CliError {
     /// Format for human output.
     ///
     /// When `color` is true, includes ANSI escape codes for terminal coloring.
+    /// Control characters of the fields themselves are escaped: an error can
+    /// quote a peer. Line feeds and tabs stay, except in the title.
     #[must_use]
     pub fn human_format(&self, color: bool) -> String {
         let mut out = String::new();
@@ -103,7 +106,7 @@ impl CliError {
             out.push_str("\x1b[1;31m"); // Bold red
         }
         out.push_str("Error: ");
-        out.push_str(&self.title);
+        out.push_str(&printable_line(&self.title));
         if color {
             out.push_str("\x1b[0m"); // Reset
         }
@@ -111,7 +114,7 @@ impl CliError {
 
         // Detail in normal text
         if !self.detail.is_empty() {
-            out.push_str(&self.detail);
+            out.push_str(&printable_text(&self.detail));
             out.push('\n');
         }
 
@@ -122,7 +125,7 @@ impl CliError {
                 out.push_str("\x1b[33m"); // Yellow
             }
             out.push_str("Suggestion: ");
-            out.push_str(suggestion);
+            out.push_str(&printable_text(suggestion));
             if color {
                 out.push_str("\x1b[0m");
             }
@@ -135,7 +138,7 @@ impl CliError {
                 out.push_str("\x1b[4;34m"); // Underline blue
             }
             out.push_str("See: ");
-            out.push_str(docs);
+            out.push_str(&printable_line(docs));
             if color {
                 out.push_str("\x1b[0m");
             }
@@ -151,7 +154,7 @@ impl CliError {
             out.push_str("Context:\n");
             for (k, v) in &self.context {
                 use std::fmt::Write;
-                let _ = writeln!(out, "  {k}: {v}");
+                let _ = writeln!(out, "  {}", printable_line(&format!("{k}: {v}")));
             }
             if color {
                 out.push_str("\x1b[0m");

@@ -134,7 +134,7 @@ macro_rules! quic_rqtrace {
             eprintln!(
                 "[ATP_RQ_TRACE] [atp-quic] t={}ms {}",
                 rqtrace_elapsed_millis(),
-                format!($($arg)*)
+                crate::net::atp::transport_quic::escape_line_controls(format_args!($($arg)*))
             );
         }
     };
@@ -11218,6 +11218,68 @@ async fn hash_quic_packed_members_streaming(
     Ok(members_ok)
 }
 
+/// Checks once more, in its turn, that the destination has the bytes and the
+/// metadata of the manifest, and makes them durable. Returns their path.
+async fn confirm_unchanged_destination(
+    cx: &Cx,
+    link: &mut QuicLink,
+    control: &mut NativeQuicFrameTransport,
+    dest_dir: &Path,
+    config: &QuicConfig,
+    session: super::QuicDeltaSessionContext,
+    manifest: &TransferManifest,
+) -> Result<PathBuf, QuicTransportError> {
+    let turn = super::begin_publication(cx, dest_dir, manifest);
+    let _turn = keep_peer_alive_while(cx, link, control, turn).await?;
+    let revalidated = keep_peer_alive_while(
+        cx,
+        link,
+        control,
+        super::build_quic_receiver_delta_request(cx, dest_dir, config, session, manifest),
+    )
+    .await?;
+    if super::validate_quic_delta_request(&revalidated, session, manifest)?
+        != super::DeltaWireMode::AlreadyInSync
+    {
+        return Err(QuicTransportError::Integrity(
+            "destination changed before QUIC delta no-op proof".to_string(),
+        ));
+    }
+    let committed_path = super::quic_safe_base_for_root_name(dest_dir, &manifest.root_name)?;
+    let entry = super::quic_delta_manifest_entry(manifest).ok_or_else(|| {
+        QuicTransportError::Integrity("QUIC delta no-op lost its regular-file manifest".to_string())
+    })?;
+    let expected_sha = super::quic_decode_delta_root(&entry.sha256_hex, "reused file SHA-256")?;
+    // Existing bytes still need a data barrier before a durable receipt. Hash
+    // the synced descriptor and record existing ancestors too; their presence
+    // is not proof of persistence.
+    keep_peer_alive_while(cx, link, control, async {
+        crate::net::atp::transport_common::metadata::verify_reused_regular_file(
+            &committed_path,
+            entry.size,
+            expected_sha,
+        )
+        .await?;
+        if super::read_entry_metadata(&committed_path, &config.metadata_policy).await?
+            != entry.metadata.clone().unwrap_or_default()
+        {
+            return Err(QuicTransportError::Integrity(
+                "destination metadata changed before QUIC delta no-op proof".to_string(),
+            ));
+        }
+        let mut parent_syncs =
+            crate::net::atp::transport_common::metadata::DeferredParentSyncs::default();
+        if let Some(parent) = committed_path.parent() {
+            parent_syncs.create_dir_all(parent).await?;
+        }
+        parent_syncs.sync().await?;
+        cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
+        Ok(())
+    })
+    .await?;
+    Ok(committed_path)
+}
+
 async fn commit_staged_entries(
     cx: &Cx,
     link: &mut QuicLink,
@@ -12948,62 +13010,35 @@ async fn run_receiver_session_inner(
                         complete.round, complete.round_symbols_sent
                     )));
                 }
-                let turn = super::begin_publication(cx, dest_dir, &manifest);
-                let turn = keep_peer_alive_while(cx, link, &mut control, turn).await?;
-                let revalidated = keep_peer_alive_while(
+                let confirmed = erase_send(confirm_unchanged_destination(
                     cx,
                     link,
                     &mut control,
-                    super::build_quic_receiver_delta_request(
-                        cx, dest_dir, config, session, &manifest,
-                    ),
-                )
-                .await?;
-                if super::validate_quic_delta_request(&revalidated, session, &manifest)?
-                    != super::DeltaWireMode::AlreadyInSync
-                {
-                    return Err(QuicTransportError::Integrity(
-                        "destination changed before QUIC delta no-op proof".to_string(),
-                    ));
-                }
-                let committed_path =
-                    super::quic_safe_base_for_root_name(dest_dir, &manifest.root_name)?;
-                let entry = super::quic_delta_manifest_entry(&manifest).ok_or_else(|| {
-                    QuicTransportError::Integrity(
-                        "QUIC delta no-op lost its regular-file manifest".to_string(),
-                    )
-                })?;
-                let expected_sha =
-                    super::quic_decode_delta_root(&entry.sha256_hex, "reused file SHA-256")?;
-                // Existing bytes still need a data barrier before a durable
-                // receipt. Hash the synced descriptor and record existing
-                // ancestors too; their presence is not proof of persistence.
-                keep_peer_alive_while(cx, link, &mut control, async {
-                    crate::net::atp::transport_common::metadata::verify_reused_regular_file(
-                        &committed_path,
-                        entry.size,
-                        expected_sha,
-                    )
-                    .await?;
-                    if super::read_entry_metadata(&committed_path, &config.metadata_policy).await?
-                        != entry.metadata.clone().unwrap_or_default()
-                    {
-                        return Err(QuicTransportError::Integrity(
-                            "destination metadata changed before QUIC delta no-op proof"
-                                .to_string(),
-                        ));
+                    dest_dir,
+                    config,
+                    session,
+                    &manifest,
+                ))
+                .await;
+                let committed_path = match confirmed {
+                    Ok(path) => path,
+                    Err(error) => {
+                        // The sender waits for a Proof. Paths stay local.
+                        if !matches!(error, QuicTransportError::Cancelled)
+                            && cx.checkpoint().is_ok()
+                        {
+                            refuse_transfer_in_band(
+                                cx,
+                                link,
+                                &mut control,
+                                "receiver could not confirm that its copy is unchanged".to_string(),
+                                Some((session, &manifest)),
+                            )
+                            .await;
+                        }
+                        return Err(error);
                     }
-                    let mut parent_syncs =
-                        crate::net::atp::transport_common::metadata::DeferredParentSyncs::default();
-                    if let Some(parent) = committed_path.parent() {
-                        parent_syncs.create_dir_all(parent).await?;
-                    }
-                    parent_syncs.sync().await?;
-                    cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
-                    Ok(())
-                })
-                .await?;
-                drop(turn);
+                };
                 let receipt = ReceiveReceipt {
                     committed: true,
                     bytes_received: 0,

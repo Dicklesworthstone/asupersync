@@ -145,6 +145,24 @@ fn error_human_format_has_ansi_when_enabled() {
 }
 
 #[test]
+fn error_human_format_escapes_what_a_peer_wrote() {
+    init_test("error_human_format_escapes_what_a_peer_wrote");
+    let human = CliError::new("test", "Refused\r\u{1b}[2J")
+        .detail("first line\nsecond\u{9b}2J")
+        .suggestion("retry\u{202e}")
+        .context("peer", "x\u{7f}")
+        .human_format(false);
+    assert_eq!(
+        human,
+        "Error: Refused\\r\\u{1b}[2J\n\
+         first line\nsecond\\u{9b}2J\n\
+         \nSuggestion: retry\\u{202e}\n\
+         \nContext:\n  peer: \"x\\u{7f}\"\n"
+    );
+    crate::test_complete!("error_human_format_escapes_what_a_peer_wrote");
+}
+
+#[test]
 fn error_implements_display() {
     init_test("error_implements_display");
     let error = CliError::new("test_type", "Test Title");

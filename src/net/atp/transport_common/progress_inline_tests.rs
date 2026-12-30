@@ -175,3 +175,20 @@ fn filtered_plan_never_follows_ignored_links_or_validates_ignored_subtrees() {
     assert_eq!(plan.entries[0].rel_path, "keep.txt");
     assert_eq!(plan.total_bytes, 4);
 }
+
+#[test]
+fn a_peers_text_cannot_act_on_the_terminal() {
+    // ESC, DEL, the one-character CSI, a right-to-left override, an isolate.
+    let hostile = "a\u{1b}[2J\u{7f}\u{9b}1m\u{202e}b\u{2066}";
+    let escaped = "a\\u{1b}[2J\\u{7f}\\u{9b}1m\\u{202e}b\\u{2066}";
+    assert_eq!(printable_line(hostile), escaped);
+    assert_eq!(printable_text(hostile), escaped);
+
+    let lines = "a\tb\r\nc\u{2028}d";
+    assert_eq!(printable_line(lines), "a\\tb\\r\\nc\\u{2028}d");
+    assert_eq!(printable_text(lines), "a\tb\\r\nc\\u{2028}d");
+
+    for harmless in ["", "receiver: round=3 sbn=7", "größer als 1 €, שלום, 日本"] {
+        assert!(matches!(printable_line(harmless), Cow::Borrowed(same) if same == harmless));
+    }
+}

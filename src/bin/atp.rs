@@ -4005,7 +4005,7 @@ fn record_bond_pull_skip(
     stage: &str,
     error: &str,
 ) {
-    eprintln!("atp: bond-pull skipping donor {host} during {stage}: {error}");
+    stderrln!("atp: bond-pull skipping donor {host} during {stage}: {error}");
     outcomes.push(serde_json::json!({
         "host": host, "stage": stage, "exit_ok": false, "error": error,
     }));
@@ -4325,7 +4325,7 @@ fn run_bond_pull(mut args: BondPullArgs) -> Result<(), String> {
                         return Err(error);
                     }
                 };
-                eprintln!(
+                stderrln!(
                     "atp: bond-pull donor {host} probe {} {}: UDP reachable={} confirmed={}/{} reason={}",
                     bond_transport_label(candidate.transport),
                     candidate.dial,
@@ -4862,7 +4862,7 @@ fn try_address_candidates<T>(
 
                 failed_addresses.push(format!("{address}: {}", failure.message));
                 if index + 1 < addresses.len() {
-                    eprintln!(
+                    stderrln!(
                         "[atp] address selection: {} unavailable at {address} before transfer: {}; trying {}",
                         transport.cli_arg(),
                         failure.message,
@@ -4951,7 +4951,7 @@ fn try_auto_transports(
                         transport.cli_arg()
                     ));
                 }
-                eprintln!(
+                stderrln!(
                     "[atp] transport selection: {} unavailable before transfer: {message}",
                     transport.cli_arg()
                 );
@@ -6157,7 +6157,7 @@ fn prepare_delta_ssh_send(
             return Ok(None);
         }
         Err(err) => {
-            eprintln!(
+            stderrln!(
                 "[atp] delta planner: receiver state unavailable ({err}); using full-object transfer"
             );
             return Ok(None);
@@ -6205,7 +6205,7 @@ fn prepare_direct_delta_send(
             return Ok(None);
         }
         Err(err) => {
-            eprintln!(
+            stderrln!(
                 "[atp] delta planner: receiver state sidecar {state_addr} unavailable ({err}); using full-object transfer"
             );
             return Ok(None);
@@ -6226,7 +6226,7 @@ fn prepare_delta_send_from_state(
     let receiver_manifest = match receiver_state.manifest() {
         Ok(manifest) => manifest,
         Err(err) => {
-            eprintln!(
+            stderrln!(
                 "[atp] delta planner: receiver state unreadable ({err}); using full-object transfer"
             );
             return Ok(None);
@@ -6719,7 +6719,7 @@ fn receiver_subchunk_signatures_for_plan(
                 }
             }
             Err(err) => {
-                eprintln!(
+                stderrln!(
                     "[atp] delta planner: lazy receiver subchunk signatures unavailable ({err}); using whole changed chunks where needed"
                 );
             }
@@ -7978,13 +7978,13 @@ fn serve_delta_state_connection(mut stream: std::net::TcpStream, dest: &Path) {
             if let Err(err) =
                 serve_delta_subchunk_signature_request(&mut stream, dest, &body, deadline)
             {
-                eprintln!("atp: delta state sidecar signature request failed: {err}");
+                stderrln!("atp: delta state sidecar signature request failed: {err}");
             }
             return;
         }
         Ok(None) => {}
         Err(err) => {
-            eprintln!("atp: delta state sidecar request read failed: {err}");
+            stderrln!("atp: delta state sidecar request read failed: {err}");
             return;
         }
     }
@@ -17921,16 +17921,44 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("atp failed: {err}");
+            eprintln!("atp failed: {}", failure_text(&err));
             ExitCode::FAILURE
         }
     }
 }
 
-// ─── Stopping a persistent receive loop (br-asupersync-vlf155) ───────────────
+// ─── Text of a peer on stderr (br-asupersync-nnm3gw) ─────────────────────────
 //
-// These items live after `main` so that `raise_fd_limit`'s unsafe-ledger line
-// locators above stay where they are.
+// These items and those of the next section live after `main` so that
+// `raise_fd_limit`'s unsafe-ledger line locators above stay where they are.
+
+/// `eprintln!` for a line that can quote a peer: it stays one line, and the
+/// peer's text cannot control the terminal.
+macro_rules! stderrln {
+    ($($arg:tt)*) => {
+        eprintln!("{}", printable_line(&format!($($arg)*)))
+    };
+}
+use asupersync::net::atp::transport_common::printable_line;
+use stderrln;
+
+/// The error that ends a command. It can quote a peer's reason, or the stderr of
+/// a remote command with several lines: those after the first are indented, so
+/// that none looks like a message of this program.
+fn failure_text(error: &str) -> String {
+    let lines: Vec<_> = error.lines().map(printable_line).collect();
+    lines.join("\n  ")
+}
+
+#[test]
+fn a_peers_line_does_not_look_like_one_of_this_program() {
+    assert_eq!(
+        failure_text("refused: x\u{1b}[2J\r\natp: committed transfer 1\n"),
+        "refused: x\\u{1b}[2J\n  atp: committed transfer 1"
+    );
+}
+
+// ─── Stopping a persistent receive loop (br-asupersync-vlf155) ───────────────
 
 /// Hands a stop request to a persistent `atp recv`/`atp serve` loop.
 ///
@@ -18014,7 +18042,7 @@ impl AtpServeStop {
                 state.aborted += 1;
             }
         }
-        eprintln!("atp: transfer failed: {error}");
+        stderrln!("atp: transfer failed: {error}");
     }
 
     /// Reports a failed QUIC receive, unless a stop ended an idle accept.

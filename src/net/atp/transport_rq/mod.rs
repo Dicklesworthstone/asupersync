@@ -514,7 +514,10 @@ fn staging_cursor_audit_enabled() -> bool {
 macro_rules! rqtrace {
     ($($arg:tt)*) => {
         if std::env::var_os("ATP_RQ_TRACE").is_some() {
-            eprintln!("[atp-rq] {}", format!($($arg)*));
+            eprintln!(
+                "[atp-rq] {}",
+                crate::net::atp::transport_common::printable_line(&format!($($arg)*))
+            );
         }
     };
 }
@@ -524,7 +527,10 @@ macro_rules! rqtrace {
 macro_rules! bondtrace {
     ($($arg:tt)*) => {
         if std::env::var_os("ATP_BOND_TRACE").is_some() {
-            eprintln!("[ATP_BOND_TRACE] [atp-rq] {}", format!($($arg)*));
+            eprintln!(
+                "[ATP_BOND_TRACE] [atp-rq] {}",
+                crate::net::atp::transport_common::printable_line(&format!($($arg)*))
+            );
         }
     };
 }

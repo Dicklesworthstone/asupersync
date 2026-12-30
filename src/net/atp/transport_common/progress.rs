@@ -16,6 +16,7 @@
 //! independent of the wire transport (TCP, RaptorQ, QUIC). Rendering a plan or a
 //! progress line to a CLI is the consumer's job (Phase F).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
@@ -304,6 +305,42 @@ impl TransferProgress {
             eta,
         }
     }
+}
+
+/// `text` for one line of a terminal or a log, when a peer may have written it.
+///
+/// Control characters, the overrides of the text direction and the Unicode line
+/// separators are escaped, so that the text can neither control the terminal
+/// nor look like a second line.
+#[must_use]
+pub fn printable_line(text: &str) -> Cow<'_, str> {
+    escape_except("", text)
+}
+
+/// [`printable_line`] for a text that may have several lines: line feeds and
+/// tabs stay.
+#[must_use]
+pub fn printable_text(text: &str) -> Cow<'_, str> {
+    escape_except("\n\t", text)
+}
+
+fn escape_except<'a>(kept: &str, text: &'a str) -> Cow<'a, str> {
+    let acts = |c: char| {
+        (c.is_control() && !kept.contains(c))
+            || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    if !text.contains(acts) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if acts(c) {
+            escaped.extend(c.escape_default());
+        } else {
+            escaped.push(c);
+        }
+    }
+    Cow::Owned(escaped)
 }
 
 #[cfg(test)]

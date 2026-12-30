@@ -84,6 +84,7 @@ use asupersync::lab::{
     run_program_differential,
 };
 use asupersync::net::atp::protocol::PeerId;
+use asupersync::net::atp::transport_common::printable_line;
 use asupersync::observability::{
     TASK_CONSOLE_WIRE_SCHEMA_V1, TaskConsoleWireSnapshot, TaskDetailsWire, TaskSummaryWire,
 };
@@ -7680,7 +7681,8 @@ fn atp_serve_with_stop(
                         report.transfer_id, report.bytes_received, report.files
                     );
                 } else if let Err(err) = &outcome {
-                    eprintln!("atp: transfer failed: {err}");
+                    // The sender wrote parts of this error.
+                    eprintln!("atp: transfer failed: {}", printable_line(&err.to_string()));
                 }
             },
         )
@@ -16742,7 +16744,8 @@ fn write_cli_error(err: &CliError, format: OutputFormat, color: ColorChoice) -> 
         OutputFormat::Tsv => {
             let title = err.title.replace(['\n', '\t'], " ");
             let detail = err.detail.replace(['\n', '\t'], " ");
-            writeln!(stderr, "{}\t{}\t{}", err.error_type, title, detail)
+            let (title, detail) = (printable_line(&title), printable_line(&detail));
+            writeln!(stderr, "{}\t{title}\t{detail}", err.error_type)
         }
     }
 }

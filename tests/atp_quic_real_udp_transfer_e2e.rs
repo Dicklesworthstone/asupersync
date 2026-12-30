@@ -42,6 +42,7 @@ use asupersync::net::atp::transport_quic::native_link::{
 use asupersync::net::atp::transport_quic::{
     DEFAULT_MAX_BLOCK_SIZE, DEFAULT_SYMBOL_SIZE, QuicConfig, QuicReceiveOptions, QuicSendOptions,
     QuicTransportError, ReceiveReport, SendReport, send_path, send_path_with_options,
+    send_path_with_options_and_progress,
 };
 use asupersync::net::quic_native::handshake_driver::{ATP_QUIC_ALPN, client_config, server_config};
 use asupersync::observability::{LogCollector, LogLevel};
@@ -982,6 +983,70 @@ fn authenticated_delta_refusal_preserves_full_and_noop_transfer_paths() {
         std::fs::read(destination.join("payload.bin")).unwrap(),
         payload
     );
+    assert_no_staging_residue(&destination);
+}
+
+/// br-asupersync-nnm3gw: the receiver found out that its copy is no longer the
+/// sender's file, dropped the connection without a word, and the sender waited
+/// for its idle timeout. The sender's progress callback runs between the
+/// receiver's answer "already in sync" and the sender's completion.
+#[test]
+fn a_copy_that_changes_before_the_noop_proof_is_refused_with_a_reason() {
+    const REFUSAL_BOUND: Duration = Duration::from_secs(60);
+    let src = tempfile::tempdir().expect("source directory");
+    let dst = tempfile::tempdir().expect("destination directory");
+    let source = src.path().canonicalize().unwrap().join("payload.bin");
+    let destination = dst.path().canonicalize().unwrap();
+    let copy = destination.join("payload.bin");
+    let payload = vec![37_u8; 4096];
+    let changed = vec![38_u8; 4096];
+    std::fs::write(&source, &payload).unwrap();
+    std::fs::write(&copy, &payload).unwrap();
+    let Configs { mut send, mut recv } = delta_authenticated_configs();
+    send.idle_timeout = Duration::from_secs(120);
+    recv.idle_timeout = Duration::from_secs(120);
+
+    let mut observed = Vec::new();
+    let started = Instant::now();
+    let (sent, received) = block_on(async {
+        let cx = Cx::for_testing();
+        let endpoint = bind_server_endpoint(&cx, "127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind server endpoint");
+        let address = endpoint.local_addr();
+        zip(
+            send_path_with_options_and_progress(
+                &cx,
+                address,
+                &source,
+                send,
+                "atp-quic-client",
+                QuicSendOptions::default(),
+                |progress| {
+                    observed.push(progress);
+                    std::fs::write(&copy, &changed).unwrap();
+                },
+            ),
+            receive_on_endpoint(&cx, endpoint, &destination, &recv, "atp-quic-server"),
+        )
+        .await
+    });
+    let elapsed = started.elapsed();
+    assert_eq!(observed.len(), 1, "the no-op path has one: {observed:?}");
+    let received = received.expect_err("the copy is not the sender's file any more");
+    assert!(
+        matches!(received, QuicTransportError::Integrity(ref message)
+            if message == "destination changed before QUIC delta no-op proof"),
+        "receiver error: {received:?}"
+    );
+    let sent = sent.expect_err("nothing was confirmed");
+    assert!(
+        matches!(sent, QuicTransportError::Integrity(ref reason)
+            if reason == "receiver could not confirm that its copy is unchanged"),
+        "sender error: {sent:?}"
+    );
+    assert!(elapsed < REFUSAL_BOUND, "the refusal took {elapsed:?}");
+    assert_eq!(std::fs::read(&copy).unwrap(), changed, "it stays as it is");
     assert_no_staging_residue(&destination);
 }
 

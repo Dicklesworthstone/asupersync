@@ -8,14 +8,17 @@
 //! the process exits 0. Before the fix the signal's default action killed the
 //! daemon (no exit code, terminating signal 15 or 2, staging left behind).
 
+use asupersync::bytes::BytesMut;
+use asupersync::codec::Encoder;
 use asupersync::cx::Cx;
+use asupersync::net::atp::protocol::{AtpFrameCodec, Frame, FrameType, ProtocolVersion};
 use asupersync::net::atp::transport_common::FilterSet;
-use asupersync::net::atp::transport_tcp::{TransferConfig, send_path_filtered};
+use asupersync::net::atp::transport_tcp::{ATP_TCP_PROTOCOL, TransferConfig, send_path_filtered};
 use asupersync::runtime::RuntimeBuilder;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -447,6 +450,52 @@ fn sigterm_stops_an_idle_daemon_with_exit_zero_and_a_stopped_line() {
 #[test]
 fn sigint_stops_an_idle_daemon_with_exit_zero_and_a_stopped_line() {
     assert_idle_daemon_stops_cleanly("idle-int", Signal::SIGINT);
+}
+
+/// br-asupersync-nnm3gw: the daemon's report of a failed transfer quotes the
+/// sender, here the unknown file kind of its manifest. An escape sequence in it
+/// acted on the operator's terminal, and a line feed forged a second report.
+#[test]
+fn a_senders_text_stays_inside_the_one_line_that_reports_it() {
+    let root = scratch_root("peer-text");
+    let mut daemon = Daemon::start(&root.join("data"));
+    let listen = daemon.listening();
+
+    let forged = format!("\u{1b}[2J\n{COMMITTED_PREFIX}forged");
+    let messages = [
+        (
+            FrameType::Handshake,
+            serde_json::json!({"protocol": ATP_TCP_PROTOCOL, "role": "sender", "peer_id": "raw"}),
+        ),
+        (
+            FrameType::ObjectManifest,
+            serde_json::json!({"entries": [{"metadata": {"file_kind": forged}}]}),
+        ),
+    ];
+    let mut wire = BytesMut::new();
+    for (kind, message) in messages {
+        let payload = message.to_string().into_bytes();
+        let frame = Frame::new(ProtocolVersion::CURRENT, kind, payload).expect("build a frame");
+        AtpFrameCodec::new()
+            .encode(frame, &mut wire)
+            .expect("encode a frame");
+    }
+    let mut sender = TcpStream::connect(listen).expect("connect to the daemon");
+    sender.write_all(&wire).expect("send both frames");
+
+    let reported = daemon.wait_for_stderr(FAILED_PREFIX, READY_LIMIT);
+    drop(sender);
+    daemon.signal(Signal::SIGTERM);
+    let status = daemon.wait_exit(EXIT_LIMIT);
+    let stderr = daemon.all_stderr();
+    assert!(reported, "the daemon reported nothing: {stderr:?}");
+    assert_eq!(status.and_then(|status| status.code()), Some(0));
+    assert!(
+        stderr.iter().any(|line| line.starts_with(FAILED_PREFIX)
+            && line.contains(r"`\u{1b}[2J\natp: committed transfer forged`")),
+        "the report must quote the sender escaped: {stderr:?}"
+    );
+    assert_eq!(count_prefixed(&stderr, COMMITTED_PREFIX), 0, "{stderr:?}");
 }
 
 /// SIGTERM during a transfer aborts the receive through the drain: the daemon
