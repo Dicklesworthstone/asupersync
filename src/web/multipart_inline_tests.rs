@@ -1804,3 +1804,65 @@ fn bi2462_204_2_multipart_paths_distinguish_request_vs_caller_cancel() {
         }
     }
 }
+
+/// The parser waits for nothing when the cancellation comes. It finds out before it reads on, and
+/// the server has to learn the same as from a parser that was waiting.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn bi2462_204_2_a_cancel_between_two_reads_is_recorded_in_the_body() {
+    use crate::http::h1::stream::{BodyKind, IncomingBodyError};
+    use crate::types::CancelKind;
+
+    for kind in [CancelKind::User, CancelKind::Deadline] {
+        for cancel_request in [true, false] {
+            for in_a_field in [true, false] {
+                let case = format!("{kind:?}, request: {cancel_request}, field: {in_a_field}");
+                let req_cx = Cx::for_testing();
+                let caller_cx = if cancel_request {
+                    req_cx.clone()
+                } else {
+                    Cx::for_testing()
+                };
+                let (mut writer, req, control) = streaming_multipart_request(
+                    &req_cx,
+                    BodyKind::Chunked,
+                    MultipartLimits::default(),
+                );
+                let part = transfer_chunk(
+                    b"--B\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nhello world 1234567890",
+                );
+                multipart_block_on(writer.push_bytes(&req_cx, &part)).expect("push a part");
+                let mut multipart =
+                    StreamingMultipart::from_request(req).expect("streaming multipart");
+                let error = if in_a_field {
+                    let mut field = multipart_block_on(multipart.next_field(&caller_cx))
+                        .expect("next_field")
+                        .expect("a field");
+                    let first = multipart_block_on(field.next_chunk(&caller_cx));
+                    assert!(first.expect("next_chunk").is_some(), "{case}");
+                    caller_cx.cancel_fast(kind);
+                    multipart_block_on(field.next_chunk(&caller_cx)).expect_err("cancelled")
+                } else {
+                    caller_cx.cancel_fast(kind);
+                    multipart_block_on(multipart.next_field(&caller_cx))
+                        .map(|_| ())
+                        .expect_err("cancelled")
+                };
+                assert_eq!(error.cancel_kind(), Some(kind), "{case}");
+                drop(multipart);
+                assert_eq!(writer.consumer_dropped(), !cancel_request, "{case}");
+                let expected = if cancel_request {
+                    IncomingBodyError::Cancelled { kind }
+                } else {
+                    IncomingBodyError::ConsumerDropped
+                };
+                assert_eq!(
+                    multipart_block_on(writer.push_bytes(&req_cx, &transfer_chunk(b"x"))),
+                    Err(expected),
+                    "{case}"
+                );
+                drop(control);
+            }
+        }
+    }
+}

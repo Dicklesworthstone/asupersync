@@ -1211,7 +1211,11 @@ impl StreamingMultipart {
         }
     }
 
-    fn check_live(&self, cx: &Cx) -> Result<(), StreamingMultipartError> {
+    /// Refuse to go on once `cx` is cancelled or the time for the whole body is up.
+    ///
+    /// The cancellation of the request itself is recorded in the body, as in [`Self::read_more`].
+    /// A body that is only dropped would make the server drain an upload that nobody wants.
+    fn check_live(&mut self, cx: &Cx) -> Result<(), StreamingMultipartError> {
         const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
         let cancelled = {
@@ -1221,10 +1225,16 @@ impl StreamingMultipart {
             cx.checkpoint().is_err()
         };
         if cancelled {
-            let kind = cx
-                .cancel_reason()
-                .map_or(CancelKind::User, |reason| reason.kind());
-            return Err(StreamingMultipartError::cancelled(kind));
+            let error = self
+                .body
+                .as_mut()
+                .and_then(StreamingRawBody::record_request_cancellation_if_active)
+                .unwrap_or_else(|| IncomingBodyError::Cancelled {
+                    kind: cx
+                        .cancel_reason()
+                        .map_or(CancelKind::User, |reason| reason.kind()),
+                });
+            return Err(StreamingMultipartError::from_body_error(error));
         }
         let elapsed = wall_now().duration_since(self.parse_start);
         let timeout = self
