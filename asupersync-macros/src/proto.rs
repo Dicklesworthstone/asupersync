@@ -656,8 +656,8 @@ fn parse_struct_fields(data: &DataStruct) -> Result<Vec<FieldSpec>> {
 
 fn default_test(kind: &Kind, value: &TokenStream2) -> TokenStream2 {
     match kind {
-        Kind::Double => quote!(#value != 0.0f64),
-        Kind::Float => quote!(#value != 0.0f32),
+        // Only +0.0 is the default. -0.0 is equal to it, but it is a value of its own on the wire.
+        Kind::Double | Kind::Float => quote!((#value).to_bits() != 0),
         Kind::Bool => quote!(#value),
         Kind::String | Kind::Bytes => quote!(!#value.is_empty()),
         Kind::Message | Kind::Map { .. } | Kind::Oneof | Kind::UnknownFields => quote!(true),
@@ -958,11 +958,31 @@ fn decode_repeated_packable(kind: &Kind, ident: &Ident) -> TokenStream2 {
             quote! {
                 if field.wire_type() == ::asupersync::grpc::protobuf::WireType::LengthDelimited {
                     let mut __proto_bytes = field.as_bytes()?;
+                    let mut __proto_start = field.value_offset();
                     while !__proto_bytes.is_empty() {
                         let (__proto_raw, __proto_consumed) =
-                            ::asupersync::grpc::protobuf::decode_varint(__proto_bytes)?;
+                            ::asupersync::grpc::protobuf::decode_varint(__proto_bytes).map_err(
+                                |error| match error {
+                                    ::asupersync::grpc::protobuf::ProtobufWireError::UnexpectedEof {
+                                        offset,
+                                        needed,
+                                        remaining,
+                                    } => ::asupersync::grpc::protobuf::ProtobufWireError::UnexpectedEof {
+                                        offset: __proto_start + offset,
+                                        needed,
+                                        remaining,
+                                    },
+                                    ::asupersync::grpc::protobuf::ProtobufWireError::VarintOverflow {
+                                        offset,
+                                    } => ::asupersync::grpc::protobuf::ProtobufWireError::VarintOverflow {
+                                        offset: __proto_start + offset,
+                                    },
+                                    other => other,
+                                },
+                            )?;
                         self.#ident.push(#decoded);
                         __proto_bytes = &__proto_bytes[__proto_consumed..];
+                        __proto_start += __proto_consumed;
                     }
                 } else {
                     self.#ident.push(#unpacked);
@@ -1509,7 +1529,7 @@ mod tests {
             .expect("valid message")
             .to_string();
         assert_eq!(first, second, "the same schema must expand byte-for-byte");
-        assert_eq!(fnv1a(first.as_bytes()), 5_424_611_108_638_315_706);
+        assert_eq!(fnv1a(first.as_bytes()), 4_034_645_719_351_500_498);
     }
 
     #[test]

@@ -18,6 +18,11 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **`ProtoMessage` keeps the sign of a zero (`asupersync-fe1plr`)**: a `double` or `float` field
+    without `optional` is left out of the message when it has its default value. The generated
+    encoder took `-0.0` for that default, and the receiver read `0.0`. The protobuf specification
+    leaves out only `+0`. A broken varint in a packed field is now reported at its place in the
+    message and not in the field.
   - **MX, SRV and TXT lookups find a nameserver behind an interface (`asupersync-jpjm4d`)**: a
     router often announces itself as the nameserver with a link-local address, which stands in
     `/etc/resolv.conf` as `nameserver fe80::1%eth0`. `Resolver` skipped such a line, and where it was

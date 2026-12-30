@@ -70,7 +70,8 @@ committed hashes.
 
 - Known fields emit in ascending tag order regardless of Rust declaration
   order.
-- Singular proto3 scalars omit defaults. `Option<T>` and oneof variants retain
+- Singular proto3 scalars omit defaults. Only `+0.0` is the default of a
+  `double` or `float`; `-0.0` is encoded. `Option<T>` and oneof variants retain
   presence even when their active scalar value is the default.
 - Repeated fields append in wire order. Singular scalars are last-one-wins.
   Nested messages merge through the parent decoder's shared resource budget.

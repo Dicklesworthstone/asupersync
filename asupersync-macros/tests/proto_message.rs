@@ -122,6 +122,28 @@ fn scalar_grammar_round_trips_every_wire_kind() {
     assert_eq!(Mode::Unknown as i32, 0);
 }
 
+#[test]
+fn negative_zero_is_a_value_and_positive_zero_is_the_default() {
+    let limits = ProtobufWireLimits::default();
+    let negative = ScalarMessage {
+        double_value: -0.0,
+        float_value: -0.0,
+        ..ScalarMessage::default()
+    };
+    let wire = negative.encode_to_bytes(limits).expect("encode -0.0");
+    assert_eq!(
+        wire[..],
+        [0x09, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x15, 0, 0, 0, 0x80]
+    );
+    let decoded = ScalarMessage::decode_from_bytes(&wire, limits).expect("decode -0.0");
+    assert!(decoded.double_value.is_sign_negative());
+    assert!(decoded.float_value.is_sign_negative());
+
+    let positive = ScalarMessage::default();
+    let wire = positive.encode_to_bytes(limits).expect("encode +0.0");
+    assert!(wire.is_empty(), "{wire:?}");
+}
+
 fn sample_envelope() -> Envelope {
     Envelope {
         name: "route".to_owned(),
@@ -173,6 +195,29 @@ fn repeated_numeric_decoder_accepts_packed_and_unpacked_records() {
 
     let decoded = Envelope::decode_from_bytes(&unpacked, limits).expect("decode unpacked values");
     assert_eq!(decoded.packed_values, vec![-1, 7]);
+}
+
+#[test]
+fn a_broken_packed_varint_is_reported_at_its_place_in_the_message() {
+    // `name` takes four bytes, then the key and the length of `packed_values` two. Its first value
+    // is good, so the broken one starts at byte 7.
+    let message = |broken: &[u8]| {
+        let mut wire = vec![0x0a, 2, b'a', b'b', 0x1a, broken.len() as u8 + 1, 2];
+        wire.extend_from_slice(broken);
+        Envelope::decode_from_bytes(&wire, ProtobufWireLimits::default())
+    };
+    assert_eq!(
+        message(&[0xff, 0xff]),
+        Err(ProtobufWireError::UnexpectedEof {
+            offset: 9,
+            needed: 1,
+            remaining: 0
+        })
+    );
+    assert_eq!(
+        message(&[0xff; 10]),
+        Err(ProtobufWireError::VarintOverflow { offset: 7 })
+    );
 }
 
 #[derive(Clone, Debug, Default, PartialEq, ProtoMessage)]
