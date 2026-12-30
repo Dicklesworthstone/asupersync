@@ -2943,6 +2943,19 @@ PERIODIC_LANES = (
         expected_targets=NATS_SUITES,
         min_passed=11,
     ),
+    # The same server in the conformance suite: fan-out, queue groups, and a durable JetStream consumer with every kind of
+    # acknowledgement. A plain run of that suite ignores this test (i74f9h.4).
+    Periodic(
+        "nats-parity",
+        (
+            *LEAN_TEST_ENV, "NATS_SERVER_BIN=pinned", "cargo", "test", "-j", "4", "-p", "asupersync", "--test",
+            "conformance", "messaging_broker_parity::nats_mod::", "--", "--include-ignored", "--nocapture",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=("conformance",),
+        min_passed=2,
+    ),
     # The Rust samples of this repository's own testing guides, which use `test-internals` (bi2462.256).
     Periodic(
         "guide-doctests",

@@ -42,17 +42,29 @@
 //!   open/half-open breaker primitive). The retry-attempt cap is the
 //!   functional analogue and is exercised by the backoff test.
 //!
-//! All tests gracefully skip — never fail — when docker, sudo iptables, or the
-//! relevant feature flag is unavailable, so they remain safe to run on any
-//! laptop and in CI without docker capability.
+//! A plain `cargo test` ignores all of them. They run only when asked for:
+//!
+//! ```text
+//! REAL_CONTAINER_TESTS=true REAL_FIREWALL_TESTS=true \
+//!   scripts/ci/run_real_server_suite.sh database_e2e --features postgres,mysql
+//! ```
+//!
+//! The first variable lets them start containers. The second one lets the two
+//! backoff tests change this machine's firewall with `sudo -n iptables`. A test
+//! that was asked for fails when it may not do that, or cannot.
 
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use asupersync::combinator::RetryPolicy;
 use asupersync::cx::Cx;
 use asupersync::database::pool::{AsyncDbPool, DbPoolConfig, DbPoolError};
 use futures_lite::future::block_on;
+
+#[path = "support/containers.rs"]
+mod containers;
+
+use containers::Container;
 
 // ─── Structured JSON-line logging (one event per println) ───────────────────────
 
@@ -66,211 +78,29 @@ fn jlog(suite: &str, phase: &str, event: &str, data: &str) {
     );
 }
 
-// ─── Capability gates ──────────────────────────────────────────────────────────
-
-fn docker_available() -> bool {
-    Command::new("docker")
-        .arg("version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
-fn sudo_iptables_available() -> bool {
-    Command::new("sudo")
-        .args(["-n", "iptables", "-L", "-n"])
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
-// ─── Docker container management ───────────────────────────────────────────────
-
-struct Container {
-    name: String,
-    port: u16,
-}
-
-impl Drop for Container {
-    fn drop(&mut self) {
-        let _ = Command::new("docker")
-            .args(["rm", "-f", "-v", &self.name])
-            .output();
-    }
-}
-
-#[allow(dead_code)] // used by feature-gated suites
-fn start_postgres() -> Option<Container> {
-    let name = format!(
-        "asupersync-na35bj-pg-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() % 1_000_000)
-            .unwrap_or_default()
-    );
-    let _ = Command::new("docker").args(["rm", "-f", &name]).output();
-    let out = Command::new("docker")
-        .args([
-            "run",
-            "-d",
-            "--name",
-            &name,
-            "-e",
-            "POSTGRES_PASSWORD=testpass",
-            "-e",
-            "POSTGRES_USER=testuser",
-            "-e",
-            "POSTGRES_DB=testdb",
-            "-p",
-            "127.0.0.1::5432",
-            "postgres:16-alpine",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        eprintln!(
-            "docker run postgres failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        return None;
-    }
-    let port = read_port(&name, 5432)?;
-    if !wait_postgres_ready(&name) {
-        return None;
-    }
-    Some(Container { name, port })
-}
-
-#[allow(dead_code)] // used by feature-gated suites
-fn start_mysql() -> Option<Container> {
-    let name = format!(
-        "asupersync-na35bj-mysql-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() % 1_000_000)
-            .unwrap_or_default()
-    );
-    let _ = Command::new("docker").args(["rm", "-f", &name]).output();
-    let out = Command::new("docker")
-        .args([
-            "run",
-            "-d",
-            "--name",
-            &name,
-            "-e",
-            "MYSQL_ROOT_PASSWORD=testpass",
-            "-e",
-            "MYSQL_DATABASE=testdb",
-            "-e",
-            "MYSQL_USER=testuser",
-            "-e",
-            "MYSQL_PASSWORD=testpass",
-            "-p",
-            "127.0.0.1::3306",
-            "mariadb:11",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        eprintln!(
-            "docker run mysql failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        return None;
-    }
-    let port = read_port(&name, 3306)?;
-    if !wait_mysql_ready(&name) {
-        return None;
-    }
-    Some(Container { name, port })
-}
-
-fn read_port(name: &str, internal: u16) -> Option<u16> {
-    for _ in 0..30 {
-        std::thread::sleep(Duration::from_millis(500));
-        let out = Command::new("docker")
-            .args(["port", name, &internal.to_string()])
-            .output()
-            .ok()?;
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            if let Some(line) = s.lines().next() {
-                if let Some(host_port) = line.rsplit(':').next() {
-                    if let Ok(p) = host_port.trim().parse::<u16>() {
-                        return Some(p);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn wait_postgres_ready(name: &str) -> bool {
-    for _ in 0..40 {
-        std::thread::sleep(Duration::from_millis(500));
-        // Probe over TCP: the image's init phase runs a temporary server on the
-        // Unix socket only and then restarts, so a socket probe can report
-        // ready before the server the test connects to is up.
-        let r = Command::new("docker")
-            .args([
-                "exec",
-                name,
-                "pg_isready",
-                "-h",
-                "127.0.0.1",
-                "-U",
-                "testuser",
-                "-d",
-                "testdb",
-            ])
-            .output();
-        if r.is_ok_and(|o| o.status.success()) {
-            std::thread::sleep(Duration::from_millis(300));
-            return true;
-        }
-    }
-    false
-}
-
-fn wait_mysql_ready(name: &str) -> bool {
-    for _ in 0..60 {
-        std::thread::sleep(Duration::from_millis(500));
-        let r = Command::new("docker")
-            .args([
-                "exec",
-                name,
-                "mysqladmin",
-                "-u",
-                "testuser",
-                "-ptestpass",
-                "-h",
-                "127.0.0.1",
-                "ping",
-            ])
-            .output();
-        if r.is_ok_and(|o| o.status.success()) {
-            std::thread::sleep(Duration::from_millis(300));
-            return true;
-        }
-    }
-    false
-}
-
 // ─── Real iptables fault injection (RAII) ──────────────────────────────────────
 
-struct IptablesBlock {
+/// A rule of this machine's firewall that resets every connection to `port`. It goes away with this
+/// value, also when the test fails.
+struct ConnectionsReset {
     port: u16,
-    armed: bool,
 }
 
-impl IptablesBlock {
-    fn arm(port: u16) -> Self {
-        let r = Command::new("sudo")
+impl ConnectionsReset {
+    /// Asked before anything is started, so that a refusal leaves nothing behind.
+    fn require() {
+        containers::require(
+            "REAL_FIREWALL_TESTS",
+            "changes the firewall with `sudo -n iptables`",
+        );
+    }
+
+    fn change(action: &str, port: u16) -> std::io::Result<Output> {
+        Command::new("sudo")
             .args([
                 "-n",
                 "iptables",
-                "-I",
+                action,
                 "OUTPUT",
                 "-p",
                 "tcp",
@@ -283,40 +113,30 @@ impl IptablesBlock {
                 "--reject-with",
                 "tcp-reset",
             ])
-            .output();
-        let armed = r.is_ok_and(|o| o.status.success());
-        Self { port, armed }
+            .output()
     }
 
-    fn disarm(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let _ = Command::new("sudo")
-            .args([
-                "-n",
-                "iptables",
-                "-D",
-                "OUTPUT",
-                "-p",
-                "tcp",
-                "--dport",
-                &self.port.to_string(),
-                "-d",
-                "127.0.0.1",
-                "-j",
-                "REJECT",
-                "--reject-with",
-                "tcp-reset",
-            ])
-            .output();
-        self.armed = false;
+    fn arm(port: u16) -> Self {
+        Self::require();
+        let output = Self::change("-I", port).expect("run sudo");
+        assert!(
+            output.status.success(),
+            "sudo -n iptables -I: {}",
+            containers::text(&output)
+        );
+        Self { port }
     }
 }
 
-impl Drop for IptablesBlock {
+impl Drop for ConnectionsReset {
     fn drop(&mut self) {
-        self.disarm();
+        let removed = Self::change("-D", self.port);
+        if !removed.is_ok_and(|output| output.status.success()) {
+            eprintln!(
+                "the firewall rule for port {} could not be removed",
+                self.port
+            );
+        }
     }
 }
 
@@ -358,25 +178,54 @@ mod pg {
         format!("postgres://testuser:testpass@127.0.0.1:{port}/testdb")
     }
 
-    #[test]
-    fn pg_e2e_happy_pool_get_real_connection() {
-        let suite = "pg_happy";
-        if !docker_available() {
-            jlog(suite, "skip", "no_docker", "{}");
-            return;
-        }
-        let Some(c) = start_postgres() else {
-            jlog(suite, "skip", "postgres_failed_to_start", "{}");
-            return;
-        };
+    fn start(suite: &str) -> (Container, u16) {
+        let container = Container::run(
+            "database-e2e-pg",
+            &[
+                "-e",
+                "POSTGRES_PASSWORD=testpass",
+                "-e",
+                "POSTGRES_USER=testuser",
+                "-e",
+                "POSTGRES_DB=testdb",
+                "-p",
+                "127.0.0.1::5432",
+            ],
+            "postgres:16-alpine",
+            &[],
+        );
+        // Probe over TCP: the image's init phase runs a temporary server on the
+        // Unix socket only and then restarts, so a socket probe can report
+        // ready before the server the test connects to is up.
+        container.wait_until(
+            &[
+                "pg_isready",
+                "-h",
+                "127.0.0.1",
+                "-U",
+                "testuser",
+                "-d",
+                "testdb",
+            ],
+            Duration::from_secs(90),
+        );
+        let port = container.port(5432);
         jlog(
             suite,
             "setup",
             "container_ready",
-            &format!(r#"{{"port":{}}}"#, c.port),
+            &format!(r#"{{"port":{port}}}"#),
         );
+        (container, port)
+    }
 
-        let manager = PgRealManager { url: url(c.port) };
+    #[test]
+    #[ignore = "starts a container: REAL_CONTAINER_TESTS=true, and -- --include-ignored"]
+    fn pg_e2e_happy_pool_get_real_connection() {
+        let suite = "pg_happy";
+        let (_container, port) = start(suite);
+
+        let manager = PgRealManager { url: url(port) };
         let pool = AsyncDbPool::new(
             manager,
             DbPoolConfig::with_max_size(2)
@@ -412,30 +261,15 @@ mod pg {
     }
 
     #[test]
+    #[ignore = "starts a container and changes the firewall: REAL_CONTAINER_TESTS=true REAL_FIREWALL_TESTS=true, and -- --include-ignored"]
     fn pg_e2e_backoff_under_iptables_block_then_recover() {
         let suite = "pg_backoff_recover";
-        if !docker_available() {
-            jlog(suite, "skip", "no_docker", "{}");
-            return;
-        }
-        if !sudo_iptables_available() {
-            jlog(suite, "skip", "no_sudo_iptables", "{}");
-            return;
-        }
-        let Some(c) = start_postgres() else {
-            jlog(suite, "skip", "postgres_failed_to_start", "{}");
-            return;
-        };
-        jlog(
-            suite,
-            "setup",
-            "container_ready",
-            &format!(r#"{{"port":{}}}"#, c.port),
-        );
+        ConnectionsReset::require();
+        let (_container, port) = start(suite);
 
         // Baseline: prove the path works before any fault injection.
         let pool = AsyncDbPool::new(
-            PgRealManager { url: url(c.port) },
+            PgRealManager { url: url(port) },
             DbPoolConfig::with_max_size(2)
                 .validate_on_checkout(false)
                 .connection_timeout(Duration::from_secs(8)),
@@ -446,21 +280,17 @@ mod pg {
         jlog(suite, "baseline", "connect_ok", "{}");
 
         // Arm the network fault.
-        let mut block = IptablesBlock::arm(c.port);
-        if !block.armed {
-            jlog(suite, "skip", "iptables_arm_failed", "{}");
-            return;
-        }
+        let block = ConnectionsReset::arm(port);
         jlog(
             suite,
             "fault",
             "iptables_armed",
-            &format!(r#"{{"port":{}}}"#, c.port),
+            &format!(r#"{{"port":{port}}}"#),
         );
 
         // Fresh pool with tight timeout + deterministic backoff.
         let pool = AsyncDbPool::new(
-            PgRealManager { url: url(c.port) },
+            PgRealManager { url: url(port) },
             DbPoolConfig::with_max_size(2)
                 .validate_on_checkout(false)
                 .connection_timeout(Duration::from_millis(2_000)),
@@ -499,10 +329,10 @@ mod pg {
         }
 
         // Recovery: drop the rule, fresh get must succeed.
-        block.disarm();
+        drop(block);
         std::thread::sleep(Duration::from_millis(200));
         let pool = AsyncDbPool::new(
-            PgRealManager { url: url(c.port) },
+            PgRealManager { url: url(port) },
             DbPoolConfig::with_max_size(2)
                 .validate_on_checkout(false)
                 .connection_timeout(Duration::from_secs(5)),
@@ -512,19 +342,13 @@ mod pg {
     }
 
     #[test]
+    #[ignore = "starts a container: REAL_CONTAINER_TESTS=true, and -- --include-ignored"]
     fn pg_e2e_close_rejects_subsequent_gets() {
         let suite = "pg_close_rejects";
-        if !docker_available() {
-            jlog(suite, "skip", "no_docker", "{}");
-            return;
-        }
-        let Some(c) = start_postgres() else {
-            jlog(suite, "skip", "postgres_failed_to_start", "{}");
-            return;
-        };
+        let (_container, port) = start(suite);
 
         let pool = AsyncDbPool::new(
-            PgRealManager { url: url(c.port) },
+            PgRealManager { url: url(port) },
             DbPoolConfig::with_max_size(2)
                 .validate_on_checkout(false)
                 .connection_timeout(Duration::from_secs(8)),
@@ -559,26 +383,48 @@ mod mysql {
         )
     }
 
-    #[test]
-    fn mysql_e2e_happy_pool_get_real_connection() {
-        let suite = "mysql_happy";
-        if !docker_available() {
-            jlog(suite, "skip", "no_docker", "{}");
-            return;
-        }
-        let Some(c) = start_mysql() else {
-            jlog(suite, "skip", "mysql_failed_to_start", "{}");
-            return;
-        };
+    fn start(suite: &str) -> (Container, u16) {
+        let container = Container::run(
+            "database-e2e-mysql",
+            &[
+                "-e",
+                "MYSQL_ROOT_PASSWORD=testpass",
+                "-e",
+                "MYSQL_DATABASE=testdb",
+                "-e",
+                "MYSQL_USER=testuser",
+                "-e",
+                "MYSQL_PASSWORD=testpass",
+                "-p",
+                "127.0.0.1::3306",
+            ],
+            "mariadb:11",
+            &[],
+        );
+        // The image's own probe: from 11.0 on it has no `mysqladmin`. `--connect` waits for the
+        // server that takes TCP connections, not for the one of the init phase.
+        container.wait_until(
+            &["healthcheck.sh", "--connect", "--innodb_initialized"],
+            Duration::from_secs(90),
+        );
+        let port = container.port(3306);
         jlog(
             suite,
             "setup",
             "container_ready",
-            &format!(r#"{{"port":{}}}"#, c.port),
+            &format!(r#"{{"port":{port}}}"#),
         );
+        (container, port)
+    }
+
+    #[test]
+    #[ignore = "starts a container: REAL_CONTAINER_TESTS=true, and -- --include-ignored"]
+    fn mysql_e2e_happy_pool_get_real_connection() {
+        let suite = "mysql_happy";
+        let (_container, port) = start(suite);
 
         let pool = AsyncDbPool::new(
-            manager(c.port),
+            manager(port),
             DbPoolConfig::with_max_size(2)
                 .validate_on_checkout(false)
                 .connection_timeout(Duration::from_secs(8)),
@@ -593,23 +439,14 @@ mod mysql {
     }
 
     #[test]
+    #[ignore = "starts a container and changes the firewall: REAL_CONTAINER_TESTS=true REAL_FIREWALL_TESTS=true, and -- --include-ignored"]
     fn mysql_e2e_backoff_under_iptables_block_then_recover() {
         let suite = "mysql_backoff_recover";
-        if !docker_available() {
-            jlog(suite, "skip", "no_docker", "{}");
-            return;
-        }
-        if !sudo_iptables_available() {
-            jlog(suite, "skip", "no_sudo_iptables", "{}");
-            return;
-        }
-        let Some(c) = start_mysql() else {
-            jlog(suite, "skip", "mysql_failed_to_start", "{}");
-            return;
-        };
+        ConnectionsReset::require();
+        let (_container, port) = start(suite);
 
         let pool = AsyncDbPool::new(
-            manager(c.port),
+            manager(port),
             DbPoolConfig::with_max_size(2)
                 .validate_on_checkout(false)
                 .connection_timeout(Duration::from_secs(8)),
@@ -618,14 +455,10 @@ mod mysql {
         block_on(pool.get(&cx)).expect("baseline mysql connect must succeed");
         jlog(suite, "baseline", "connect_ok", "{}");
 
-        let mut block = IptablesBlock::arm(c.port);
-        if !block.armed {
-            jlog(suite, "skip", "iptables_arm_failed", "{}");
-            return;
-        }
+        let block = ConnectionsReset::arm(port);
 
         let pool = AsyncDbPool::new(
-            manager(c.port),
+            manager(port),
             DbPoolConfig::with_max_size(2)
                 .validate_on_checkout(false)
                 .connection_timeout(Duration::from_millis(2_000)),
@@ -657,10 +490,10 @@ mod mysql {
             Ok(_) => panic!("expected failure under iptables REJECT block"),
         }
 
-        block.disarm();
+        drop(block);
         std::thread::sleep(Duration::from_millis(200));
         let pool = AsyncDbPool::new(
-            manager(c.port),
+            manager(port),
             DbPoolConfig::with_max_size(2)
                 .validate_on_checkout(false)
                 .connection_timeout(Duration::from_secs(5)),

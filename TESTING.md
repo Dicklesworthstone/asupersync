@@ -1309,6 +1309,30 @@ E2E tests are organized under `tests/e2e/` and cover protocol-level behavior
 with structured logging. Use `-- --nocapture` for logs and prefer deterministic
 lab runtime variants where available.
 
+### Tests that need a server or a container
+
+A plain `cargo test` starts no container and uses no `sudo`. A test that needs a
+server is either ignored, with a reason that names what it needs, or returns at
+once without its `REAL_*_TESTS` switch, which Cargo counts as passed. Run these
+suites with `scripts/ci/run_real_server_suite.sh`. It includes the ignored
+tests, sends the switches along to an RCH worker, and fails when a suite talked
+to no server:
+
+```bash
+# PostgreSQL and MariaDB in containers. The backoff tests also reset connections
+# with `sudo iptables`.
+REAL_CONTAINER_TESTS=true REAL_FIREWALL_TESTS=true \
+  scripts/ci/run_real_server_suite.sh database_e2e --features postgres,mysql
+
+# NATS and JetStream without a container: the pinned server is downloaded and
+# its digest checked.
+REAL_NATS_TESTS=true NATS_SERVER_BIN=pinned \
+  scripts/ci/run_real_server_suite.sh nats_real_server
+```
+
+`REAL_CONTAINER_TESTS=true` allows `docker run` on the machine where the tests
+run, so with RCH on the worker. Without that switch such a test fails and names it.
+
 ### Native supervision and channel admission
 
 The maintained obligation runner has separate `--managed-supervision`,

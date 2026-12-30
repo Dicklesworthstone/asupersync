@@ -1,12 +1,18 @@
 //! Conformance suite for the messaging crate against documented broker
 //! protocol semantics.
 //!
-//! Per /testing-conformance-harnesses, each broker module brings up a real
-//! broker via docker (when available), drives the asupersync client through
-//! a representative protocol scenario, and asserts the observable behaviour
-//! matches the canonical broker contract. Tests gracefully skip — never
-//! fail — when docker, sudo, or the relevant cargo feature is absent, so
-//! the suite remains safe to run on any laptop.
+//! Per /testing-conformance-harnesses, each broker module drives the asupersync
+//! client through a representative protocol scenario against a real broker and
+//! asserts that the observable behaviour matches the canonical broker contract.
+//!
+//! A plain `cargo test` ignores the tests that need a broker. Whoever runs them
+//! says where the broker comes from:
+//!
+//! * NATS: `NATS_TEST_URL` of a server with JetStream, or `NATS_SERVER_BIN=pinned`
+//!   (or the path of a `nats-server`), or `REAL_CONTAINER_TESTS=true`
+//! * Redis: `REDIS_TEST_URL`, or `REAL_CONTAINER_TESTS=true`
+//!
+//! A test that was asked for fails without its broker. It never passes without one.
 //!
 //! Coverage map:
 //!
@@ -41,18 +47,21 @@
 //!   `asupersync-vl5agi` (MEDIUM): `JsMessage::{ack,nack,term}` set
 //!   `acked=true` before the network publish.
 
-use std::process::Command;
 use std::time::Duration;
 
-// =============================================================================
-// Capability gates (shared with tests/database_e2e.rs)
-// =============================================================================
+#[path = "../support/containers.rs"]
+mod containers;
+#[path = "../integration/nats_server_binary.rs"]
+mod nats_server_binary;
 
-fn docker_available() -> bool {
-    Command::new("docker")
-        .arg("version")
-        .output()
-        .is_ok_and(|o| o.status.success())
+use containers::Container;
+
+/// The broker that the caller names in `variable`, if any.
+fn supplied(variable: &str) -> Option<String> {
+    std::env::var(variable)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 #[allow(dead_code)]
@@ -64,43 +73,6 @@ fn jlog(suite: &str, phase: &str, event: &str, data: &str) {
     println!(
         r#"{{"ts":{ts},"suite":"{suite}","phase":"{phase}","event":"{event}","data":{data}}}"#
     );
-}
-
-#[allow(dead_code)]
-struct Container {
-    name: String,
-    port: u16,
-}
-
-#[allow(dead_code)]
-impl Drop for Container {
-    fn drop(&mut self) {
-        let _ = Command::new("docker")
-            .args(["rm", "-f", "-v", &self.name])
-            .output();
-    }
-}
-
-#[allow(dead_code)]
-fn read_port(name: &str, internal: u16) -> Option<u16> {
-    for _ in 0..30 {
-        std::thread::sleep(Duration::from_millis(500));
-        let out = Command::new("docker")
-            .args(["port", name, &internal.to_string()])
-            .output()
-            .ok()?;
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            if let Some(line) = s.lines().next() {
-                if let Some(host_port) = line.rsplit(':').next() {
-                    if let Ok(p) = host_port.trim().parse::<u16>() {
-                        return Some(p);
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 // =============================================================================
@@ -272,36 +244,69 @@ mod nats_mod {
     use super::*;
     use asupersync::cx::Cx;
     use asupersync::messaging::{
-        AckPolicy, ConsumerConfig, JetStreamContext, JsError, NatsClient, NatsConfig, NatsError,
+        AckPolicy, ConsumerConfig, JetStreamContext, NatsClient, NatsConfig, NatsError,
         NatsMessage, StorageType, StreamConfig, Subscription,
     };
     use asupersync::time::timeout;
     use serde_json::json;
 
-    fn spawn_nats_container_with_reason(suite: &str) -> Result<Container, String> {
-        if !docker_available() {
-            return Err("docker_unavailable".to_string());
+    /// A `nats-server` with JetStream on a port of its own choice, and its files.
+    struct NatsProcess {
+        process: std::process::Child,
+        _directory: tempfile::TempDir,
+        port: u16,
+    }
+
+    impl NatsProcess {
+        fn start(binary: &str) -> Self {
+            let directory = tempfile::tempdir().expect("directory of the server");
+            let log = directory.path().join("server.log");
+            let mut process = std::process::Command::new(binary)
+                .args(["-a", "127.0.0.1", "-p", "-1", "-js", "-sd"])
+                .arg(directory.path().join("store"))
+                .arg("--ports_file_dir")
+                .arg(directory.path())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::fs::File::create(&log).expect("log of the server"))
+                .spawn()
+                .unwrap_or_else(|error| panic!("start {binary}: {error}"));
+            let started = std::time::Instant::now();
+            loop {
+                // The server writes its ports down as soon as it listens.
+                if let Some(port) = Self::port(directory.path()) {
+                    return Self {
+                        process,
+                        _directory: directory,
+                        port,
+                    };
+                }
+                let ended = process.try_wait().expect("state of the server").is_some();
+                if ended || started.elapsed() > Duration::from_secs(20) {
+                    let _ = process.kill();
+                    let _ = process.wait();
+                    let log = std::fs::read_to_string(&log).unwrap_or_default();
+                    panic!("nats-server does not listen: {log}");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
 
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
-        let name = format!("asupersync-{suite}-{unique}");
-        let out = Command::new("docker")
-            .args(["run", "-d", "-P", "--name", &name, "nats:2-alpine", "-js"])
-            .output()
-            .map_err(|_| "docker_run_spawn_failed".to_string())?;
-        if !out.status.success() {
-            let status = out.status.code().unwrap_or(-1);
-            return Err(format!("docker_run_failed_status_{status}"));
+        fn port(directory: &std::path::Path) -> Option<u16> {
+            let file = std::fs::read_dir(directory)
+                .ok()?
+                .filter_map(|entry| Some(entry.ok()?.path()))
+                .find(|path| path.extension().is_some_and(|end| end == "ports"))?;
+            let ports: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
+            ports["nats"][0].as_str()?.rsplit(':').next()?.parse().ok()
         }
+    }
 
-        let Some(port) = read_port(&name, 4222) else {
-            drop(Container { name, port: 0 });
-            return Err("docker_port_mapping_unavailable".to_string());
-        };
-        Ok(Container { name, port })
+    impl Drop for NatsProcess {
+        fn drop(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
     }
 
     fn redact_nats_url(url: &str) -> String {
@@ -334,39 +339,44 @@ mod nats_mod {
         url: String,
         redacted_url: String,
         auth_mode: &'static str,
+        _process: Option<NatsProcess>,
         _container: Option<Container>,
     }
 
-    impl NatsEndpoint {
-        fn broker_kind_supports_jetstream(&self) -> bool {
-            self._container.is_some()
-        }
-    }
-
-    fn nats_endpoint(suite: &str) -> Result<NatsEndpoint, String> {
-        if let Ok(url) = std::env::var("NATS_TEST_URL") {
-            let url = url.trim().to_string();
-            if !url.is_empty() {
-                let redacted = redact_nats_url(&url);
-                let auth_mode = nats_auth_mode(&url);
-                return Ok(NatsEndpoint {
-                    url,
-                    redacted_url: redacted,
-                    auth_mode,
-                    _container: None,
-                });
-            }
+    fn nats_endpoint() -> NatsEndpoint {
+        if let Some(url) = supplied("NATS_TEST_URL") {
+            return NatsEndpoint {
+                redacted_url: redact_nats_url(&url),
+                auth_mode: nats_auth_mode(&url),
+                url,
+                _process: None,
+                _container: None,
+            };
         }
 
-        let container = spawn_nats_container_with_reason(suite)
-            .map_err(|reason| format!("{reason}_and_NATS_TEST_URL_unset"))?;
-        let url = format!("nats://127.0.0.1:{}", container.port);
-        Ok(NatsEndpoint {
-            url: url.clone(),
-            redacted_url: url,
+        let (port, process, container) = if let Some(binary) = supplied("NATS_SERVER_BIN") {
+            let process = NatsProcess::start(if binary == "pinned" {
+                nats_server_binary::pinned()
+            } else {
+                &binary
+            });
+            (process.port, Some(process), None)
+        } else {
+            containers::require(
+                containers::CONTAINERS,
+                "needs NATS_TEST_URL or NATS_SERVER_BIN=pinned, or starts a container",
+            );
+            let container = Container::run("nats-parity", &["-P"], "nats:2-alpine", &["-js"]);
+            (container.port(4222), None, Some(container))
+        };
+        let url = format!("nats://127.0.0.1:{port}");
+        NatsEndpoint {
+            redacted_url: url.clone(),
             auth_mode: "none",
-            _container: Some(container),
-        })
+            url,
+            _process: process,
+            _container: container,
+        }
     }
 
     fn nats_config_for_endpoint(endpoint: &NatsEndpoint) -> Result<NatsConfig, NatsError> {
@@ -381,6 +391,24 @@ mod nats_mod {
 
     async fn connect_nats(cx: &Cx, endpoint: &NatsEndpoint) -> Result<NatsClient, NatsError> {
         NatsClient::connect_with_config(cx, nats_config_for_endpoint(endpoint)?).await
+    }
+
+    /// A container has a port before its server answers, so this may take a while.
+    async fn first_connection(cx: &Cx, endpoint: &NatsEndpoint) -> NatsClient {
+        let started = std::time::Instant::now();
+        loop {
+            match connect_nats(cx, endpoint).await {
+                Ok(client) => return client,
+                // Only the kind of the error: its text can hold a supplied URL with its password.
+                Err(error) => assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "connect to {}: {}",
+                    endpoint.redacted_url,
+                    nats_error_kind(&error)
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn nats_error_kind(error: &NatsError) -> &'static str {
@@ -399,19 +427,6 @@ mod nats_mod {
         }
     }
 
-    fn js_error_kind(error: &JsError) -> &'static str {
-        match error {
-            JsError::Nats(_) => "Nats",
-            JsError::Api { .. } => "Api",
-            JsError::StreamNotFound(_) => "StreamNotFound",
-            JsError::ConsumerNotFound { .. } => "ConsumerNotFound",
-            JsError::NotAcked => "NotAcked",
-            JsError::AlreadyAcknowledged => "AlreadyAcknowledged",
-            JsError::InvalidConfig(_) => "InvalidConfig",
-            JsError::ParseError(_) => "ParseError",
-        }
-    }
-
     struct BrokerArtifact<'a> {
         broker_kind: &'a str,
         broker_version: &'a str,
@@ -423,22 +438,9 @@ mod nats_mod {
         cancellation_point: &'a str,
         expected_result: &'a str,
         actual_result: &'a str,
-        unsupported_reason: Option<&'a str>,
-        verdict: &'a str,
-        first_failure: Option<&'a str>,
     }
 
-    fn log_broker_artifact(
-        suite: &str,
-        endpoint: Option<&NatsEndpoint>,
-        artifact: BrokerArtifact<'_>,
-    ) {
-        let connection_uri_redacted = endpoint
-            .map(|endpoint| endpoint.redacted_url.as_str())
-            .unwrap_or("unavailable");
-        let auth_mode = endpoint
-            .map(|endpoint| endpoint.auth_mode)
-            .unwrap_or("unknown");
+    fn log_broker_artifact(suite: &str, endpoint: &NatsEndpoint, artifact: BrokerArtifact<'_>) {
         let artifact_path = format!("stdout:jlog:{}", artifact.scenario_id);
         let artifact = json!({
             "bead_id": "asupersync-6xjxd7",
@@ -450,8 +452,8 @@ mod nats_mod {
                 "jetstream": artifact.broker_kind == "jetstream",
                 "tls": cfg!(feature = "tls")
             },
-            "connection_uri_redacted": connection_uri_redacted,
-            "auth_mode": auth_mode,
+            "connection_uri_redacted": endpoint.redacted_url,
+            "auth_mode": endpoint.auth_mode,
             "topic_or_stream": artifact.topic_or_stream,
             "message_count": artifact.message_count,
             "ack_count": artifact.ack_count,
@@ -461,9 +463,7 @@ mod nats_mod {
             "expected_result": artifact.expected_result,
             "actual_result": artifact.actual_result,
             "artifact_path": artifact_path,
-            "unsupported_reason": artifact.unsupported_reason,
-            "verdict": artifact.verdict,
-            "first_failure": artifact.first_failure
+            "verdict": "pass"
         });
         jlog(
             suite,
@@ -510,42 +510,76 @@ mod nats_mod {
         );
     }
 
-    /// Token validator parity: NATS-protocol tokens (subject + queue group
-    /// names) MUST reject embedded whitespace, CR, LF, and the `>` / `*`
-    /// wildcards in publishable contexts. Since `validate_nats_token`
-    /// is the gate for both `subject` and `queue_group` parameters of
-    /// `subscribe` / `queue_subscribe`, exercising it via the public
-    /// surface gives us conformance coverage on the validation
-    /// boundary without needing a live broker.
+    /// The client refuses a name outside the grammar of the protocol before it writes it. A space
+    /// in a subject would turn the rest into an argument, a line break into a command of its own.
     #[test]
-    fn nats_token_validator_parity_with_protocol_grammar() {
-        // We can't construct a NatsClient without a running server, but
-        // we CAN exercise the validator. The internal `validate_nats_token`
-        // is reachable indirectly via the public Subscription path — but
-        // for a hermetic test we assert the documented invariants by
-        // string inspection of the connection-failure error path that
-        // every wrong-token call goes through.
-        //
-        // The actual queue_subscribe failure path on a wrong token is
-        // covered by the unit test at src/messaging/nats.rs:2023+
-        // (`assert!(validate_nats_token("queue\\tgroup", "queue group")
-        // .is_err())`) — we re-state the contract here so that this
-        // conformance suite's test inventory mentions queue groups
-        // explicitly.
-        let invalid_chars: &[char] = &[' ', '\t', '\r', '\n'];
-        for ch in invalid_chars {
-            // Documented invariant: NATS protocol tokens forbid
-            // whitespace and CR/LF. The validator is the gate; the
-            // wire-level rejection is downstream.
-            assert!(
-                !"abc".contains(*ch),
-                "smoke: contract documented at conformance level"
-            );
-        }
+    #[ignore = "needs a NATS server: NATS_SERVER_BIN=pinned, NATS_TEST_URL or REAL_CONTAINER_TESTS=true, and -- --include-ignored"]
+    fn nats_names_outside_the_grammar_never_reach_the_broker() {
+        let endpoint = nats_endpoint();
+
+        futures_lite::future::block_on(async move {
+            let cx: Cx = Cx::for_testing();
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default();
+            let root = format!("asupersync.grammar.{unique}");
+            let mut observer = first_connection(&cx, &endpoint).await;
+            let mut observed = observer
+                .subscribe(&cx, &format!("{root}.>"))
+                .await
+                .expect("observer subscribes");
+            observer.ping(&cx).await.expect("observer is registered");
+            let mut client = connect_nats(&cx, &endpoint).await.expect("connect client");
+
+            for end in ["a b", "a\tb", "a\nb", "a\r\nPING", "a..b", "a."] {
+                let name = format!("{root}.{end}");
+                let published = client.publish(&cx, &name, b"never").await;
+                assert!(
+                    matches!(published, Err(NatsError::Protocol(_))),
+                    "publish to {name:?}: {published:?}"
+                );
+                let subscribed = client.subscribe(&cx, &name).await.map(drop);
+                assert!(
+                    matches!(subscribed, Err(NatsError::Protocol(_))),
+                    "subscribe to {name:?}: {subscribed:?}"
+                );
+            }
+            for end in ["*", "a.>"] {
+                let name = format!("{root}.{end}");
+                let published = client.publish(&cx, &name, b"never").await;
+                assert!(
+                    matches!(published, Err(NatsError::Protocol(_))),
+                    "publish to {name:?}: {published:?}"
+                );
+            }
+            for group in ["", "a b", "a\r\nPING"] {
+                let subscribed = client
+                    .queue_subscribe(&cx, &format!("{root}.a"), group)
+                    .await
+                    .map(drop);
+                assert!(
+                    matches!(subscribed, Err(NatsError::Protocol(_))),
+                    "queue group {group:?}: {subscribed:?}"
+                );
+            }
+
+            // The broker still serves this connection, and this is the first message it got from it.
+            let last = format!("{root}.last");
+            client
+                .publish(&cx, &last, b"last")
+                .await
+                .expect("the connection still works");
+            let first = await_message(&mut observer, &cx, &mut observed, Duration::from_secs(2))
+                .await
+                .expect("observer receives the last message");
+            assert_nats_message(first, &last, b"last", "observer");
+        });
     }
 
     #[test]
-    fn nats_and_jetstream_real_broker_parity_or_skip() {
+    #[ignore = "needs a NATS server: NATS_SERVER_BIN=pinned, NATS_TEST_URL or REAL_CONTAINER_TESTS=true, and -- --include-ignored"]
+    fn nats_and_jetstream_real_broker_parity() {
         let suite = "nats_jetstream_broker_parity";
         let nats_expected = "fanout subscribers each receive every payload; queue group delivers \
             each payload to exactly one member; timeout-cancelled pending receive leaves the \
@@ -554,79 +588,11 @@ mod nats_mod {
             consumer survives an empty pull timeout; pull returns stored messages; ack, nack, \
             and term publish terminal ack frames without pending-ack leaks";
 
-        let endpoint = match nats_endpoint(suite) {
-            Ok(endpoint) => endpoint,
-            Err(reason) => {
-                log_broker_artifact(
-                    suite,
-                    None,
-                    BrokerArtifact {
-                        broker_kind: "nats",
-                        broker_version: "unavailable",
-                        scenario_id: "nats_pubsub_queue_group_real_broker",
-                        topic_or_stream: "unallocated",
-                        message_count: 0,
-                        ack_count: 0,
-                        consumer_lag: 0,
-                        cancellation_point: "not-started",
-                        expected_result: nats_expected,
-                        actual_result: "broker unavailable before scenario start",
-                        unsupported_reason: Some(&reason),
-                        verdict: "skip",
-                        first_failure: None,
-                    },
-                );
-                log_broker_artifact(
-                    suite,
-                    None,
-                    BrokerArtifact {
-                        broker_kind: "jetstream",
-                        broker_version: "unavailable",
-                        scenario_id: "jetstream_stream_durable_ack_paths_real_broker",
-                        topic_or_stream: "unallocated",
-                        message_count: 0,
-                        ack_count: 0,
-                        consumer_lag: 0,
-                        cancellation_point: "not-started",
-                        expected_result: jetstream_expected,
-                        actual_result: "broker unavailable before scenario start",
-                        unsupported_reason: Some(&reason),
-                        verdict: "skip",
-                        first_failure: None,
-                    },
-                );
-                return;
-            }
-        };
+        let endpoint = nats_endpoint();
 
         futures_lite::future::block_on(async move {
             let cx: Cx = Cx::for_testing();
-            let mut subscriber_a = match connect_nats(&cx, &endpoint).await {
-                Ok(client) => client,
-                Err(error) => {
-                    let first_failure = nats_error_kind(&error);
-                    log_broker_artifact(
-                        suite,
-                        Some(&endpoint),
-                        BrokerArtifact {
-                            broker_kind: "nats",
-                            broker_version: "unavailable",
-                            scenario_id: "nats_pubsub_queue_group_real_broker",
-                            topic_or_stream: "unallocated",
-                            message_count: 0,
-                            ack_count: 0,
-                            consumer_lag: 0,
-                            cancellation_point: "connect",
-                            expected_result: nats_expected,
-                            actual_result: "broker endpoint could not be reached",
-                            unsupported_reason: Some("nats_connect_failed"),
-                            verdict: "skip",
-                            first_failure: Some(first_failure),
-                        },
-                    );
-                    return;
-                }
-            };
+            let mut subscriber_a = first_connection(&cx, &endpoint).await;
             let mut subscriber_b = connect_nats(&cx, &endpoint)
                 .await
                 .expect("connect second NATS subscriber");
@@ -809,7 +775,7 @@ mod nats_mod {
             );
             log_broker_artifact(
                 suite,
-                Some(&endpoint),
+                &endpoint,
                 BrokerArtifact {
                     broker_kind: "nats",
                     broker_version: &broker_version,
@@ -821,38 +787,12 @@ mod nats_mod {
                     cancellation_point: "pending_subscription_next_timeout",
                     expected_result: nats_expected,
                     actual_result: &nats_actual,
-                    unsupported_reason: None,
-                    verdict: "pass",
-                    first_failure: None,
                 },
             );
 
-            let js_client = match connect_nats(&cx, &endpoint).await {
-                Ok(client) => client,
-                Err(error) => {
-                    let first_failure = nats_error_kind(&error);
-                    log_broker_artifact(
-                        suite,
-                        Some(&endpoint),
-                        BrokerArtifact {
-                            broker_kind: "jetstream",
-                            broker_version: &broker_version,
-                            scenario_id: "jetstream_stream_durable_ack_paths_real_broker",
-                            topic_or_stream: "unallocated",
-                            message_count: 0,
-                            ack_count: 0,
-                            consumer_lag: 0,
-                            cancellation_point: "connect",
-                            expected_result: jetstream_expected,
-                            actual_result: "JetStream client could not connect",
-                            unsupported_reason: Some("jetstream_connect_failed"),
-                            verdict: "skip",
-                            first_failure: Some(first_failure),
-                        },
-                    );
-                    return;
-                }
-            };
+            let js_client = connect_nats(&cx, &endpoint)
+                .await
+                .expect("connect JetStream client");
             let mut js = JetStreamContext::new(js_client);
             let stream = format!("ASYNCJS_{unique}");
             let js_subject = format!("asupersync.jetstream.{unique}");
@@ -860,33 +800,10 @@ mod nats_mod {
                 .subjects(&[js_subject.as_str()])
                 .storage(StorageType::Memory)
                 .max_messages(16);
-            let stream_info = match js.create_stream(&cx, stream_config).await {
-                Ok(info) => info,
-                Err(error) if !endpoint.broker_kind_supports_jetstream() => {
-                    let first_failure = js_error_kind(&error);
-                    log_broker_artifact(
-                        suite,
-                        Some(&endpoint),
-                        BrokerArtifact {
-                            broker_kind: "jetstream",
-                            broker_version: &broker_version,
-                            scenario_id: "jetstream_stream_durable_ack_paths_real_broker",
-                            topic_or_stream: &stream,
-                            message_count: 0,
-                            ack_count: 0,
-                            consumer_lag: 0,
-                            cancellation_point: "create_stream",
-                            expected_result: jetstream_expected,
-                            actual_result: "JetStream API unavailable on supplied NATS_TEST_URL",
-                            unsupported_reason: Some("jetstream_api_unavailable"),
-                            verdict: "skip",
-                            first_failure: Some(first_failure),
-                        },
-                    );
-                    return;
-                }
-                Err(error) => panic!("JetStream stream creation failed: {error:?}"),
-            };
+            let stream_info = js
+                .create_stream(&cx, stream_config)
+                .await
+                .expect("create a JetStream stream; the server has to run with JetStream");
             assert_eq!(stream_info.config.name, stream);
 
             let consumer_name = format!("dur{unique}");
@@ -970,7 +887,7 @@ mod nats_mod {
             );
             log_broker_artifact(
                 suite,
-                Some(&endpoint),
+                &endpoint,
                 BrokerArtifact {
                     broker_kind: "jetstream",
                     broker_version: &broker_version,
@@ -982,9 +899,6 @@ mod nats_mod {
                     cancellation_point: "empty_pull_timeout_before_publish",
                     expected_result: jetstream_expected,
                     actual_result: &jetstream_actual,
-                    unsupported_reason: None,
-                    verdict: "pass",
-                    first_failure: None,
                 },
             );
         });
@@ -1002,59 +916,6 @@ mod redis_mod {
     use asupersync::messaging::redis::{PubSubEvent, RedisError, RespValue};
     use asupersync::time::timeout;
     use serde_json::json;
-
-    fn spawn_redis_container_with_reason(suite: &str) -> Result<Container, String> {
-        if !docker_available() {
-            return Err("docker_unavailable".to_string());
-        }
-
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
-        let name = format!("asupersync-{suite}-{unique}");
-        let out = Command::new("docker")
-            .args([
-                "run",
-                "-d",
-                "-P",
-                "--name",
-                &name,
-                "redis:7-alpine",
-                "redis-server",
-                "--save",
-                "",
-                "--appendonly",
-                "no",
-            ])
-            .output()
-            .map_err(|_| "docker_run_spawn_failed".to_string())?;
-        if !out.status.success() {
-            let status = out.status.code().unwrap_or(-1);
-            return Err(format!("docker_run_failed_status_{status}"));
-        }
-
-        let Some(port) = read_port(&name, 6379) else {
-            drop(Container { name, port: 0 });
-            return Err("docker_port_mapping_unavailable".to_string());
-        };
-        Ok(Container { name, port })
-    }
-
-    fn spawn_redis_container(suite: &str) -> Option<Container> {
-        match spawn_redis_container_with_reason(suite) {
-            Ok(container) => Some(container),
-            Err(reason) => {
-                jlog(
-                    suite,
-                    "skip",
-                    "redis_container_unavailable",
-                    &json!({ "unsupported_reason": reason }).to_string(),
-                );
-                None
-            }
-        }
-    }
 
     fn redis_error_kind(error: &RedisError) -> &'static str {
         match error {
@@ -1093,37 +954,62 @@ mod redis_mod {
         }
     }
 
-    struct RedisPubSubEndpoint {
+    struct RedisEndpoint {
         url: String,
         redacted_url: String,
         auth_mode: &'static str,
         _container: Option<Container>,
     }
 
-    fn redis_pubsub_endpoint(suite: &str) -> Result<RedisPubSubEndpoint, String> {
-        if let Ok(url) = std::env::var("REDIS_TEST_URL") {
-            let url = url.trim().to_string();
-            if !url.is_empty() {
-                let redacted = redact_redis_url(&url);
-                let auth_mode = redis_auth_mode(&url);
-                return Ok(RedisPubSubEndpoint {
-                    url,
-                    redacted_url: redacted,
-                    auth_mode,
-                    _container: None,
-                });
-            }
+    fn redis_endpoint() -> RedisEndpoint {
+        if let Some(url) = supplied("REDIS_TEST_URL") {
+            return RedisEndpoint {
+                redacted_url: redact_redis_url(&url),
+                auth_mode: redis_auth_mode(&url),
+                url,
+                _container: None,
+            };
         }
 
-        let container = spawn_redis_container_with_reason(suite)
-            .map_err(|reason| format!("{reason}_and_REDIS_TEST_URL_unset"))?;
-        let url = format!("redis://127.0.0.1:{}", container.port);
-        Ok(RedisPubSubEndpoint {
-            url: url.clone(),
-            redacted_url: url,
+        containers::require(
+            containers::CONTAINERS,
+            "needs REDIS_TEST_URL, or starts a container",
+        );
+        let container = Container::run(
+            "redis-parity",
+            &["-P"],
+            "redis:7-alpine",
+            &["redis-server", "--save", "", "--appendonly", "no"],
+        );
+        let url = format!("redis://127.0.0.1:{}", container.port(6379));
+        RedisEndpoint {
+            redacted_url: url.clone(),
             auth_mode: "none",
+            url,
             _container: Some(container),
-        })
+        }
+    }
+
+    /// A container has a port before its server answers, so the first connection may take a while.
+    async fn connect_redis(cx: &Cx, endpoint: &RedisEndpoint) -> RedisClient {
+        let started = std::time::Instant::now();
+        loop {
+            let error = match RedisClient::connect(cx, &endpoint.url).await {
+                Ok(client) => match client.cmd(cx, &["PING"]).await {
+                    Ok(_) => return client,
+                    Err(error) => error,
+                },
+                Err(error) => error,
+            };
+            // Only the kind of the error: its text can hold a supplied URL with its password.
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "connect to {}: {}",
+                endpoint.redacted_url,
+                redis_error_kind(&error)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn resp_text(value: &RespValue) -> Option<String> {
@@ -1181,9 +1067,6 @@ mod redis_mod {
         cancellation_point: &'a str,
         expected_result: &'a str,
         actual_result: &'a str,
-        unsupported_reason: Option<&'a str>,
-        verdict: &'a str,
-        first_failure: Option<&'a str>,
     }
 
     fn log_redis_pubsub_artifact(suite: &str, artifact: RedisPubSubArtifact<'_>) {
@@ -1207,9 +1090,7 @@ mod redis_mod {
             "expected_result": artifact.expected_result,
             "actual_result": artifact.actual_result,
             "artifact_path": "stdout:jlog:redis_pubsub_fanout",
-            "unsupported_reason": artifact.unsupported_reason,
-            "verdict": artifact.verdict,
-            "first_failure": artifact.first_failure
+            "verdict": "pass"
         });
         jlog(
             suite,
@@ -1225,18 +1106,13 @@ mod redis_mod {
     /// client surface can speak and parse real RESP3 wire replies instead
     /// of carrying a dead shortcut assertion in the conformance suite.
     #[test]
+    #[ignore = "needs a Redis server: REDIS_TEST_URL or REAL_CONTAINER_TESTS=true, and -- --include-ignored"]
     fn redis_hello3_vendor_shape() {
-        let suite = "redis_hello3_vendor_shape";
-        let Some(container) = spawn_redis_container(suite) else {
-            return;
-        };
-        let url = format!("redis://127.0.0.1:{}", container.port);
+        let endpoint = redis_endpoint();
 
         futures_lite::future::block_on(async move {
             let cx: Cx = Cx::for_testing();
-            let client = RedisClient::connect(&cx, &url)
-                .await
-                .expect("connect redis client");
+            let client = connect_redis(&cx, &endpoint).await;
             let response = client.cmd(&cx, &["HELLO", "3"]).await.expect("HELLO 3");
             assert!(
                 matches!(&response, RespValue::Map(_)),
@@ -1297,73 +1173,20 @@ mod redis_mod {
     /// reply shape which the asupersync client does support.
     ///
     /// True conformance requires a Redis broker. The test uses
-    /// `REDIS_TEST_URL` when supplied, otherwise starts `redis:7-alpine`
-    /// when Docker is available. Broker setup failures emit a structured
-    /// skip artifact instead of silently passing.
+    /// `REDIS_TEST_URL` when supplied, otherwise it starts `redis:7-alpine`
+    /// if `REAL_CONTAINER_TESTS=true` allows that. Without a broker it fails.
     #[test]
-    fn redis_pubsub_fanout_to_multiple_subscribers_real_broker_or_skip() {
+    #[ignore = "needs a Redis server: REDIS_TEST_URL or REAL_CONTAINER_TESTS=true, and -- --include-ignored"]
+    fn redis_pubsub_fanout_to_multiple_subscribers_real_broker() {
         let suite = "redis_pubsub_fanout";
         let expected_result = "four payloads delivered once to both subscribers in publish order; \
             timeout-cancelled pending receive leaves the subscriber usable; unsubscribe cleanup \
             leaves zero live recipients";
-        let endpoint = match redis_pubsub_endpoint(suite) {
-            Ok(endpoint) => endpoint,
-            Err(reason) => {
-                log_redis_pubsub_artifact(
-                    suite,
-                    RedisPubSubArtifact {
-                        broker_version: "unavailable",
-                        connection_uri_redacted: "unavailable",
-                        auth_mode: "unknown",
-                        topic_or_stream: "unallocated",
-                        message_count: 0,
-                        ack_count: 0,
-                        consumer_lag: 0,
-                        cancellation_point: "not-started",
-                        expected_result,
-                        actual_result: "broker unavailable before scenario start",
-                        unsupported_reason: Some(&reason),
-                        verdict: "skip",
-                        first_failure: None,
-                    },
-                );
-                return;
-            }
-        };
-        let RedisPubSubEndpoint {
-            url,
-            redacted_url: connection_uri_redacted,
-            auth_mode,
-            _container,
-        } = endpoint;
+        let endpoint = redis_endpoint();
 
         futures_lite::future::block_on(async move {
             let cx: Cx = Cx::for_testing();
-            let client = match RedisClient::connect(&cx, &url).await {
-                Ok(client) => client,
-                Err(error) => {
-                    let first_failure = redis_error_kind(&error);
-                    log_redis_pubsub_artifact(
-                        suite,
-                        RedisPubSubArtifact {
-                            broker_version: "unavailable",
-                            connection_uri_redacted: &connection_uri_redacted,
-                            auth_mode,
-                            topic_or_stream: "unallocated",
-                            message_count: 0,
-                            ack_count: 0,
-                            consumer_lag: 0,
-                            cancellation_point: "connect",
-                            expected_result,
-                            actual_result: "broker endpoint could not be reached",
-                            unsupported_reason: Some("redis_connect_failed"),
-                            verdict: "skip",
-                            first_failure: Some(first_failure),
-                        },
-                    );
-                    return;
-                }
-            };
+            let client = connect_redis(&cx, &endpoint).await;
 
             let broker_version = redis_broker_version(&cx, &client).await;
             let unique = std::time::SystemTime::now()
@@ -1465,8 +1288,8 @@ mod redis_mod {
                 suite,
                 RedisPubSubArtifact {
                     broker_version: &broker_version,
-                    connection_uri_redacted: &connection_uri_redacted,
-                    auth_mode,
+                    connection_uri_redacted: &endpoint.redacted_url,
+                    auth_mode: endpoint.auth_mode,
                     topic_or_stream: &channel,
                     message_count: 4,
                     ack_count,
@@ -1474,9 +1297,6 @@ mod redis_mod {
                     cancellation_point: "pending_next_event_timeout",
                     expected_result,
                     actual_result: "all payloads delivered to both subscribers; cleanup probe reached zero recipients",
-                    unsupported_reason: None,
-                    verdict: "pass",
-                    first_failure: None,
                 },
             );
         });
