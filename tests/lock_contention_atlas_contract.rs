@@ -529,7 +529,13 @@ fn sharded_state_order_row_is_backed_by_guard_metamorphic_source() {
 
     let source_path = string(row, "implementation_path");
     let source = source_text(source_path);
+    assert!(
+        source.contains("#[cfg(test)]\n#[path = \"sharded_state_inline_tests.rs\"]\nmod tests;"),
+        "sharded-state source must compile its tests"
+    );
+    let tests = source_text("src/runtime/sharded_state_inline_tests.rs");
     for marker in [
+        "canonicalize_labels",
         "fn metamorphic_lock_order_accepts_only_canonical_permutations()",
         "fn metamorphic_guard_unions_match_canonical_supersets()",
         "fn capture_labels(guard: ShardGuard<'_>)",
@@ -543,8 +549,8 @@ fn sharded_state_order_row_is_backed_by_guard_metamorphic_source() {
         "ShardGuard::all(&state)",
     ] {
         assert!(
-            source.contains(marker),
-            "sharded-state source must keep guard-order proof marker: {marker}"
+            tests.contains(marker),
+            "sharded-state tests must keep guard-order proof marker: {marker}"
         );
     }
 
@@ -552,7 +558,6 @@ fn sharded_state_order_row_is_backed_by_guard_metamorphic_source() {
         "lock_order::before_lock(LockShard::Regions)",
         "lock_order::before_lock(LockShard::Tasks)",
         "lock_order::before_lock(LockShard::Obligations)",
-        "canonicalize_labels",
     ] {
         assert!(
             source.contains(marker),

@@ -231,8 +231,9 @@ fn next_adapter_tracks_hydration_navigation_recovery_and_cleanup_flows() {
         "close(reason = \"manual_close\"): NextBootstrapLogEvent {",
         "private invalidateRuntimeScope(reason: string): void {",
         "private cleanupHandles(): string[] {",
-        "scope_close=${formatOutcomeFailure(closeScope)}",
-        "runtime_close=${formatOutcomeFailure(closeRuntime)}",
+        // The scope closes before its runtime, and each refusal is reported under its own name.
+        "for (const [kind, handle] of [[\"scope\", owner.scope], [\"runtime\", owner.runtime]] as const) {",
+        "owner.failures.push(`${kind}_close=${formatOutcomeFailure(result)}`)",
         "private recordEvent(",
         "this.options.onLogEvent?.(event, this.snapshot());",
         "export function createNextBootstrapAdapter(",

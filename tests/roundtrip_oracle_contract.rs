@@ -21,6 +21,21 @@ fn read_repo_file(relative: &str) -> TestResult<String> {
     std::fs::read_to_string(repo_path(relative)).map_err(|err| format!("read {relative}: {err}"))
 }
 
+/// A source file and the files it includes with `#[path = "..."]`, where most unit tests are.
+fn read_module(relative: &str) -> TestResult<String> {
+    let mut text = read_repo_file(relative)?;
+    let folder = Path::new(relative).parent().unwrap_or(Path::new(""));
+    let included: Vec<PathBuf> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("#[path = \"")?.strip_suffix("\"]"))
+        .map(|name| folder.join(name))
+        .collect();
+    for file in included {
+        text.push_str(&read_repo_file(&file.to_string_lossy())?);
+    }
+    Ok(text)
+}
+
 fn oracle() -> TestResult<Value> {
     serde_json::from_str(&read_repo_file(ORACLE_PATH)?)
         .map_err(|err| format!("parse {ORACLE_PATH}: {err}"))
@@ -204,7 +219,7 @@ fn roundtrip_entries_are_source_backed_and_category_covered() -> TestResult {
                     repo_path(path).is_file(),
                     "{entry_id} missing source path {path}"
                 );
-                read_repo_file(path)
+                read_module(path)
             })
             .collect();
         let source_texts = source_texts?;
