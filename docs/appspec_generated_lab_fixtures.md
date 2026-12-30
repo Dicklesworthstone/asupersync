@@ -8,8 +8,11 @@ topology. `asupersync-idea-wizard-fifth-wave-3gaiun.2.2` (the A2 compiler) is
 proven and closed in commit `39e1a9b74` (single-group lowering, region-close
 quiescence), so the minimal fixture is cited as executable evidence. It remains
 fail-closed for everything beyond that: the richer multi-group region tree stays
-a contracted snapshot pending A2 multi-group sub-supervisor lowering, and this
-packet makes no broad workspace-health or production-readiness claim.
+a contracted snapshot, because `compile_with_child_specs`, the lowering that this
+packet covers, still refuses several groups. Manifests with several groups do run
+through `AppSpecV1::bind_managed_groups`; `tests/appspec_v1_managed.rs` covers
+that, not this packet. This packet makes no broad workspace-health or
+production-readiness claim.
 
 <!-- APPSPEC-GENERATED-LAB-FIXTURES:SOURCE -->
 

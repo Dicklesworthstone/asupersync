@@ -52,8 +52,8 @@ When code stays inside runtime-managed primitives and their documented support b
 Rust today cannot safely support “spawn arbitrary borrowing future onto an arbitrary worker thread” without restrictions.
 Asupersync encodes this honestly via **tiers**:
 
-1. **Fibers**: borrow-friendly, region‑pinned, same-thread execution.
-2. **Tasks**: parallel, `Send`, migrate across worker threads; captures must be `Send` + valid for region lifetime via region heap.
+1. **Fibers**: borrow-friendly, run concurrently inside the one task that opened `cx::fiber::scope`. They may borrow from its stack, because the scope returns only after every fiber has ended. They move between worker threads only together with that task.
+2. **Tasks**: parallel, `Send`, migrate across worker threads; captures must be `Send + 'static`. Data in the region heap is passed as an `RRef<T>`. The compiler does not tie an `RRef` to its region: each access checks that the region still holds the value, and refuses otherwise. `Cx::spawn_local` takes futures that are not `Send` (still `'static`) and keeps them on one worker thread.
 3. **Actors**: long-lived supervised tasks (still region-owned; no “detached by default”).
 4. **Remote tasks**: named computations executed elsewhere with leases + idempotency.
 

@@ -31,10 +31,10 @@
 //!
 //! 2. *State machine guard.* `complete_close()` performs an atomic
 //!    `state.transition(Finalizing, Closed)`. The `RegionState` state machine
-//!    enforces that `Finalizing` is reachable only from `Draining`, which is
-//!    reachable only from `Closing`:
+//!    enforces that `Finalizing` is reachable only from `Closing` or `Draining`,
+//!    and `Draining` only from `Closing`:
 //!
-//!    `Open → Closing → Draining → Finalizing → Closed`
+//!    `Open → Closing (→ Draining) → Finalizing → Closed`
 //!
 //! 3. *Closing requires quiescence.* Each transition is guarded:
 //!    - `begin_close()`: sets state to `Closing`, after which all admission
@@ -42,10 +42,10 @@
 //!      `RegionHeapAccess::try_alloc`)
 //!      return `Err(AdmissionError::Closed)`. No new work can enter.
 //!    - `begin_drain()`: transitions `Closing → Draining` only when invoked.
-//!      The runtime invokes this only after propagating cancel to all children.
-//!    - `begin_finalize()`: transitions `Draining → Finalizing` only when
-//!      invoked. The runtime invokes this only after all child regions are
-//!      closed and all tasks are terminal.
+//!      The runtime invokes this while the region still has open child regions.
+//!    - `begin_finalize()`: transitions `Closing` or `Draining` to `Finalizing`
+//!      only when invoked. The runtime invokes this only after all child
+//!      regions are closed and all tasks are terminal.
 //!    - `complete_close()`: transitions `Finalizing → Closed` only after all
 //!      finalizers have run. At this point:
 //!      `children ∅ ∧ tasks ∅ ∧ obligations = 0 ∧ finalizers ∅`

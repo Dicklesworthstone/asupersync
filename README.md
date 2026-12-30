@@ -1380,7 +1380,7 @@ fields or promise byte-identical output to them.
 │  │    FIBERS     │  │     TASKS     │  │    ACTORS     │  │    REMOTE     │ │
 │  │               │  │               │  │               │  │               │ │
 │  │• Borrow-safe  │  │• Parallel     │  │• Long-lived   │  │• Named compute│ │
-│  │• Same-thread  │  │• Send         │  │• Supervised   │  │• Leases       │ │
+│  │• In one task  │  │• Send         │  │• Supervised   │  │• Leases       │ │
 │  │• Region-pinned│  │• Work-stealing│  │• Region-owned │  │• Idempotent   │ │
 │  │• Cancel-safe  │  │• Region-heap  │  │• Mailbox      │  │• Saga cleanup │ │
 │  └───────────────┘  └───────────────┘  └───────────────┘  └───────────────┘ │
