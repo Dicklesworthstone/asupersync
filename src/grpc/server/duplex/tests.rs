@@ -25,6 +25,9 @@ const METHODS: &[MethodDescriptor] = &[
     MethodDescriptor::bidi_streaming("Park", "/native.Duplex/Park"),
     MethodDescriptor::client_streaming("Aggregate", "/native.Duplex/Aggregate"),
     MethodDescriptor::client_streaming("Ignore", "/native.Duplex/Ignore"),
+    MethodDescriptor::client_streaming("HandlerPanic", "/native.Duplex/HandlerPanic"),
+    MethodDescriptor::bidi_streaming("FactoryPanic", "/native.Duplex/FactoryPanic"),
+    MethodDescriptor::bidi_streaming("StreamPanic", "/native.Duplex/StreamPanic"),
     MethodDescriptor::unary("Unary", "/native.Duplex/Unary"),
     MethodDescriptor::server_streaming("Watch", "/native.Duplex/Watch"),
 ];
@@ -104,6 +107,10 @@ impl ServiceHandler for Service {
             loop {
                 match stream.message().await {
                     Ok(Some(message)) => {
+                        assert!(
+                            path != "/native.Duplex/HandlerPanic",
+                            "private handler panic"
+                        );
                         total += message.len() as u64;
                         probe.messages.fetch_add(1, Ordering::SeqCst);
                     }
@@ -139,9 +146,14 @@ impl ServiceHandler for Service {
             guard: Guard(Arc::clone(&self.0)),
             cx: cx.clone(),
             park: path == "/native.Duplex/Park",
+            panic: path == "/native.Duplex/StreamPanic",
             witnessed: false,
         };
         Box::pin(async move {
+            assert!(
+                path != "/native.Duplex/FactoryPanic",
+                "private factory panic"
+            );
             if stream.park {
                 let (started, mut ready) = crate::channel::oneshot::channel();
                 let probe = Arc::clone(&stream.guard.0);
@@ -229,6 +241,7 @@ struct Echo {
     guard: Guard,
     cx: Cx,
     park: bool,
+    panic: bool,
     witnessed: bool,
 }
 
@@ -246,6 +259,10 @@ impl Streaming for Echo {
         if self.park {
             return Poll::Pending; // Never self-wakes; cancellation must wake the owner.
         }
+        assert!(
+            !self.panic || self.guard.0.messages.load(Ordering::SeqCst) == 0,
+            "private stream panic"
+        );
         if let Some(message) = self.first.take() {
             self.guard.0.messages.fetch_add(1, Ordering::SeqCst);
             return Poll::Ready(Some(Ok(message)));
@@ -1131,6 +1148,49 @@ fn native_registered_duplex_validates_request_trailers_and_refuses_swallowed_inp
                             "observed invalid ingress cannot yield a success message"
                         );
                     }
+                },
+            )
+        });
+    }
+}
+
+/// A panic of the service ends its call with INTERNAL. What the panic says
+/// stays on the server, and the connection serves the next call.
+#[test]
+fn native_registered_duplex_panics_become_internal_and_the_connection_recovers() {
+    for (path, echoed) in [
+        ("/native.Duplex/HandlerPanic", false),
+        ("/native.Duplex/FactoryPanic", false),
+        ("/native.Duplex/StreamPanic", true),
+    ] {
+        bounded_case(move || {
+            raw_case(
+                1,
+                |_| {},
+                move |address, _starts, probe, count| {
+                    let mut peer = RawPeer::new(address, 65535);
+                    peer.request(1, path, None);
+                    // The upload stays open. The panic must end the call without its end.
+                    let first = message(b"proof");
+                    peer.send(0, 0, 1, &first);
+                    peer.finish();
+                    assert_eq!(peer.reset, None, "{path}");
+                    assert_eq!(peer.field("grpc-status"), Some("13"), "{path}");
+                    assert_eq!(peer.field("x-terminal"), None, "{path}");
+                    for field in &peer.fields {
+                        assert!(!field.value.contains("private"), "{path}: {field:?}");
+                    }
+                    let expected = if echoed { first } else { Vec::new() };
+                    assert_eq!(peer.body, expected, "{path}");
+                    until(|| count.load(Ordering::SeqCst) == 0);
+                    assert_eq!(probe.drops.load(Ordering::SeqCst), 1, "{path}");
+
+                    peer.request(3, "/native.Duplex/Aggregate", None);
+                    peer.send(0, 1, 3, &message(b"reuse"));
+                    peer.finish();
+                    assert_eq!(peer.reset, None, "{path}");
+                    assert_eq!(peer.field("grpc-status"), Some("0"), "{path}");
+                    assert_eq!(probe.calls.load(Ordering::SeqCst), 2, "{path}");
                 },
             )
         });

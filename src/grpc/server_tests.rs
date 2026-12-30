@@ -595,6 +595,10 @@ mod tests {
                     .await
                     .unwrap_err();
                 assert_eq!(status.code(), Code::Internal, "{phase}");
+                assert!(
+                    !status.message().contains("sentinel"),
+                    "{phase}: {status:?}"
+                );
                 assert!(!cx.is_cancel_requested());
             }
         }
