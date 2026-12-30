@@ -182,6 +182,9 @@ pub enum QuicListenEvent {
 /// If the socket fails for good, its transfers end, and it is bound again at the same port, with a
 /// growing pause, for at most one minute.
 ///
+/// After [`TransferLimit::close`] a new client is refused, and this returns once the last running
+/// transfer of the limit has ended.
+///
 /// # Errors
 ///
 /// Returns an error when the configuration is invalid, when `addr` cannot be bound at the start, or
@@ -258,6 +261,9 @@ where
         let error = lost.error.to_string();
         (listener.on_event)(QuicListenEvent::SocketLost(error.clone()));
         listener.end_clients(cx, Some(&error)).await;
+        if listener.limit.is_closed() {
+            return Ok(());
+        }
 
         let now = cx.now();
         if lost.worked || now >= bound_at + REBIND_LIMIT {
@@ -367,23 +373,37 @@ impl Drop for ReportDone {
 
 enum Turn {
     Done(Done),
+    /// The limit is closed, and its transfers have ended.
+    Ended,
     Received(Result<Vec<ReceivedPacket>, QuicUdpEndpointError>),
 }
 
 impl<F: FnMut(QuicListenEvent)> Listener<F> {
-    /// Serves clients until the socket is lost, or `None` when `cx` was cancelled.
+    /// Serves clients until the socket is lost, or `None` when `cx` was cancelled or when the limit
+    /// is closed and its transfers have ended.
     async fn serve_socket(
         &mut self,
         cx: &Cx,
         endpoint: &mut QuicUdpEndpoint,
     ) -> Option<LostSocket> {
         let mut cancelled = std::pin::pin!(cx.cancelled());
+        let limit = self.limit.clone();
+        let mut ended = std::pin::pin!(limit.ended());
+        let mut has_ended = false;
         let mut failures = 0;
         let mut worked = false;
         loop {
+            // The clients that are left are arrivals then, and none of them gets a transfer. One
+            // that still has the end of its transfer to report is no arrival.
+            if has_ended && self.arrivals.count() == self.clients.len() {
+                return None;
+            }
             let turn = poll_fn(|task| {
                 if let Poll::Ready(Ok(done)) = self.done.1.poll_recv(cx, task) {
                     return Poll::Ready(Turn::Done(done));
+                }
+                if !has_ended && ended.as_mut().poll(task).is_ready() {
+                    return Poll::Ready(Turn::Ended);
                 }
                 let received = endpoint.poll_receive_batch(cx, task, usize::MAX);
                 if received.is_pending()
@@ -403,6 +423,7 @@ impl<F: FnMut(QuicListenEvent)> Listener<F> {
                         self.finish(cx, address, None).await;
                     }
                 }
+                Turn::Ended => has_ended = true,
                 Turn::Received(Ok(datagrams)) => {
                     failures = 0;
                     worked = true;

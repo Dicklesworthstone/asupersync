@@ -314,6 +314,64 @@ fn a_client_above_the_limit_is_told_that_the_receiver_is_busy() {
 }
 
 #[test]
+fn a_closed_limit_ends_the_listener_after_its_last_transfer() {
+    on_runtime(|cx, files| async move {
+        let limit = TransferLimit::default();
+        let options = QuicListenOptions::new().with_transfer_limit(limit.clone());
+        let mut receiver = Receiver::start(&cx, &files, config(), options).await;
+        // This one is at another listener.
+        let elsewhere = limit.place(&cx, receiver.address).await.expect("a place");
+        let running = source(&files, "a", "running", 512 * 1024);
+        let (to, path) = (receiver.address, running.clone());
+        let mut sending = cx
+            .spawn(move |cx| async move {
+                // About two seconds.
+                let mut config = config();
+                config.bwlimit_bps = Some(256 * 1024);
+                erase_send(send_path(&cx, to, &path, config, "sender")).await
+            })
+            .expect("sender task");
+        let started = Instant::now();
+        while limit.running() < 2 {
+            assert!(started.elapsed() < PATIENCE, "the transfer does not start");
+            crate::time::sleep(cx.now(), Duration::from_millis(2)).await;
+        }
+        limit.close();
+
+        let late = source(&files, "a", "late", 1000);
+        let refused = send_file(&cx, receiver.address, &late).await;
+        assert!(
+            matches!(&refused, Err(QuicTransportError::HandshakeRejected(reason))
+                if reason.contains("stopping: this receiver takes no more transfers")),
+            "{refused:?}"
+        );
+        let sent = sending.join(&cx).await.expect("the sender's task ends");
+        assert!(sent.expect("sent").receipt.committed);
+        let (mut received, mut turned_away) = (0, 0);
+        for _ in 0..2 {
+            match receiver.event(&cx).await {
+                QuicListenEvent::Finished { result: Ok(_), .. } => received += 1,
+                QuicListenEvent::Refused {
+                    reason: QuicRefusal::Limit(TransferRefusal::Stopping),
+                    ..
+                } => turned_away += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!((received, turned_away), (1, 1));
+        receiver.holds(&running);
+        assert!(!receiver.inbox.join("late").exists());
+
+        assert!(!receiver.task.is_finished());
+        drop(elsewhere);
+        // Nobody cancels it.
+        let ended = timeout(cx.now(), PATIENCE, receiver.task.join(&cx)).await;
+        let ended = ended.expect("the listener ends in time");
+        assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+    });
+}
+
+#[test]
 fn transfers_in_a_row_are_not_refused_with_one_place() {
     on_runtime(|cx, files| async move {
         let one = with_max_transfers(1);

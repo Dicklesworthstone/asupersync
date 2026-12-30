@@ -18,6 +18,16 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A stopping `atpd` lets the running transfers finish (`asupersync-fas2rq`)**: `atpd` used to
+    abort every running receive at the first SIGINT or SIGTERM, which is also what `atpd stop`
+    sends. Now it takes no new transfer from then on, and the running ones may go on for most of
+    `service.shutdown_timeout_secs`: 20 of its 30 seconds by default. What is left is aborted and
+    cleaned up in the rest of that time, so the bound itself has not changed. With a bound of two
+    seconds or less there is no time for transfers. A stop therefore takes longer than before while
+    a transfer is running; a second signal still ends the daemon at once. For other receivers,
+    `TransferLimit::close` does the same: `transport_tcp::serve_with_limit` and
+    `transport_quic::listener::listen` return once the last transfer of their limit has ended, and
+    a later client is refused (`TransferRefusal::Stopping`). `atp serve` aborts at once, as before.
   - **Lab: `ExactDporExplorer` runs only the orders that can reverse a conflict
     (`asupersync-bi2462.97`)**: it is the guided counterpart of `ExactScheduleExplorer`, for models
     with one virtual worker and no chaos. If you used it from `main` before: it dropped a conflict

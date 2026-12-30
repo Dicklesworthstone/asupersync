@@ -5274,6 +5274,91 @@ mod limited {
     }
 
     #[test]
+    fn a_closed_limit_ends_the_listener_after_its_last_transfer() {
+        on_runtime(|cx, files| async move {
+            let limit = TransferLimit::default();
+            let config = TransferConfig::default();
+            let mut receiver = Receiver::start(&cx, &files, config, &limit).await;
+            let address = receiver.address;
+            // It is connected before the sender, and it never says Hello.
+            let mut silent = connect(address).await;
+
+            let folder = files.join("folder");
+            std::fs::create_dir(&folder).expect("source folder");
+            let sources = [source(&folder, "first"), source(&folder, "second")];
+            let closing = limit.clone();
+            let mut sending = cx
+                .spawn(move |cx| async move {
+                    let filter = FilterSet::new();
+                    let config = TransferConfig::default();
+                    let close_midway = move |sent: u64, total: u64| {
+                        if sent < total {
+                            closing.close();
+                        }
+                    };
+                    send_path_filtered(
+                        &cx,
+                        address,
+                        &folder,
+                        config,
+                        "sender",
+                        &filter,
+                        close_midway,
+                    )
+                    .await
+                })
+                .expect("sender task");
+            let sent = sending.join(&cx).await.expect("the sender's task ends");
+            assert!(sent.expect("sent").receipt.committed);
+            assert!(
+                limit.is_closed(),
+                "the limit was closed during the transfer"
+            );
+            for file in sources {
+                let name = file.file_name().expect("file name");
+                let received = receiver.inbox.join("folder").join(name);
+                let received = std::fs::read(received).expect("received file");
+                assert!(received == std::fs::read(&file).expect("source file"));
+            }
+
+            // Nobody cancels it.
+            let ended = timeout(cx.now(), PATIENCE, receiver.task.join(&cx)).await;
+            let ended = ended.expect("the listener ends in time");
+            assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+            let received = std::iter::from_fn(|| receiver.events.try_recv().ok())
+                .filter(|event| matches!(event, TcpListenEvent::Finished { result: Ok(_), .. }))
+                .count();
+            assert_eq!(received, 1);
+            assert!(TcpStream::connect(address).await.is_err());
+            let answer = timeout(cx.now(), PATIENCE, silent.recv()).await;
+            assert!(answer.expect("an end in time").is_err());
+        });
+    }
+
+    #[test]
+    fn a_listener_with_a_closed_limit_waits_for_a_transfer_at_another_one() {
+        on_runtime(|cx, files| async move {
+            let limit = TransferLimit::default();
+            let config = TransferConfig::default();
+            let mut receiver = Receiver::start(&cx, &files, config, &limit).await;
+            let elsewhere = limit.place(&cx, receiver.address).await.expect("a place");
+            limit.close();
+            // The socket closes at once, and not at the end of the accept wait of a minute.
+            let closed = Instant::now();
+            while TcpStream::connect(receiver.address).await.is_ok() {
+                assert!(closed.elapsed() < PATIENCE / 2, "the socket is still open");
+                crate::time::sleep(cx.now(), Duration::from_millis(5)).await;
+            }
+            assert!(!receiver.task.is_finished());
+
+            drop(elsewhere);
+            let ended = timeout(cx.now(), PATIENCE / 2, receiver.task.join(&cx)).await;
+            let ended = ended.expect("the listener ends in time");
+            assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+        });
+    }
+
+    #[test]
     fn clients_without_a_hello_hold_up_nobody() {
         on_runtime(|cx, files| async move {
             let limit = TransferLimit::new(1, 1);

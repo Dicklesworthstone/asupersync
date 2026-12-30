@@ -30,6 +30,8 @@ pub enum TransferRefusal {
     Busy,
     /// As many transfers of this client's source are running as may.
     SourceBusy,
+    /// The limit was [closed](TransferLimit::close).
+    Stopping,
 }
 
 impl TransferRefusal {
@@ -37,6 +39,7 @@ impl TransferRefusal {
         match self {
             Self::Busy => "busy: too many transfers at a time",
             Self::SourceBusy => "busy: too many transfers from this source at a time",
+            Self::Stopping => "stopping: this receiver takes no more transfers",
         }
     }
 }
@@ -84,6 +87,48 @@ impl TransferLimit {
         self.0.taken.lock().all
     }
 
+    /// Starts no transfer from now on, for good. The running ones go on.
+    ///
+    /// The listeners that share this limit return `Ok` once the last running transfer has ended.
+    /// Cancel their contexts to end the transfers earlier.
+    pub fn close(&self) {
+        self.0.taken.lock().closed = true;
+        self.0.freed.notify_waiters();
+    }
+
+    /// Whether [`Self::close`] was called.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.taken.lock().closed
+    }
+
+    /// Waits for [`Self::close`].
+    pub(crate) async fn closed(&self) {
+        self.wait_until(|taken| taken.closed).await;
+    }
+
+    /// Whether the limit is closed and no transfer is running, which is final.
+    pub(crate) fn has_ended(&self) -> bool {
+        self.0.taken.lock().has_ended()
+    }
+
+    /// Waits until [`Self::has_ended`].
+    #[cfg(any(feature = "tls", test))]
+    pub(crate) async fn ended(&self) {
+        self.wait_until(Taken::has_ended).await;
+    }
+
+    async fn wait_until(&self, reached: impl Fn(&Taken) -> bool) {
+        loop {
+            // Enabled before the look, so no change after it is missed.
+            let mut changed = pin!(self.0.freed.notified());
+            changed.as_mut().enable();
+            if reached(&self.0.taken.lock()) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     /// Why no transfer from `address` could start now.
     #[cfg(any(feature = "tls", test))]
     pub(crate) fn refusal(&self, address: SocketAddr) -> Option<TransferRefusal> {
@@ -104,6 +149,7 @@ impl TransferLimit {
             freed.as_mut().enable();
             let reason = match self.0.take(address) {
                 Ok(place) => return Ok(place),
+                Err(TransferRefusal::Stopping) => return Err(TransferRefusal::Stopping),
                 Err(reason) => reason,
             };
             let freed = futures_lite::future::or(freed, cx.cancelled());
@@ -136,6 +182,11 @@ impl Arrivals {
         let taken = self.0.taken.lock();
         taken.all >= taken.max
     }
+
+    /// How many clients are connected and have had no transfer yet.
+    pub(crate) fn count(&self) -> usize {
+        self.0.taken.lock().all
+    }
 }
 
 #[derive(Debug)]
@@ -151,12 +202,19 @@ struct Taken {
     max_per_source: usize,
     all: usize,
     sources: HashMap<IpAddr, usize>,
+    closed: bool,
 }
 
 impl Taken {
+    fn has_ended(&self) -> bool {
+        self.closed && self.all == 0
+    }
+
     fn refusal(&self, source: IpAddr) -> Option<TransferRefusal> {
         let of_source = self.sources.get(&source).copied().unwrap_or(0);
-        if self.all >= self.max {
+        if self.closed {
+            Some(TransferRefusal::Stopping)
+        } else if self.all >= self.max {
             Some(TransferRefusal::Busy)
         } else if of_source >= self.max_per_source {
             Some(TransferRefusal::SourceBusy)
@@ -174,6 +232,7 @@ impl Places {
                 max_per_source,
                 all: 0,
                 sources: HashMap::new(),
+                closed: false,
             }),
             freed: Notify::new(),
         })
@@ -315,6 +374,43 @@ mod tests {
             );
             assert!(started.elapsed() >= PATIENCE, "{:?}", started.elapsed());
             drop(third);
+            assert_eq!(limit.running(), 0);
+        });
+    }
+
+    #[test]
+    fn a_closed_limit_refuses_at_once_and_leaves_the_running_transfers_alone() {
+        run_test_with_cx(|cx| async move {
+            let limit = TransferLimit::new(1, 1);
+            let client = address("192.0.2.1:1");
+            let running = limit.place(&cx, client).await.expect("free place");
+            let mut waiting = pin!(limit.place(&cx, client));
+            let mut closed = pin!(limit.closed());
+            assert!(poll_once(waiting.as_mut()).await.is_none());
+            assert!(poll_once(closed.as_mut()).await.is_none());
+
+            limit.close();
+            // Neither of them needs the end of the patience or of the transfer.
+            assert_eq!(
+                poll_once(waiting).await.map(|place| place.err()),
+                Some(Some(TransferRefusal::Stopping))
+            );
+            assert!(poll_once(closed).await.is_some());
+            assert_eq!(limit.running(), 1);
+            let mut ended = pin!(limit.ended());
+            assert!(poll_once(ended.as_mut()).await.is_none());
+
+            // Free places and a higher limit do not open it again.
+            drop(running);
+            assert!(poll_once(ended).await.is_some());
+            limit.set(9, 9);
+            assert_eq!(
+                poll_once(pin!(limit.place(&cx, client)))
+                    .await
+                    .map(|place| place.err()),
+                Some(Some(TransferRefusal::Stopping))
+            );
+            assert_eq!(limit.refusal(client), Some(TransferRefusal::Stopping));
             assert_eq!(limit.running(), 0);
         });
     }

@@ -264,7 +264,7 @@ fn transfer(
                             &child,
                             listener,
                             config.accept_timeout,
-                            |active| active >= max,
+                            Admission::Below(max),
                             |stream, peer| {
                                 let faulted = ReceiptFaultStream {
                                     stream,

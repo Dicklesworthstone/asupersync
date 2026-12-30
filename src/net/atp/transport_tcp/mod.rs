@@ -6870,8 +6870,8 @@ where
             receive_connection(&child, stream, peer, &dest_dir, config, &peer_id).await
         })
     };
-    let is_full = |active| active >= max;
-    serve_with_receiver(cx, listener, accept_timeout, is_full, start, on_result).await
+    let admission = Admission::Below(max);
+    serve_with_receiver(cx, listener, accept_timeout, admission, start, on_result).await
 }
 
 /// Run a persistent receiver while retaining each verified local publication
@@ -6925,8 +6925,8 @@ where
             .await
         })
     };
-    let is_full = |active| active >= max;
-    serve_with_receiver(cx, listener, accept_timeout, is_full, start, on_result).await
+    let admission = Admission::Below(max);
+    serve_with_receiver(cx, listener, accept_timeout, admission, start, on_result).await
 }
 
 /// What happens at the listener of [`serve_with_limit`].
@@ -6963,6 +6963,9 @@ pub enum TcpListenEvent {
 /// A client takes no place from the transfers before its own starts. It has ten seconds for its
 /// Hello, or [`TransferConfig::idle_timeout`] if that is shorter. Up to 64 clients can be at that
 /// point, 16 of them from one source. One more from that source is disconnected without an answer.
+///
+/// After [`TransferLimit::close`] the socket is closed, and this returns once the last running
+/// transfer of the limit has ended. A cancellation of `cx` ends the transfers.
 pub async fn serve_with_limit(
     cx: &Cx,
     listener: TcpListener,
@@ -7006,19 +7009,57 @@ pub async fn serve_with_limit(
             })
         })
     };
-    let is_full = |_| arrivals.is_full();
+    let admission = Admission::Places(&limit, &arrivals);
     let on_result = |result: Result<_, _>| on_event(result.unwrap_or_else(TcpListenEvent::Failed));
-    serve_with_receiver(cx, listener, accept_timeout, is_full, start, on_result).await
+    serve_with_receiver(cx, listener, accept_timeout, admission, start, on_result).await
 }
 
-/// Accepts connections until `cx` is cancelled, but none while `is_full`, which is asked with the
-/// number of running receives. `start` returns the task of a new connection, or what to report
-/// when it has turned the connection away.
+/// When [`serve_with_receiver`] takes a connection.
+enum Admission<'a> {
+    /// While fewer receives than this are running.
+    Below(usize),
+    /// While there are places for arrivals, and until the limit of transfers is closed.
+    Places(&'a TransferLimit, &'a Arrivals),
+}
+
+impl Admission<'_> {
+    fn is_full(&self, active: usize) -> bool {
+        match self {
+            Self::Below(max) => active >= *max,
+            Self::Places(_, arrivals) => arrivals.is_full(),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        matches!(self, Self::Places(limit, _) if limit.is_closed())
+    }
+
+    /// Waits for the end of admission.
+    async fn closed(&self) {
+        match self {
+            Self::Below(_) => std::future::pending().await,
+            Self::Places(limit, _) => limit.closed().await,
+        }
+    }
+
+    /// Whether admission and all transfers have ended, and none of the `active` receives still has
+    /// the result of one to report. Those that are left are arrivals then.
+    fn is_drained(&self, active: usize) -> bool {
+        // In this order: a client takes its transfer's place before it gives back the one that it
+        // had as an arrival.
+        matches!(self, Self::Places(limit, arrivals)
+            if limit.has_ended() && arrivals.count() == active)
+    }
+}
+
+/// Accepts connections until `cx` is cancelled, or until `admission` has ended and the running
+/// transfers as well. `start` returns the task of a new connection, or what to report when it has
+/// turned the connection away.
 async fn serve_with_receiver<T, F, S, R, Fut>(
     cx: &Cx,
     listener: TcpListener,
     accept_timeout: Duration,
-    is_full: impl Fn(usize) -> bool,
+    admission: Admission<'_>,
     start: S,
     mut on_result: F,
 ) -> Result<(), TransportError>
@@ -7040,21 +7081,29 @@ where
     } else {
         accept_timeout
     };
+    let mut listener = Some(listener);
     let mut active: Vec<ReceiveTaskHandle<T>> = Vec::new();
     loop {
         drain_finished_receive_tasks(&mut active, &mut on_result);
-        if cx.is_cancel_requested() {
+        if cx.is_cancel_requested() || admission.is_drained(active.len()) {
             abort_and_drain_receive_tasks(cx, &mut active, &mut on_result).await;
             return Ok(());
         }
-        if is_full(active.len()) {
+        if admission.is_closed() {
+            // A new client learns at once that nobody listens here any more.
+            drop(listener.take());
+        }
+        let Some(open) = listener
+            .as_ref()
+            .filter(|_| !admission.is_full(active.len()))
+        else {
             // A child can finish immediately after the drain above. Poll the
             // capacity slot promptly instead of sleeping for the full accept
             // timeout (normally 60s), which would stall a queued fallback or
             // sequential client even though no transfer remains active.
             crate::time::sleep(cx.now(), accept_wait.min(Duration::from_millis(25))).await;
             continue;
-        }
+        };
         // Finished receives are reported only by the drain above, which runs
         // between accepts. While a receive is in flight, bound the accept wait
         // so its result reaches `on_result` promptly instead of after the full
@@ -7065,7 +7114,15 @@ where
         } else {
             accept_wait.min(Duration::from_millis(100))
         };
-        let accept = with_transport_timeout(cx, wait, "accept", listener.accept()).await;
+        let accept = with_transport_timeout(cx, wait, "accept", open.accept());
+        let closed = async {
+            admission.closed().await;
+            None
+        };
+        let accept = async { Some(accept.await) };
+        let Some(accept) = futures_lite::future::or(closed, accept).await else {
+            continue;
+        };
         match accept {
             Ok((stream, peer)) => {
                 consecutive_failures = 0;

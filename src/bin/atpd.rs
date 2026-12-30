@@ -377,7 +377,7 @@ pub struct ServiceConfig {
     pub restart_policy: RestartPolicy,
     /// Health check configuration
     pub health_check: HealthCheckConfig,
-    /// Graceful shutdown timeout in seconds
+    /// Most seconds that a stop takes; running transfers may go on for [`transfer_grace`] of them
     pub shutdown_timeout_secs: u64,
 }
 
@@ -1452,10 +1452,8 @@ fn install_signal_listener(
 
     #[cfg(not(unix))]
     {
-        let _ = shutdown;
         use signal_hook::consts::signal::{SIGBREAK, SIGINT, SIGTERM};
         use signal_hook::flag;
-
         let interrupt = Arc::new(AtomicBool::new(false));
         let terminate = Arc::new(AtomicBool::new(false));
         let reload = Arc::new(AtomicBool::new(false));
@@ -1463,21 +1461,23 @@ fn install_signal_listener(
         flag::register(SIGINT, Arc::clone(&interrupt))?;
         flag::register(SIGTERM, Arc::clone(&terminate))?;
         flag::register(SIGBREAK, Arc::clone(&reload))?;
-
+        // As on Unix, a stop signal during a stop forces the exit.
         thread::spawn(move || {
+            let mut stopping = false;
             loop {
                 if reload.swap(false, Ordering::SeqCst) {
-                    if sender.send(DaemonSignal::Reload).is_err() {
-                        break;
+                    let _ = sender.send(DaemonSignal::Reload);
+                }
+                for (flag, event) in [
+                    (&interrupt, DaemonSignal::Interrupt),
+                    (&terminate, DaemonSignal::Terminate),
+                ] {
+                    if flag.swap(false, Ordering::SeqCst) {
+                        if stopping || shutdown.requested() || sender.send(event).is_err() {
+                            std::process::exit(1);
+                        }
+                        stopping = true;
                     }
-                }
-                if interrupt.load(Ordering::SeqCst) {
-                    let _ = sender.send(DaemonSignal::Interrupt);
-                    break;
-                }
-                if terminate.load(Ordering::SeqCst) {
-                    let _ = sender.send(DaemonSignal::Terminate);
-                    break;
                 }
                 thread::sleep(Duration::from_millis(100));
             }
@@ -2641,16 +2641,29 @@ fn stop_wait_bound(config_path: &PathBuf) -> Duration {
     Duration::from_secs(drain_secs.max(1).saturating_add(STOP_WAIT_MARGIN_SECS))
 }
 
+/// The part of the stop bound in which running transfers may go on.
+///
+/// The rest is kept for the receives that have to be aborted: they remove their
+/// staging directories, which can take a while on a slow disk. It is a third of
+/// the bound, but at least two and at most ten seconds.
+fn transfer_grace(bound: Duration) -> Duration {
+    let cleanup = (bound / 3).clamp(Duration::from_secs(2), Duration::from_secs(10));
+    bound.saturating_sub(cleanup)
+}
+
 /// Stops the daemon's transfer listeners and lets them drain.
 ///
 /// Each listener reserves its live slot before spawn and attaches its context
-/// when it starts. The first SIGINT or
-/// SIGTERM ends the daemon's main loop, which then requests the stop: every
-/// attached context is cancelled, the TCP accept loop aborts and drains its
-/// in-flight receives (their staging directories are removed and each failure
-/// is reported), and the QUIC loop ends its current receive. The daemon waits
-/// for every reserved listener to return before it exits, instead of dropping
-/// in-flight receives with the runtime (br-asupersync-vlf155).
+/// when it starts. The first SIGINT or SIGTERM ends the daemon's main loop,
+/// which then requests the stop and closes the shared [`TransferLimit`]. The
+/// listeners take no new transfer, and each returns when its running ones have
+/// ended. For those that are still running after [`transfer_grace`], every
+/// attached context is cancelled: the listeners abort and drain them (their
+/// staging directories are removed and each failure is reported). The daemon
+/// waits for every reserved listener to return before it exits, instead of
+/// dropping in-flight receives with the runtime (br-asupersync-vlf155).
+///
+/// [`TransferLimit`]: asupersync::net::atp::transport_common::TransferLimit
 #[derive(Default)]
 struct ListenerShutdown {
     state: Mutex<ListenerShutdownState>,
@@ -2662,12 +2675,15 @@ struct ListenerShutdownState {
     contexts: Vec<asupersync::cx::Cx>,
     live: usize,
     requested: bool,
+    /// Whether the attached contexts were cancelled. A stop that lets the
+    /// running transfers finish is only `requested`.
+    cancelled: bool,
     /// The first supervised listener to return before shutdown was requested.
     /// This survives a concurrent signal or reload failure until the drain ends.
     failed_listener: Option<&'static str>,
     /// Receives that the stop aborted.
     ///
-    /// They are the receives reported as failed after the stop request.
+    /// They are the receives reported as failed after the contexts were cancelled.
     aborted: u64,
 }
 
@@ -2708,11 +2724,17 @@ impl ListenerShutdown {
         self.lock().failed_listener
     }
 
-    /// Cancels every attached listener context.
+    /// From now on a listener may return, and a second signal ends the process.
     fn request(&self) {
+        self.lock().requested = true;
+    }
+
+    /// Cancels every attached listener context.
+    fn cancel(&self) {
         let contexts = {
             let mut state = self.lock();
             state.requested = true;
+            state.cancelled = true;
             state.contexts.clone()
         };
         for cx in &contexts {
@@ -2720,10 +2742,10 @@ impl ListenerShutdown {
         }
     }
 
-    /// Counts a failed receive as aborted when the stop was already requested.
+    /// Counts a failed receive as aborted when the contexts were already cancelled.
     fn note_failure(&self) {
         let mut state = self.lock();
-        if state.requested {
+        if state.cancelled {
             state.aborted += 1;
         }
     }
@@ -2844,8 +2866,8 @@ fn cancel_listener(cx: &asupersync::cx::Cx) {
 impl TransferStats {
     /// Records and logs a failed receive as `{context}: {error}`.
     ///
-    /// A failure reported after the stop request is a receive that the stop
-    /// aborted, and it is also counted as one.
+    /// A failure reported after the stop has cancelled the listeners is a receive
+    /// that it aborted, and it is also counted as one.
     fn record_failed_receive(&self, context: &str, error: &impl std::fmt::Display) {
         self.record_failed();
         self.shutdown.note_failure();
@@ -2951,16 +2973,59 @@ impl TransferStats {
         }
     }
 
+    /// Waits for the listeners to return while transfers are running, but not longer than `grace`
+    /// from `started`. Returns whether they have.
+    ///
+    /// Without a running transfer a listener returns at once. One that has not done so a second
+    /// later is busy with something else, such as binding a lost socket again.
+    fn wait_for_transfers(&self, started: std::time::Instant, grace: Duration) -> bool {
+        loop {
+            let left = grace.saturating_sub(started.elapsed());
+            let idle = self.limit.running() == 0;
+            let step = Duration::from_millis(if idle { 1000 } else { 100 });
+            if self.shutdown.wait_until_returned(left.min(step)) {
+                return true;
+            }
+            if idle || left.is_zero() {
+                return false;
+            }
+        }
+    }
+
     /// Stops the transfer listeners and waits for their in-flight receives.
     ///
     /// Waits up to `timeout_secs` (`service.shutdown_timeout_secs`, at least one
-    /// second), then logs the final transfer counts. A drain that does not end
-    /// in time is an error: the runtime teardown that follows would drop the
-    /// receives still in flight.
+    /// second), then logs the final transfer counts. Running transfers may go on
+    /// for [`transfer_grace`] of that time and are aborted then. A drain that does
+    /// not end in time is an error: the runtime teardown that follows would drop
+    /// the receives still in flight.
     fn stop_and_drain(&self, timeout_secs: u64) -> Result<()> {
         let bound = Duration::from_secs(timeout_secs.max(1));
+        let started = std::time::Instant::now();
         self.shutdown.request();
-        let returned = self.shutdown.wait_until_returned(bound);
+        self.limit.close();
+        let (grace, running) = (transfer_grace(bound), self.limit.running());
+        if running > 0 && !grace.is_zero() {
+            info!(
+                running,
+                "ATP daemon takes no more transfers; the running ones have {}s to finish, and a \
+                 second signal ends the daemon at once",
+                grace.as_secs()
+            );
+        }
+        let mut returned = self.wait_for_transfers(started, grace);
+        if !returned {
+            let running = self.limit.running();
+            if running > 0 {
+                warn!(
+                    running,
+                    "ATP daemon aborts the transfers that are still running"
+                );
+            }
+            self.shutdown.cancel();
+            let rest = bound.saturating_sub(started.elapsed());
+            returned = self.shutdown.wait_until_returned(rest);
+        }
         let committed = self.committed.load(Ordering::Relaxed);
         let failed = self.failed.load(Ordering::Relaxed);
         let aborted = self.shutdown.aborted();
@@ -3613,15 +3678,39 @@ mod tests {
         let shutdown = Arc::new(ListenerShutdown::default());
         let early_guard = shutdown.reserve();
         early_guard.attach(&early);
-        assert!(!early.is_cancel_requested());
-
         shutdown.request();
+        assert!(
+            !early.is_cancel_requested(),
+            "a stop that waits for running transfers cancels nothing yet"
+        );
+
+        shutdown.cancel();
         assert!(early.is_cancel_requested(), "the stop cancels the listener");
         let late_guard = shutdown.reserve();
         late_guard.attach(&late);
         assert!(late.is_cancel_requested(), "a late listener is cancelled");
         drop((early_guard, late_guard));
         assert!(shutdown.wait_until_returned(Duration::from_secs(1)));
+    }
+
+    /// Every stop keeps time for its cleanup, and short bounds are only that.
+    #[test]
+    fn running_transfers_get_all_of_the_stop_bound_but_the_cleanup() {
+        for (bound, grace) in [
+            (1, 0),
+            (2, 0),
+            (3, 1),
+            (6, 4),
+            (15, 10),
+            (30, 20),
+            (600, 590),
+        ] {
+            assert_eq!(
+                transfer_grace(Duration::from_secs(bound)),
+                Duration::from_secs(grace),
+                "{bound} s"
+            );
+        }
     }
 
     /// br-asupersync-vlf155: `stop_and_drain` waits for a draining listener.

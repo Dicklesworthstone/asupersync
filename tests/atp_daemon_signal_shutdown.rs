@@ -5,6 +5,9 @@
 //! staging directory survives and the aborted transfer is reported; a final
 //! stopped status follows; the process exits 0.
 //!
+//! `atpd` first takes no more transfers and lets the running ones go on for most of
+//! `service.shutdown_timeout_secs` (asupersync-fas2rq). It aborts what is left then.
+//!
 //! Before the fix `atp serve` installed no handler, so the signal's default
 //! action killed it (no exit code, terminating signal 15 or 2) and left an
 //! in-flight receive's staging directory behind. `atpd` caught the signal but
@@ -74,6 +77,10 @@ const VALID_KEY_HEX: &str = "000102030405060708090a0b0c0d0e0f1011121314151617181
 const ATPD_FAILED: &str = "ATP transfer failed: ";
 const ATPD_QUIC_FAILED: &str = "ATP QUIC transfer failed";
 const ATPD_COMMITTED: &str = "committed to inbox";
+const ATPD_FINISHING: &str = "ATP daemon takes no more transfers; the running ones have";
+/// `service.shutdown_timeout_secs` for the tests whose transfer never goes on: ten seconds in which
+/// it could, and five for the cleanup. The sum is below [`EXIT_LIMIT`].
+const PARKED_STOP_SECS: u64 = 15;
 const ATPD_LISTENER_DRAINED: &str = "ATP transfer listener drained and stopped";
 const ATPD_LISTENERS_DRAINED: &str = "ATP transfer listeners drained";
 const ATPD_STOPPED: &str = "ATP daemon stopped";
@@ -1000,10 +1007,14 @@ fn atpd_command(root: &Path) -> Command {
 /// Writes a config with the daemon's own limits for a drain and a transfer, runs
 /// `atpd init --new-identity` and returns the daemon's data directory.
 fn init_atpd(root: &Path) -> PathBuf {
+    init_atpd_with_stop_bound(root, 30)
+}
+
+fn init_atpd_with_stop_bound(root: &Path, shutdown_timeout_secs: u64) -> PathBuf {
     let data = root.join("atpd-data");
     let any = "127.0.0.1:0".parse().expect("loopback address");
     let mut config = atpd_config(&data, any);
-    config["service"]["shutdown_timeout_secs"] = serde_json::json!(30);
+    config["service"]["shutdown_timeout_secs"] = serde_json::json!(shutdown_timeout_secs);
     config["transfers"]["max_transfer_size"] = serde_json::json!(107_374_182_400_u64);
     write_atpd_config(root, &config);
     let output = atpd_command(root)
@@ -1176,14 +1187,222 @@ fn atpd_sigterm_idle_drains_the_listener_and_exits_zero() {
     );
 }
 
-/// SIGTERM during a transfer to atpd drains and reports the receive.
+/// The problems with an `atpd` that was stopped during one transfer, which could finish.
+fn atpd_finish_problems(stop: &AtpdStop, inbox: &Path, source: &Path) -> Vec<String> {
+    let mut problems = Vec::new();
+    if stop.status.and_then(|status| status.code()) != Some(0) {
+        problems.push(format!(
+            "SIGTERM must stop atpd with exit 0; got {}",
+            describe_status(stop.status)
+        ));
+    }
+    for needle in [
+        ATPD_FINISHING,
+        ATPD_COMMITTED,
+        ATPD_LISTENER_DRAINED,
+        ATPD_LISTENERS_DRAINED,
+        ATPD_STOPPED,
+        "aborted_receives=0",
+    ] {
+        let found = count_containing(&stop.log, needle);
+        if found != 1 {
+            problems.push(format!("the log must carry `{needle}` once; found {found}"));
+        }
+    }
+    let folder = source.file_name().expect("source folder").to_string_lossy();
+    let folder = folder.into_owned();
+    if stop.inbox_entries != [folder.as_str()] {
+        problems.push(format!(
+            "the inbox must hold `{folder}` and nothing else: {:?}",
+            stop.inbox_entries
+        ));
+    }
+    for name in ["a.bin", "b.bin"] {
+        let sent = std::fs::read(source.join(name)).expect("source file");
+        match std::fs::read(inbox.join(&folder).join(name)) {
+            Ok(received) if received == sent => {}
+            Ok(_) => problems.push(format!("{name} differs from its source")),
+            Err(error) => problems.push(format!("{name} is not in the inbox: {error}")),
+        }
+    }
+    problems
+}
+
+/// SIGTERM lets a running transfer finish: it is committed on both sides, and new clients are
+/// turned away meanwhile (asupersync-fas2rq).
+///
+/// `atpd` used to abort every running receive at the first signal.
+#[test]
+fn atpd_sigterm_lets_a_running_transfer_finish() {
+    let root = scratch_root("atpd-finish");
+    let data = init_atpd(&root);
+    let inbox = data.join("inbox");
+    let source = write_payload(&root, ENTRY_BYTES);
+    let mut daemon = start_atpd(&root, &data, &[]);
+    let listen = atpd_ready(&mut daemon, false);
+    let sender = ParkedSender::start(listen, source.clone());
+    let (sent, total) = sender.wait_parked();
+    assert!(
+        0 < sent && sent < total,
+        "the sender must park mid-transfer, at {sent} of {total} bytes"
+    );
+
+    daemon.signal(Signal::SIGTERM);
+    // A daemon that aborts the transfer ends its output instead.
+    let finishing = daemon.wait_for(Pipe::Stdout, READY_LIMIT, |line| {
+        line.contains(ATPD_FINISHING).then_some(())
+    });
+    // The socket closes a moment after that line. The sender stays parked until then.
+    let refused_by = Instant::now() + Duration::from_secs(5);
+    let refused = loop {
+        if TcpStream::connect(listen).is_err() {
+            break true;
+        }
+        if Instant::now() >= refused_by {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let running = daemon.is_running();
+    let send_outcome = sender.finish();
+    let status = daemon.wait_exit(EXIT_LIMIT);
+    let mut log = daemon.all_lines(Pipe::Stdout);
+    log.extend(daemon.all_lines(Pipe::Stderr));
+    let stop = AtpdStop {
+        status,
+        log,
+        inbox_entries: dir_entries(&inbox),
+    };
+
+    let mut problems = atpd_finish_problems(&stop, &inbox, &source);
+    if finishing.is_none() || !running {
+        problems.push("the daemon must wait for the transfer that is running".into());
+    }
+    if !refused {
+        problems.push("a daemon that stops must take no new connection".into());
+    }
+    if send_outcome != Ok(true) {
+        problems.push(format!(
+            "the sender must have a committed receipt: {send_outcome:?}"
+        ));
+    }
+    assert!(
+        problems.is_empty(),
+        "{problems:#?}\nscratch root: {}\nlog: {:#?}",
+        root.display(),
+        stop.log
+    );
+}
+
+/// The same for a transfer over QUIC, from the `atp` binary.
+///
+/// Its `--bwlimit` keeps the 256 KiB in flight for about four seconds. The staging directory and a
+/// sender that still runs are witnessed before the signal.
+#[cfg(feature = "tls-ring")]
+#[test]
+fn atpd_sigterm_lets_a_running_quic_transfer_finish() {
+    let root = scratch_root("atpd-quic-finish");
+    let data = init_atpd(&root);
+    let inbox = data.join("inbox");
+    let source = write_payload(&root, ENTRY_BYTES / 8);
+    let tls = write_tls_files(&root);
+    let quic = [
+        "--enable-quic".to_string(),
+        "--quic-server-cert".to_string(),
+        tls.cert.display().to_string(),
+        "--quic-server-key".to_string(),
+        tls.key.display().to_string(),
+    ];
+    let mut daemon = start_atpd(&root, &data, &quic);
+    atpd_ready(&mut daemon, true);
+    let listen = daemon
+        .stdout_seen
+        .iter()
+        .find_map(|line| tracing_bind_addr(line, "ATP QUIC transfer listener bound and accepting"))
+        .expect("the QUIC listener reports its address");
+    let mut sender = Process::spawn(
+        "atp send",
+        Command::new(ATP_BIN)
+            .arg("send")
+            .arg(&source)
+            .arg(listen.to_string())
+            .args([
+                "--transport",
+                "quic",
+                "--no-delta",
+                "--bwlimit",
+                QUIC_HOLD_BWLIMIT,
+            ])
+            .args(["--server-name", "localhost", "--ca"])
+            .arg(&tls.ca),
+    );
+    let staging_before = wait_for_entry(&inbox, QUIC_STAGING_PREFIX, IN_FLIGHT_LIMIT);
+    let sending = sender.is_running();
+    if staging_before.is_empty() || !sending {
+        sender.kill();
+        panic!(
+            "the QUIC transfer was not in flight (staging {staging_before:?}, sender running \
+             {sending}): {:?}\nsender stderr: {:?}",
+            dir_entries(&inbox),
+            sender.all_lines(Pipe::Stderr)
+        );
+    }
+
+    let stop = stop_atpd(&mut daemon, Signal::SIGTERM, &inbox);
+    let sender_status = sender.wait_exit(SENDER_FINISH_LIMIT);
+    let mut problems = atpd_finish_problems(&stop, &inbox, &source);
+    if sender_status.and_then(|status| status.code()) != Some(0) {
+        problems.push(format!(
+            "the sender must end with exit 0; got {}: {:?}",
+            describe_status(sender_status),
+            sender.all_lines(Pipe::Stderr)
+        ));
+    }
+    assert!(
+        problems.is_empty(),
+        "{problems:#?}\nscratch root: {}\nlog: {:#?}",
+        root.display(),
+        stop.log
+    );
+}
+
+/// Who does not want to wait for the running transfer sends a second signal.
+#[test]
+fn atpd_second_sigterm_does_not_wait_for_a_running_transfer() {
+    let root = scratch_root("atpd-second-signal");
+    let data = init_atpd(&root);
+    let source = write_payload(&root, ENTRY_BYTES);
+    let mut daemon = start_atpd(&root, &data, &[]);
+    let listen = atpd_ready(&mut daemon, false);
+    let sender = ParkedSender::start(listen, source);
+    sender.wait_parked();
+    daemon.signal(Signal::SIGTERM);
+    let finishing = daemon.wait_for(Pipe::Stdout, READY_LIMIT, |line| {
+        line.contains(ATPD_FINISHING).then_some(())
+    });
+    assert!(finishing.is_some(), "{:#?}", daemon.stdout_seen);
+
+    daemon.signal(Signal::SIGTERM);
+    // The transfer could go on for 20 s.
+    let status = daemon.wait_exit(Duration::from_secs(10));
+    assert_eq!(
+        status.and_then(|status| status.signal()),
+        Some(Signal::SIGTERM as i32),
+        "{}",
+        describe_status(status)
+    );
+    assert_ne!(sender.finish(), Ok(true));
+}
+
+/// SIGTERM during a transfer to atpd that does not go on: after the time for running transfers
+/// the daemon drains and reports the receive.
 ///
 /// The parked sender and the receive's staging directory are witnessed before
 /// the signal.
 #[test]
 fn atpd_sigterm_mid_transfer_reports_the_aborted_receive() {
     let root = scratch_root("atpd-in-flight");
-    let data = init_atpd(&root);
+    let data = init_atpd_with_stop_bound(&root, PARKED_STOP_SECS);
     let inbox = data.join("inbox");
     let source = write_payload(&root, ENTRY_BYTES);
     let mut daemon = start_atpd(&root, &data, &[]);
@@ -1228,7 +1447,7 @@ fn atpd_sigterm_mid_transfer_reports_the_aborted_receive() {
 #[test]
 fn atpd_failed_reload_mid_transfer_drains_before_failing() {
     let root = scratch_root("atpd-bad-reload");
-    let data = init_atpd(&root);
+    let data = init_atpd_with_stop_bound(&root, PARKED_STOP_SECS);
     let inbox = data.join("inbox");
     let source = write_payload(&root, ENTRY_BYTES);
     let mut daemon = start_atpd(&root, &data, &[]);
@@ -1309,7 +1528,7 @@ fn assert_atpd_startup_failure_drains_receive(fail_diagnostics: bool) {
         "atpd-startup-quic"
     };
     let root = scratch_root(label);
-    let data = init_atpd(&root);
+    let data = init_atpd_with_stop_bound(&root, PARKED_STOP_SECS);
     let inbox = data.join("inbox");
     let source = write_payload(&root, ENTRY_BYTES);
     let tls = write_tls_files(&root);
