@@ -2653,6 +2653,14 @@ def every_batch_lanes(jobs: int) -> list[dict[str, Any]]:
             "argv": ["cargo", "check", "-j", str(jobs), "-p", "asupersync-browser-core", "--target", "wasm32-unknown-unknown", "--keep-going", "--message-format=short"],
         },
         {
+            # Nothing else builds the default features for Windows: two commits of one morning
+            # broke them there, and only a check by hand found it (bi2462.337). It shows that the
+            # code compiles, not that it works. The weekly build-matrix has no default features.
+            "id": "check-windows",
+            "kind": "build",
+            "argv": ["cargo", "check", "-j", str(jobs), "-p", "asupersync", "--features", "atpd-daemon", "--lib", "--bin", "atpd", "--target", "x86_64-pc-windows-gnu", "--keep-going", "--message-format=short"],
+        },
+        {
             # Nothing else builds the excluded fuzz workspace: it stopped resolving at the
             # 0.5.0 bump and no fuzz target built for weeks unseen (asupersync-ned8po). No
             # --locked: a root dependency change re-locks fuzz/'s path packages, and this
