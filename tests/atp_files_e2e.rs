@@ -2623,3 +2623,128 @@ mod repeats {
         transfer.row(step, first, saved, &again, started);
     }
 }
+
+/// Directories with more files than a process may have open
+/// (asupersync-atp-dataplane-redesign-317hxr.26).
+mod many_files {
+    use super::mirrors::{Pair, contents};
+    use super::*;
+
+    const SCENARIO: Scenario = Scenario {
+        id: "E2E-ATPFILE-16",
+        bead: "asupersync-atp-dataplane-redesign-317hxr.26",
+    };
+    /// Of each of the two programs.
+    const DESCRIPTORS: usize = 256;
+
+    /// `atp` with a limit that it cannot raise. It raises only the soft one, and `ulimit` sets
+    /// both.
+    fn limited(atp: &Path, root: &Path) -> PathBuf {
+        let program = root.join("limited-atp");
+        let script = format!(
+            "#!/bin/sh\nulimit -n {DESCRIPTORS} && exec '{}' \"$@\"",
+            atp.display()
+        );
+        // A child writes the file: a program that this process still has open for writing, in
+        // itself or in a child of another test, cannot be started.
+        let written = Command::new("/bin/sh")
+            .args(["-c", "printf '%s\\n' \"$1\" > \"$0\" && chmod 700 \"$0\""])
+            .arg(&program)
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(written.success(), "{written}");
+        program
+    }
+
+    /// The limit that the kernel holds against a program.
+    #[cfg(target_os = "linux")]
+    fn assert_limited(peer: &Peer) {
+        let limits = std::fs::read_to_string(format!("/proc/{}/limits", peer.child.id())).unwrap();
+        let line = limits
+            .lines()
+            .find_map(|line| line.strip_prefix("Max open files"))
+            .unwrap();
+        // The soft one and the hard one.
+        let of_both: Vec<&str> = line.split_whitespace().take(2).collect();
+        let limit = DESCRIPTORS.to_string();
+        assert_eq!(of_both, [&limit, &limit], "{limits}");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn assert_limited(_: &Peer) {}
+
+    /// `files` small files, some of them empty, in directories of very different size.
+    fn plant(source: &Path, files: usize) -> usize {
+        let mut size = 0;
+        for number in 0..files {
+            let below = match number % 10 {
+                0 => format!("{}/{}", number % 7, number % 61),
+                1..=3 => format!("a/deep/{}/directory", number % 5),
+                _ => "flat".to_owned(),
+            };
+            let bytes = pattern(number % 700, number + 1);
+            size += bytes.len();
+            write(&source.join(below).join(number.to_string()), &bytes);
+        }
+        size
+    }
+
+    fn arrive_over(transport: &'static str, trees: &[usize]) {
+        let atp = documented_atp();
+        for &files in trees {
+            let scratch = tempfile::tempdir().unwrap();
+            let identities = Identities::write_below(scratch.path());
+            let atp = limited(atp, scratch.path());
+            let pair = Pair {
+                transport,
+                sender: &atp,
+                receiver: &atp,
+                identities: &identities,
+            };
+            let source = scratch.path().join("source/tree");
+            let inbox = scratch.path().join("inbox");
+            let size = plant(&source, files);
+            let started = Instant::now();
+            let (mut receiver, address) = pair.receive(&inbox, &[]);
+            assert_limited(&receiver);
+            let mut sender = pair.send(&[], &source, address, &[]);
+            let sent = sender.event("atp_send");
+            sender.finish();
+            let received = receiver.event("atp_receive");
+            receiver.finish();
+            for report in [&sent, &received] {
+                assert_eq!(report["committed"], true, "{files} files: {report}");
+            }
+            let took = started.elapsed();
+            let arrived = contents(&inbox.join("tree"));
+            assert!(arrived == contents(&source), "{files} files: not the same");
+            assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 1);
+            let observed = json!({
+                "transport": transport, "files": files, "bytes": size,
+                "descriptors": DESCRIPTORS, "digest": sha256(json!(arrived).to_string().as_bytes()),
+                "transfer_ms": u64::try_from(took.as_millis()).unwrap(),
+            });
+            let step = format!("{transport}: {files} files, {DESCRIPTORS} open at most");
+            SCENARIO.row(&step, &observed, started);
+        }
+    }
+
+    #[test]
+    fn e2e_atpfile_16_more_files_than_descriptors_arrive_over_tcp() {
+        arrive_over("tcp", &[2_000, 20_000]);
+    }
+
+    // Over QUIC and RQ the list of all files has to fit into one frame of 1 MiB, which is about
+    // 4,000 files. With br-asupersync-bi2462.354 these two get the 20,000 files as well.
+
+    #[test]
+    fn e2e_atpfile_16_more_files_than_descriptors_arrive_over_quic() {
+        arrive_over("quic", &[2_000]);
+    }
+
+    #[test]
+    fn e2e_atpfile_16_more_files_than_descriptors_arrive_over_rq() {
+        arrive_over("rq", &[2_000]);
+    }
+}
