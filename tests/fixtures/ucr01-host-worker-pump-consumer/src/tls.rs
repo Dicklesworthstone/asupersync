@@ -1,5 +1,8 @@
 //! The guides whose Rust samples use the authenticated native transports.
 
+#[doc = include_str!("../../../../docs/atp_architecture.md")]
+pub struct AtpArchitecture;
+
 #[doc = include_str!("../../../../docs/atp_journal_payload_restore.md")]
 pub struct AtpJournalPayloadRestore;
 

@@ -80,7 +80,7 @@ unchanged.
 
 ## Tests
 
-`tests/hedge_factory_native.rs` contains fourteen regression tests using real
+`tests/hedge_factory_native.rs` contains fifteen regression tests using real
 current-thread and multi-worker tasks, including pending channel receives with
 live senders, withheld asynchronous cleanup, cancelled timer waits, synchronous
 factory panics, cleanup panics, authority refusal and unpolled-owner cases:
@@ -90,6 +90,9 @@ cargo test -p asupersync --test hedge_factory_native -- --nocapture
 cargo test -p asupersync --features proc-macros --test race_factory_native -- --nocapture
 cargo test -p asupersync --test runtime_abort_vs_cancel_semantics_audit
 ```
+
+Up to three tests of `runtime_abort_vs_cancel_semantics_audit` are red on `main` until
+`asupersync-bi2462.201` is decided. None of them is about hedging.
 
 The existing factory-timeout regressions are important because timed races and
 timed hedges now share the same private absolute-deadline engine.

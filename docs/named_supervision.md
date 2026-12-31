@@ -89,9 +89,9 @@ token without removing an independently acquired successor.
 The managed integration owns its leases privately and resolves them during
 generation cleanup. It does not convert the existing standalone `NameLease`
 API into runtime-table obligations. A raw lease obtained directly from
-`NameRegistry`, then passed to `mem::forget`, is still outside the runtime
-obligation oracle. This remaining part of bead `asupersync-bi2462.100` is
-explicitly open.
+`NameRegistry`, then passed to `mem::forget`, is outside the runtime
+obligation oracle, and stays so. A name whose loss the runtime has to notice
+belongs in a `TrackedNameRegistry`, see [Tracked names](tracked_names.md).
 
 `tests/named_supervision.rs` adds Lab and native journeys for restart while a
 descendant is parked in cleanup, lookup before factory execution, stale

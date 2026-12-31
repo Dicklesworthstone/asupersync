@@ -83,6 +83,9 @@ RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/asupersync-race-facto
 RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/asupersync-race-factory-validation cargo test -p asupersync --features proc-macros --test race_factory_native -- --nocapture
 ```
 
+Up to three tests of `runtime_abort_vs_cancel_semantics_audit` are red on `main` until
+`asupersync-bi2462.201` is decided. None of them is about races.
+
 This addresses the child-context factory portion of bridge-plan R37. It does
 not establish full R37 closure, native/lab panic-path equivalence, or a repaired
 `hedge`/legacy timeout surface.

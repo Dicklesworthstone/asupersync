@@ -523,7 +523,11 @@ they are reached through a capability-mediated path.
 The lab runtime provides:
 - **Virtual time**: sleeps complete instantly, time is controlled
 - **Deterministic scheduling**: same seed → same execution
-- **Trace capture/replay**: debug production issues locally
+- **Trace capture/replay**: a recorded lab run can be run again step by step. A production
+  runtime can record in which order it polled its tasks (`RuntimeBuilder::capture_schedules`,
+  off by default); the lab then runs the same tasks, which you set up again, in that order. It does
+  not bring back what the program read from a socket or a file, or when a timer fired
+  ([guide](./docs/replay-debugging.md))
 - **Schedule exploration**: race-guided deterministic seed exploration with Mazurkiewicz/Foata trace-class deduplication
 - **Invariant oracles**: every `LabRuntime` report checks 12 of the 24 built-in
   oracles from runtime state: task leak, obligation leak, quiescence, loser
@@ -2656,6 +2660,15 @@ atp send photos user@host:/srv/inbox --ssh-stdio --mirror --delete   # sends, an
   limit, and the lower one counts. The files are in place then, and the command fails.
 - Nothing is deleted for an empty source, or for one that cannot be read completely. A single
   file, `--include`, `--exclude` and `--dry-run` are refused together with `--mirror`.
+
+### Transfers From Your Own Program (native SDK)
+
+`AtpSdk::native_sender_with_identity` and `AtpSdk::authorized_native_receiver` send and receive
+files, directories, buffers and streams between two programs, with a certificate on both sides
+(feature `tls`). [`examples/atp_daemon_basic.rs`](./examples/atp_daemon_basic.rs) runs both sides.
+[Native SDK](./docs/atp_architecture.md#native-sdk) has a table of what can be sent how, and the
+limits. The older `AtpSdk::open_session` moves no data: its transfer methods refuse with
+[`[ASUP-E701]`](./docs/error_codes/ASUP-E701.md).
 
 ### Multi-Donor Bonded Transfers (`atp bond-pull`)
 

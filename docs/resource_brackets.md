@@ -151,6 +151,9 @@ RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_resource_b
 RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_native_parked_task_cancellation cargo test -p asupersync --locked --test runtime_abort_vs_cancel_semantics_audit -- --nocapture
 ```
 
+Up to three tests of `runtime_abort_vs_cancel_semantics_audit` are red on `main` until
+`asupersync-bi2462.201` is decided. None of them is about brackets.
+
 The original single-resource coverage includes fifteen unit/lab tests and four native tests. Lab
 coverage includes actual nested-region finalizers gated at Pending, successful
 and failing finalizers, non-Clone/Send-only resources, late acquisition after

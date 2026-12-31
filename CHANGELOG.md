@@ -1236,6 +1236,18 @@ artifacts.
   those references through `&mut state`; see the transaction examples and
   migration boundaries in
   [the database migration guide](docs/tokio_t6_migration_packs.md#42-transaction-callbacks-and-caller-owned-state).
+- **More of a production schedule can be checked in the lab.** With
+  `RuntimeBuilder::capture_schedules` (since 0.7.0, off by default) a runtime
+  records in which order it polled its tasks, and
+  `LabRuntime::run_production_schedule_strict` runs the same tasks, which you set
+  up again, in that order. New: a strict replay also compares whether each poll
+  yielded or completed (`PollCompletionMismatch`), and it takes captures with
+  cancellation through `Cx`, task handles, deadlines, and requests that were made
+  stronger later. `run_native_capture_archive_strict` replays a saved capture.
+  `analyze_native_capture` and `analyze_native_capture_archive`, also
+  `_with_cancellation`, find possible conflicts without running anything.
+  Input, random values and the times at which timers fired are not recorded; see
+  [the replay guide](docs/replay-debugging.md#production-schedule-projection-what-a-production-trace-can-re-drive).
 
 ### Transaction Semantics
 
@@ -1904,6 +1916,15 @@ teardown excluded, this change leaves the scheduler's `next_task` and
 cancel-dispatch timings unchanged. The `next_task_hotpath` and
 `cancel_drain_bench` benchmarks include the teardown in their timings, because
 their routines consume their input.
+
+### Behavior note — a task counts as finished a moment later
+
+`TaskHandle::is_finished` and `TaskHandle::try_join` report the end of a task
+only when the runtime has also removed the task's own bookkeeping, shortly after
+its last poll. Before, they could report it earlier. Code that sees the last
+message of a task and then calls `try_join` once can get `Ok(None)`; `join`
+waits for the result. (Added to these notes after the release;
+asupersync-bi2462.91.)
 
 ### Performance — the ATP TCP sender batches its first pass
 

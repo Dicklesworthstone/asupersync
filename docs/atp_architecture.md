@@ -358,13 +358,6 @@ accept session -> validate grant -> validate manifest -> write quarantine data
 -> validate graph/commit/finalizer evidence -> expose committed output
 ```
 
-SDK send path:
-
-```text
-build ObjectGraph -> derive Manifest -> negotiate direct/relay/mailbox session
--> stream frames -> emit verification and replay evidence
-```
-
 Relay path:
 
 ```text
@@ -395,6 +388,72 @@ Replay path:
 session transcript hash + proof artifact + path trace id + verification
 evidence -> deterministic replay/forensics bundle
 ```
+
+## Native SDK
+
+The native SDK moves files and streams between two programs. It needs the feature `tls`. Both sides
+prove who they are with a certificate, and the receiver has a list of the certificates that may
+send. [`examples/atp_daemon_basic.rs`](../examples/atp_daemon_basic.rs) is a complete program with
+both sides.
+
+| What you have | Sender | Receiver | When the receiver has it |
+|---|---|---|---|
+| A file or a directory | `send_path`, `open_send_path` | `bind_receiver` | Each file as soon as it is complete and its digest is right |
+| Bytes in memory, or a reader | `send_buffer`, `send_reader` | `bind_receiver` | As one file, after the end. The sender writes the bytes to its own disk first |
+| Bytes that you write one after another | `open_writer` | `bind_receiver` | As one file, after `finish` |
+| A stream that is read while it is written | `live_stream_sender`, then `open_writer` or `send_reader` | `live_stream_receiver`, then `open_reader` or `receive_into` | Piece by piece. A piece has at most 64 KiB, and the next one waits for its confirmation, so there is at most one per round trip |
+| The same, but the receiver connects to the sender | `live_pull_server` | `live_pull_client` | Piece by piece |
+| An upload that has to survive a restart of the sender (Unix) | `prepare_reader` or `open_checkpoint_writer`, then `send_checkpoint` | `bind_receiver` | As one file, after the end |
+
+The first three rows and the last use QUIC, the live streams use TLS over TCP. A live stream that has
+to continue after a lost connection has [its own guide](atp_live_resume.md).
+
+```rust
+use asupersync::Cx;
+use asupersync::net::atp::sdk::{NativeTransferClient, NativeTransferError};
+use asupersync::net::atp::transport_quic::QuicReceiveOptions;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+// `receiver` comes from `AtpSdk::authorized_native_receiver`. Takes one transfer.
+async fn receive_one(
+    cx: &Cx,
+    receiver: &NativeTransferClient,
+    listen: SocketAddr,
+    inbox: &Path,
+) -> Result<Vec<PathBuf>, NativeTransferError> {
+    let bound = receiver
+        .bind_receiver(cx, listen, inbox, QuicReceiveOptions::new())
+        .await?;
+    // With port 0 in `listen`, `bound.local_addr()` tells which one the sender needs.
+    Ok(bound.receive(cx).await?.committed_paths)
+}
+
+// `sender` comes from `AtpSdk::native_sender_with_identity`.
+async fn send_one(
+    cx: &Cx,
+    sender: &NativeTransferClient,
+    receiver: SocketAddr,
+    source: &Path,
+) -> Result<u64, NativeTransferError> {
+    // Returns after the receiver has confirmed that every file is in place.
+    Ok(sender.send_path(cx, receiver, source).await?.bytes_sent)
+}
+```
+
+- The files of a directory appear one by one. If a transfer fails, some of them can be in place.
+- The sender names no place at the receiver. The receiver chooses the folder, or the reader or
+  writer of a stream.
+- If the confirmation is lost, the sender gets an error although the files can be in place. The SDK
+  never sends again by itself. `send_checkpoint` wants to be told that a second attempt is all right
+  (`NativeCheckpointRetry`).
+- No setting limits the time of a whole transfer. Give the `Cx` a deadline, or cancel its task.
+
+**What does not work.** `AtpSdk::open_session` checks its options inside the program and contacts
+nobody. The transfer and stream methods of the session that it returns (`send_object`,
+`receive_object`, `create_writer` and others) refuse with
+[`ASUP-E701`](error_codes/ASUP-E701.md), and so does a transfer through a daemon.
+`TransferDestination::Object` has no counterpart: there is no store for objects.
 
 ## Proof Lanes
 

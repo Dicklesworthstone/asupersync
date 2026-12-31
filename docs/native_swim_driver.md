@@ -115,6 +115,9 @@ RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/asupersync-swim-drive
 RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/asupersync-swim-driver-validation cargo test -p asupersync --test swim_driver_native -- --nocapture
 ```
 
+Up to three tests of `runtime_abort_vs_cancel_semantics_audit` are red on `main` until
+`asupersync-bi2462.201` is decided. None of them is about membership.
+
 The implementation adds 13 focused unit tests and three real native loopback tests.
 They include exact-byte Pending retry, queue overflow, malformed/topology
 refusal, traffic floods, indirect probing through three actual state machines,

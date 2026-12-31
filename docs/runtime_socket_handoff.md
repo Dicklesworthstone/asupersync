@@ -207,6 +207,9 @@ RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR="$handoff_target" cargo ch
 RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR="$handoff_target" cargo clippy --all-targets -- -D warnings
 ```
 
+Up to three tests of `runtime_abort_vs_cancel_semantics_audit` are red on `main` until
+`asupersync-bi2462.201` is decided. None of them is about sockets.
+
 Capture the actual command, source commit, feature graph, remote admission,
 terminal exit and named test results. Reject a native lane with missing,
 ignored, filtered or zero tests. Re-run the preserved original reproduction

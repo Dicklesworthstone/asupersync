@@ -193,6 +193,9 @@ RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_native_par
   cargo test -p asupersync --locked --test runtime_abort_vs_cancel_semantics_audit -- --nocapture
 ```
 
+Up to three tests of `runtime_abort_vs_cancel_semantics_audit` are red on `main` until
+`asupersync-bi2462.201` is decided. None of them is about readiness.
+
 The readiness increment includes sixteen unit/lab tests and six native tests.
 Native current-thread/two-worker journeys withhold a real TCP handshake response
 until a socket read is witnessed Pending; cancel an independently parked observer

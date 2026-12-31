@@ -64,7 +64,7 @@ This document provides:
 
 | Capability | Tokio Equivalent | Status | Rationale | Evidence |
 |-----------|-----------------|--------|-----------|----------|
-| mpsc channel | tokio::sync::mpsc | F | Cancel-aware, bounded/unbounded, waker dedup | src/channel/mpsc.rs |
+| mpsc channel | tokio::sync::mpsc | F | Cancel-aware, bounded/unbounded, waker dedup. `Receiver::close` also revokes the permits that are out; `Receiver::close_gracefully` lets them send, as Tokio's `close` does | src/channel/mpsc.rs |
 | oneshot channel | tokio::sync::oneshot | F | Single-value channel with cancel detection | src/channel/oneshot.rs |
 | broadcast channel | tokio::sync::broadcast | F | Multi-producer multi-consumer with dedup | src/channel/broadcast.rs |
 | watch channel | tokio::sync::watch | F | Single-value observable with waker dedup | src/channel/watch.rs |
