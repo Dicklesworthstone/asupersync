@@ -1480,6 +1480,186 @@ fn region_cancel_deferred_queue_publishes_all_tasks_before_panic_isolated_wakers
     );
 }
 
+/// Gives `task` a cancel waker that locks the runtime state when it is woken.
+fn install_reentrant_cancel_waker(
+    shared: &Arc<ContendedMutex<RuntimeState>>,
+    state: &RuntimeState,
+    task: TaskId,
+    audit: &Arc<CancellationWakeAudit>,
+) {
+    let published = Arc::new(Mutex::new(Vec::new()));
+    let waker = reentrant_cancellation_waker(shared, &[], &published, audit, false);
+    let context = state
+        .task(task)
+        .and_then(|task| task.cx_inner.clone())
+        .expect("task cancellation context");
+    context.write().cancel_waker = Some(Arc::new(crate::types::task_context::CancelWaker::new(
+        waker,
+    )));
+}
+
+/// `state` has just cancelled `task` and is still locked: the waker must not
+/// have run yet, and must run once, with the lock free, when the batches of
+/// the state are dispatched.
+fn assert_cancel_wake_waits_for_unlock(
+    mut state: impl std::ops::DerefMut<Target = RuntimeState>,
+    task: TaskId,
+    audit: &CancellationWakeAudit,
+) {
+    assert_eq!(
+        audit.attempts.load(Ordering::SeqCst),
+        0,
+        "a cancel waker ran while the caller held the runtime state"
+    );
+    let batches = state.take_deferred_cancel_dispatches();
+    drop(state);
+    let mut named = false;
+    for batch in batches {
+        let (tasks, wakes) = batch.into_parts();
+        named |= tasks.iter().any(|(id, _priority)| *id == task);
+        wakes.dispatch();
+    }
+    assert!(named, "the cancelled task must be published to a scheduler");
+    assert_cancellation_wake_audit(audit);
+}
+
+/// 118ayd: the future of `Scope::region` is dropped by its caller, who holds the state.
+#[test]
+fn dropping_a_region_future_defers_reentrant_wakers_until_unlock() {
+    init_test("dropping_a_region_future_defers_reentrant_wakers_until_unlock");
+
+    let mut state = RuntimeState::new();
+    let root = state.create_root_region(Budget::INFINITE);
+    let shared = Arc::new(ContendedMutex::new("runtime_state", state));
+    let audit = Arc::new(CancellationWakeAudit::default());
+    let cx: crate::cx::Cx = crate::cx::Cx::new(root, TaskId::testing_default(), Budget::INFINITE);
+    let scope = crate::cx::Scope::<crate::types::policy::FailFast>::new(root, Budget::INFINITE);
+    let started = std::cell::Cell::new(None);
+
+    let mut state = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    {
+        let mut region = Box::pin(scope.region(
+            &mut state,
+            &cx,
+            crate::types::policy::FailFast,
+            |child, state| {
+                let (task, _handle) = state
+                    .create_task(child.region_id(), Budget::INFINITE, async {})
+                    .expect("create task in the child region");
+                install_reentrant_cancel_waker(&shared, state, task, &audit);
+                started.set(Some(task));
+                std::future::pending::<Outcome<(), _>>()
+            },
+        ));
+        let mut poll_cx = Context::from_waker(Waker::noop());
+        assert!(region.as_mut().poll(&mut poll_cx).is_pending());
+    }
+
+    let task = started.get().expect("the region started its task");
+    assert_cancel_wake_waits_for_unlock(state, task, &audit);
+    crate::test_complete!("dropping_a_region_future_defers_reentrant_wakers_until_unlock");
+}
+
+/// 118ayd: `AppHandle::stop` gets the locked state from its caller.
+#[test]
+fn stopping_an_app_defers_reentrant_wakers_until_unlock() {
+    init_test("stopping_an_app_defers_reentrant_wakers_until_unlock");
+
+    let mut state = RuntimeState::new();
+    let root = state.create_root_region(Budget::INFINITE);
+    let shared = Arc::new(ContendedMutex::new("runtime_state", state));
+    let audit = Arc::new(CancellationWakeAudit::default());
+    let cx = crate::cx::Cx::new(root, TaskId::testing_default(), Budget::INFINITE);
+    let worker = crate::supervision::ChildSpec::new(
+        "worker",
+        |scope: &crate::cx::Scope<'static, crate::types::policy::FailFast>,
+         state: &mut RuntimeState,
+         _cx: &crate::cx::Cx| {
+            state
+                .create_task(scope.region_id(), scope.budget(), async {})
+                .map(|(task, _handle)| task)
+        },
+    );
+
+    let mut state = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut app = crate::app::AppSpec::new("stopped")
+        .child(worker)
+        .start(&mut state, &cx, root)
+        .expect("start the app");
+    let task = app.supervisor().started[0].task_id;
+    install_reentrant_cancel_waker(&shared, &state, task, &audit);
+    app.stop(&mut state).expect("stop the app");
+
+    assert_cancel_wake_waits_for_unlock(state, task, &audit);
+    crate::test_complete!("stopping_an_app_defers_reentrant_wakers_until_unlock");
+}
+
+/// 118ayd: a supervisor whose second child does not start cancels the first.
+#[test]
+fn a_failed_supervisor_boot_defers_reentrant_wakers_until_unlock() {
+    init_test("a_failed_supervisor_boot_defers_reentrant_wakers_until_unlock");
+
+    let mut state = RuntimeState::new();
+    let root = state.create_root_region(Budget::INFINITE);
+    let shared = Arc::new(ContendedMutex::new("runtime_state", state));
+    let audit = Arc::new(CancellationWakeAudit::default());
+    let cx = crate::cx::Cx::new(root, TaskId::testing_default(), Budget::INFINITE);
+    let started = Arc::new(Mutex::new(None));
+    let first = {
+        let (shared, audit, started) = (
+            Arc::clone(&shared),
+            Arc::clone(&audit),
+            Arc::clone(&started),
+        );
+        crate::supervision::ChildSpec::new(
+            "first",
+            move |scope: &crate::cx::Scope<'static, crate::types::policy::FailFast>,
+                  state: &mut RuntimeState,
+                  _cx: &crate::cx::Cx| {
+                let (task, _handle) =
+                    state.create_task(scope.region_id(), scope.budget(), async {})?;
+                install_reentrant_cancel_waker(&shared, state, task, &audit);
+                *started.lock() = Some(task);
+                Ok(task)
+            },
+        )
+    };
+    let second = crate::supervision::ChildSpec::new(
+        "second",
+        |_scope: &crate::cx::Scope<'static, crate::types::policy::FailFast>,
+         _state: &mut RuntimeState,
+         _cx: &crate::cx::Cx| Err(SpawnError::RuntimeUnavailable),
+    )
+    .depends_on("first");
+
+    let mut state = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let refused = crate::supervision::SupervisorBuilder::new("refused")
+        .child(first)
+        .child(second)
+        .compile()
+        .expect("compile the supervisor")
+        .spawn(&mut state, &cx, root, Budget::INFINITE)
+        .expect_err("a required child did not start");
+    assert!(
+        matches!(
+            &refused,
+            crate::supervision::SupervisorSpawnError::ChildStartFailed { child, .. }
+                if child == "second"
+        ),
+        "{refused:?}"
+    );
+
+    let task = started.lock().expect("the first child started");
+    assert_cancel_wake_waits_for_unlock(state, task, &audit);
+    crate::test_complete!("a_failed_supervisor_boot_defers_reentrant_wakers_until_unlock");
+}
+
 #[test]
 fn sibling_cancel_defers_wakers_and_excludes_policy_child() {
     init_test("sibling_cancel_defers_wakers_and_excludes_policy_child");
