@@ -26,9 +26,12 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
+
+#[path = "support/test_dir.rs"]
+mod test_dir;
 
 mod live_reader {
     use super::*;
@@ -778,6 +781,601 @@ mod live_writer {
     }
 }
 
+/// Held while a child process starts, and by a test that binds an address again.
+///
+/// Until it executes its program, a child holds a copy of every open socket, so
+/// an address could stay taken after its owner here has closed it.
+fn no_child_starts() -> MutexGuard<'static, ()> {
+    static STARTING: Mutex<()> = Mutex::new(());
+    STARTING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One stream between two processes: this one reads, and this test program,
+/// started again, writes. The connection leads through a relay in this process,
+/// which can keep the reader's answers back, lose them, or reset both ends.
+mod two_processes {
+    use super::test_dir::TestDir;
+    use super::*;
+    use asupersync::net::atp::sdk::native_auth::live::{LiveStreamReader, LiveStreamWriter};
+    use std::future::poll_fn;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::thread::JoinHandle;
+
+    const ROLE: &str = "ASUP_LIVE_STREAM_SENDER_ROLE";
+    const ROOT: &str = "ASUP_LIVE_STREAM_SENDER_ROOT";
+    const REMOTE: &str = "ASUP_LIVE_STREAM_SENDER_REMOTE";
+
+    const EPOCH: usize = 1024;
+    const FIRST: usize = 5;
+    const WHOLE: usize = 64 * EPOCH + 17;
+    const PAUSE: Duration = Duration::from_millis(1);
+    /// How long a stream is watched for something that must not happen.
+    const QUIET: Duration = Duration::from_millis(300);
+
+    fn payload() -> Vec<u8> {
+        (0_u8..251).cycle().take(WHOLE).collect()
+    }
+
+    fn named(error: &LiveStreamError) -> String {
+        match error {
+            LiveStreamError::Io(error) => format!("{:?}", error.kind()),
+            error => error.to_string(),
+        }
+    }
+
+    /// Waits for something that another thread or process does.
+    async fn until(cx: &Cx, what: &str, mut seen: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !seen() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "did not happen: {what}"
+            );
+            asupersync::time::sleep(cx.now(), PAUSE).await;
+        }
+    }
+
+    // The two processes tell each other where they are by empty files.
+    fn mark(root: &Path, name: &str) {
+        std::fs::write(root.join(name), b"").unwrap();
+    }
+    async fn told(cx: &Cx, root: &Path, name: &str) {
+        until(cx, name, || root.join(name).exists()).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        /// Pass everything on.
+        Pass,
+        /// Keep the reader's answers here.
+        Keep,
+        /// Close both connections, and lose the answers that are still here.
+        Cut,
+        /// Reset both connections.
+        Reset,
+    }
+
+    struct Relayed {
+        told: Mutex<Step>,
+        seen: Mutex<Step>,
+        /// Bytes that the reader's side has answered.
+        answered: AtomicUsize,
+        /// Those of them that the writer's side has not got yet.
+        kept: AtomicUsize,
+    }
+
+    struct Relay {
+        address: SocketAddr,
+        state: Arc<Relayed>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Relay {
+        fn start(receiver: SocketAddr) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let state = Arc::new(Relayed {
+                told: Mutex::new(Step::Pass),
+                seen: Mutex::new(Step::Pass),
+                answered: AtomicUsize::new(0),
+                kept: AtomicUsize::new(0),
+            });
+            let shared = Arc::clone(&state);
+            let thread = std::thread::spawn(move || relay(&listener, receiver, &shared));
+            Self {
+                address,
+                state,
+                thread: Some(thread),
+            }
+        }
+
+        /// When this returns, the relay no longer takes the step before.
+        async fn tell(&self, cx: &Cx, step: Step) {
+            *self.state.told.lock().unwrap() = step;
+            until(cx, "the next step of the relay", || {
+                *self.state.seen.lock().unwrap() == step
+            })
+            .await;
+        }
+    }
+
+    impl Drop for Relay {
+        fn drop(&mut self) {
+            *self.state.told.lock().unwrap() = Step::Cut;
+            let ended = self.thread.take().unwrap().join();
+            assert!(ended.is_ok() || std::thread::panicking());
+        }
+    }
+
+    fn relay(listener: &TcpListener, receiver: SocketAddr, state: &Relayed) {
+        let next = || {
+            let step = *state.told.lock().unwrap();
+            *state.seen.lock().unwrap() = step;
+            step
+        };
+        let sender = loop {
+            if next() == Step::Cut {
+                return;
+            }
+            match listener.accept() {
+                Ok((sender, _)) => break sender,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(PAUSE);
+                }
+                Err(error) => panic!("relay: {error}"),
+            }
+        };
+        let receiver = TcpStream::connect(receiver).unwrap();
+        for side in [&sender, &receiver] {
+            side.set_nonblocking(true).unwrap();
+            side.set_nodelay(true).unwrap();
+        }
+        let (mut data, mut answers) = (OneWay::default(), OneWay::default());
+        while !(data.passed_on && answers.ended && answers.passed_on) {
+            let step = next();
+            if step == Step::Reset {
+                for side in [&sender, &receiver] {
+                    socket2::SockRef::from(side)
+                        .set_linger(Some(Duration::ZERO))
+                        .unwrap();
+                }
+            }
+            if matches!(step, Step::Cut | Step::Reset) {
+                return;
+            }
+            let mut moved = data.fetch(&sender);
+            moved |= data.deliver(&receiver);
+            moved |= answers.fetch(&receiver);
+            state.answered.store(answers.fetched, Ordering::SeqCst);
+            if step == Step::Pass {
+                moved |= answers.deliver(&sender);
+            }
+            state.kept.store(answers.waiting.len(), Ordering::SeqCst);
+            if !moved {
+                std::thread::sleep(PAUSE);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct OneWay {
+        waiting: Vec<u8>,
+        fetched: usize,
+        ended: bool,
+        passed_on: bool,
+    }
+
+    impl OneWay {
+        fn fetch(&mut self, mut from: &TcpStream) -> bool {
+            if self.ended {
+                return false;
+            }
+            let mut bytes = [0; 4096];
+            match from.read(&mut bytes) {
+                Ok(count) if count > 0 => {
+                    self.waiting.extend_from_slice(&bytes[..count]);
+                    self.fetched += count;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return false,
+                _ => self.ended = true,
+            }
+            true
+        }
+
+        fn deliver(&mut self, mut to: &TcpStream) -> bool {
+            if self.passed_on || (self.waiting.is_empty() && !self.ended) {
+                return false;
+            }
+            if self.waiting.is_empty() {
+                // Fails if that side is gone, and then there is nothing to tell it.
+                let _ = to.shutdown(Shutdown::Write);
+                self.passed_on = true;
+                return true;
+            }
+            match to.write(&self.waiting) {
+                Ok(count) => drop(self.waiting.drain(..count)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(_) => {
+                    self.waiting.clear();
+                    self.passed_on = true;
+                }
+            }
+            true
+        }
+    }
+
+    /// This test program again, as the process that writes one stream.
+    struct Sending {
+        child: Child,
+        root: PathBuf,
+    }
+
+    impl Sending {
+        fn start(test: &str, role: &str, root: &Path, remote: SocketAddr) -> Self {
+            let _starting = no_child_starts();
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(ROLE, role)
+                .env(ROOT, root)
+                .env(REMOTE, remote.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap();
+            Self {
+                child,
+                root: root.to_path_buf(),
+            }
+        }
+
+        fn has_ended(&mut self) -> bool {
+            let Some(status) = self.child.try_wait().unwrap() else {
+                return false;
+            };
+            assert!(status.success(), "the sending process failed: {status}");
+            true
+        }
+
+        async fn marks(&mut self, cx: &Cx, name: &str) {
+            let path = self.root.join(name);
+            until(cx, name, || {
+                let there = path.exists();
+                assert!(
+                    there || !self.has_ended() || path.exists(),
+                    "the sending process ended before: {name}"
+                );
+                there
+            })
+            .await;
+        }
+
+        fn kill(&mut self) {
+            self.child.kill().unwrap();
+            self.child.wait().unwrap();
+        }
+
+        fn receipt(root: &Path) -> serde_json::Value {
+            let receipt = std::fs::read(root.join("sender.json")).unwrap();
+            let receipt: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
+            assert_ne!(receipt["pid"], std::process::id());
+            receipt
+        }
+    }
+
+    impl Drop for Sending {
+        fn drop(&mut self) {
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
+
+    /// The whole life of the sending process. In any other process, nothing.
+    fn was_the_sender() -> bool {
+        let Ok(role) = std::env::var(ROLE) else {
+            return false;
+        };
+        let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+        let remote = std::env::var(REMOTE).unwrap().parse().unwrap();
+        let work = root.clone();
+        let receipt = run(2, async move { send_as(&role, &work, remote).await });
+        std::fs::write(root.join("sender.json"), receipt.to_string()).unwrap();
+        true
+    }
+
+    async fn flush_is_parked(writer: &mut LiveStreamWriter) -> bool {
+        poll_fn(|ctx| Poll::Ready(Pin::new(&mut *writer).poll_flush(ctx).is_pending())).await
+    }
+
+    async fn send_as(role: &str, root: &Path, remote: SocketAddr) -> serde_json::Value {
+        let cx = Cx::current().unwrap();
+        let scope = cx.scope();
+        let mut limits = config(EPOCH, WHOLE as u64);
+        limits.operation_timeout =
+            Duration::from_secs(if role == "proof withheld" { 10 } else { 60 });
+        let send = sender(limits);
+        let payload = payload();
+        let mut writer = send.open_writer(&cx, &scope, remote).unwrap();
+        told(&cx, root, "say the first").await;
+        writer.write_all(&payload[..FIRST]).await.unwrap();
+        writer.flush().await.unwrap();
+        mark(root, "the first is acknowledged");
+        told(&cx, root, "say more").await;
+        if matches!(role, "cancelled" | "reset" | "killed") {
+            let next = &payload[FIRST..FIRST + EPOCH];
+            writer.write_all(next).await.unwrap();
+            assert!(flush_is_parked(&mut writer).await);
+            mark(root, "the flush is parked");
+            if role == "cancelled" {
+                told(&cx, root, "the epoch has arrived").await;
+                assert!(flush_is_parked(&mut writer).await);
+                let reason = CancelReason::user("the sender gives up");
+                let ended = writer.cancel_and_wait(reason.clone()).await;
+                assert!(
+                    matches!(&ended.as_ref().unwrap().outcome, Err(LiveStreamError::Cancelled(Some(actual))) if *actual == reason),
+                    "{ended:?}"
+                );
+            } else {
+                let error = writer.flush().await.expect_err("nobody acknowledged it");
+                assert_eq!(error.kind(), io::ErrorKind::ConnectionReset, "{error}");
+            }
+        } else {
+            let mut given = FIRST;
+            let mut queue_was_full = false;
+            while given < WHOLE {
+                given += poll_fn(|ctx| {
+                    let written = Pin::new(&mut writer).poll_write(ctx, &payload[given..]);
+                    // One epoch waits for its acknowledgement and one in the queue.
+                    let waiting = writer.accepted_bytes() - writer.acknowledged_bytes();
+                    if written.is_pending() && waiting == 2 * EPOCH as u64 && !queue_was_full {
+                        queue_was_full = true;
+                        mark(root, "the queue is full");
+                    }
+                    written.map(Result::unwrap)
+                })
+                .await;
+            }
+            writer.flush().await.unwrap();
+            mark(root, "all is acknowledged");
+            told(&cx, root, "finish").await;
+            let _ = writer.finish().await;
+            mark(root, "closed");
+        }
+        assert_eq!(send.active_streams(), 0);
+        let report = writer.terminal().unwrap().as_ref().unwrap();
+        let (receipt, error) = match &report.outcome {
+            Ok(receipt) => (Some(format!("{receipt:?}")), None),
+            Err(error) => (None, Some(named(error))),
+        };
+        let prefix = report.prefix.as_ref().unwrap().bytes;
+        serde_json::json!({
+            "pid": std::process::id(),
+            "receipt": receipt,
+            "error": error,
+            "prefix": prefix,
+            "accepted": writer.accepted_bytes(),
+            "acknowledged": writer.acknowledged_bytes(),
+            "queue_high_water": writer.buffer_high_water(),
+        })
+    }
+
+    struct Receiving {
+        receive: LiveStreamReceiver,
+        reader: LiveStreamReader,
+        relay: Relay,
+        sending: Sending,
+        got: Vec<u8>,
+    }
+
+    /// A stream without data whose sender is still there has not ended.
+    async fn assert_silent(cx: &Cx, reader: &mut LiveStreamReader) {
+        let mut byte = [0; 1];
+        let early = asupersync::time::timeout(cx.now(), QUIET, reader.read(&mut byte)).await;
+        assert!(early.is_err(), "a silent stream gave {early:?}");
+        assert!(reader.terminal().is_none());
+    }
+
+    /// Starts one stream and reads its first bytes. The sender is silent before
+    /// them, and after them until it is told to say more.
+    async fn begin(cx: &Cx, test: &str, role: &str, root: &Path) -> Receiving {
+        let mut limits = config(EPOCH, WHOLE as u64);
+        limits.operation_timeout = Duration::from_secs(60);
+        let receive = receiver(limits);
+        let listener = receive
+            .bind(cx, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let relay = Relay::start(listener.local_addr().unwrap());
+        let mut reader = listener.open_reader(cx, &cx.scope()).unwrap();
+        let mut sending = Sending::start(test, role, root, relay.address);
+        until(cx, "an answer to the sender", || {
+            assert!(!sending.has_ended(), "the sending process sent nothing");
+            relay.state.answered.load(Ordering::SeqCst) > 0
+        })
+        .await;
+        assert_silent(cx, &mut reader).await;
+        mark(root, "say the first");
+        let mut got = vec![0; FIRST];
+        reader.read_exact(&mut got).await.unwrap();
+        sending.marks(cx, "the first is acknowledged").await;
+        assert_silent(cx, &mut reader).await;
+        mark(root, "say more");
+        Receiving {
+            receive,
+            reader,
+            relay,
+            sending,
+            got,
+        }
+    }
+
+    /// Reads slowly to the end and gives the receipt. Until the relay is told
+    /// otherwise, the sender has everything acknowledged but the end.
+    async fn read_all(cx: &Cx, root: &Path, stream: &mut Receiving) -> String {
+        let Receiving {
+            reader,
+            relay,
+            sending,
+            got,
+            ..
+        } = stream;
+        sending.marks(cx, "the queue is full").await;
+        until(cx, "the second epoch", || reader.buffered_bytes() == EPOCH).await;
+        assert_eq!(reader.received_bytes(), (FIRST + EPOCH) as u64);
+        let mut size = 1;
+        while got.len() < WHOLE - 1 {
+            let mut part = vec![0; size.min(WHOLE - 1 - got.len())];
+            let count = reader.read(&mut part).await.unwrap();
+            assert!(count > 0, "ended after {} of {WHOLE} bytes", got.len());
+            got.extend_from_slice(&part[..count]);
+            size = size % 700 + 97;
+            asupersync::time::sleep(cx.now(), PAUSE).await;
+        }
+        asupersync::time::sleep(cx.now(), QUIET).await;
+        assert!(
+            !root.join("all is acknowledged").exists(),
+            "a flush ended before the last byte was read"
+        );
+        let mut last = [0; 1];
+        reader.read_exact(&mut last).await.unwrap();
+        got.extend_from_slice(&last);
+        assert_eq!(reader.buffer_high_water(), EPOCH);
+        sending.marks(cx, "all is acknowledged").await;
+        relay.tell(cx, Step::Keep).await;
+        mark(root, "finish");
+        assert_eq!(reader.read(&mut last).await.unwrap(), 0);
+        let report = reader.terminal().unwrap().as_ref().unwrap();
+        let receipt = report.outcome.as_ref().unwrap();
+        let digest: [u8; 32] = Sha256::digest(payload()).into();
+        assert_eq!(receipt.source_sha256, digest);
+        let kept = &relay.state.kept;
+        until(cx, "the proof", || kept.load(Ordering::SeqCst) > 0).await;
+        asupersync::time::sleep(cx.now(), QUIET).await;
+        assert!(
+            !root.join("closed").exists(),
+            "the sender closed without the final acknowledgement"
+        );
+        format!("{receipt:?}")
+    }
+
+    #[test]
+    fn a_hesitant_sender_and_a_slow_reader_lose_nothing_and_close_with_the_proof() {
+        const TEST: &str = "two_processes::a_hesitant_sender_and_a_slow_reader_lose_nothing_and_close_with_the_proof";
+        if was_the_sender() {
+            return;
+        }
+        for role in ["delivered", "proof withheld", "proof lost"] {
+            let root = TestDir::new("live-stream-");
+            let work = root.to_path_buf();
+            let received = run(2, async move {
+                let cx = Cx::current().unwrap();
+                let mut stream = begin(&cx, TEST, role, &work).await;
+                let receipt = read_all(&cx, &work, &mut stream).await;
+                assert!(stream.got == payload(), "other bytes than were sent");
+                match role {
+                    "delivered" => stream.relay.tell(&cx, Step::Pass).await,
+                    "proof lost" => stream.relay.tell(&cx, Step::Cut).await,
+                    _ => {}
+                }
+                until(&cx, "the end of the sending process", || {
+                    stream.sending.has_ended()
+                })
+                .await;
+                assert_eq!(stream.receive.active_streams(), 0);
+                receipt
+            });
+            let sender = Sending::receipt(&root);
+            println!("{role}: the sender says {sender}");
+            assert_eq!(sender["accepted"], WHOLE);
+            assert_eq!(sender["acknowledged"], WHOLE);
+            assert_eq!(sender["prefix"], WHOLE);
+            assert_eq!(sender["queue_high_water"], EPOCH);
+            // The reader has its whole stream each time. Without the proof, the
+            // sender must not claim that.
+            let (receipt, error) = match role {
+                "delivered" => (Some(received), None),
+                "proof lost" => (None, Some("UnexpectedEof")),
+                _ => (None, Some("live stream timeout during final proof")),
+            };
+            assert_eq!(sender["receipt"].as_str(), receipt.as_deref(), "{role}");
+            assert_eq!(sender["error"].as_str(), error, "{role}");
+        }
+    }
+
+    #[test]
+    fn a_connection_that_breaks_inside_a_flush_is_an_error_on_both_sides() {
+        const TEST: &str =
+            "two_processes::a_connection_that_breaks_inside_a_flush_is_an_error_on_both_sides";
+        if was_the_sender() {
+            return;
+        }
+        for role in ["cancelled", "reset", "killed"] {
+            let root = TestDir::new("live-stream-");
+            let work = root.to_path_buf();
+            run(2, async move {
+                let cx = Cx::current().unwrap();
+                let mut stream = begin(&cx, TEST, role, &work).await;
+                let reader = &mut stream.reader;
+                stream.sending.marks(&cx, "the flush is parked").await;
+                until(&cx, "the second epoch", || reader.buffered_bytes() == EPOCH).await;
+                match role {
+                    "cancelled" => mark(&work, "the epoch has arrived"),
+                    "reset" => stream.relay.tell(&cx, Step::Reset).await,
+                    _ => stream.sending.kill(),
+                }
+                if role != "killed" {
+                    until(&cx, "the end of the sending process", || {
+                        stream.sending.has_ended()
+                    })
+                    .await;
+                }
+                // What had arrived is still there; what follows is no end.
+                let error = reader
+                    .read_to_end(&mut stream.got)
+                    .await
+                    .expect_err("a broken stream has not ended");
+                assert!(stream.got == payload()[..FIRST + EPOCH]);
+                let broken = if role == "reset" {
+                    io::ErrorKind::ConnectionReset
+                } else {
+                    io::ErrorKind::UnexpectedEof
+                };
+                assert_eq!(error.kind(), broken, "{role}: {error}");
+                let report = reader.terminal().unwrap().as_ref().unwrap();
+                let outcome = report.outcome.as_ref().unwrap_err();
+                assert_eq!(named(outcome), format!("{broken:?}"), "{role}");
+                let arrived = (FIRST + EPOCH) as u64;
+                assert_eq!(report.prefix.as_ref().unwrap().bytes, arrived);
+                assert_eq!(report.sink_written_bytes, arrived);
+                assert_eq!(stream.receive.active_streams(), 0);
+            });
+            if role == "killed" {
+                assert!(!root.join("sender.json").exists());
+                continue;
+            }
+            let sender = Sending::receipt(&root);
+            println!("{role}: the sender says {sender}");
+            // The reader has more than the sender knows to be there.
+            assert_eq!(sender["accepted"], FIRST + EPOCH);
+            assert_eq!(sender["acknowledged"], FIRST);
+            assert_eq!(sender["prefix"], FIRST);
+            assert_eq!(sender["receipt"].as_str(), None, "{role}");
+            let error = sender["error"].as_str().unwrap();
+            if role == "reset" {
+                assert_eq!(error, "ConnectionReset");
+            } else {
+                assert!(error.starts_with("live stream cancelled"), "{error}");
+            }
+        }
+    }
+}
+
 fn fixtures() -> serde_json::Value {
     serde_json::from_str(include_str!("fixtures/atp_native_auth_identities.json")).unwrap()
 }
@@ -1302,6 +1900,7 @@ fn live_authentication_failure_cannot_poll_a_source_or_touch_a_sink() {
 
 #[test]
 fn live_capacity_is_reserved_before_enqueue_and_rejected_work_has_no_io() {
+    let _no_child_starts = no_child_starts();
     run(1, async {
         let cx = Cx::current().unwrap();
         let scope = cx.scope();
