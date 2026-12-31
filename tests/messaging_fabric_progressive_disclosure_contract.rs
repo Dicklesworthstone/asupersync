@@ -104,8 +104,17 @@ fn messaging_root_keeps_legacy_integrations_visible_alongside_fabric() {
     let lib_rs = read_repo_file("src/lib.rs");
 
     assert!(
-        cargo_toml.contains("messaging-fabric = []"),
+        cargo_toml.contains("\nmessaging-fabric = ["),
         "expected Cargo.toml to declare the native fabric feature gate"
+    );
+    let default_features = cargo_toml
+        .split_once("\ndefault = [")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(features, _)| features)
+        .expect("expected Cargo.toml to list its default features");
+    assert!(
+        !default_features.contains("messaging-fabric"),
+        "the native fabric is opt-in, but it is a default feature: {default_features}"
     );
     assert!(
         cargo_toml.contains("\"messaging-fabric\""),
