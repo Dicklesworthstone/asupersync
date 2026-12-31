@@ -66,7 +66,10 @@ pub struct PoolConfig {
     pub max_total_connections: usize,
     /// How long an idle connection is kept before eviction.
     pub idle_timeout: Duration,
-    /// How often to run the idle connection cleanup.
+    /// The least time between two cleanups by [`Pool::try_acquire`], which
+    /// removes the connections that were idle for [`Self::idle_timeout`]. No
+    /// task runs at this interval. `HttpClient` does not depend on it: it
+    /// cleans up each time a request asks for a connection.
     pub cleanup_interval: Duration,
 }
 

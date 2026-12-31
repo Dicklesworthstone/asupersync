@@ -995,7 +995,8 @@ impl HttpClientBuilder {
         self
     }
 
-    /// Sets cleanup interval for idle pooled connections.
+    /// Sets [`PoolConfig::cleanup_interval`]. This client does not depend on it:
+    /// it removes expired connections each time a request asks for one.
     #[must_use]
     pub fn cleanup_interval(mut self, interval: std::time::Duration) -> Self {
         self.config.pool_config.cleanup_interval = interval;
