@@ -505,6 +505,11 @@ mod managed_execution {
         }
 
         /// Bind an actor or job to a retained, explicitly restartable factory.
+        ///
+        /// A startup job that has to run only once needs
+        /// [`Transient`](ManagedRestartMode::Transient) or
+        /// [`Temporary`](ManagedRestartMode::Temporary):
+        /// [`Permanent`](ManagedRestartMode::Permanent) starts it again after a success.
         #[must_use]
         pub fn worker(
             name: impl Into<String>,
@@ -549,6 +554,7 @@ mod managed_execution {
         /// The view is physically limited to the service/entry-point resource
         /// union. Its handles remain shared across supervised generations.
         /// Per-invocation budgets, authority and drain behavior are unchanged.
+        /// `mode` has the same meaning for a startup job as in [`worker`](Self::worker).
         #[must_use]
         pub fn worker_with_resources<F, Fut>(
             name: impl Into<String>,

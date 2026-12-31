@@ -9,7 +9,11 @@ use crate::net::atp::protocol::{
 };
 use std::sync::Arc;
 
-/// High-level session handle for ATP transfers.
+/// A session that this program has negotiated with itself, see [`AtpSdk::open_session`].
+///
+/// It has no connection to a peer: its transfer and stream methods refuse with
+/// [`ProtocolError::NotImplemented`]. With the feature `tls`,
+/// `AtpSdk::native_sender_with_identity` and `AtpSdk::live_stream_sender` reach a real peer.
 #[derive(Debug, Clone)]
 pub struct AtpSession {
     /// Underlying negotiated session.
@@ -134,7 +138,17 @@ impl SessionOptions {
 }
 
 impl AtpSdk {
-    /// Open a new ATP session with the specified peer.
+    /// Negotiate a session inside this program, without contacting the peer.
+    ///
+    /// In [`SdkMode::InProcess`] both sides of the handshake run here, with the features,
+    /// grants and capabilities of `options`. A success says that these fit together. It says
+    /// nothing about the peer: whether it exists, who it is, or what it allows.
+    ///
+    /// # Errors
+    ///
+    /// Refuses options that do not fit together. In [`SdkMode::DaemonDelegated`] it always
+    /// refuses: with `DaemonOffline` if nothing listens at the endpoint, and with
+    /// [`ProtocolError::NotImplemented`] if something does.
     pub async fn open_session(&self, cx: &Cx, options: SessionOptions) -> AtpOutcome<AtpSession> {
         match &self.mode {
             SdkMode::InProcess => self.open_session_in_process(cx, options).await,

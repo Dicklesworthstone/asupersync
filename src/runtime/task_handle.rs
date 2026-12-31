@@ -1083,6 +1083,12 @@ impl<T> TaskHandle<T> {
     /// The closed-channel case matters for drop semantics: dropping an
     /// unpolled join future should not stamp an abort reason onto a task
     /// that has already terminated and closed its join channel.
+    ///
+    /// Since 0.6.0 the answer changes to true only when the runtime has also
+    /// removed the task's own bookkeeping, a moment after the task's last poll.
+    /// Something the task did just before it ended, such as sending on a
+    /// channel, can therefore be visible earlier than this. To wait for the end
+    /// of a task, use [`join`](Self::join).
     #[inline]
     #[must_use]
     pub fn is_finished(&self) -> bool {
@@ -1295,7 +1301,8 @@ impl<T> TaskHandle<T> {
     /// # Returns
     ///
     /// - `Ok(Some(result))` if the task has completed
-    /// - `Ok(None)` if the task is still running
+    /// - `Ok(None)` if the task is still running, or if it has just ended and the
+    ///   runtime has not removed its bookkeeping yet (see [`is_finished`](Self::is_finished))
     /// - `Err(JoinError)` if the task was cancelled or panicked
     /// - `Err(JoinError::PolledAfterCompletion)` if a terminal result was already consumed
     #[inline]
