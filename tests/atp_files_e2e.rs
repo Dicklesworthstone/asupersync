@@ -1334,6 +1334,13 @@ mod changed_chunks_and_donors {
             }
         }
 
+        /// The bytes of the sender that came after `start`.
+        pub(super) fn since(&self, start: Instant) -> usize {
+            let arrivals = self.arrivals.lock().unwrap();
+            let late = arrivals.iter().filter(|&&(at, _)| at > start);
+            late.map(|&(_, length)| length).sum()
+        }
+
         /// All bytes of the sender, and the most of them that came within `DELAY`.
         pub(super) fn finish(mut self) -> (usize, usize) {
             self.stopped.store(true, Ordering::Relaxed);
@@ -2524,10 +2531,22 @@ mod repeats {
         let (mut receiver, address) = transfer.receive();
         let (sender, recorder) = transfer.half_way(address);
         end(&mut receiver);
+        let killed = Instant::now();
         let saved = transfer.saved();
         // The sender finds out by itself, and not only after minutes.
         sender.fail();
+        let to_nobody = recorder.since(killed);
         let first = recorder.finish().0;
+        // Until then it asks whether somebody is there, and does not repeat the window without
+        // end (br-asupersync-bi2462.319). Before the kill it may have had to: an answer that
+        // waits for a slow disk looks like a lost one.
+        assert!(to_nobody < PART, "{to_nobody} of {first} bytes to nobody");
+        let observed = json!({"transport": "quic", "bytes_to_nobody": to_nobody});
+        INTERRUPTED.row(
+            &format!("{what}: the sender without a receiver"),
+            &observed,
+            started,
+        );
         let (mut receiver, address) = transfer.receive();
         let again = transfer.completes(&mut receiver, address, 1);
         receiver.finish();

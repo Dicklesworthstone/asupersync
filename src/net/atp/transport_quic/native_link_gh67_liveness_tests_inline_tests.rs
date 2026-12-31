@@ -736,6 +736,45 @@ fn stream_pto_budget_counts_consecutive_silent_windows() {
     assert_eq!(stream_pto_attempts_after_pump(u32::MAX, 0), u32::MAX);
 }
 
+/// br-asupersync-bi2462.319: the window is repeated a few times, however long
+/// the probe timeout of the path is. Then a peer that says nothing gets probes,
+/// and its first packet, whatever is in it, gives it the window back.
+#[test]
+fn a_silent_peer_gets_probes_until_its_next_packet() {
+    block_on(async {
+        let cx = Cx::for_testing();
+        let config = QuicConfig::default();
+        let (mut client, mut server) = established_loopback_links(&cx, &config).await;
+        let window = QUIC_SOURCE_STREAM_PTO_RETRANSMIT_MAX_PACKETS;
+        let probe = QUIC_SOURCE_STREAM_FAST_RETRANSMIT_MAX_PACKETS;
+        assert!(probe < window);
+
+        for _ in 0..MAX_UNANSWERED_WINDOW_RESENDS {
+            assert!(!client.peer_is_silent());
+            assert_eq!(client.window_resend_packet_cap(), window);
+            client.note_window_resend();
+        }
+        assert!(client.peer_is_silent());
+        assert_eq!(client.window_resend_packet_cap(), probe);
+        client.note_window_resend();
+        assert_eq!(
+            client.window_resend_packet_cap(),
+            probe,
+            "a probe does not start the count again"
+        );
+
+        server.conn.queue_ping(&cx).unwrap();
+        assert!(server.flush(&cx).await.unwrap() > 0);
+        let answered = client
+            .pump_inbound_for(&cx, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert!(answered > 0, "the ping of the peer arrives");
+        assert!(!client.peer_is_silent());
+        assert_eq!(client.window_resend_packet_cap(), window);
+    });
+}
+
 #[test]
 fn local_work_keep_alive_fires_once_per_cadence() {
     let start = Instant::now();

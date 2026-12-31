@@ -3814,6 +3814,103 @@ fn real_udp_quic_transfer_outlasts_a_disk_that_stands_still() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// br-asupersync-bi2462.319: a receiver that says nothing gets probes, not the window again and
+/// again.
+///
+/// A sender that waited for credit repeated up to 256 packets after every 200 ms of silence, and
+/// its backoff did not count. When its receiver was killed halfway through a file of 16 MiB, it
+/// sent another 27 to 184 MB to nobody before it gave up. Here every answer of the receiver gets
+/// lost for 8 s once the transfer is under way. Then the path is whole again, and the transfer has
+/// to end well.
+#[test]
+fn real_udp_quic_sender_only_probes_a_receiver_that_says_nothing() {
+    const SILENCE: Duration = Duration::from_secs(8);
+    const BYTES: usize = 16 * 1024 * 1024;
+
+    let src = tempfile::tempdir().expect("src dir");
+    let dst = tempfile::tempdir().expect("dst dir");
+    let source = src.path().join("payload.bin");
+    let payload: Vec<u8> = (0..BYTES)
+        .map(|i| (i.wrapping_mul(31).wrapping_add(i / 509) % 251) as u8)
+        .collect();
+    std::fs::write(&source, &payload).expect("write source");
+    let mut cfg = transport_authenticated_configs();
+    cfg.send.round0_loss_target = 0.001;
+    cfg.recv.round0_loss_target = 0.001;
+    cfg.recv.accept_timeout = Duration::from_secs(120);
+
+    let lost = Arc::new(AtomicU64::new(0));
+    let started = Instant::now();
+    let (send, recv, sent) = block_on(async {
+        let cx = Cx::for_testing();
+        let endpoint = bind_server_endpoint(&cx, "127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind server endpoint");
+        let (count, inbox) = (Arc::clone(&lost), dst.path().to_path_buf());
+        let mut silent_since = None;
+        let proxy = CountingUdpProxy::spawn_with_filter(endpoint.local_addr(), None, move || {
+            // The receiver makes its staging directory when it has the manifest.
+            let accepted = || {
+                std::fs::read_dir(&inbox).is_ok_and(|mut entries| {
+                    entries.any(|entry| {
+                        entry.is_ok_and(|entry| {
+                            let name = entry.file_name();
+                            name.to_string_lossy().starts_with(".atp-quic-staging")
+                        })
+                    })
+                })
+            };
+            if silent_since.is_none() && accepted() {
+                silent_since = Some(Instant::now());
+            }
+            let arrives = silent_since.is_none_or(|since: Instant| since.elapsed() >= SILENCE);
+            if !arrives {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            arrives
+        });
+        let (send, recv) = zip(
+            send_path_with_options(
+                &cx,
+                proxy.addr,
+                &source,
+                cfg.send,
+                "atp-quic-client",
+                QuicSendOptions::new(),
+            ),
+            receive_on_endpoint_with_options(
+                &cx,
+                endpoint,
+                dst.path(),
+                &cfg.recv,
+                "atp-quic-server",
+                QuicReceiveOptions::new(),
+            ),
+        )
+        .await;
+        (send, recv, proxy.sent.load(Ordering::Relaxed))
+    });
+    let (took, lost) = (started.elapsed(), lost.load(Ordering::Relaxed));
+    println!("silent receiver: sent {sent} bytes for {BYTES}, {lost} answers lost, {took:?}");
+
+    let send = send.unwrap_or_else(|error| panic!("the sender gave up: {error}; {recv:?}"));
+    assert!(recv.expect("the receiver commits").committed);
+    assert!(send.receipt.committed && send.receipt.sha_ok && send.receipt.merkle_ok);
+    assert_eq!(send.symbols_sent, 0, "the source stream is under test");
+    assert!(
+        lost > 0 && took >= SILENCE,
+        "the receiver was never silent: {lost} answers lost, {took:?}"
+    );
+    // The file, three copies of a window of at most 2 MiB, and the probes.
+    assert!(
+        sent < (BYTES + BYTES / 2) as u64,
+        "{sent} bytes on the wire for a file of {BYTES}"
+    );
+    let arrived = std::fs::read(dst.path().join("payload.bin")).expect("read committed");
+    assert!(arrived == payload, "committed bytes must match the source");
+    assert_no_staging_residue(dst.path());
+}
+
 /// Regression for br-asupersync-u6m3dy: an undecryptable UDP packet arriving
 /// alone in an inbound pump turn must be dropped per QUIC without consuming
 /// the idle allowance. Before the fix, `pump_inbound_for` returned `Ok(0)`

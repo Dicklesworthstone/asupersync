@@ -1440,8 +1440,15 @@ const QUIC_SOURCE_STREAM_FAST_RETRANSMIT_BURST_MAX_PACKETS: usize = 64;
 /// to the ack-gap burst ceiling via `QuicLink::stall_retransmit_packet_cap`
 /// (asupersync-9bb6pt: an unconditional 256-packet drain every proof-wait
 /// stall interval re-sent ~311 frames per storm to a receiver that was still
-/// draining the previous storm).
+/// draining the previous storm). The two loops use it as well only while the
+/// peer answers, see `QuicLink::window_resend_packet_cap`.
 const QUIC_SOURCE_STREAM_PTO_RETRANSMIT_MAX_PACKETS: usize = 256;
+/// How often the window may be repeated to a peer from which nothing at all
+/// comes back. After that the sender only probes. This counts copies and not
+/// time: the admission gate repeats the window every [`SOURCE_STREAM_PTO`],
+/// and three probe timeouts of [`APP_LOSS_STALL_PTO_MAX`] would have room for
+/// ten times as many copies (br-asupersync-bi2462.319).
+const MAX_UNANSWERED_WINDOW_RESENDS: u32 = 3;
 /// Doublings from [`QUIC_SOURCE_STREAM_FAST_RETRANSMIT_MAX_PACKETS`] to the
 /// proof wait's ceiling, [`QUIC_SOURCE_STREAM_FAST_RETRANSMIT_BURST_MAX_PACKETS`]
 /// (8 << 3 = 64): a silent proof wait never re-sends more per expiry than the
@@ -3417,6 +3424,11 @@ pub struct QuicLink {
     /// not flooded with copies of everything in flight on the very first
     /// expiry; real ACK progress resets it (asupersync-9bb6pt).
     stall_silent_drains: u32,
+    /// How often the flush loop or the admission gate has repeated the window
+    /// since the last packet of the peer. Every packet of the peer clears it,
+    /// so a lossy path that still answers never counts as silent
+    /// (br-asupersync-bi2462.319).
+    unanswered_window_resends: u32,
     /// Sender-side limiter telemetry (br-asupersync-bi2462.2).
     ///
     /// Stall reasons with held time, cwnd and in-flight peaks,
@@ -3807,6 +3819,7 @@ impl QuicLink {
     }
 
     fn mark_peer_activity(&mut self) {
+        self.unanswered_window_resends = 0;
         self.beacons.mark_peer_activity(Instant::now());
     }
 
@@ -4337,6 +4350,29 @@ impl QuicLink {
     /// ACK progress since the previous one.
     fn note_stall_retransmit_drain(&mut self) {
         self.stall_silent_drains = self.stall_silent_drains.saturating_add(1);
+    }
+
+    /// Record that the flush loop or the admission gate repeated the window.
+    fn note_window_resend(&mut self) {
+        self.unanswered_window_resends = self.unanswered_window_resends.saturating_add(1);
+    }
+
+    /// Whether the window was repeated [`MAX_UNANSWERED_WINDOW_RESENDS`] times
+    /// without one packet from the peer: it is gone, stopped, or cut off. More
+    /// copies of the window cannot help it, and a receiver that comes back
+    /// finds in its socket what was sent before.
+    fn peer_is_silent(&self) -> bool {
+        self.unanswered_window_resends >= MAX_UNANSWERED_WINDOW_RESENDS
+    }
+
+    /// How many packets one stall expiry of the flush loop or of the admission
+    /// gate may repeat: the window, and a probe for a silent peer.
+    fn window_resend_packet_cap(&self) -> usize {
+        if self.peer_is_silent() {
+            QUIC_SOURCE_STREAM_FAST_RETRANSMIT_MAX_PACKETS
+        } else {
+            QUIC_SOURCE_STREAM_PTO_RETRANSMIT_MAX_PACKETS
+        }
     }
 
     /// Drain all currently-pending application frames, protect each into a 1-RTT
@@ -7112,6 +7148,7 @@ fn link_from_handshake(
         app_loss_stall_pto: SOURCE_STREAM_PTO,
         stall_backoff_at: None,
         stall_silent_drains: 0,
+        unanswered_window_resends: 0,
         sender_handoff: QuicSenderHandoffStats::default(),
         limiter: QuicSendLimiterReport::default(),
         mirror_summary: None,
@@ -8744,7 +8781,7 @@ async fn drive_native_source_stream_flush(
                 continue;
             }
             let mut retransmit_frames = link.drain_limited_in_flight_stream_frames_for_retransmit(
-                QUIC_SOURCE_STREAM_PTO_RETRANSMIT_MAX_PACKETS,
+                link.window_resend_packet_cap(),
             );
             if retransmit_frames.is_empty() {
                 retransmit_frames = recent_stream_frames.clone();
@@ -8753,6 +8790,7 @@ async fn drive_native_source_stream_flush(
                 let retransmitted = link
                     .retransmit_stream_frames(cx, &retransmit_frames, "source_stream_pto")
                     .await?;
+                link.note_window_resend();
                 if retransmitted > 0 {
                     last_progress = Instant::now();
                     recent_stream_frames = link.last_flushed_stream_frames();
@@ -9024,14 +9062,19 @@ async fn wait_source_stream_send_admission(
                 link.retransmit_stream_frames(cx, &frames, "source_stream_unacked_gate_retransmit")
                     .await?;
             }
-        } else {
+        } else if stalled || !link.peer_is_silent() {
+            // Every silent round comes here, five times a second, whatever the
+            // backoff says. That is meant for a flight whose ACKs got lost. A
+            // peer that has answered none of several copies gets a probe at
+            // the backed-off pace instead (br-asupersync-bi2462.319).
             let _ = link.expire_app_data_loss_timeout(cx, "source stream unacked gate")?;
             let frames = link.drain_limited_in_flight_stream_frames_for_retransmit(
-                QUIC_SOURCE_STREAM_PTO_RETRANSMIT_MAX_PACKETS,
+                link.window_resend_packet_cap(),
             );
             if !frames.is_empty() {
                 link.retransmit_stream_frames(cx, &frames, "source_stream_unacked_gate_pto")
                     .await?;
+                link.note_window_resend();
                 last_progress = Instant::now();
             } else if !credit_ok {
                 link.conn.queue_ping(cx)?;
