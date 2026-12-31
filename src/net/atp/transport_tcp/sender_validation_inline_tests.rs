@@ -137,6 +137,31 @@ fn negative_receipt_preserves_peer_reason() {
     ));
 }
 
+#[test]
+fn a_receipt_instead_of_a_request_is_a_refusal_only_without_a_commit() {
+    let mut refused = receipt();
+    refused.committed = false;
+    refused.reason = Some(format!("no {}", "x".repeat(100_000)));
+    let TransportError::Integrity(reason) = refusal(refused) else {
+        panic!("not a refusal");
+    };
+    assert!(reason.starts_with("no xxx") && reason.len() <= 512);
+
+    let mut unexplained = receipt();
+    unexplained.committed = false;
+    let mut premature = receipt();
+    premature.reason = Some("done".into());
+    for out_of_order in [unexplained, premature] {
+        assert!(matches!(
+            refusal(out_of_order),
+            TransportError::Unexpected {
+                got: FrameType::Proof,
+                expected: "ObjectRequest",
+            }
+        ));
+    }
+}
+
 fn delta_fixture() -> (TransferManifest, DeltaObjectRequest) {
     use crate::atp::object::ContentId;
     use crate::net::atp::transport_common::DeltaChunkWire;

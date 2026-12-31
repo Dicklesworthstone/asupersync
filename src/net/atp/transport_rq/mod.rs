@@ -101,6 +101,7 @@ use crate::net::atp::protocol::codec::AtpFrameCodec;
 use crate::net::atp::protocol::frames::{Frame, FrameType, MAX_FRAME_SIZE, ProtocolVersion};
 use crate::net::atp::protocol::session::TransferNonce;
 use crate::net::atp::protocol::varint::VarInt;
+use crate::net::atp::transport_common::admission::bounded_refusal_reason;
 use crate::net::atp::transport_common::bandwidth::BandwidthLimiter;
 use crate::net::atp::transport_common::delta::ATP_DELTA_CHUNK_MANIFEST_SCHEMA;
 use crate::net::atp::transport_common::merkle;
@@ -541,7 +542,7 @@ macro_rules! bondtrace {
 // after the trace macros so the child module can use them.
 mod bonded;
 mod full_receipt;
-use full_receipt::validate_full_receipt;
+use full_receipt::{refusal, validate_full_receipt};
 
 pub use bonded::{
     ATP_RQ_BONDED_PROTOCOL, ATP_RQ_BONDED_STREAM_PROTOCOL, BondedDonateReport,
@@ -4559,6 +4560,88 @@ where
         self.rbuf.extend_from_slice(&tmp[..n]);
         self.decode_frame()
     }
+
+    /// The refusal of the receiver, if it has arrived while this side still sends.
+    ///
+    /// Any other frame waits for the next `recv`. A read that fails or finds the end
+    /// is no refusal either: a peer that sends nothing more may still read, and the
+    /// next write or `recv` reports a connection that is gone.
+    async fn try_recv_refusal(&mut self) -> Option<RqError> {
+        let frame = self.try_recv_ready().await.ok()??;
+        let refused = refusal(&frame);
+        if refused.is_none() {
+            self.stashed = Some(frame);
+        }
+        refused
+    }
+}
+
+/// How long a receiver reads on after it has refused a transfer whose sender is
+/// already sending. A sender looks for the refusal between two chunks. If the
+/// receiver closed at once, unread data would reset the connection, and the
+/// reason could be lost with it. A sender up to 0.7.0 looks only at the end.
+const RQ_REFUSAL_GRACE: Duration = Duration::from_secs(2);
+
+/// The receipt of a transfer that the receiver refused before it took any data.
+fn refusal_receipt(reason: String) -> ReceiveReceipt {
+    ReceiveReceipt {
+        committed: false,
+        bytes_received: 0,
+        files: 0,
+        sha_ok: false,
+        merkle_ok: false,
+        symbols_accepted: 0,
+        feedback_rounds: 0,
+        reason: Some(bounded_refusal_reason(reason)),
+        committed_paths: Vec::new(),
+    }
+}
+
+/// The reason sent for a manifest that the receiver cannot accept. Its detail
+/// comes from the sender's own manifest, never from the receiver's filesystem.
+fn manifest_refusal_reason(error: &RqError) -> String {
+    let detail = match error {
+        RqError::Frame(detail)
+        | RqError::Control(detail)
+        | RqError::Authentication(detail)
+        | RqError::Source(detail) => detail.clone(),
+        other => other.to_string(),
+    };
+    format!("receiver refused the manifest: {detail}")
+}
+
+/// Tells a sender that sends without waiting for an answer why the receiver
+/// will not take its transfer, and reads on until it stops or
+/// [`RQ_REFUSAL_GRACE`] is over. Best effort: `error` ends the receive whether
+/// or not the sender reads it. Before this the receiver dropped the connection,
+/// and the sender knew only that it was closed (br-asupersync-nnm3gw).
+async fn refuse_sending_peer<S>(
+    cx: &Cx,
+    control: &mut FrameTransport<S>,
+    reason: String,
+    error: RqError,
+) -> RqError
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    if matches!(error, RqError::Cancelled) {
+        return error;
+    }
+    // A read that is always ready never lets the timeout below look at the clock.
+    let end = cx.now() + RQ_REFUSAL_GRACE;
+    let tell = async {
+        let frame = json_frame(FrameType::Proof, &refusal_receipt(reason))?;
+        control.send(&frame).await?;
+        let mut unread = vec![0u8; 64 * 1024];
+        while cx.now() < end && !cx.is_cancel_requested() {
+            if control.stream.read(&mut unread).await? == 0 {
+                break;
+            }
+        }
+        Ok::<(), RqError>(())
+    };
+    let _ = crate::time::timeout(cx.now(), RQ_REFUSAL_GRACE, tell).await;
+    error
 }
 
 async fn drain_sender_close_after_proof<S>(cx: &Cx, control: &mut FrameTransport<S>, phase: &str)
@@ -5777,6 +5860,49 @@ fn parse_and_validate_manifest_frame(
     let manifest: TransferManifest = parse_json(frame)?;
     validate_manifest(&manifest, config)?;
     Ok(manifest)
+}
+
+/// Checks what the sender's handshake and its manifest say together, and returns
+/// its block size. The peer's geometry decides how much receive state each entry
+/// costs before any data arrives (per-block plans, per-symbol flags and tags for
+/// source streaming), so this runs before any decoder or staging exists.
+fn check_manifest_geometry(
+    manifest: &TransferManifest,
+    hello: &Hello,
+    config: &RqConfig,
+) -> Result<usize, RqError> {
+    if hello.total_bytes != 0 && hello.total_bytes != manifest.total_bytes {
+        return Err(RqError::Frame(format!(
+            "handshake total_bytes {} does not match manifest total_bytes {}",
+            hello.total_bytes, manifest.total_bytes
+        )));
+    }
+    let symbol_size = hello.symbol_size;
+    let max_block_size = usize::try_from(hello.max_block_size).map_err(|_| {
+        RqError::Frame(format!(
+            "peer max_block_size {} does not fit usize",
+            hello.max_block_size
+        ))
+    })?;
+    if let Some(reason) = manifest
+        .entries
+        .iter()
+        .find_map(|entry| rq_entry_geometry_error(entry.size, symbol_size, hello.max_block_size))
+    {
+        return Err(RqError::Frame(reason));
+    }
+    let source_symbols = manifest.entries.iter().try_fold(0u64, |total, entry| {
+        total.checked_add(entry.size.div_ceil(u64::from(symbol_size.max(1))))
+    });
+    let symbol_budget = rq_receive_source_symbol_budget(config);
+    if source_symbols.is_none_or(|symbols| symbols > symbol_budget) {
+        return Err(RqError::Frame(format!(
+            "transfer of {} bytes in {symbol_size}-byte symbols exceeds the receiver's budget of \
+             {symbol_budget} source symbols",
+            manifest.total_bytes
+        )));
+    }
+    Ok(max_block_size)
 }
 
 /// Derive the per-entry RaptorQ [`ObjectId`] deterministically from the transfer
@@ -10366,6 +10492,11 @@ async fn send_path_inner(
             "receive authenticated object request",
         )
         .await?;
+        if request_frame.frame_type() == FrameType::Proof {
+            // The receiver refuses the manifest: its signed receipt has the reason.
+            let proof: RqDeltaProofEnvelope = parse_json(&request_frame)?;
+            validate_rq_delta_proof(context, session, &manifest, proof)?;
+        }
         if request_frame.frame_type() != FrameType::ObjectRequest {
             return Err(RqError::Unexpected {
                 got: request_frame.frame_type(),
@@ -12589,7 +12720,13 @@ where
                     &buf[..n],
                     symbol_auth,
                 )
-                .await?;
+                .await;
+            // A receiver that refuses the transfer says so while this side still
+            // sends. Its reason can be there although the write has failed.
+            if let Some(refused) = control.try_recv_refusal().await {
+                return Err(refused);
+            }
+            let written = written?;
             if bandwidth_limiter.is_enabled() {
                 bandwidth_limiter.record_send(cx.now(), written);
             }
@@ -12855,7 +12992,11 @@ where
             // post-spray feedback loop's `recv()` handles it (Proof -> finalize, ObjectRequest ->
             // next round). Stop draining now; remaining sprayed symbols are harmless (the receiver
             // ignores extras and the sha256+merkle commit gate still verifies). Fixes zz35zq.
+            // A receipt without a commit ends the transfer: nothing more is worth sending.
             _ => {
+                if let Some(refused) = refusal(&frame) {
+                    return Err(refused);
+                }
                 control.stashed = Some(frame);
                 break;
             }
@@ -13486,23 +13627,48 @@ where
         let session =
             derive_rq_delta_session(handshake, &hello.peer_id, peer_id, &envelope.manifest)?;
         validate_rq_delta_manifest_envelope(context, session, &envelope)?;
-        validate_manifest_with_cdc(&envelope.manifest, &config, cdc_negotiated)?;
-        control.check_mirror(&manifest_frame, symbol_auth.as_ref(), &envelope.manifest)?;
-        control.merkle_v2 = received_rq_merkle_v2(
-            &manifest_frame,
-            merkle_v2,
-            Some((
-                context.clone(),
-                session,
-                envelope.manifest.transfer_id.clone(),
-            )),
-        )?;
-        if hello.total_bytes != envelope.manifest.total_bytes {
-            return Err(RqError::Frame(format!(
-                "authenticated handshake total_bytes {} does not match manifest total_bytes {}",
-                hello.total_bytes, envelope.manifest.total_bytes
-            )));
-        }
+        let admitted = validate_manifest_with_cdc(&envelope.manifest, &config, cdc_negotiated)
+            .and_then(|()| {
+                control.check_mirror(&manifest_frame, symbol_auth.as_ref(), &envelope.manifest)
+            })
+            .and_then(|()| {
+                received_rq_merkle_v2(
+                    &manifest_frame,
+                    merkle_v2,
+                    Some((
+                        context.clone(),
+                        session,
+                        envelope.manifest.transfer_id.clone(),
+                    )),
+                )
+            })
+            .and_then(|commitment| {
+                if hello.total_bytes == envelope.manifest.total_bytes {
+                    return Ok(commitment);
+                }
+                Err(RqError::Frame(format!(
+                    "authenticated handshake total_bytes {} does not match manifest total_bytes {}",
+                    hello.total_bytes, envelope.manifest.total_bytes
+                )))
+            });
+        control.merkle_v2 = match admitted {
+            Ok(commitment) => commitment,
+            Err(error) => {
+                // The sender waits for a signed answer. It gets one that says why, best effort.
+                let receipt = refusal_receipt(manifest_refusal_reason(&error));
+                let proof = make_rq_delta_proof(context, session, &envelope.manifest, receipt)?;
+                let frame = json_frame(FrameType::Proof, &proof)?;
+                let _ = send_delta_control_frame(
+                    cx,
+                    &mut control,
+                    &frame,
+                    config.delta_control_timeout,
+                    "send authenticated refusal",
+                )
+                .await;
+                return Err(error);
+            }
+        };
         let destination_binding = delta_destination_binding.ok_or_else(|| {
             RqError::Authentication(
                 "RQ delta receiver lost its private destination binding".to_string(),
@@ -13749,46 +13915,39 @@ where
             }
         }
     } else {
-        let manifest = parse_and_validate_manifest_frame(&manifest_frame, &config)?;
-        control.check_mirror(&manifest_frame, symbol_auth.as_ref(), &manifest)?;
-        control.merkle_v2 = received_rq_merkle_v2(&manifest_frame, merkle_v2, None)?;
-        manifest
+        let admitted =
+            parse_and_validate_manifest_frame(&manifest_frame, &config).and_then(|manifest| {
+                control.check_mirror(&manifest_frame, symbol_auth.as_ref(), &manifest)?;
+                control.merkle_v2 = received_rq_merkle_v2(&manifest_frame, merkle_v2, None)?;
+                Ok(manifest)
+            });
+        match admitted {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                let reason = manifest_refusal_reason(&error);
+                let refused = refuse_sending_peer(cx, &mut control, reason, error);
+                return Err(erase_send(refused).await);
+            }
+        }
     };
-    if hello.total_bytes != 0 && hello.total_bytes != manifest.total_bytes {
-        return Err(RqError::Frame(format!(
-            "handshake total_bytes {} does not match manifest total_bytes {}",
-            hello.total_bytes, manifest.total_bytes
-        )));
-    }
+    let receiver_max_block_size = match check_manifest_geometry(&manifest, &hello, &config) {
+        Ok(size) => size,
+        Err(error) => {
+            let reason = manifest_refusal_reason(&error);
+            let refused = refuse_sending_peer(cx, &mut control, reason, error);
+            return Err(erase_send(refused).await);
+        }
+    };
     let symbol_size = hello.symbol_size;
-    let receiver_max_block_size = usize::try_from(hello.max_block_size).map_err(|_| {
-        RqError::Frame(format!(
-            "peer max_block_size {} does not fit usize",
-            hello.max_block_size
-        ))
-    })?;
-    // The peer's geometry decides how much receive state each entry costs
-    // before any data arrives (per-block plans, per-symbol flags and tags for
-    // source streaming), so bound it before any decoder or staging exists.
-    if let Some(reason) = manifest
-        .entries
-        .iter()
-        .find_map(|entry| rq_entry_geometry_error(entry.size, symbol_size, hello.max_block_size))
-    {
-        return Err(RqError::Frame(reason));
-    }
-    let source_symbols = manifest.entries.iter().try_fold(0u64, |total, entry| {
-        total.checked_add(entry.size.div_ceil(u64::from(symbol_size.max(1))))
-    });
-    let symbol_budget = rq_receive_source_symbol_budget(&config);
-    if source_symbols.is_none_or(|symbols| symbols > symbol_budget) {
-        return Err(RqError::Frame(format!(
-            "transfer of {} bytes in {symbol_size}-byte symbols exceeds the receiver's budget of \
-             {symbol_budget} source symbols",
-            manifest.total_bytes
-        )));
-    }
-    let staging_guard = create_receive_staging_guard(dest_dir, &manifest.transfer_id).await?;
+    let staging_guard = match create_receive_staging_guard(dest_dir, &manifest.transfer_id).await {
+        Ok(guard) => guard,
+        Err(error) => {
+            // The error can name paths of this machine. The sender gets none.
+            let reason = "receiver could not prepare the transfer".to_string();
+            let refused = refuse_sending_peer(cx, &mut control, reason, error);
+            return Err(erase_send(refused).await);
+        }
+    };
     let staging_dir = staging_guard.dir().to_path_buf();
     let single_file_fragment_staging = single_file_fragment_staging_path(&manifest, &staging_dir);
     let source_streaming = config.repair_overhead <= 1.0 && config.source_retransmit_rounds > 0;

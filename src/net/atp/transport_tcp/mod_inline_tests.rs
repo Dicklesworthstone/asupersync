@@ -5413,6 +5413,68 @@ mod limited {
             assert_eq!(receiver.end(&cx).await, 0);
         });
     }
+
+    /// br-asupersync-nnm3gw: the connection just ended, and the sender could not say why.
+    #[test]
+    fn a_sender_learns_why_its_manifest_is_refused() {
+        on_runtime(|cx, files| async move {
+            let config = TransferConfig {
+                max_transfer_bytes: 1_000,
+                ..TransferConfig::default()
+            };
+            let limit = TransferLimit::default();
+            let mut receiver = Receiver::start(&cx, &files, config, &limit).await;
+            let file = source(&files, "too-large");
+            let refused = send_file(&cx, receiver.address, &file).await;
+            assert!(
+                matches!(&refused, Err(TransportError::Integrity(reason))
+                    if reason == "receiver refused the manifest: transfer exceeds maximum size \
+                                  (450000 > 1000 bytes)"),
+                "{refused:?}"
+            );
+            let ended = receiver.finished(&cx).await;
+            assert!(
+                matches!(
+                    ended,
+                    Err(TransportError::TooLarge {
+                        size: 450_000,
+                        max: 1_000
+                    })
+                ),
+                "{ended:?}"
+            );
+            let left = std::fs::read_dir(&receiver.inbox).expect("inbox").count();
+            assert_eq!(left, 0);
+            assert_eq!(receiver.end(&cx).await, 0);
+        });
+    }
+
+    /// The receiver's own trouble ends the transfer too. The sender learns that it was the
+    /// receiver, and no path of that machine.
+    #[cfg(unix)]
+    #[test]
+    fn a_sender_learns_that_the_receiver_could_not_prepare_the_transfer() {
+        on_runtime(|cx, files| async move {
+            let limit = TransferLimit::default();
+            let config = TransferConfig::default();
+            let mut receiver = Receiver::start(&cx, &files, config, &limit).await;
+            let in_the_way = receiver.inbox.join("blocked");
+            nix::unistd::mkfifo(&in_the_way, nix::sys::stat::Mode::S_IRWXU).expect("a pipe");
+            let file = source(&files, "blocked");
+            let refused = send_file(&cx, receiver.address, &file).await;
+            assert!(
+                matches!(&refused, Err(TransportError::Integrity(reason))
+                    if reason == "receiver could not prepare the transfer"),
+                "{refused:?}"
+            );
+            let ended = receiver.finished(&cx).await.expect_err("no transfer");
+            let path = in_the_way.display().to_string();
+            assert!(ended.to_string().contains(&path), "{ended}");
+
+            receiver.takes_a_file(&cx, &files, "next").await;
+            assert_eq!(receiver.end(&cx).await, 0);
+        });
+    }
 }
 
 /// Mirrors on request of the sender, over an in-memory stream between two runtimes.

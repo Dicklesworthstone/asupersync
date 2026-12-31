@@ -5,9 +5,10 @@
 //! authenticated transport, signed proof, or independent remote-storage audit.
 
 use super::{
-    DeltaObjectRequest, DeltaWireMode, MAX_FRAME_SIZE, ReceiveReceipt, TransferConfig,
+    DeltaObjectRequest, DeltaWireMode, FrameType, MAX_FRAME_SIZE, ReceiveReceipt, TransferConfig,
     TransferManifest, TransportError,
 };
+use crate::net::atp::transport_common::admission::bounded_refusal_reason;
 use std::collections::BTreeSet;
 
 /// Refuse sender buffer sizes that cannot fit an uncompressed ObjectData frame.
@@ -105,6 +106,21 @@ pub(super) fn validate_request(
         }
     }
     Ok(())
+}
+
+/// The error of a transfer whose receiver sent a receipt instead of an
+/// ObjectRequest: it refused the manifest, for the reason in the receipt.
+/// It has no data yet, so a receipt that claims a commit is out of order.
+pub(super) fn refusal(receipt: ReceiveReceipt) -> TransportError {
+    match receipt.reason {
+        Some(reason) if !receipt.committed && !reason.is_empty() => {
+            TransportError::Integrity(bounded_refusal_reason(reason))
+        }
+        _ => TransportError::Unexpected {
+            got: FrameType::Proof,
+            expected: "ObjectRequest",
+        },
+    }
 }
 
 /// Validate that a successful peer receipt is internally consistent with the

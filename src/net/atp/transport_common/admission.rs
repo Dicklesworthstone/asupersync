@@ -21,6 +21,15 @@ pub(crate) const MAX_ARRIVALS_PER_SOURCE: usize = MAX_ARRIVALS / 4;
 /// How long a client waits for the end of a transfer before it is refused. A sender has its
 /// receipt a moment before its transfer has ended here, and may send the next file at once.
 const PATIENCE: Duration = Duration::from_secs(1);
+/// Most bytes of the reason that a receiver gives a sender whose transfer it refuses.
+const MAX_REFUSAL_REASON_BYTES: usize = 512;
+
+/// Cuts the reason of a refused transfer to [`MAX_REFUSAL_REASON_BYTES`], between two characters.
+/// It can quote names out of the sender's manifest, which has no such limit.
+pub(crate) fn bounded_refusal_reason(mut reason: String) -> String {
+    reason.truncate(reason.floor_char_boundary(MAX_REFUSAL_REASON_BYTES));
+    reason
+}
 
 /// Why a [`TransferLimit`] has no place for a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,6 +319,17 @@ mod tests {
         drop(first);
         let _fourth = take("192.0.2.1:6").expect("the place that became free");
         assert_eq!(limit.running(), 3);
+    }
+
+    #[test]
+    fn the_reason_of_a_refusal_is_cut_between_two_characters() {
+        let short = "unsafe manifest root_name: \u{e9}".to_string();
+        assert_eq!(bounded_refusal_reason(short.clone()), short);
+        // Two bytes each, and the first one starts at an odd offset.
+        let long = format!("x{}", "\u{e9}".repeat(MAX_REFUSAL_REASON_BYTES));
+        let cut = bounded_refusal_reason(long.clone());
+        assert_eq!(cut.len(), MAX_REFUSAL_REASON_BYTES - 1);
+        assert!(long.starts_with(&cut));
     }
 
     #[test]

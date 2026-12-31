@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 
+#[cfg(unix)]
+use asupersync::atp::object::MetadataPolicy;
 use asupersync::cx::Cx;
 use asupersync::net::TcpListener;
 use asupersync::net::atp::transport_rq::{
@@ -1254,6 +1256,95 @@ fn dead_control_port_fails_closed() {
     assert!(
         result.is_err(),
         "sender must fail closed on a dead control port"
+    );
+}
+
+/// The sender learns the reason on each way that its data can take, and stops
+/// sending. Before br-asupersync-nnm3gw the receiver dropped the connection, and
+/// the sender knew only that it was closed.
+#[cfg(unix)]
+#[test]
+fn a_sender_learns_why_its_manifest_is_refused() {
+    let root = unique_tmp("refused_manifest");
+    let source = root.join("payload.bin");
+    std::fs::create_dir_all(&*root).unwrap();
+    std::fs::write(&source, vec![0x5a; 2 * 1024 * 1024]).unwrap();
+    let denied = "metadata manifest entry payload.bin is denied: \
+                  Unix permissions are denied by receiver metadata policy";
+
+    let over_udp = RqConfig {
+        round0_loss_target: 0.02,
+        ..test_config()
+    };
+    let mut signed = auth_test_config();
+    signed.enable_delta = true;
+    for (label, config) in [
+        ("control stream", test_config()),
+        ("datagrams", over_udp),
+        ("signed manifest", signed),
+    ] {
+        let inbox = root.join(label);
+        std::fs::create_dir_all(&inbox).unwrap();
+        let strict = RqConfig {
+            metadata_policy: MetadataPolicy::portable(),
+            ..config.clone()
+        };
+        let (addr, receiver) = spawn_receiver(inbox.clone(), strict);
+        let started = std::time::Instant::now();
+        // At this rate the whole file needs more than sixteen seconds.
+        let slowly = RqSendOptions::new().with_bandwidth_limit(Some(128 * 1024));
+        let sent = run_sender_with_options(addr, source.clone(), config, slowly);
+        let elapsed = started.elapsed();
+
+        let received = receiver.join().expect("receiver thread");
+        assert!(
+            matches!(&received, Err(RqError::Frame(reason)) if reason == denied),
+            "{label}: {received:?}"
+        );
+        let Err(RqError::Integrity(reason)) = &sent else {
+            panic!("{label}: the sender got no reason: {sent:?}");
+        };
+        assert_eq!(
+            *reason,
+            format!("receiver refused the manifest: {denied}"),
+            "{label}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(8),
+            "{label}: the refused sender went on for {elapsed:?}"
+        );
+        let left = std::fs::read_dir(&inbox).unwrap().count();
+        assert_eq!(left, 0, "{label}: a refused transfer leaves nothing");
+    }
+}
+
+/// The receiver keeps the path for itself: a sender hears only that the
+/// receiver could not prepare the transfer.
+#[test]
+fn a_sender_learns_that_the_receiver_could_not_prepare_the_transfer() {
+    let root = unique_tmp("refused_prepare");
+    std::fs::create_dir_all(&*root).unwrap();
+    let source = root.join("payload.bin");
+    std::fs::write(&source, vec![7; 100_000]).unwrap();
+    let occupied = root.join("occupied");
+    std::fs::write(&occupied, b"a file where a folder is needed").unwrap();
+
+    let (addr, receiver) = spawn_receiver(occupied.join("inbox"), test_config());
+    let sent = run_sender(addr, source, test_config());
+
+    let received = receiver.join().expect("receiver thread");
+    assert!(
+        matches!(&received, Err(RqError::Io(_))),
+        "the receiver keeps its own error: {received:?}"
+    );
+    assert!(
+        matches!(&sent, Err(RqError::Integrity(reason))
+            if reason == "receiver could not prepare the transfer"),
+        "{sent:?}"
+    );
+    assert_eq!(
+        std::fs::read(&occupied).unwrap(),
+        b"a file where a folder is needed"
     );
 }
 

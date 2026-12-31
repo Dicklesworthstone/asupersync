@@ -3,7 +3,7 @@
 //! Delta no-op and changed-chunk proofs have separate session binding and
 //! transfer accounting. They must continue through their own validators.
 
-use super::{ReceiveReceipt, RqError};
+use super::{Frame, FrameType, ReceiveReceipt, RqError, bounded_refusal_reason, parse_json};
 
 /// Require the receiver's success claim to agree with the sender's transfer.
 ///
@@ -37,9 +37,53 @@ pub(super) fn validate_full_receipt(
     Ok(())
 }
 
+/// The error of a sender whose receiver ended the transfer with `frame`, a
+/// receipt without a commit. The proofs of a signed delta session have another
+/// form and are not judged here.
+pub(super) fn refusal(frame: &Frame) -> Option<RqError> {
+    if frame.frame_type() != FrameType::Proof {
+        return None;
+    }
+    let receipt: ReceiveReceipt = parse_json(frame).ok()?;
+    if receipt.committed {
+        return None;
+    }
+    let reason = receipt
+        .reason
+        .unwrap_or_else(|| "receiver did not commit".to_string());
+    Some(RqError::Integrity(bounded_refusal_reason(reason)))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::json_frame;
     use super::*;
+
+    #[test]
+    fn only_a_receipt_without_a_commit_is_a_refusal() {
+        let mut answer = receipt(0, 0);
+        let committed = json_frame(FrameType::Proof, &answer).expect("frame");
+        assert!(refusal(&committed).is_none());
+
+        answer.committed = false;
+        answer.reason = Some("é".repeat(400));
+        let other = json_frame(FrameType::ObjectRequest, &answer).expect("frame");
+        assert!(refusal(&other).is_none());
+        let refused = json_frame(FrameType::Proof, &answer).expect("frame");
+        assert!(matches!(
+            refusal(&refused),
+            Some(RqError::Integrity(reason)) if reason == "é".repeat(256)
+        ));
+
+        answer.reason = None;
+        let silent = json_frame(FrameType::Proof, &answer).expect("frame");
+        assert!(matches!(
+            refusal(&silent),
+            Some(RqError::Integrity(reason)) if reason == "receiver did not commit"
+        ));
+        let signed = json_frame(FrameType::Proof, &serde_json::json!({ "receipt": answer }));
+        assert!(refusal(&signed.expect("frame")).is_none());
+    }
 
     fn receipt(bytes: u64, files: u32) -> ReceiveReceipt {
         ReceiveReceipt {

@@ -56,7 +56,9 @@ use crate::atp::safety::{
     portable_path_collision_key, validate_portable_path_component, validate_portable_path_set,
     validate_portable_relative_path,
 };
-use crate::net::atp::transport_common::admission::{Arrivals, TransferLimit, TransferRefusal};
+use crate::net::atp::transport_common::admission::{
+    Arrivals, TransferLimit, TransferRefusal, bounded_refusal_reason,
+};
 #[cfg(not(windows))]
 use crate::net::atp::transport_common::apply_entry_metadata_sync;
 use crate::net::atp::transport_common::bandwidth::BandwidthLimiter;
@@ -2021,6 +2023,24 @@ fn reject_symlink_traversal(manifest: &TransferManifest) -> Result<(), Transport
     Ok(())
 }
 
+/// Whether this receiver takes the transfer that `manifest` describes. The
+/// manifest is attacker-controlled: this runs before any receive buffer is
+/// allocated and before any filesystem mutation.
+fn admit_manifest(
+    manifest: &TransferManifest,
+    config: &TransferConfig,
+    mirrors: bool,
+) -> Result<(), TransportError> {
+    validate_manifest(manifest, config)?;
+    reject_symlink_traversal(manifest)?;
+    if mirrors && !manifest.is_directory {
+        return Err(TransportError::Frame(
+            "a mirror request came with a single file".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn data_frame(index: u32, offset: u64, chunk: &[u8]) -> Result<Frame, TransportError> {
     let mut payload = Vec::with_capacity(12 + chunk.len());
     payload.extend_from_slice(&index.to_be_bytes());
@@ -3357,6 +3377,50 @@ where
         let _ = cx.checkpoint();
     }
     sent
+}
+
+/// Tells the sender why the receiver will not take its transfer, with the
+/// receipt of a transfer that committed nothing, before any data was asked for.
+/// Best effort: `error` ends the receive whether or not the sender reads it.
+/// Before this the receiver dropped the connection, and the sender knew only
+/// that it was closed (br-asupersync-nnm3gw).
+async fn refuse_transfer<S>(
+    cx: &Cx,
+    transport: &mut FrameTransport<S>,
+    config: &TransferConfig,
+    reason: String,
+    error: TransportError,
+) -> TransportError
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    if !matches!(error, TransportError::Cancelled) {
+        let receipt = ReceiveReceipt {
+            committed: false,
+            bytes_received: 0,
+            files: 0,
+            sha_ok: false,
+            merkle_ok: false,
+            symbols_accepted: 0,
+            feedback_rounds: 0,
+            decode_count: 0,
+            decode_micros: 0,
+            reason: Some(bounded_refusal_reason(reason)),
+            committed_paths: Vec::new(),
+        };
+        let _ = send_receipt_and_close(cx, transport, config, &receipt).await;
+    }
+    error
+}
+
+/// The reason sent for a manifest that the receiver cannot accept. Its detail
+/// comes from the sender's own manifest, never from the receiver's filesystem.
+fn manifest_refusal_reason(error: &TransportError) -> String {
+    let detail = match error {
+        TransportError::Frame(detail) | TransportError::Source(detail) => detail.clone(),
+        other => other.to_string(),
+    };
+    format!("receiver refused the manifest: {detail}")
 }
 
 /// Retain an already-complete local publication independently of Proof I/O.
@@ -4911,6 +4975,13 @@ where
     drop(manifest_control);
     // The receiver reads and hashes what the destination already has.
     wait_for_answer(cx, &mut transport, &config, "receive object request").await?;
+    let answer = transport.stashed.as_ref().map(Frame::frame_type);
+    if answer == Some(FrameType::Proof) {
+        let refused = transport.recv_control(FrameType::Proof);
+        let refused =
+            with_transport_timeout(cx, config.idle_timeout, "receive refusal", refused).await?;
+        return Err(sender_validation::refusal(refused.parse()?));
+    }
     let request_control = with_transport_timeout(
         cx,
         config.idle_timeout,
@@ -5835,28 +5906,36 @@ where
     transport.expected_merkle_v2 = merkle::expected_root_v2(&manifest_control.frame, merkle_v2)
         .map_err(|error| TransportError::Frame(error.to_string()))?;
     drop(manifest_control);
-    // The manifest is attacker-controlled — validate its bounds before
-    // allocating any receive buffers.
-    validate_manifest(&manifest, &config)?;
-    // Reject symlink-traversal escapes (writing a nested entry through a
-    // manifest-declared symlink) before any filesystem mutation.
-    reject_symlink_traversal(&manifest)?;
-    if transport.mirror_request.is_some() && !manifest.is_directory {
-        return Err(TransportError::Frame(
-            "a mirror request came with a single file".to_string(),
-        ));
+    let mirrors = transport.mirror_request.is_some();
+    if let Err(error) = admit_manifest(&manifest, &config, mirrors) {
+        let reason = manifest_refusal_reason(&error);
+        let refused = refuse_transfer(cx, &mut transport, &config, reason, error);
+        return Err(Box::pin(refused).await);
     }
     let root_v2 = transport.expected_merkle_v2.clone();
     let baseline = build_receiver_delta_state(dest_dir, &manifest, &config, root_v2.as_deref());
-    let delta_state = while_sender_waits(cx, &mut transport, Box::pin(baseline)).await?;
-    if delta_state.request.mode != DeltaWireMode::AlreadyInSync {
-        preflight_receive_receipt(
-            dest_dir,
-            &manifest,
-            transport.control_segments,
-            transport.expected_merkle_v2.as_deref(),
-        )?;
-    }
+    let prepared = while_sender_waits(cx, &mut transport, Box::pin(baseline))
+        .await
+        .and_then(|state| {
+            if state.request.mode != DeltaWireMode::AlreadyInSync {
+                preflight_receive_receipt(
+                    dest_dir,
+                    &manifest,
+                    transport.control_segments,
+                    transport.expected_merkle_v2.as_deref(),
+                )?;
+            }
+            Ok(state)
+        });
+    let delta_state = match prepared {
+        Ok(state) => state,
+        Err(error) => {
+            // The error can name paths of this machine. The sender gets none.
+            let reason = "receiver could not prepare the transfer".to_string();
+            let refused = refuse_transfer(cx, &mut transport, &config, reason, error);
+            return Err(Box::pin(refused).await);
+        }
+    };
     let request_control =
         control::ControlMessage::new(FrameType::ObjectRequest, &delta_state.request)?;
     with_transport_timeout(
