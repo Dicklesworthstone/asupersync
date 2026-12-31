@@ -13,7 +13,7 @@ use std::io::BufReader;
 #[cfg(feature = "test-internals")]
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
@@ -256,6 +256,25 @@ fn drain_h3_events(
     events
 }
 
+/// Drives `connection` until it has received something.
+///
+/// A single `drive_io_once` need not look at the socket: while a loss timer is
+/// due, it serves that timer and returns. On loopback the timer runs out a few
+/// tens of milliseconds after the last packet, so a test that is not scheduled
+/// for a moment finds it due although the packet it waits for has arrived.
+async fn receive_some(cx: &Cx, connection: &mut NativeQuicUdpConnection, what: &str) {
+    let started = Instant::now();
+    while connection
+        .drive_io_once(cx, IO_TIMEOUT)
+        .await
+        .unwrap_or_else(|error| panic!("{what}: {error}"))
+        .packets_received
+        == 0
+    {
+        assert!(started.elapsed() < IO_TIMEOUT, "{what}: nothing arrived");
+    }
+}
+
 #[test]
 fn authenticated_h3_router_request_response_crosses_real_udp() {
     block_on(async {
@@ -289,14 +308,7 @@ fn authenticated_h3_router_request_response_crosses_real_udp() {
             drain_h3_events(&cx, &mut server_h3, server.connection_mut()),
             vec![NativeH3Event::Settings(H3Settings::default())]
         );
-        assert!(
-            client
-                .drive_io_once(&cx, IO_TIMEOUT)
-                .await
-                .expect("client receives server SETTINGS")
-                .packets_received
-                > 0
-        );
+        receive_some(&cx, &mut client, "client receives server SETTINGS").await;
         assert_eq!(
             drain_h3_events(&cx, &mut client_h3, client.connection_mut()),
             vec![NativeH3Event::Settings(H3Settings::default())]
@@ -337,14 +349,7 @@ fn authenticated_h3_router_request_response_crosses_real_udp() {
             .expect("queue live HTTP/3 request");
 
         assert!(client.flush(&cx).await.expect("flush live request") > 0);
-        assert!(
-            server
-                .drive_io_once(&cx, IO_TIMEOUT)
-                .await
-                .expect("server receives live request")
-                .packets_received
-                > 0
-        );
+        receive_some(&cx, &mut server, "server receives live request").await;
         let server_events = drain_h3_events(&cx, &mut server_h3, server.connection_mut());
         assert!(server_events.iter().any(|event| matches!(
             event,
@@ -393,14 +398,7 @@ fn authenticated_h3_router_request_response_crosses_real_udp() {
         assert_eq!(handler_calls.load(Ordering::SeqCst), 1);
 
         assert!(server.flush(&cx).await.expect("flush Router response") > 0);
-        assert!(
-            client
-                .drive_io_once(&cx, IO_TIMEOUT)
-                .await
-                .expect("client receives Router response")
-                .packets_received
-                > 0
-        );
+        receive_some(&cx, &mut client, "client receives Router response").await;
         let response_events = drain_h3_events(&cx, &mut client_h3, client.connection_mut());
         let expected_head =
             H3ResponseHead::new(200, vec![("x-live-udp".to_string(), "yes".to_string())])
@@ -445,26 +443,12 @@ fn authenticated_h3_produced_response_obeys_live_udp_credit_and_quiesces() {
             .initialize(&cx, server.connection_mut(), H3Settings::default())
             .expect("initialize server HTTP/3 session");
 
-        assert!(
-            server
-                .drive_io_once(&cx, IO_TIMEOUT)
-                .await
-                .expect("server receives early client SETTINGS")
-                .packets_received
-                > 0
-        );
+        receive_some(&cx, &mut server, "server receives early client SETTINGS").await;
         assert_eq!(
             drain_h3_events(&cx, &mut server_h3, server.connection_mut()),
             vec![NativeH3Event::Settings(H3Settings::default())]
         );
-        assert!(
-            client
-                .drive_io_once(&cx, IO_TIMEOUT)
-                .await
-                .expect("client receives server SETTINGS")
-                .packets_received
-                > 0
-        );
+        receive_some(&cx, &mut client, "client receives server SETTINGS").await;
         assert_eq!(
             drain_h3_events(&cx, &mut client_h3, client.connection_mut()),
             vec![NativeH3Event::Settings(H3Settings::default())]
@@ -1335,6 +1319,28 @@ fn managed_runtime() -> asupersync::runtime::Runtime {
         .expect("native managed QUIC runtime")
 }
 
+/// Binds `local` again after its owner has let go of it.
+///
+/// Some tests of this program start child processes. Between fork and exec a
+/// child holds a copy of every open socket, so the address can stay taken for a
+/// moment after its last owner here has closed it. Such a copy goes away by
+/// itself. A socket that something here still owns does not: this thread runs
+/// the whole runtime of its test, and it runs nothing else while it waits.
+fn bind_released(local: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let started = Instant::now();
+    loop {
+        match std::net::UdpSocket::bind(local) {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse
+                    && started.elapsed() < Duration::from_secs(2) =>
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            bound => return bound,
+        }
+    }
+}
+
 fn managed_assert_runtime_cleanup(runtime: &asupersync::runtime::Runtime) {
     // GH#58: this wait used to run inside `block_on` with `yield_now`. On a
     // current-thread runtime the root of `block_on` is now itself a live
@@ -1497,12 +1503,23 @@ fn managed_import(cx: &Cx, owner: NativeQuicUdpConnection, server: bool) -> Mana
     endpoint
 }
 
+/// `both_settled` is asked once this side has settled. It tells the other side so, and answers
+/// whether that one has settled too. Until then this side goes on serving: when the thread stands
+/// still for longer than a probe timeout, the other side sends a probe although its acknowledgement
+/// is already on the way, and only one more acknowledgement brings its `bytes_in_flight` back to 0.
+/// The side that settled first used to leave at once, and the other one then waited for that
+/// acknowledgement until its bound (br-asupersync-a1nscz).
+///
+/// `pause` makes that happen: the thread stands still that long once everything has arrived and the
+/// acknowledgement for it has not left yet.
 async fn managed_exchange(
     cx: &Cx,
     endpoint: &mut ManagedQuicEndpoint,
     metrics: &asupersync::net::quic_native::endpoint::EndpointMetrics,
     server: bool,
     round: usize,
+    mut pause: Option<Duration>,
+    both_settled: &mut (dyn FnMut() -> bool + Send),
 ) -> serde_json::Value {
     let (_, client_cid, server_cid) = managed_ids();
     let cid = if server { server_cid } else { client_cid };
@@ -1531,13 +1548,14 @@ async fn managed_exchange(
     let mut fin = false;
     let mut reply_queued = !server;
     let mut send_floor = None;
+    let mut settled = false;
     let mut polls = 0_u64;
     let started = Instant::now();
     endpoint.run_event_loop_with_application(cx, |cx, endpoint, task_cx| {
         polls += 1;
         assert!(polls <= 1_000_000 && started.elapsed() < Duration::from_secs(15),
-            "managed public exchange must progress despite a self-waking application; server={server} round={round} polls={polls} received={}", received.len());
-        let settled = endpoint.with_connection_mut(cx, cid, |connection| {
+            "managed public exchange must progress despite a self-waking application; server={server} round={round} polls={polls} received={} settled={settled}", received.len());
+        settled |= endpoint.with_connection_mut(cx, cid, |connection| {
             for _ in 0..8 {
                 let readiness = match connection.poll_next_readable_stream(cx, task_cx) {
                     Poll::Ready(Ok(readiness)) => readiness,
@@ -1568,7 +1586,10 @@ async fn managed_exchange(
                 false
             }
         }).unwrap();
-        if settled {
+        if send_floor.is_some() && let Some(pause) = pause.take() {
+            std::thread::sleep(pause);
+        }
+        if settled && both_settled() {
             Poll::Ready(Ok(()))
         } else {
             // Intentional adversarial application readiness. Before the
@@ -1907,9 +1928,38 @@ fn authenticated_managed_public_handoff_self_wake_and_restart_cross_real_udp() {
         let mut client = managed_import(&cx, client, false);
         let mut server = managed_import(&cx, server, true);
         for round in 0..2 {
+            let settled = [AtomicBool::new(false), AtomicBool::new(false)];
+            // A loaded worker stops the thread now and then. Here it stands still for longer than a
+            // probe timeout before the client acknowledges the reply, so that the timer of the
+            // server is due before the server reads the acknowledgement.
+            let pause = Some(Duration::from_millis(500));
+            let mut client_settled = || {
+                settled[0].store(true, Ordering::SeqCst);
+                settled[1].load(Ordering::SeqCst)
+            };
+            let mut server_settled = || {
+                settled[1].store(true, Ordering::SeqCst);
+                settled[0].load(Ordering::SeqCst)
+            };
             let (client_receipt, server_receipt) = zip(
-                managed_exchange(&cx, &mut client, &client_metrics, false, round),
-                managed_exchange(&cx, &mut server, &server_metrics, true, round),
+                managed_exchange(
+                    &cx,
+                    &mut client,
+                    &client_metrics,
+                    false,
+                    round,
+                    pause,
+                    &mut client_settled,
+                ),
+                managed_exchange(
+                    &cx,
+                    &mut server,
+                    &server_metrics,
+                    true,
+                    round,
+                    None,
+                    &mut server_settled,
+                ),
             )
             .await;
             assert_eq!(
@@ -2713,6 +2763,57 @@ mod native_h3_listener_live {
         }
     }
 
+    /// Runs the listener to its end and then says so to `answer_until_drained`.
+    async fn serve_until_drained<T>(serving: impl Future<Output = T>, drained: &AtomicBool) -> T {
+        let report = serving.await;
+        drained.store(true, Ordering::SeqCst);
+        report
+    }
+
+    /// Keeps every client reading and acknowledging until the listener has
+    /// returned.
+    ///
+    /// The listener has drained when nothing it sent is in flight. Its event
+    /// loop asks the timer before the socket, so after a pause of the thread it
+    /// sends a probe first and reads the last acknowledgement second. A client
+    /// that has left by then never answers that probe, and the listener waits
+    /// for its whole `drain_timeout`.
+    async fn answer_until_drained(
+        cx: &Cx,
+        owners: Vec<&mut NativeQuicUdpConnection>,
+        drained: &AtomicBool,
+    ) {
+        let mut answering: Vec<_> = owners
+            .into_iter()
+            .map(|owner| {
+                Box::pin(async move {
+                    while !drained.load(Ordering::SeqCst) {
+                        let stop = std::pin::pin!(std::future::poll_fn(|_| {
+                            if drained.load(Ordering::SeqCst) {
+                                Poll::Ready(())
+                            } else {
+                                Poll::Pending
+                            }
+                        }));
+                        owner
+                            .drive_io_once_or_wake(cx, IO_TIMEOUT, stop)
+                            .await
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        std::future::poll_fn(|task_cx| {
+            answering.retain_mut(|owner| owner.as_mut().poll(task_cx).is_pending());
+            if answering.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
     struct ProducerRetired(Arc<AtomicUsize>);
 
     impl Drop for ProducerRetired {
@@ -2784,6 +2885,7 @@ mod native_h3_listener_live {
             let serving = listener.serve_with_shutdown(&cx, async {
                 shutdown_rx.recv(&cx).await.unwrap();
             });
+            let drained = AtomicBool::new(false);
             let client = async {
                 let (mut owner, mut session) = connect(&cx, address, 21).await;
                 let stream = owner.connection_mut().open_bidi_stream(&cx).unwrap();
@@ -2880,7 +2982,9 @@ mod native_h3_listener_live {
                 shutdown_tx.send(&cx, ()).unwrap();
                 acknowledge_shutdown_goaway(&cx, &mut owner, &mut session, stream.0 + 4, None)
                     .await;
+                answer_until_drained(&cx, vec![&mut owner], &drained).await;
             };
+            let serving = serve_until_drained(serving, &drained);
             let (report, ()) =
                 asupersync::time::timeout(cx.now(), Duration::from_secs(20), zip(serving, client))
                     .await
@@ -2955,6 +3059,7 @@ mod native_h3_listener_live {
             let serving = listener.serve_with_shutdown(&cx, async {
                 shutdown_rx.recv(&cx).await.unwrap();
             });
+            let drained = AtomicBool::new(false);
             let client = async {
                 let (mut owner, mut session) = connect(&cx, address, 31).await;
                 let expected_head = H3ResponseHead::new(200, Vec::new()).unwrap();
@@ -3017,7 +3122,9 @@ mod native_h3_listener_live {
                     None,
                 )
                 .await;
+                answer_until_drained(&cx, vec![&mut owner], &drained).await;
             };
+            let serving = serve_until_drained(serving, &drained);
             let (report, ()) =
                 asupersync::time::timeout(cx.now(), Duration::from_secs(20), zip(serving, client))
                     .await
@@ -3139,6 +3246,7 @@ mod native_h3_listener_live {
             let serving = listener.serve_with_shutdown(&cx, async {
                 shutdown_rx.recv(&cx).await.unwrap();
             });
+            let drained = AtomicBool::new(false);
             let clients = async {
                 let ((mut blocked, mut blocked_h3), (mut survivor, mut survivor_h3)) = zip(
                     connect_with_config(
@@ -3274,7 +3382,9 @@ mod native_h3_listener_live {
                     acknowledge_shutdown_goaway(&cx, &mut survivor, &mut survivor_h3, 4, None),
                 )
                 .await;
+                answer_until_drained(&cx, vec![&mut blocked, &mut survivor], &drained).await;
             };
+            let serving = serve_until_drained(serving, &drained);
             let started = Instant::now();
             let mut workflow = std::pin::pin!(zip(serving, clients));
             let (report, ()) = std::future::poll_fn(|task_cx| {
@@ -3437,6 +3547,7 @@ mod native_h3_listener_live {
             let serving = listener.serve_with_shutdown(&cx, async {
                 shutdown_rx.recv(&cx).await.unwrap();
             });
+            let drained = AtomicBool::new(false);
             let clients = async {
                 let ((mut a, mut a_h3), (mut b, mut b_h3)) =
                     zip(connect(&cx, address, 1), connect(&cx, address, 2)).await;
@@ -3564,7 +3675,12 @@ mod native_h3_listener_live {
                     acknowledge_shutdown_goaway(&cx, &mut b, &mut b_h3, 8, None),
                 )
                 .await;
+                // The last acknowledgement is on its way and the listener has
+                // not read it. Its probe timer is due after this pause.
+                std::thread::sleep(Duration::from_millis(500));
+                answer_until_drained(&cx, vec![&mut a, &mut b], &drained).await;
             };
+            let serving = serve_until_drained(serving, &drained);
             let (report, ()) =
                 asupersync::time::timeout(cx.now(), Duration::from_secs(30), zip(serving, clients))
                     .await
@@ -3665,6 +3781,7 @@ mod native_h3_listener_live {
             let serving = listener.serve_with_shutdown(&cx, async {
                 shutdown_rx.recv(&cx).await.unwrap();
             });
+            let drained = AtomicBool::new(false);
             let clients = async {
                 // The whole flood is on the wire before the first real client.
                 for (index, hello) in hellos.iter().enumerate() {
@@ -3697,7 +3814,10 @@ mod native_h3_listener_live {
                     // One request each, on client bidirectional stream 0.
                     acknowledge_shutdown_goaway(&cx, owner, session, 4, None).await;
                 }
+                let owners = served.iter_mut().map(|(owner, _)| owner).collect();
+                answer_until_drained(&cx, owners, &drained).await;
             };
+            let serving = serve_until_drained(serving, &drained);
             let (report, ()) =
                 asupersync::time::timeout(cx.now(), Duration::from_secs(30), zip(serving, clients))
                     .await
@@ -3784,6 +3904,28 @@ fn managed_write_receipt(path: &std::path::Path, value: &serde_json::Value) {
     std::fs::rename(&partial, path).unwrap();
 }
 
+/// The `both_settled` of [`managed_exchange`] between two processes: a file of each side.
+fn managed_settled_in(
+    artifacts: &std::path::Path,
+    stage: &str,
+    server: bool,
+) -> impl FnMut() -> bool + Send + use<> {
+    let file = |role: &str| artifacts.join(format!("{stage}-{role}-settled.json"));
+    let (own, other) = if server {
+        (file("server"), file("client"))
+    } else {
+        (file("client"), file("server"))
+    };
+    let mut told = false;
+    move || {
+        if !told {
+            managed_write_receipt(&own, &serde_json::json!({"pid": std::process::id()}));
+            told = true;
+        }
+        other.exists()
+    }
+}
+
 #[test]
 #[ignore = "selected explicitly by the managed two-process parent with a bounded artifact directory"]
 fn authenticated_managed_process_peer() {
@@ -3863,7 +4005,20 @@ fn authenticated_managed_process_peer() {
         let mut endpoint = managed_import(&cx, owner, server);
         let mut rounds = Vec::new();
         for round in 0..2 {
-            rounds.push(managed_exchange(&cx, &mut endpoint, &metrics, server, round).await);
+            let mut both_settled =
+                managed_settled_in(&artifacts, &format!("round-{round}"), server);
+            rounds.push(
+                managed_exchange(
+                    &cx,
+                    &mut endpoint,
+                    &metrics,
+                    server,
+                    round,
+                    None,
+                    &mut both_settled,
+                )
+                .await,
+            );
             if round == 0 {
                 let old_proxy = managed_park_drop(&cx, &mut endpoint).await;
                 endpoint = managed_cancel_parked(&cx, endpoint).await;
@@ -4445,7 +4600,17 @@ mod managed_kernel_backpressure {
                 let local_cid = owner.local_connection_id();
                 let peer_cid = owner.peer_connection_id();
                 let mut endpoint = managed_import(&cx, owner, server);
-                let healthy = managed_exchange(&cx, &mut endpoint, &metrics, server, 0).await;
+                let mut both_settled = managed_settled_in(&artifacts, "kernel", server);
+                let healthy = managed_exchange(
+                    &cx,
+                    &mut endpoint,
+                    &metrics,
+                    server,
+                    0,
+                    None,
+                    &mut both_settled,
+                )
+                .await;
                 let identity = serde_json::json!({
                     "pid": std::process::id(), "role": role, "source": source,
                     "executable_sha256": executable, "local_addr": local.to_string(), "peer_addr": peer.to_string(),
@@ -6491,8 +6656,8 @@ where
     // completion wake. The client result and observed wire progress are the
     // assertions below; both owners must nevertheless be retired here.
     drop(endpoint);
-    let rebound = std::net::UdpSocket::bind(client_addr)
-        .expect("terminal client exchange releases its owned UDP socket");
+    let rebound =
+        bind_released(client_addr).expect("terminal client exchange releases its owned UDP socket");
     drop(rebound);
     (result, progress)
 }
@@ -7388,7 +7553,7 @@ mod owned_native_h3_client_drop {
                 .expect_err("the parked execution still owns the real UDP address");
             drop(execute);
             assert_owned_source_retired(&observed);
-            let rebound = std::net::UdpSocket::bind(local)
+            let rebound = bind_released(local)
                 .expect("dropping the parked consuming future releases its UDP socket");
             assert_eq!(rebound.local_addr().unwrap(), local);
             drop(rebound);
@@ -7527,7 +7692,7 @@ mod owned_native_h3_client_cancel {
             assert!(child.is_finished());
             drop(child);
             assert_owned_source_retired(&observed);
-            let rebound = std::net::UdpSocket::bind(local)
+            let rebound = bind_released(local)
                 .expect("cancelled HTTP/3 execution releases its owned UDP socket before join");
             assert_eq!(rebound.local_addr().unwrap(), local);
             drop(rebound);
@@ -7586,7 +7751,7 @@ mod owned_native_h3_streaming_upload {
                 .unwrap()
                 .expect("real client address");
             drop(
-                std::net::UdpSocket::bind(address)
+                bind_released(address)
                     .expect("transport is retired before producer destruction or error formatting"),
             );
         }
@@ -8272,7 +8437,7 @@ mod owned_native_h3_streaming_upload {
                 assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
                 assert_eq!(probe.hints.load(Ordering::SeqCst), usize::from(poll_first));
                 assert_eq!(probe.polls.load(Ordering::SeqCst) > 0, poll_first);
-                drop(std::net::UdpSocket::bind(local).unwrap());
+                drop(bind_released(local).unwrap());
                 drop(server);
                 assert_eq!(cx.timer_driver().unwrap().pending_count(), 0);
             }

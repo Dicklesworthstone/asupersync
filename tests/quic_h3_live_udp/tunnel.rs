@@ -250,7 +250,7 @@ where
     // A close packet can end the server before its completion wake is polled.
     // The tests assert the client outcome and actual peer-observed stream bytes.
     drop(endpoint);
-    drop(std::net::UdpSocket::bind(address).expect("terminal tunnel releases its real UDP socket"));
+    drop(bind_released(address).expect("terminal tunnel releases its real UDP socket"));
     (result, progress)
 }
 
@@ -606,7 +606,7 @@ fn cancelling_an_established_parked_tunnel_wakes_and_retires_native_ownership() 
                                 );
                                 assert!(tunnel.next_event().await.unwrap().is_none());
                                 assert_eq!(tunnel.stream_id(), stream_id);
-                                drop(std::net::UdpSocket::bind(address).expect(
+                                drop(bind_released(address).expect(
                                     "cancellation retires socket before returning its error",
                                 ));
                                 result.map(|_| ())
@@ -706,7 +706,7 @@ fn established_tunnel_outlives_setup_timeout_but_enforces_actual_poller_authorit
                 assert!(tunnel.next_event().await.unwrap().is_none());
                 assert_eq!(tunnel.stream_id(), stream_id);
                 drop(
-                    std::net::UdpSocket::bind(address)
+                    bind_released(address)
                         .expect("authority refusal retires the owned transport before return"),
                 );
                 result.map(|_| ())
