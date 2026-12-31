@@ -44,7 +44,7 @@ async fn rsync_adapter_creation() {
     let adapter = RsyncAdapter::new();
     assert_eq!(adapter.tool_name(), "rsync");
     assert!(!adapter.rsync_options.is_empty());
-    assert!(adapter.rsync_options.contains(&"--verbose".to_string()));
+    assert!(adapter.rsync_options.iter().any(|o| o == "--verbose"));
 }
 
 #[tokio::test]
@@ -67,7 +67,7 @@ async fn curl_adapter_http3() {
     let adapter = CurlAdapter::with_http3();
     assert_eq!(adapter.tool_name(), "curl-http3");
     assert!(adapter.enable_http3);
-    assert!(adapter.curl_options.contains(&"--http3".to_string()));
+    assert!(adapter.curl_options.iter().any(|o| o == "--http3"));
 }
 
 #[tokio::test]

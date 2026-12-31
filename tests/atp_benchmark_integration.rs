@@ -38,6 +38,7 @@ fn benchmark_environment_host_metadata_candidate_contract() -> TestResult {
     assert_eq!(candidate_arch, std::env::consts::ARCH);
 
     let candidate_os_info = sysinfo::System::long_os_version()
+        .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "unknown".to_owned());
     assert!(!candidate_os_info.trim().is_empty());
