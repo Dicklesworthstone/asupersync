@@ -4221,6 +4221,8 @@ mod atpd_quic_on_path_attacker {
 
     const TICK: Duration = Duration::from_millis(20);
     const SEND_LIMIT: Duration = Duration::from_secs(120);
+    /// Longer than it takes to see that the sender has ended.
+    const HELD_BACK: Duration = Duration::from_secs(1);
 
     /// atpd with its QUIC listener, in a directory of its own.
     struct Daemon {
@@ -4359,6 +4361,9 @@ mod atpd_quic_on_path_attacker {
         AlterData,
         /// Alter every fifth 1-RTT packet and send every datagram twice, in both directions.
         AlterSomeRepeatAll,
+        /// Keep each packet of the sender back until the next one comes, or for a while. The
+        /// very last one is lost, because the sender has ended by then.
+        LoseTheLast,
         /// Forward nothing.
         Block,
         /// Forward nothing, and answer like a server that speaks an old draft only.
@@ -4374,6 +4379,8 @@ mod atpd_quic_on_path_attacker {
         altered_to_daemon: AtomicUsize,
         altered_to_sender: AtomicUsize,
         plaintext_connections: AtomicUsize,
+        /// The test has seen the sender end.
+        sender_ended: AtomicBool,
         stopped: AtomicBool,
     }
 
@@ -4389,7 +4396,7 @@ mod atpd_quic_on_path_attacker {
             let attack = *self.attack.lock().expect("attack");
             let alter_this = match attack {
                 Attack::Block | Attack::ForgeVersions => return Vec::new(),
-                Attack::ListenOnly => false,
+                Attack::ListenOnly | Attack::LoseTheLast => false,
                 Attack::AlterData => is_data,
                 Attack::AlterSomeRepeatAll => is_data && seen.is_multiple_of(5),
             };
@@ -4494,6 +4501,7 @@ mod atpd_quic_on_path_attacker {
                 altered_to_daemon: AtomicUsize::new(0),
                 altered_to_sender: AtomicUsize::new(0),
                 plaintext_connections: AtomicUsize::new(0),
+                sender_ended: AtomicBool::new(false),
                 stopped: AtomicBool::new(false),
             });
 
@@ -4505,7 +4513,14 @@ mod atpd_quic_on_path_attacker {
                 move || {
                     let mut buffer = vec![0; 65_536];
                     let mut seen = 0;
+                    let mut held: Option<(Vec<u8>, Instant)> = None;
                     while !wire.stopped.load(Ordering::Relaxed) {
+                        if let Some((datagram, _)) =
+                            held.take_if(|(_, since)| since.elapsed() >= HELD_BACK)
+                            && !wire.sender_ended.load(Ordering::Relaxed)
+                        {
+                            let _ = back.send(&datagram);
+                        }
                         let Ok((len, sender)) = front.recv_from(&mut buffer) else {
                             continue;
                         };
@@ -4517,6 +4532,12 @@ mod atpd_quic_on_path_attacker {
                             && let Some(answer) = forged_versions(&datagram)
                         {
                             let _ = front.send_to(&answer, sender);
+                        }
+                        if matches!(attack, Attack::LoseTheLast) {
+                            if let Some((earlier, _)) = held.replace((datagram, Instant::now())) {
+                                let _ = back.send(&earlier);
+                            }
+                            continue;
                         }
                         for datagram in wire.pass_on(datagram, seen, &wire.altered_to_daemon) {
                             let _ = back.send(&datagram);
@@ -4630,6 +4651,24 @@ mod atpd_quic_on_path_attacker {
         assert!(received == payload, "atpd committed other bytes");
         assert!(wire.altered_to_daemon.load(Ordering::Relaxed) > altered);
         assert!(wire.altered_to_sender.load(Ordering::Relaxed) > 0);
+    }
+
+    /// br-asupersync-bi2462.352: the sender's last packet carries its Close, and nobody is there to
+    /// send it again. atpd held such a transfer, and its place among the running ones, for its
+    /// whole idle timeout of 360 s.
+    #[test]
+    fn a_lost_last_packet_does_not_hold_a_committed_transfer() {
+        let daemon = Daemon::start("last-packet-lost");
+        let (path, payload) = daemon.payload("payload.bin", 64 * 1024);
+        let attacker = OnPath::before(&daemon, Attack::LoseTheLast);
+        let quic = ["--transport", "quic"];
+        let sender = daemon.send(&path, attacker.address, "tls/ca.pem", &quic);
+        let output = finish(sender, "sender whose last packet is lost");
+        attacker.wire.sender_ended.store(true, Ordering::Relaxed);
+        assert!(output.status.success(), "the transfer failed: {output:?}");
+        daemon.wait_for_transfers((1, 0), Duration::from_secs(30));
+        let received = std::fs::read(daemon.inbox().join("payload.bin")).expect("read the inbox");
+        assert!(received == payload, "atpd committed other bytes");
     }
 
     #[test]

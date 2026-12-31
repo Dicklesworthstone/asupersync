@@ -782,6 +782,13 @@ const REPAIR_ROUND_RECEIVE_GRACE_BYTES_PER_S: u64 = 128 * 1024;
 /// instead uses the peer-idle and absolute liveness budgets: a brief outage
 /// must not make the sender report failure for data already committed.
 const TERMINAL_PROOF_RETRANSMIT_ATTEMPTS: u32 = 4;
+/// How long a receiver whose Proof has arrived stays with a sender that sends nothing more. The
+/// sender's Close was lost then, and there is nothing left to offer it (br-asupersync-bi2462.352).
+const LOST_CLOSE_WAIT: Duration =
+    NEEDMORE_PTO.saturating_mul(TERMINAL_PROOF_RETRANSMIT_ATTEMPTS + 1);
+/// How many packets carry the Close with which a sender leaves. Nobody answers for the sender
+/// afterwards, so a receiver cannot ask for a lost Close again.
+const FINAL_CLOSE_PACKETS: usize = 3;
 /// Quiet window that ends a receiver symbol round after at least one symbol was
 /// accepted without seeing ObjectComplete. It intentionally matches the
 /// control-plane PTO: encrypted/coalesced sprays can have short paced gaps, and
@@ -1655,6 +1662,12 @@ impl TerminalProofRecovery {
         self.last_peer_packet = elapsed;
     }
 
+    /// The sender has acknowledged the whole Proof, so only its Close is still open. The long
+    /// silence budget is for a Proof that may not have arrived.
+    fn note_delivered(&mut self) {
+        self.idle_timeout = self.idle_timeout.min(LOST_CLOSE_WAIT);
+    }
+
     fn silent_for(&self, elapsed: Duration) -> Duration {
         elapsed.saturating_sub(self.last_peer_packet)
     }
@@ -1771,6 +1784,9 @@ async fn send_native_proof_until_close<T: serde::Serialize + Sync>(
             }
         }
 
+        if link.stream_is_acknowledged(control.stream) {
+            recovery.note_delivered();
+        }
         let elapsed = started.elapsed();
         if let Some(reason) = recovery.expired(elapsed) {
             super::quic_progress(format_args!(
@@ -5555,6 +5571,41 @@ impl QuicLink {
         self.pending_fountain_feedback_count() > 0
     }
 
+    /// Whether the peer has acknowledged everything this side has written to `stream`.
+    fn stream_is_acknowledged(&self, stream: StreamId) -> bool {
+        !self.conn.has_pending_stream_frames_for(stream)
+            && !self
+                .in_flight_stream_frames
+                .values()
+                .flatten()
+                .any(|frame| frame.stream == stream)
+    }
+
+    /// Send the Close that was just queued on `control`, in [`FINAL_CLOSE_PACKETS`] packets.
+    ///
+    /// The result is that of the first one. When a later one fails, the receiver may already
+    /// have read the first and gone.
+    async fn flush_final_close(
+        &mut self,
+        cx: &Cx,
+        control: StreamId,
+    ) -> Result<(), QuicTransportError> {
+        self.flush(cx).await?;
+        let mut close = self.last_flushed_stream_frames();
+        close.retain(|frame| frame.stream == control);
+        for _ in 1..FINAL_CLOSE_PACKETS {
+            for frame in close.iter().rev() {
+                let _ = self
+                    .conn
+                    .requeue_sent_stream_frame(cx, frame.stream, frame.offset);
+            }
+            if self.flush(cx).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Recover terminal control bytes from every outstanding flight.
     ///
     /// A Proof can span more than one flush. The initial flush snapshot is
@@ -8823,8 +8874,7 @@ async fn close_after_sender_proof(
         #[cfg(test)]
         link.observe_outcome_proof(cx, receipt)?;
         super::send_native_close(cx, &mut link.conn, control)?;
-        link.flush(cx).await?;
-        Ok::<(), QuicTransportError>(())
+        link.flush_final_close(cx, control.stream).await
     }
     .await;
     if let Err(error) = close {
@@ -8861,7 +8911,7 @@ async fn acknowledge_full_refusal(
     reason: Option<String>,
 ) -> QuicTransportError {
     if super::send_native_close(cx, &mut link.conn, control).is_ok() {
-        let _ = link.flush(cx).await;
+        let _ = link.flush_final_close(cx, control.stream).await;
     }
     QuicTransportError::Integrity(reason.unwrap_or_else(|| "receiver did not commit".to_string()))
 }
@@ -9606,7 +9656,7 @@ async fn give_up_mirror(
     reason: &'static str,
 ) -> QuicTransportError {
     if super::send_native_close(cx, &mut link.conn, control).is_ok() {
-        let _ = link.flush(cx).await;
+        let _ = link.flush_final_close(cx, control.stream).await;
     }
     QuicTransportError::HandshakeRejected(reason.to_string())
 }
@@ -9889,7 +9939,7 @@ async fn run_sender_session(
                     // A failed best-effort Close cannot erase the peer's
                     // already authenticated, session-bound refusal reason.
                     let _ = super::send_native_close(cx, &mut link.conn, &mut control);
-                    let _ = link.flush(cx).await;
+                    let _ = link.flush_final_close(cx, control.stream).await;
                     return Err(QuicTransportError::Integrity(reason));
                 }
                 got => {

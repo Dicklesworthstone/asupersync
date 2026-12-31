@@ -295,7 +295,7 @@ pub(super) async fn send(
             // ObjectComplete finished the data frame sequence, so Close is
             // now safe and has reserved credit even if its update was lost.
             let _ = send_native_close(cx, &mut link.conn, control);
-            let _ = link.flush(cx).await;
+            let _ = link.flush_final_close(cx, control.stream).await;
             return Err(QuicTransportError::Integrity(reason));
         }
         let receipt = delta::validate_proof(proof, session, manifest, request)?;
@@ -570,6 +570,9 @@ async fn send_proof(
                     });
                 }
             }
+        }
+        if link.stream_is_acknowledged(control.stream) {
+            recovery.note_delivered();
         }
         let now = elapsed();
         if recovery.expired(now).is_some() {

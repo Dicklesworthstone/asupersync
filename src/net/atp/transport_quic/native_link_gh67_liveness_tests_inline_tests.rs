@@ -1307,6 +1307,155 @@ fn a_receiver_with_local_work_leaves_symbols_in_the_socket_until_its_keep_alive_
     });
 }
 
+fn committed_receipt() -> ReceiveReceipt {
+    ReceiveReceipt {
+        committed: true,
+        bytes_received: 1,
+        files: 1,
+        sha_ok: true,
+        merkle_ok: true,
+        symbols_accepted: 0,
+        feedback_rounds: 0,
+        decode_count: 0,
+        decode_micros: 0,
+        reason: None,
+        committed_paths: vec!["payload.bin".to_string()],
+    }
+}
+
+/// What the peer has sent, read off the socket without handing it to the connection.
+async fn take_packets(cx: &Cx, link: &mut QuicLink) -> Vec<ReceivedPacket> {
+    let mut packets = Vec::new();
+    while let Ok(batch) = crate::time::timeout(
+        crate::time::wall_now(),
+        Duration::from_millis(300),
+        link.endpoint.receive_batch(cx, 64),
+    )
+    .await
+    {
+        packets.extend(
+            batch
+                .expect("read the socket")
+                .into_iter()
+                .filter(|packet| !is_long_header(&packet.data)),
+        );
+    }
+    packets
+}
+
+/// br-asupersync-bi2462.352: nobody can ask a sender that has left for its Close again, so each
+/// of its last three packets ends the receiver on its own.
+#[test]
+fn one_of_three_packets_with_the_close_ends_the_receiver_over_real_udp() {
+    block_on(async {
+        for kept in 0..3 {
+            let cx = Cx::for_testing();
+            let config = QuicConfig::default();
+            let (mut client, mut server) = established_loopback_links(&cx, &config).await;
+            let (mut client_control, mut server_control) =
+                opened_control_streams(&cx, &mut client, &mut server).await;
+            let receipt = committed_receipt();
+            let proof = super::super::json_frame(FrameType::Proof, &receipt).unwrap();
+            server_control.send(&cx, &mut server.conn, &proof).unwrap();
+            server.flush(&cx).await.unwrap();
+            let received = client
+                .next_control_frame(&cx, &mut client_control, "receive the Proof")
+                .await
+                .unwrap();
+            assert_eq!(received.frame_type(), FrameType::Proof);
+            // The acknowledgement of the Proof is not part of the Close.
+            client.flush(&cx).await.unwrap();
+            let acknowledgement = take_packets(&cx, &mut server).await;
+            server.ingest_packets(&cx, acknowledgement).unwrap();
+            assert!(server.stream_is_acknowledged(server_control.stream));
+
+            close_after_sender_proof(
+                &cx,
+                &mut client,
+                &mut client_control,
+                "lost-close",
+                &receipt,
+            )
+            .await;
+            let mut close = take_packets(&cx, &mut server).await;
+            assert!(
+                close.len() > kept,
+                "the Close went out in {} packets only",
+                close.len()
+            );
+            let arrived = close.swap_remove(kept);
+            server.ingest_packets(&cx, vec![arrived]).unwrap();
+            let frame = server_control.try_recv(&cx, &mut server.conn).unwrap();
+            assert_eq!(
+                frame.map(|frame| frame.frame_type()),
+                Some(FrameType::Close),
+                "packet {kept} did not carry the Close"
+            );
+        }
+    });
+}
+
+/// How long a receiver that has committed stays with a sender whose Close never comes.
+async fn wait_for_a_lost_close(idle_timeout: Duration, proof_arrives: bool) -> Duration {
+    let cx = Cx::for_testing();
+    let config = QuicConfig {
+        idle_timeout,
+        ..QuicConfig::default()
+    };
+    let (mut client, mut server) = established_loopback_links(&cx, &config).await;
+    let (mut client_control, mut server_control) =
+        opened_control_streams(&cx, &mut client, &mut server).await;
+    let receipt = committed_receipt();
+    let receiver = async {
+        let started = Instant::now();
+        send_native_proof_until_close(
+            &cx,
+            &mut server,
+            &mut server_control,
+            &receipt,
+            &receipt,
+            &config,
+        )
+        .await
+        .expect("a lost Close does not undo the commit");
+        started.elapsed()
+    };
+    let sender = async {
+        if proof_arrives {
+            let frame = client
+                .next_control_frame(&cx, &mut client_control, "receive the Proof")
+                .await
+                .unwrap();
+            assert_eq!(frame.frame_type(), FrameType::Proof);
+            client.flush(&cx).await.unwrap();
+        }
+    };
+    let (waited, ()) = zip(receiver, sender).await;
+    waited
+}
+
+/// br-asupersync-bi2462.352: a receiver whose Proof is acknowledged has nothing left to offer, so
+/// a lost Close costs it a short wait. The idle timeout is for a Proof that may not have arrived
+/// (asupersync-r02ssd).
+#[test]
+fn a_lost_close_costs_the_idle_timeout_only_while_the_proof_is_open_over_real_udp() {
+    let idle_timeout = Duration::from_secs(12);
+    let (arrived, open) = block_on(zip(
+        wait_for_a_lost_close(idle_timeout, true),
+        wait_for_a_lost_close(idle_timeout, false),
+    ));
+    let slack = Duration::from_millis(250);
+    assert!(
+        arrived >= LOST_CLOSE_WAIT.saturating_sub(slack)
+            && arrived < LOST_CLOSE_WAIT + Duration::from_secs(2),
+        "the Proof had arrived, and the receiver waited {arrived:?}"
+    );
+    assert!(
+        open >= idle_timeout.saturating_sub(slack),
+        "the Proof may not have arrived, and the receiver left after {open:?}"
+    );
+}
+
 /// asupersync-nnm3gw (review MEDIUMs 1 and 3): a refusing receiver waits
 /// its whole bound for the sender's Close however busy the sender is, and
 /// sends the Proof alone. This sender keeps the receiver's socket busy and
