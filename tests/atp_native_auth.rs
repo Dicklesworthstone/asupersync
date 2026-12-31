@@ -17,28 +17,34 @@
 
 use asupersync::Cx;
 use asupersync::io::AsyncWriteExt;
-use asupersync::net::atp::protocol::PeerId;
+use asupersync::net::atp::protocol::{
+    CapabilityAction, CapabilityGrant, CapabilityGrantId, CapabilityScope, PeerId,
+    SessionContextKind,
+};
 use asupersync::net::atp::sdk::native::NativeUploadOptions;
 use asupersync::net::atp::sdk::native_auth::MAX_NATIVE_AUTHORIZED_CLIENTS;
 use asupersync::net::atp::sdk::{
     AtpSdk, NativeAuthenticationError, NativeClientAuthorization, NativeClientCertificateId,
-    NativeTlsIdentity, NativeTransferClient, NativeTransferError, SessionConfig,
+    NativeTlsIdentity, NativeTransferClient, NativeTransferError, SessionConfig, SessionOptions,
 };
 use asupersync::net::atp::transport_quic::native_link::QuicClientTls;
 use asupersync::net::atp::transport_quic::{
-    QuicConfig, QuicReceiveOptions, ReceiveReport, SendReport,
+    QuicConfig, QuicReceiveOptions, QuicTransportError, ReceiveReport, SendReport,
 };
 use asupersync::net::quic_native::handshake_driver::{ATP_QUIC_ALPN, client_config};
 use asupersync::runtime::RuntimeBuilder;
+use asupersync::types::CancelReason;
 use futures_lite::future::zip;
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::Path;
+use std::net::{SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::OnceLock;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 #[path = "support/test_dir.rs"]
@@ -262,6 +268,297 @@ fn assert_tls_refused(results: TransferResults, destination: &Path) {
     );
 }
 
+/// Held while a child process starts, and by a test that binds an address again.
+///
+/// Until it executes its program, a child holds a copy of every open socket, so
+/// an address could stay taken after its owner here has closed it.
+fn no_child_starts() -> MutexGuard<'static, ()> {
+    static STARTING: Mutex<()> = Mutex::new(());
+    STARTING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+const SENDER_ROLE: &str = "ASUP_NATIVE_AUTH_SENDER_ROLE";
+const SENDER_ROOT: &str = "ASUP_NATIVE_AUTH_SENDER_ROOT";
+const SENDER_REMOTE: &str = "ASUP_NATIVE_AUTH_SENDER_REMOTE";
+
+/// What the sending process says about its one attempt.
+#[derive(Debug, Serialize, Deserialize)]
+struct SenderReceipt {
+    pid: u32,
+    /// The transfer that the other side has confirmed.
+    confirmed: Option<String>,
+    error: Option<String>,
+}
+
+/// This test program again, as the sending process of one attempt.
+struct SendingProcess(Child);
+
+impl SendingProcess {
+    fn start(test: &str, role: &str, root: &Path, remote: SocketAddr) -> Self {
+        let _starting = no_child_starts();
+        Self(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(SENDER_ROLE, role)
+                .env(SENDER_ROOT, root)
+                .env(SENDER_REMOTE, remote.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn has_ended(&mut self) -> bool {
+        let Some(status) = self.0.try_wait().unwrap() else {
+            return false;
+        };
+        assert!(status.success(), "the sending process failed: {status}");
+        true
+    }
+}
+
+impl Drop for SendingProcess {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+/// The whole life of the sending process: one attempt, then its receipt.
+fn send_as(role: String, root: PathBuf, remote: SocketAddr) {
+    let work = root.clone();
+    let receipt = run(2, async move {
+        let cx = Cx::current().unwrap();
+        if role == "talks to itself" {
+            // Both ends of this negotiation are in this process.
+            let peer = PeerId::from_label("receiver");
+            let grant = CapabilityGrant::new(
+                CapabilityGrantId::from_label("own"),
+                peer,
+                PeerId::from_label("identical-untrusted-peer-label"),
+                [CapabilityAction::Read, CapabilityAction::Write],
+                CapabilityScope::for_context(SessionContextKind::Direct),
+            );
+            let session = sdk()
+                .open_session(&cx, SessionOptions::direct(peer).with_grants(vec![grant]))
+                .await;
+            assert!(session.is_ok(), "{session:?}");
+            return SenderReceipt {
+                pid: std::process::id(),
+                confirmed: None,
+                error: None,
+            };
+        }
+        let mut config = config();
+        config.idle_timeout = Duration::from_secs(10);
+        config.handshake_timeout = match role.as_str() {
+            "cut off" => Duration::from_secs(1),
+            "cancelled" => Duration::from_secs(120),
+            _ => Duration::from_secs(10),
+        };
+        let client = if role == "wrong protocol" {
+            config.client_tls = Some(QuicClientTls {
+                server_name: ServerName::try_from("localhost").unwrap(),
+                config: client_config(
+                    vec![certificate(&fixtures().ca)],
+                    vec![b"another-protocol/1".to_vec()],
+                )
+                .unwrap(),
+            });
+            sdk().native_transfers(config).unwrap()
+        } else {
+            let (server, own) = match role.as_str() {
+                "wrong server" => ("wrong.invalid", "allowed"),
+                "unlisted" => ("localhost", "unlisted"),
+                _ => ("localhost", "allowed"),
+            };
+            sdk()
+                .native_sender_with_identity(
+                    config,
+                    ServerName::try_from(server).unwrap(),
+                    roots(),
+                    identity(own),
+                )
+                .unwrap()
+        };
+        let scope = cx.scope();
+        let mut sending = client
+            .spawn_send_path(&cx, &scope, remote, work.join("payload.bin"))
+            .unwrap();
+        if role == "cancelled" {
+            let started = Instant::now();
+            while !work.join("answer-withheld").exists() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(60),
+                    "the receiving process never answered"
+                );
+                asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+            }
+            assert!(!sending.is_finished());
+            sending.abort_with_reason(CancelReason::user("the sender gives up"));
+        }
+        let sent = sending.join(&cx).await.expect("the sender's own result");
+        assert_eq!(client.active_transfers(), 0);
+        let (confirmed, error) = match sent {
+            Ok(report) => {
+                let receipt = &report.receipt;
+                assert!(receipt.committed && receipt.sha_ok && receipt.merkle_ok);
+                (Some(report.transfer_id), None)
+            }
+            Err(error) => (None, Some(format!("{error:?}"))),
+        };
+        SenderReceipt {
+            pid: std::process::id(),
+            confirmed,
+            error,
+        }
+    });
+    std::fs::write(
+        root.join("sender.json"),
+        serde_json::to_vec(&receipt).unwrap(),
+    )
+    .unwrap();
+}
+
+/// The receiver is this process and the sender is another one. A transfer
+/// counts only if both name it; a refusal, only if neither has committed
+/// anything. The last role negotiates a session with itself and calls that
+/// success: this side must see nothing of it.
+#[test]
+fn native_mtls_two_processes_agree_on_a_transfer_and_on_every_refusal() {
+    const TEST: &str = "native_mtls_two_processes_agree_on_a_transfer_and_on_every_refusal";
+    if let Ok(role) = std::env::var(SENDER_ROLE) {
+        let root = PathBuf::from(std::env::var_os(SENDER_ROOT).unwrap());
+        let remote = std::env::var(SENDER_REMOTE).unwrap().parse().unwrap();
+        send_as(role, root, remote);
+        return;
+    }
+    let bytes: Vec<u8> = (0u8..=255).cycle().take(128 * 1024 + 17).collect();
+    for role in [
+        "allowed",
+        "unlisted",
+        "wrong protocol",
+        "wrong server",
+        "cut off",
+        "cancelled",
+        "talks to itself",
+    ] {
+        let root = fixture("two-processes");
+        std::fs::write(root.join("payload.bin"), &bytes).unwrap();
+        let destination = root.join("received");
+        let work = root.to_path_buf();
+        let received = run(2, async move {
+            let cx = Cx::current().unwrap();
+            let scope = cx.scope();
+            let mut config = config();
+            // Long enough for the start of a process on a busy machine.
+            config.accept_timeout = Duration::from_secs(120);
+            config.idle_timeout = Duration::from_secs(30);
+            let receive = sdk()
+                .authorized_native_receiver(config, identity("server"), authorization(&["allowed"]))
+                .unwrap();
+            let bound = receive
+                .bind_receiver(
+                    &cx,
+                    "127.0.0.1:0".parse().unwrap(),
+                    work.join("received"),
+                    QuicReceiveOptions::default(),
+                )
+                .await
+                .unwrap();
+            let address = bound.local_addr();
+            // Passes the sender's packets on and keeps every answer.
+            let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+            relay.set_nonblocking(true).unwrap();
+            let remote = if matches!(role, "cut off" | "cancelled") {
+                relay.local_addr().unwrap()
+            } else {
+                address
+            };
+            let mut receiving = bound.spawn(&cx, &scope).unwrap();
+            let mut sender = SendingProcess::start(TEST, role, &work, remote);
+            let started = Instant::now();
+            let mut packet = vec![0_u8; 65_536];
+            while !sender.has_ended() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(90),
+                    "{role}: the sending process does not end"
+                );
+                match relay.recv_from(&mut packet) {
+                    Ok((_, from)) if from == address => {
+                        std::fs::write(work.join("answer-withheld"), b"").unwrap();
+                    }
+                    Ok((length, _)) => {
+                        relay.send_to(&packet[..length], address).unwrap();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+                    }
+                    Err(error) => panic!("{role}: relay: {error}"),
+                }
+            }
+            // These senders leave a receiver behind that still waits for them.
+            if matches!(role, "cut off" | "cancelled" | "talks to itself") {
+                assert!(!receiving.is_finished(), "{role}");
+                receiving.abort_with_reason(CancelReason::user("nobody is coming"));
+            }
+            let received = receiving
+                .join(&cx)
+                .await
+                .expect("the receiver's own result");
+            assert_eq!(receive.active_transfers(), 0);
+            received
+        });
+        let receipt = std::fs::read(root.join("sender.json")).unwrap();
+        let receipt: SenderReceipt = serde_json::from_slice(&receipt).unwrap();
+        assert_ne!(receipt.pid, std::process::id());
+        if role == "allowed" {
+            let received = received.expect("the receiving process publishes");
+            assert!(received.committed);
+            assert_eq!(receipt.confirmed, Some(received.transfer_id));
+            assert_eq!(receipt.error, None);
+            assert_eq!(received.committed_paths.len(), 1);
+            assert_eq!(std::fs::read(&received.committed_paths[0]).unwrap(), bytes);
+            continue;
+        }
+        assert_eq!(receipt.confirmed, None, "{role}");
+        assert!(!destination.exists(), "{role}: something was published");
+        let refused = received.expect_err("no transfer took place");
+        let refusal = format!("{refused:?}");
+        let error = receipt.error.unwrap_or_default();
+        match role {
+            "unlisted" | "wrong protocol" => {
+                assert!(refusal.contains("read_hs_fatal_alert"), "{role}: {refusal}");
+                assert!(!error.is_empty(), "{role}");
+            }
+            "wrong server" => {
+                assert!(error.contains("server_certificate_invalid"), "{error}");
+            }
+            "cut off" => assert!(error.contains("quic client handshake"), "{error}"),
+            "cancelled" => assert_eq!(error, "Transport(Cancelled)"),
+            _ => assert_eq!(error, ""),
+        }
+        if matches!(role, "cut off" | "cancelled" | "talks to itself") {
+            assert!(
+                matches!(
+                    refused,
+                    NativeTransferError::Transport(QuicTransportError::Cancelled)
+                ),
+                "{role}: {refusal}"
+            );
+        }
+        assert_eq!(
+            root.join("answer-withheld").exists(),
+            matches!(role, "cut off" | "cancelled"),
+            "{role}"
+        );
+    }
+}
+
 #[test]
 fn native_mtls_allowed_client_delivers_on_both_native_backends() {
     for workers in [1, 2] {
@@ -455,6 +752,7 @@ fn native_mtls_checkpoint_retry_reauthenticates_instead_of_trusting_local_journa
     use asupersync::net::atp::sdk::native::upload::recovery::{
         NativeCheckpointRetry, NativeCheckpointState,
     };
+    let _no_child_starts = no_child_starts();
     run(2, async move {
         let cx = Cx::current().unwrap();
         let root = fixture("checkpoint");

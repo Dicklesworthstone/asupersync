@@ -1293,6 +1293,98 @@ fn native_sdk_silent_peer_cannot_pass_by_constructing_a_local_handle() {
     });
 }
 
+/// Both sides are cancelled while the handshake is half done: the receiver has
+/// answered, and the relay between them has kept that answer. Only the
+/// cancellation can end the handshake within this test.
+#[test]
+fn native_sdk_cancellation_inside_the_handshake_retires_both_sides() {
+    for workers in [1, 2] {
+        let root = fixture("handshake-cancel");
+        let source = root.join("payload.bin");
+        std::fs::write(&source, b"must not publish").unwrap();
+        let destination = root.join("received");
+        let receive_root = destination.clone();
+        run_native(workers, async move {
+            let cx = Cx::current().unwrap();
+            let scope = cx.scope();
+            let handshake_limit = Duration::from_secs(120);
+            let sender = native_client("sender", sender_config("localhost", handshake_limit), 1);
+            let receiver_client = native_client("receiver", receiver_config(handshake_limit), 1);
+            let receiver = receiver_client
+                .bind_receiver(
+                    &cx,
+                    "127.0.0.1:0".parse().unwrap(),
+                    receive_root,
+                    QuicReceiveOptions::default(),
+                )
+                .await
+                .unwrap();
+            let address = receiver.local_addr();
+            let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+            relay.set_nonblocking(true).unwrap();
+            let mut receive = receiver.spawn(&cx, &scope).unwrap();
+            let mut send = sender
+                .spawn_send_path(&cx, &scope, relay.local_addr().unwrap(), source)
+                .unwrap();
+
+            // The relay passes the sender's packets on until the receiver answers.
+            let started = Instant::now();
+            let mut packet = vec![0_u8; 65_536];
+            loop {
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the receiver never answered the handshake"
+                );
+                match relay.recv_from(&mut packet) {
+                    Ok((_, from)) if from == address => break,
+                    Ok((length, _)) => {
+                        relay.send_to(&packet[..length], address).unwrap();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+                    }
+                    Err(error) => panic!("relay: {error}"),
+                }
+            }
+            assert!(!send.is_finished() && !receive.is_finished());
+            assert_eq!(sender.active_transfers(), 1);
+            assert_eq!(receiver_client.active_transfers(), 1);
+
+            send.abort_with_reason(CancelReason::user("cancel the sender's handshake"));
+            receive.abort_with_reason(CancelReason::user("cancel the receiver's handshake"));
+            let (sent, received) = asupersync::time::timeout(
+                cx.now(),
+                Duration::from_secs(30),
+                zip(send.join(&cx), receive.join(&cx)),
+            )
+            .await
+            .expect("a cancelled handshake must end long before its own limit");
+            assert!(
+                matches!(
+                    sent,
+                    Ok(Err(NativeTransferError::Transport(
+                        QuicTransportError::Cancelled
+                    )))
+                ),
+                "sender, {workers} workers: {sent:?}"
+            );
+            assert!(
+                matches!(
+                    received,
+                    Ok(Err(NativeTransferError::Transport(
+                        QuicTransportError::Cancelled
+                    )))
+                ),
+                "receiver, {workers} workers: {received:?}"
+            );
+            assert_eq!(sender.active_transfers(), 0);
+            assert_eq!(receiver_client.active_transfers(), 0);
+            drop(UdpSocket::bind(address).expect("the cancelled receiver has closed its socket"));
+        });
+        assert!(!destination.join("payload.bin").exists());
+    }
+}
+
 #[test]
 fn native_sdk_bound_receiver_owns_capacity_and_releases_its_actual_socket() {
     let root = fixture("listener-ownership");
