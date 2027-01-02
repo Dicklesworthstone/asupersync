@@ -184,6 +184,44 @@ mod scoped_requests {
         native(success_waits_for_cleanup);
     }
 
+    /// What the module documentation says of `RequestRegion`: the task that a
+    /// handler spawned is alive after the request, and it ends with the region
+    /// of the context that the handler was given.
+    async fn borrowed_request_leaves_its_task_to_the_callers_region(cx: Cx) {
+        let connection = cx
+            .open_child_region(ChildRegionSpec::inherit())
+            .await
+            .unwrap();
+        let callers_region = connection.cx().region_id();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let child_drops = Arc::clone(&drops);
+        let (started, mut child_started) = oneshot::channel();
+        let outcome =
+            RequestRegion::new(connection.cx(), test_request("GET", "/background")).run(|ctx| {
+                let _child = ctx
+                    .cx()
+                    .spawn(move |child_cx| async move {
+                        let _dropped = Dropped(child_drops);
+                        assert_eq!(child_cx.region_id(), callers_region);
+                        parked_until_cancelled(&child_cx, started).await;
+                    })
+                    .unwrap();
+                Response::empty(StatusCode::NO_CONTENT)
+            });
+        assert!(outcome.is_ok());
+        // The child reports from a poll that returned `Pending`, so it is
+        // parked here, after its request.
+        child_started.recv(&cx).await.unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        connection.close().await.unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn native_borrowed_request_leaves_its_task_to_the_callers_region() {
+        native(borrowed_request_leaves_its_task_to_the_callers_region);
+    }
+
     async fn cancellation_reaches_joined_child(cx: Cx) {
         let connection = cx
             .open_child_region(ChildRegionSpec::inherit())

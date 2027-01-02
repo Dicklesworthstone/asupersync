@@ -18,6 +18,12 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Documentation: which servers give a request a region of its own (`asupersync-m8xsjx`)**: the
+    documentation of `web::request_region` promised that the tasks of a handler are cancelled and
+    awaited when the handler returns, and that cleanup registered with `defer` runs. `RequestRegion`
+    never did that, and it has no `defer`. The text now says what it does, and `docs/integration.md`
+    lists for each server which methods own the tasks of a request, `Http1Listener::run_owned_in`
+    for example, and which do not. The code is the same. v0.4.3 to v0.7.0 have the old text.
   - **Lab: a host can choose the next task (`asupersync-8a41ym`)**: a program with a scheduler of its
     own can now run a `LabRuntime` under it, step by step. `open_step` takes in what waits,
     `ready_choices` lists the tasks that may run, and `step_choice` runs one of them. A choice from an

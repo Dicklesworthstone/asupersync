@@ -1,16 +1,30 @@
-//! Request-as-Region pattern for structured concurrency in HTTP handlers.
+//! Running one HTTP request with its own context, budget and panic isolation.
 //!
-//! Each incoming HTTP request executes within its own Asupersync region,
-//! providing automatic structured concurrency guarantees:
+//! Two things here have similar names and different guarantees:
 //!
-//! - **No task leaks**: spawned background tasks are cancelled and drained
-//!   when the handler returns or is cancelled.
-//! - **Panic isolation**: a handler panic produces a 500 response instead of
-//!   crashing the server.
-//! - **Finalizer support**: cleanup actions registered with `defer` run on
-//!   every exit path (success, error, cancel, panic).
-//! - **Obligation tracking**: two-phase operations (e.g., database transactions)
-//!   are aborted cleanly on early exit.
+//! - [`RequestRegion`] calls a handler with the [`Cx`] it was given. It turns a
+//!   panic of the handler into a 500 response, and it does not start a handler
+//!   whose context is already cancelled. It opens no region: a task that the
+//!   handler spawns belongs to the region of that `Cx`, and it can outlive the
+//!   request.
+//! - `ServerRequestRegion::run_scoped` opens a child region for one request
+//!   and returns after that region has closed. Tasks that the handler spawned
+//!   are then cancelled and finished, and the region's finalizers have run.
+//!
+//! Whether a server gives each request a region of its own depends on the
+//! method that runs it:
+//!
+//! - **It does**: `NativeH3Listener`, every run method of `Http2Listener`
+//!   except `run_produced`, and the HTTP/1 methods with `owned` in their name,
+//!   such as `Http1Listener::run_owned_in`.
+//! - **It does not**: `Http2Listener::run_produced` and the other HTTP/1
+//!   methods. With `run_produced`, a task that the handler spawns belongs to a
+//!   region of the whole connection. With HTTP/1 it belongs to the region that
+//!   the connection's task is in: the root region of the runtime for
+//!   `Http1Listener::run`, the region of `cx` for `Http1Listener::run_in`.
+//!
+//! With the second kind, a handler can own its tasks itself: open a region with
+//! [`Cx::open_child_region`], spawn into it, and await its close.
 //!
 //! # Example
 //!
@@ -24,13 +38,12 @@
 //!     let cx = ctx.cx_narrow::<cap::CapSet<true, true, false, false, false>>();
 //!     cx.checkpoint().ok();
 //!
-//!     // Spawn a background task, owned by this request's region. The factory
-//!     // receives the task's own Cx.
+//!     // Spawn a background task into the region of `ctx.cx()`. The factory
+//!     // receives the task's own Cx. This task may still run when the handler
+//!     // has returned; the owner of that region cancels it and waits for it.
 //!     let summary = audit_summary(ctx.request());
 //!     let _audit = ctx.cx().spawn(move |task_cx| audit_log(task_cx, summary));
 //!
-//!     // If this handler panics or is cancelled, the audit task is
-//!     // automatically drained and finalizers run.
 //!     process(ctx).await
 //! }
 //! ```
@@ -88,15 +101,18 @@ pub(crate) fn classify_server_producer_cancellation(cx: &Cx) -> ServerProducerCa
 
 // ─── RequestRegion ──────────────────────────────────────────────────────────
 
-/// Wraps a [`Cx`] and a [`Request`] to form a request-scoped region.
+/// Wraps a [`Cx`] and a [`Request`] to call one handler.
 ///
-/// When the region is consumed via [`run`](Self::run), the handler executes
-/// inside the capability context. On any exit path (success, error, cancel,
-/// panic), the region is closed and:
+/// When it is consumed via [`run`](Self::run), the handler executes inside the
+/// capability context it was created with. In spite of the name, this type
+/// opens no region and closes none. A task that the handler spawns belongs to
+/// the region of that `Cx`. It is not cancelled when the handler returns or
+/// panics, and it can outlive the request.
 ///
-/// 1. All spawned child tasks are cancelled and drained.
-/// 2. Registered finalizers execute.
-/// 3. Outstanding obligations are aborted.
+/// To cancel and await everything a request started, use
+/// `ServerRequestRegion::run_scoped`, or open a region with
+/// [`Cx::open_child_region`], pass its context to [`new`](Self::new), and
+/// await its close after the handler.
 ///
 /// # Panic Isolation
 ///
@@ -112,7 +128,7 @@ impl<'a> RequestRegion<'a> {
     /// Create a new request region.
     ///
     /// The `cx` should be a fresh capability context scoped to this request.
-    /// Typically the server creates a child region per connection/request.
+    /// Tasks that the handler spawns go into the region of this `cx`.
     #[must_use]
     pub fn new(cx: &'a Cx, request: Request) -> Self {
         Self { cx, request }
@@ -121,8 +137,9 @@ impl<'a> RequestRegion<'a> {
     /// Execute a handler within this request region.
     ///
     /// The handler receives a [`RequestContext`] providing access to the
-    /// request data and the capability context for spawning tasks, registering
-    /// finalizers, and checking cancellation.
+    /// request data and the capability context for spawning tasks and checking
+    /// cancellation. Returning does not cancel or await a task it spawned; see
+    /// the type's documentation.
     ///
     /// # Returns
     ///
@@ -184,10 +201,9 @@ impl<'a> RequestRegion<'a> {
 
     /// Execute an async handler within this request region.
     ///
-    /// Phase 1: Async implementation with full asupersync runtime integration.
-    /// The handler receives a `Cx` for structured concurrency and executes
-    /// within the request region. On any exit path, the region is closed and
-    /// cleanup occurs.
+    /// The handler receives a [`RequestContext`] and executes inside its
+    /// capability context. As with [`run`](Self::run), returning does not cancel
+    /// or await a task that the handler spawned.
     ///
     /// # Cancel-race semantics
     ///
@@ -272,8 +288,8 @@ impl<'a> RequestRegion<'a> {
     ///
     /// This is an alternative to [`run`](Self::run) for handlers that return a
     /// `Result<Response, Error>`. The handler executes synchronously inside the
-    /// capability context. On any exit path, the region is closed and cleanup
-    /// occurs.
+    /// capability context. Returning does not cancel or await a task that the
+    /// handler spawned.
     ///
     /// br-asupersync-hwdzlm: The async counterpart is `run_async_result` below.
     #[inline]
@@ -379,8 +395,8 @@ impl<'a> RequestRegion<'a> {
 ///
 /// Provides access to:
 /// - The incoming [`Request`] via [`request()`](Self::request)
-/// - The capability context [`Cx`] via [`cx()`](Self::cx) for spawning tasks,
-///   registering finalizers, and checking cancellation
+/// - The capability context [`Cx`] via [`cx()`](Self::cx) for spawning tasks
+///   and checking cancellation
 ///
 /// This type is `!Send`/`!Sync` to prevent the context from crossing thread
 /// boundaries while still borrowed from a request-scoped region.

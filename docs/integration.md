@@ -373,7 +373,9 @@ fn handler(ctx: &RequestContext<'_>) -> Response {
 }
 ```
 
-`RequestRegion::run(handler)` calls it and catches a panic of the handler.
+`RequestRegion::run(handler)` calls it and catches a panic of the handler. It
+opens no region: a task that the handler spawns can outlive the request. See
+[Who owns a task that a handler starts](#who-owns-a-task-that-a-handler-starts).
 
 For fully read-only handlers, use `ctx.cx_readonly()` to remove all gated APIs.
 
@@ -543,6 +545,29 @@ Override via `RuntimeBuilder::obligation_leak_response(...)` or
     the queued events, and a client that goes away cancels the source.
   - Docs and support matrices must keep finite bounded SSE batch responses apart
     from request-region-owned streaming SSE.
+
+### Who owns a task that a handler starts
+
+A handler can start a task with `Cx::current()` and `Cx::spawn`. When that task
+ends depends on the method that runs the server.
+
+| Server | Each request has its own region | The task goes into a region that outlives the request |
+|---|---|---|
+| HTTP/1 (`Http1Listener`) | the methods with `owned` in their name: `run_owned_in`, `run_tls_owned_in`, `run_produced_owned_in`, `run_streaming_owned_in`, `run_sse_owned_in` | `run`, `run_tls`, `run_produced`, `run_streaming`, `run_sse` (root region of the runtime), `run_in` (region of `cx`) |
+| HTTP/1 and HTTP/2 on one port (`HttpAutoListener`) | `run_owned_in`, and HTTP/2 connections with every method | HTTP/1 connections with `run` and `run_in` |
+| The same with streaming bodies (`HttpAutoStreamingListener`) | always | |
+| HTTP/2 (`Http2Listener`) | every method except the one on the right | `run_produced` (region of the connection) |
+| HTTP/3 (`NativeH3Listener`) | always | |
+| gRPC (`Server`) | every `serve_` method except the one on the right | `serve_streaming_http2` (region of the connection) |
+
+With a region of its own, the server sends the end of the response only after
+the request's tasks have been cancelled and have ended, and after the
+finalizers of the region have run. A task that ignores its cancellation holds
+that request open. In the other column a task keeps running after the response,
+and only the end of the outer region cancels it.
+
+A handler that has to clean up without such a server can open a region itself
+with `Cx::open_child_region`, spawn into it, and await `ChildRegion::close`.
 
 ### Testing reference
 
