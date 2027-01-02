@@ -459,6 +459,18 @@ pub struct BoundDirectoryPlan {
     pub destination_snapshot: Option<DirectorySnapshot>,
 }
 
+impl BoundDirectoryPlan {
+    /// The symlinks of the source that the destination lacks or has differently.
+    ///
+    /// No run copies a symlink, so a mirror with one of them never converges.
+    pub fn symlinks_not_copied(&self) -> impl Iterator<Item = &str> {
+        self.decisions
+            .iter()
+            .filter(|dec| dec.action == "skip" && dec.reason != "symlink_already_matches")
+            .map(|dec| dec.path.as_str())
+    }
+}
+
 /// Conflict encountered during planning or execution (including mid-transfer mutation).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconcileConflict {
@@ -508,6 +520,8 @@ pub struct DirectoryExecutionReport {
     pub entries_deleted: usize,
     pub entries_preserved: usize,
     pub conflicts: Vec<ReconcileConflict>,
+    /// See [`BoundDirectoryPlan::symlinks_not_copied`].
+    pub symlinks_not_copied: Vec<String>,
     pub effects: Vec<AppliedEffect>,
     pub elapsed_ms: u64,
     pub converged: bool,
@@ -1362,6 +1376,10 @@ pub fn apply_bound_plan(
             }),
         };
 
+    let symlinks_not_copied = fresh_plan
+        .symlinks_not_copied()
+        .map(str::to_string)
+        .collect();
     let status = if conflicts.is_empty() {
         "completed".to_string()
     } else {
@@ -1388,6 +1406,7 @@ pub fn apply_bound_plan(
         entries_deleted,
         entries_preserved,
         conflicts,
+        symlinks_not_copied,
         effects,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         converged,
@@ -2090,7 +2109,9 @@ pub enum WatchSignal {
 pub struct WatchCheckpointState {
     pub schema_version: String,
     pub mode: ReconcileMode,
+    /// The absolute path of the source, with every symlink resolved.
     pub source_root: PathBuf,
+    /// The absolute path of the destination, with every symlink resolved.
     pub destination_root: PathBuf,
     pub last_source_snapshot_hash: Option<String>,
     pub last_destination_snapshot_hash: Option<String>,
@@ -2116,6 +2137,8 @@ pub struct WatchCycleReport {
     pub destination_snapshot_hash_after: String,
     pub bytes_transferred: u64,
     pub conflicts: Vec<ReconcileConflict>,
+    /// See [`BoundDirectoryPlan::symlinks_not_copied`].
+    pub symlinks_not_copied: Vec<String>,
     pub converged: bool,
 }
 
@@ -2140,6 +2163,8 @@ impl BoundedDirectoryWatch {
     /// restart), loads the prior checkpoint and arms `rescan_required = true`
     /// so missed events during downtime are reconciled by a bounded full-tree
     /// scan on the very first cycle.
+    ///
+    /// The state file of a watch of two other directories is refused.
     pub fn open(
         source_root: PathBuf,
         destination_root: PathBuf,
@@ -2154,12 +2179,17 @@ impl BoundedDirectoryWatch {
                 detail: "watch queue_capacity must be >= 1".to_string(),
             });
         }
+        let real_source = resolve_existing_part(&source_root)?;
+        let real_destination = resolve_existing_part(&destination_root)?;
         // Each cycle writes the state file. Inside one of the directories that
         // is a change for the next cycle, so the watch would never converge.
         if let Some(state) = &state_file {
             let real_state = resolve_existing_part(state)?;
-            for root in [&source_root, &destination_root] {
-                if real_state.starts_with(resolve_existing_part(root)?) {
+            for (root, real_root) in [
+                (&source_root, &real_source),
+                (&destination_root, &real_destination),
+            ] {
+                if real_state.starts_with(real_root) {
                     return Err(ReconcileError::InvalidArgument {
                         detail: format!(
                             "state file '{}' must be outside '{}'",
@@ -2183,6 +2213,21 @@ impl BoundedDirectoryWatch {
                     path: sf.display().to_string(),
                     detail: format!("corrupt watch checkpoint JSON: {err}"),
                 })?;
+            if is_other_directory(&loaded.source_root, &real_source)
+                || is_other_directory(&loaded.destination_root, &real_destination)
+            {
+                return Err(ReconcileError::InvalidArgument {
+                    detail: format!(
+                        "state file '{}' belongs to a watch from '{}' to '{}'; use another state file for this one",
+                        sf.display(),
+                        loaded.source_root.display(),
+                        loaded.destination_root.display()
+                    ),
+                });
+            }
+            loaded.mode = options.mode;
+            loaded.source_root = real_source;
+            loaded.destination_root = real_destination;
             loaded.rescan_pending = true;
             (loaded, true)
         } else {
@@ -2190,8 +2235,8 @@ impl BoundedDirectoryWatch {
                 WatchCheckpointState {
                     schema_version: DIRECTORY_RECONCILE_SCHEMA_VERSION.to_string(),
                     mode: options.mode,
-                    source_root: source_root.clone(),
-                    destination_root: destination_root.clone(),
+                    source_root: real_source,
+                    destination_root: real_destination,
                     last_source_snapshot_hash: None,
                     last_destination_snapshot_hash: None,
                     cycles_completed: 0,
@@ -2317,6 +2362,7 @@ impl BoundedDirectoryWatch {
             destination_snapshot_hash_after: String::new(),
             bytes_transferred: 0,
             conflicts: Vec::new(),
+            symlinks_not_copied: Vec::new(),
             converged: false,
         };
         match outcome {
@@ -2326,6 +2372,7 @@ impl BoundedDirectoryWatch {
                 report.destination_snapshot_hash_after = done.destination_snapshot_hash_after;
                 report.bytes_transferred = done.bytes_transferred;
                 report.conflicts = done.conflicts;
+                report.symlinks_not_copied = done.symlinks_not_copied;
                 report.converged = done.converged;
             }
             // Something changed between the two scans, so nothing was applied.
@@ -2404,6 +2451,15 @@ impl BoundedDirectoryWatch {
         drop(writer);
         staged.publish(path)
     }
+}
+
+/// Whether the root in a state file is another directory than `real_root`.
+///
+/// The files of earlier versions may hold relative paths. What they were
+/// relative to is unknown, so such a path is never another directory.
+fn is_other_directory(stored: &Path, real_root: &Path) -> bool {
+    stored.is_absolute()
+        && !resolve_existing_part(stored).is_ok_and(|resolved| resolved == real_root)
 }
 
 fn now_epoch_secs() -> u64 {
@@ -3001,6 +3057,54 @@ mod tests {
                 result,
                 Err(ReconcileError::InvalidArgument { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn a_state_file_belongs_to_one_pair_of_directories() {
+        let folders = Folders::new();
+        let state = folders.root.path().join("watch.json");
+        let open = |source: &Path, destination: &Path| {
+            BoundedDirectoryWatch::open(
+                source.to_path_buf(),
+                destination.to_path_buf(),
+                ReconcileOptions::sync(false, false),
+                4,
+                Some(state.clone()),
+            )
+        };
+        let mut watch = open(&folders.source, &folders.destination).expect("open the watch");
+        watch.run_cycle(None).expect("first cycle");
+        let saved = watch.checkpoint().clone();
+
+        let other = folders.root.path().join("other");
+        for (source, destination) in [(&folders.source, &other), (&other, &folders.destination)] {
+            assert!(matches!(
+                open(source, destination),
+                Err(ReconcileError::InvalidArgument { .. })
+            ));
+        }
+
+        // The same directories by another path, then with the relative paths
+        // that earlier versions have saved.
+        let detour = folders.destination.join("../source");
+        let resumed = open(&detour, &folders.destination).expect("resume the watch");
+        assert_eq!(resumed.checkpoint(), &saved_and_pending(&saved));
+        let relative = WatchCheckpointState {
+            source_root: PathBuf::from("source"),
+            destination_root: PathBuf::from("destination"),
+            ..saved.clone()
+        };
+        let relative = serde_json::to_string(&relative).expect("serialize the checkpoint");
+        fs::write(&state, relative).expect("write the state file");
+        let resumed = open(&folders.source, &folders.destination).expect("resume the watch");
+        assert_eq!(resumed.checkpoint(), &saved_and_pending(&saved));
+    }
+
+    fn saved_and_pending(saved: &WatchCheckpointState) -> WatchCheckpointState {
+        WatchCheckpointState {
+            rescan_pending: true,
+            ..saved.clone()
         }
     }
 

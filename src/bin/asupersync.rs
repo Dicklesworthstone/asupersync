@@ -2169,11 +2169,64 @@ impl Outputtable for AtpDirectoryPlanCliOutput {
             self.plan.counts.skip,
             self.plan.planned_transfer_bytes,
         );
+        let decisions = self.plan.decisions.iter();
+        push_left_alone(
+            &mut out,
+            "Conflict",
+            decisions
+                .filter(|dec| dec.action == "conflict")
+                .map(|dec| format!("{:?} ({})", dec.path, dec.reason)),
+        );
+        let symlinks = self.plan.symlinks_not_copied();
+        push_left_alone(
+            &mut out,
+            "Symlink not copied",
+            symlinks.map(|path| format!("{path:?}")),
+        );
         for line in &self.plan.explanation {
             out.push_str(&format!("\n  - {line}"));
         }
         out
     }
+}
+
+/// How many entries of one kind [`push_left_alone`] names.
+const ATP_NAMED_ENTRIES: usize = 20;
+
+/// Adds a line to the text output for each entry that a run leaves alone.
+///
+/// A file name may hold a line break or an escape sequence for the terminal, so the callers write
+/// it with `{:?}`.
+fn push_left_alone(out: &mut String, label: &str, mut entries: impl Iterator<Item = String>) {
+    for entry in entries.by_ref().take(ATP_NAMED_ENTRIES) {
+        out.push_str(&format!("\n  {label}: {entry}"));
+    }
+    let more = entries.count();
+    if more > 0 {
+        out.push_str(&format!(
+            "\n  {label}: {more} more, --format json names all"
+        ));
+    }
+}
+
+/// The lines for what one run, or the last cycle of a watch, has left alone.
+fn push_run_left_alone(
+    out: &mut String,
+    conflicts: &[asupersync::atp::directory_reconcile::ReconcileConflict],
+    symlinks_not_copied: &[String],
+) {
+    push_left_alone(
+        out,
+        "Conflict",
+        conflicts
+            .iter()
+            .map(|conflict| format!("{:?} ({})", conflict.path, conflict.kind)),
+    );
+    push_left_alone(
+        out,
+        "Symlink not copied",
+        symlinks_not_copied.iter().map(|path| format!("{path:?}")),
+    );
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -2188,8 +2241,8 @@ impl Outputtable for AtpDirectoryExecutionCliOutput {
     }
 
     fn human_format(&self) -> String {
-        format!(
-            "{} Result ({}):\n  Plan ID: {}\n  Source: {}\n  Target: {}\n  Created: {}  Updated: {}  Renamed: {}  Deleted: {}  Preserved: {}  Conflicts: {}\n  Bytes transferred: {}  Elapsed: {} ms  Converged: {}",
+        let mut out = format!(
+            "{} Result ({}):\n  Plan ID: {}\n  Source: {}\n  Target: {}\n  Created: {}  Updated: {}  Renamed: {}  Deleted: {}  Preserved: {}  Conflicts: {}  Symlinks not copied: {}\n  Bytes transferred: {}  Elapsed: {} ms  Converged: {}",
             match self.report.mode {
                 asupersync::atp::directory_reconcile::ReconcileMode::Sync => "Sync",
                 asupersync::atp::directory_reconcile::ReconcileMode::Mirror => "Mirror",
@@ -2204,10 +2257,17 @@ impl Outputtable for AtpDirectoryExecutionCliOutput {
             self.report.entries_deleted,
             self.report.entries_preserved,
             self.report.conflicts.len(),
+            self.report.symlinks_not_copied.len(),
             self.report.bytes_transferred,
             self.report.elapsed_ms,
             self.report.converged,
-        )
+        );
+        push_run_left_alone(
+            &mut out,
+            &self.report.conflicts,
+            &self.report.symlinks_not_copied,
+        );
+        out
     }
 }
 
@@ -2233,7 +2293,7 @@ impl Outputtable for AtpWatchRunOutput {
     }
 
     fn human_format(&self) -> String {
-        format!(
+        let mut out = format!(
             "ATP Watch ({}):\n  Source: {}\n  Target: {}\n  Cycles: {}  Rescans: {}  Queue overflows: {}  Converged: {}",
             self.mode,
             self.source,
@@ -2242,7 +2302,12 @@ impl Outputtable for AtpWatchRunOutput {
             self.total_rescans,
             self.total_queue_overflows,
             self.converged,
-        )
+        );
+        // What an earlier cycle has left alone may be in place by now.
+        if let Some(last) = self.cycles.last() {
+            push_run_left_alone(&mut out, &last.conflicts, &last.symlinks_not_copied);
+        }
+        out
     }
 }
 

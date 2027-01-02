@@ -18,6 +18,16 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **`asupersync atp sync`, `mirror` and `watch` work between two local folders (GitHub #108,
+    `asupersync-r5lt5v`, `asupersync-orhgxy`)**: up to v0.7.0 they refused to run, except for the
+    plan of a `--dry-run`. `sync` brings new files to the target, and replaces a file that differs
+    only with `--allow-updates`. A file that the target has under another name is renamed there.
+    `mirror` also replaces what differs, and needs `--allow-deletes` if the target has more than the
+    source. `watch` repeats one of the two. Nothing is written through a symlink, and symlinks are
+    not copied. The output names each conflict with its reason and each symlink that was not
+    copied, the text output up to twenty of each. With either, the exit code is still 0: a script
+    has to read `converged` in the JSON output. A watch refuses the `--state-file` of a watch of
+    two other folders. A target on another machine is still refused.
   - **Documentation: which servers give a request a region of its own (`asupersync-m8xsjx`)**: the
     documentation of `web::request_region` promised that the tasks of a handler are cancelled and
     awaited when the handler returns, and that cleanup registered with `defer` runs. `RequestRegion`

@@ -520,6 +520,108 @@ fn acceptance_2_mid_transfer_mutation_watch_interruption_queue_overflow_rescan_a
     );
 }
 
+/// The lines of the text output that name what a run has left alone (asupersync-orhgxy).
+fn named_in_text(directory: &Path, args: &[&str]) -> Vec<String> {
+    let output = Command::new(asupersync_bin())
+        .current_dir(directory)
+        .args(["--format", "human", "atp"])
+        .args(args)
+        .output()
+        .expect("spawn asupersync CLI binary");
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout)
+        .expect("text output")
+        .lines()
+        .filter(|line| {
+            line.starts_with("  Conflict: ") || line.starts_with("  Symlink not copied: ")
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn the_text_output_names_conflicts_and_symlinks() {
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path();
+    // The second name would add a line of its own to the output.
+    for name in ["notes.txt", "two\nlines"] {
+        write_rel(root, &format!("source/{name}"), b"new");
+        write_rel(root, &format!("target/{name}"), b"old");
+    }
+    for link in ["source/link", "source/same", "target/same"] {
+        std::os::unix::fs::symlink("notes.txt", root.join(link)).expect("create a symlink");
+    }
+
+    let left_alone = [
+        r#"  Conflict: "notes.txt" (destination_differs)"#,
+        r#"  Conflict: "two\nlines" (destination_differs)"#,
+        r#"  Symlink not copied: "link""#,
+    ];
+    for args in [
+        &["sync", "source", "target", "--dry-run"][..],
+        &["sync", "source", "target"],
+        &["watch", "source", "target"],
+    ] {
+        assert_eq!(named_in_text(root, args), left_alone, "{args:?}");
+    }
+    // A mirror replaces the two files. The symlink is what keeps it from converging.
+    assert_eq!(
+        named_in_text(root, &["mirror", "source", "target", "--allow-deletes"]),
+        left_alone[2..]
+    );
+}
+
+#[test]
+fn the_text_output_counts_the_conflicts_after_the_twentieth() {
+    let tmp = tempdir().expect("tempdir");
+    for index in 0..25 {
+        write_rel(tmp.path(), &format!("source/{index:02}"), b"new");
+        write_rel(tmp.path(), &format!("target/{index:02}"), b"old");
+    }
+
+    let named = named_in_text(tmp.path(), &["sync", "source", "target"]);
+
+    assert_eq!(named.len(), 21, "{named:?}");
+    assert_eq!(named[19], r#"  Conflict: "19" (destination_differs)"#);
+    assert_eq!(named[20], "  Conflict: 5 more, --format json names all");
+}
+
+#[test]
+fn a_watch_refuses_the_state_file_of_another_pair() {
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path();
+    write_rel(root, "source/notes.txt", b"notes");
+    fs::create_dir(root.join("elsewhere")).expect("create a directory");
+    let state = root.join("state.json");
+    let watch = |directory: &Path, source: &str, target: &str| {
+        Command::new(asupersync_bin())
+            .current_dir(directory)
+            .args(["--format", "json", "atp", "watch", source, target])
+            .arg("--state-file")
+            .arg(&state)
+            .output()
+            .expect("spawn asupersync CLI binary")
+    };
+    let first = watch(root, "source", "target");
+    assert!(first.status.success(), "{first:?}");
+    let saved = fs::read(&state).expect("state file");
+
+    let other = watch(root, "source", "other");
+    assert!(!other.status.success(), "{other:?}");
+    let error = parse_stderr_json(&other);
+    assert_eq!(error["type"], "atp_reconcile_invalid_argument");
+    let detail = error["detail"].as_str().expect("detail");
+    assert!(detail.contains("belongs to a watch from"), "{detail}");
+    assert!(!root.join("other").exists());
+    assert_eq!(fs::read(&state).expect("state file"), saved);
+
+    // The same pair, seen from another working directory.
+    let again = watch(&root.join("elsewhere"), "../source", "../target");
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(parse_stdout_json(&again)["total_rescans"], 2);
+}
+
 /// Acceptance test 3:
 /// Run the real benchmark (and `send --explain`) against a live `atp serve`
 /// endpoint. Validate destination hashes, bytes, failures, and elapsed
