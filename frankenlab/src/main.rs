@@ -680,12 +680,26 @@ fn format_run_result(
     }
 }
 
+/// The shell command that repeats a run, with the seed that it used.
+fn repeat_command(args: &RunArgs, seed: u64) -> String {
+    let file = args.scenario.display().to_string().replace('\'', r"'\''");
+    let includes = if args.resolve_includes {
+        " --resolve-includes"
+    } else {
+        ""
+    };
+    format!("frankenlab run '{file}'{includes} --seed {seed}")
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn cmd_run(args: RunArgs, json: bool) -> Result<(), String> {
     let scenario = load_scenario(&args.scenario, args.resolve_includes)?;
-    let result =
+    let mut result =
         ScenarioRunner::run_with_seed(&scenario, args.seed).map_err(runner_error_message)?;
     let bindings = ScenarioRunner::participant_bindings(&scenario);
+    // The library knows neither the file nor this program.
+    let repeat = repeat_command(&args, result.seed);
+    result.replay_metadata.repro_command = Some(repeat.clone());
 
     let output = format_run_result(&result, &bindings, json);
     println!("{output}");
@@ -694,6 +708,7 @@ fn cmd_run(args: RunArgs, json: bool) -> Result<(), String> {
             "Failure: {}",
             signature_text(&run_signature(&scenario, &result))
         );
+        println!("Repeat: {repeat}");
     }
 
     if result.passed() {

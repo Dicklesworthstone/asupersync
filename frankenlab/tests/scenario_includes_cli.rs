@@ -63,6 +63,56 @@ fn exact_workload(root: &Path) -> PathBuf {
     )
 }
 
+/// The command in the report of a failed run, typed as it stands, gives the same failure with the
+/// seed of that run and with the included file (asupersync-bi2462.357).
+#[cfg(unix)]
+#[test]
+fn the_printed_command_repeats_a_failed_run() {
+    let dir = directory("the reader's repeat");
+    write(
+        &dir,
+        "workers.yaml",
+        "participants:\n  - {name: owner, role: supervisor, properties: {max_restarts: 0}}\n  - {name: child, role: worker, properties: {fail_times: 1}}\n",
+    );
+    let path = write(
+        &dir,
+        "one failure.yaml",
+        "id: one-failure\ninclude: [{path: workers.yaml}]\nlab: {seed: 42, worker_count: 1}\nchaos: {preset: \"off\"}\n",
+    );
+    let mut folders = vec![
+        Path::new(env!("CARGO_BIN_EXE_frankenlab"))
+            .parent()
+            .expect("a folder")
+            .to_path_buf(),
+    ];
+    folders.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let folders = std::env::join_paths(folders).expect("PATH");
+    let type_in = |command: &str| {
+        let mut shell = Command::new("sh");
+        shell.args(["-c", command]).env("PATH", &folders);
+        shell.output().expect("run the shell")
+    };
+
+    let first = run("run", &path, true, &["--seed", "99"]);
+    let report: Value = serde_json::from_slice(&first.stdout).expect("the report");
+    assert_eq!(report["passed"], false, "{report:#}");
+    let command = report["replay_metadata"]["repro_command"]
+        .as_str()
+        .expect("a command");
+    let again = type_in(&format!("{command} --json"));
+    let repeated: Value = serde_json::from_slice(&again.stdout).unwrap_or(Value::Null);
+    assert_eq!(repeated, report, "{command}");
+    assert_eq!(repeated["seed"], 99);
+    assert_eq!(again.status.code(), first.status.code());
+
+    // A person reads the same command.
+    let text = String::from_utf8(type_in(command).stdout).expect("UTF-8");
+    let repeat = text.lines().find_map(|line| line.strip_prefix("Repeat: "));
+    assert_eq!(repeat, Some(command), "{text}");
+}
+
 #[test]
 fn exact_search_exhaustion_requires_real_work_and_preserves_seeded_mode() {
     let dir = directory("exact_complete");

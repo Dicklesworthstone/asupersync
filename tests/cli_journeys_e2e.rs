@@ -898,6 +898,73 @@ fn e2e_cli_08_a_guardrail_without_a_live_source_says_so() {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
+/// The worker fails once, and its supervisor may not restart it.
+const FAILING_SCENARIO: &str = "schema_version: 1\n\
+    id: one-failure\n\
+    lab: {seed: 42, worker_count: 1, max_steps: 10000}\n\
+    chaos: {preset: \"off\"}\n\
+    participants:\n\
+    - {name: owner, role: supervisor, properties: {max_restarts: 0}}\n\
+    - {name: child, role: worker, properties: {fail_times: 1}}\n";
+
+/// The report of a failed scenario names a command. Typed as it stands, it gives the same failure
+/// with the seed of the run, which is not the one in the file (asupersync-bi2462.357).
+#[test]
+fn e2e_cli_12_the_printed_command_repeats_a_failed_scenario() {
+    let folder = tempfile::tempdir().expect("a folder for the scenario");
+    let file = folder.path().join("one failure.yaml");
+    std::fs::write(&file, FAILING_SCENARIO).expect("write the scenario");
+    let program = Path::new(env!("CARGO_BIN_EXE_asupersync"));
+    let mut path = vec![program.parent().expect("a folder").to_path_buf()];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let path = std::env::join_paths(path).expect("PATH");
+
+    let started = Instant::now();
+    let mut lab_run = Command::new(program);
+    lab_run.args(["lab", "run", "--seed", "99", "--json"]);
+    let first = run(lab_run.arg(&file), RUN_LIMIT);
+    let report: Value = serde_json::from_str(&first.stdout).expect("the report");
+    let command = report["replay_metadata"]["repro_command"].as_str();
+    let command = command.expect("a command in the report");
+    let again = run(
+        Command::new("sh").args(["-c", command]).env("PATH", path),
+        RUN_LIMIT,
+    );
+    let repeated: Value = serde_json::from_str(&again.stdout).unwrap_or(Value::Null);
+
+    let code = |ran: &Run| ran.status.and_then(|status| status.code());
+    let passed = code(&first) == Some(10)
+        && code(&again) == Some(10)
+        && report["passed"] == false
+        && repeated["passed"] == false
+        && repeated["seed"] == 99
+        && repeated["event_hash"] == report["certificate"]["event_hash"]
+        && repeated["schedule_hash"] == report["certificate"]["schedule_hash"]
+        && repeated["repro_command"] == command;
+    println!(
+        "E2E_ROW {}",
+        json!({
+            "schema_version": 1,
+            "bead_id": "asupersync-bi2462.357",
+            "scenario_id": "E2E-CLI-12",
+            "step": "the command in the report of a failed scenario",
+            "commit": std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned()),
+            "command": command,
+            "expected_outcome": "passed",
+            "observed_outcome": if passed { "passed" } else { "failed" },
+            "exit_code": code(&again),
+            "duration_ms": u64::try_from(started.elapsed().as_millis()).ok(),
+        })
+    );
+    assert!(
+        passed,
+        "`{command}` ended with {:?}, stdout:\n{}\nstderr:\n{}\nthe report:\n{report:#}",
+        again.status, again.stdout, again.stderr
+    );
+}
+
 fn succeeded(ran: &Run) -> bool {
     ran.status.is_some_and(|status| status.success())
 }

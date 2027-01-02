@@ -18,6 +18,11 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A failed scenario file names the command that repeats it (`asupersync-bi2462.357`)**: the
+    report of `asupersync lab run` and `frankenlab run` had a `cargo test` command that ran no test
+    and still ended well. It now has the call of the program itself, with the file and the seed of
+    the run, and the text output shows it after `Repeat:`. Reports of the library still have the old
+    form. v0.4.3 to v0.7.0 have the same code.
   - **ATP: directories with more than 4,000 files over QUIC and RQ (`asupersync-bi2462.354`)**: the
     list of files had to fit into one frame of 1 MiB, and `atp send` refused a longer one. It can now
     take 16 MiB, about 60,000 files, as over TCP. Both sides need this version for that. With an

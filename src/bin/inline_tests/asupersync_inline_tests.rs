@@ -1055,6 +1055,48 @@ fn lab_run_output_flags_empty_runs_and_reports_participant_bindings() {
     assert_eq!(value["participant_bindings"]["implicit_sink"], false);
 }
 
+// br-asupersync-bi2462.357: the report named a `cargo test` that finds no test.
+#[test]
+fn lab_run_says_how_to_repeat_a_failure() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let file = temp.path().join("it's one failure.yaml");
+    for restarts in [0, 1] {
+        let scenario = format!(
+            "id: one-failure\nchaos: {{preset: \"off\"}}\nparticipants:\n  - {{name: owner, role: supervisor, properties: {{max_restarts: {restarts}}}}}\n  - {{name: child, role: worker, properties: {{fail_times: 1}}}}\n"
+        );
+        fs::write(&file, scenario).expect("write scenario");
+        let run = |format: OutputFormat, json: bool| {
+            let capture = SharedWrite::default();
+            let mut output = Output::with_writer(format, capture.clone());
+            let args = LabRunArgs {
+                scenario: file.clone(),
+                seed: Some(99),
+                json,
+            };
+            assert_eq!(lab_run(&args, &mut output).is_ok(), restarts == 1);
+            capture.contents()
+        };
+        let command = format!(
+            "asupersync lab run '{}' --seed 99",
+            file.display().to_string().replace('\'', r"'\''")
+        );
+        let human = run(OutputFormat::Human, false);
+        let repeat = human.lines().find_map(|line| line.strip_prefix("Repeat: "));
+        let short: serde_json::Value =
+            serde_json::from_str(run(OutputFormat::Json, false).trim()).expect("lab run JSON");
+        let full: serde_json::Value =
+            serde_json::from_str(run(OutputFormat::Json, true).trim()).expect("lab run --json");
+        assert_eq!(full["replay_metadata"]["repro_command"], command);
+        if restarts == 0 {
+            assert_eq!(repeat, Some(command.as_str()), "{human}");
+            assert_eq!(short["repro_command"], command);
+        } else {
+            assert_eq!(repeat, None, "{human}");
+            assert!(short.get("repro_command").is_none(), "{short}");
+        }
+    }
+}
+
 // br-asupersync-bi2462.289: `lab explore` counted each seed of a scenario
 // that does nothing as a schedule of its own.
 #[test]

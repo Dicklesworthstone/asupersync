@@ -13349,9 +13349,15 @@ fn scenario_runner_error(err: asupersync::lab::scenario_runner::ScenarioRunnerEr
 
 fn lab_run(args: &LabRunArgs, output: &mut Output) -> Result<(), CliError> {
     let scenario = load_scenario(&args.scenario)?;
-    let result =
+    let mut result =
         asupersync::lab::scenario_runner::ScenarioRunner::run_with_seed(&scenario, args.seed)
             .map_err(scenario_runner_error)?;
+    // The library knows neither the file nor this program.
+    result.replay_metadata.repro_command = Some(format!(
+        "asupersync lab run {} --seed {}",
+        shell_escape_command_arg(&args.scenario.display().to_string()),
+        result.seed
+    ));
 
     let passed = result.passed();
     let bindings =
@@ -16239,6 +16245,9 @@ struct LabRunOutput {
     /// absent when the scenario declares no participants.
     #[serde(skip_serializing_if = "Option::is_none")]
     participant_bindings: Option<asupersync::lab::scenario_runner::ParticipantBindings>,
+    /// The command that runs a failed scenario again; absent when it passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repro_command: Option<String>,
 }
 
 impl LabRunOutput {
@@ -16262,6 +16271,11 @@ impl LabRunOutput {
             fingerprint_basis: result.lab_report.fingerprint_basis(),
             distinct_schedules: result.lab_report.distinct_schedules(),
             participant_bindings: (!bindings.is_empty()).then(|| bindings.clone()),
+            repro_command: result
+                .replay_metadata
+                .repro_command
+                .clone()
+                .filter(|_| !result.passed()),
         }
     }
 }
@@ -16300,6 +16314,7 @@ impl Outputtable for LabRunOutput {
             "Certificate: event_hash={}, schedule_hash={}",
             self.event_hash, self.schedule_hash
         ));
+        lines.extend(self.repro_command.iter().map(|run| format!("Repeat: {run}")));
         lines.join("\n")
     }
 }

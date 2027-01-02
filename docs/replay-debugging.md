@@ -478,7 +478,10 @@ Where `H` is a stable 64-bit hash (e.g., SplitMix64 or xxhash64) and
 ### Seed Selection + Propagation (Required)
 
 1. **Explicit seed wins**: if a test specifies a seed, use it.
-2. **Environment override**: `ASUPERSYNC_SEED` (preferred) or `CI_SEED`.
+2. **Environment override**: tests with `#[lab_test]` or `#[explore_seeds]` take
+   `ASUPERSYNC_LAB_TEST_SEED`, and there it wins over the seed in the source. Other
+   tests take none. Some reports print a command that sets `ASUPERSYNC_SEED`. No
+   test reads that variable yet (asupersync-bi2462.357).
 3. **Fallback**: a constant seed (e.g., `0x_1234_5678_9abc_def0`) for local runs.
 
 **Logging requirement** (unit + integration + E2E):
@@ -567,8 +570,10 @@ In CI, the D4 matrix gate enforces the privacy policy contract:
 ### Replay Workflow (Required)
 
 1. Load `repro_manifest.json`.
-2. Verify `schema_version`, `config_hash`, and `trace_schema`.
-3. Re-run with `ASUPERSYNC_SEED` and same inputs (or load `trace.async` directly).
+2. Verify `schema_version` and `config_hash`.
+3. Re-run with the same seed and same inputs (or load `trace.async` directly).
+   For a scenario file, a failed `asupersync lab run` or `frankenlab run` prints
+   the command for that after `Repeat:`. Its JSON report has it as `repro_command`.
 4. If divergence happens, emit a **divergence artifact** with the first mismatched event.
 
 ## WASM Incident Forensics Playbook (asupersync-umelq.12.5)
