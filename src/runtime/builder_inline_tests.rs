@@ -7774,3 +7774,66 @@ fn blocking_thread_stack_size_reaches_the_pool_and_defaults_to_the_platform() {
         None
     );
 }
+
+/// A destructor may call `block_on` while its thread unwinds. A root that returned there did not
+/// panic, and the region that owned it must not say so; a root that panicked itself still counts
+/// (br-asupersync-1pi7ne, L3).
+#[test]
+fn block_on_in_an_unwinding_destructor_records_what_its_own_root_did() {
+    use crate::types::Outcome;
+    use std::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct BlockOnInDrop<'a> {
+        runtime: &'a Runtime,
+        root_panics: bool,
+        root: &'a Cell<Option<Result<u8, ()>>>,
+    }
+
+    impl Drop for BlockOnInDrop<'_> {
+        fn drop(&mut self) {
+            assert!(std::thread::panicking(), "this must run during an unwind");
+            let root_panics = self.root_panics;
+            let root = catch_unwind(AssertUnwindSafe(|| {
+                self.runtime.block_on(async move {
+                    assert!(!root_panics, "the root panics itself");
+                    7
+                })
+            }));
+            self.root.set(Some(root.map_err(|_| ())));
+        }
+    }
+
+    init_test_logging();
+    for root_panics in [false, true] {
+        // On a current-thread runtime the worker polls the root. Here the caller does, and keeps
+        // the root's record itself.
+        let runtime = RuntimeBuilder::multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("runtime build");
+        let root = Cell::new(None);
+        let outer = catch_unwind(AssertUnwindSafe(|| {
+            let _in_drop = BlockOnInDrop {
+                runtime: &runtime,
+                root_panics,
+                root: &root,
+            };
+            panic!("the outer panic");
+        }));
+        assert!(outer.is_err());
+        assert_eq!(root.get(), Some(if root_panics { Err(()) } else { Ok(7) }));
+        let recorded = runtime
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .region_close_outcome(runtime.inner.root_region);
+        let as_it_was = match &recorded {
+            Some(Outcome::Ok(())) => !root_panics,
+            Some(Outcome::Panicked(_)) => root_panics,
+            _ => false,
+        };
+        assert!(as_it_was, "{recorded:?} for root_panics {root_panics}");
+    }
+}

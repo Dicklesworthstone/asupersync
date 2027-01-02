@@ -6312,7 +6312,7 @@ impl Runtime {
         // inside a worker poll. Waiting for a spawned accounting task here could
         // require the very worker occupied by the caller. The actual future
         // remains pinned on this thread and need not be Send or 'static.
-        let registration = CallerTaskRegistration::new(&self.inner, &request_cx).ok();
+        let mut registration = CallerTaskRegistration::new(&self.inner, &request_cx).ok();
         let _caller_cx_guard = registration
             .as_ref()
             .map(|registration| crate::cx::Cx::set_current(Some(registration.cx.clone())));
@@ -6321,7 +6321,7 @@ impl Runtime {
         let _driven = (self.inner.current_thread_driver.get().is_none()
             && self.inner.config.worker_threads > 0)
             .then(crate::runtime::scheduler::three_lane::ScopedSchedulerDriven::enter);
-        run_future_with_budget(
+        let output = run_future_with_budget(
             future,
             self.inner.config.poll_budget,
             Some(
@@ -6329,7 +6329,11 @@ impl Runtime {
                     .as_ref()
                     .map_or(&request_cx, |registration| &registration.cx),
             ),
-        )
+        );
+        if let Some(registration) = registration.as_mut() {
+            registration.returned = true;
+        }
+        output
     }
 
     /// Run a future to completion with an ambient [`Cx`](crate::cx::Cx).
@@ -6563,7 +6567,9 @@ impl Runtime {
         // Close every runtime-wired spawn gateway before handing teardown to
         // the reaper. A producer that already acquired a publication guard is
         // allowed to finish; the reaper waits for those guards before stopping
-        // the scheduler. New RuntimeHandle and retained-Cx spawns fail closed.
+        // the scheduler. New RuntimeHandle spawns fail closed. So do spawns from
+        // a retained Cx once no publisher holds a guard; until then one more can
+        // still get in, and the reaper waits for its guard as well.
         let spawn_publishers = self.inner.close_spawn_admission();
         // The pool is independently safe to close now: an admitted
         // Cx::spawn_blocking wrapper that reaches the pool after this boundary
@@ -6779,6 +6785,9 @@ impl Runtime {
     /// [`Self::shutdown_drained`] to receive counts and a terminal trace record.
     /// This method does not return the counts, so with the feature
     /// `tracing-integration` a timeout is also one warning event with them.
+    ///
+    /// Call it from outside the root's live tasks. Inside [`Self::block_on`] or a
+    /// task of this runtime it can only time out, because it waits for its caller.
     pub fn drain_root_region(&self, bound: Duration) -> RootDrainOutcome {
         let report = self.shutdown_drained(bound);
         if report.outcome == RootDrainOutcome::TimedOut {
@@ -6814,6 +6823,9 @@ impl Runtime {
     /// Runtime `Drop` behavior is unchanged. The bound limits waiting, not a
     /// user future that blocks a worker inside one poll or a synchronous
     /// cancellation callback that blocks its dispatching caller.
+    ///
+    /// Call it from outside the root's live tasks. Inside [`Self::block_on`] or a
+    /// task of this runtime it can only time out, because it waits for its caller.
     ///
     /// In a browser this call runs the tasks itself. Timers, messages and I/O come
     /// only after it has returned, so it reports [`RootDrainOutcome::TimedOut`]
@@ -8215,6 +8227,10 @@ impl RequestRuntime {
 pub(crate) struct CallerTaskRegistration {
     inner: Arc<dyn ErasedRuntime>,
     cx: crate::cx::Cx,
+    /// The caller's future has returned. A destructor may call `block_on` while
+    /// its thread unwinds, so `thread::panicking()` alone does not say that this
+    /// future panicked.
+    returned: bool,
 }
 
 impl CallerTaskRegistration {
@@ -8264,6 +8280,7 @@ impl CallerTaskRegistration {
         let registration = Self {
             inner: Arc::clone(inner),
             cx,
+            returned: false,
         };
         // These internal channel owners have no consumers. Retire them outside
         // the state lock, after the task-lifetime guard is established.
@@ -8484,12 +8501,17 @@ impl Drop for CallerTaskRetirement<'_> {
 impl Drop for CallerTaskRegistration {
     fn drop(&mut self) {
         if std::thread::panicking() {
+            let outcome = if self.returned {
+                crate::types::Outcome::Ok(())
+            } else {
+                crate::types::Outcome::Panicked(crate::types::PanicPayload::new(
+                    "block_on caller panicked",
+                ))
+            };
             // Preserve the original caller panic even if an observer or leak
             // policy also panics during ownership retirement.
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.retire(crate::types::Outcome::Panicked(
-                    crate::types::PanicPayload::new("block_on caller panicked"),
-                ));
+                self.retire(outcome);
             })) {
                 std::mem::forget(payload);
             }
