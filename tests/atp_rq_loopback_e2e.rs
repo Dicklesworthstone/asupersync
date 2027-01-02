@@ -18,8 +18,10 @@ mod delta_chunks;
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use asupersync::atp::object::MetadataPolicy;
@@ -29,8 +31,10 @@ use asupersync::net::atp::transport_rq::{
     ReceiveReport, RqConfig, RqError, RqReceiveOptions, RqSendOptions, SendReport,
     receive_once_with_options, send_path, send_path_with_options,
 };
-use asupersync::runtime::RuntimeBuilder;
+use asupersync::runtime::{BlockingPoolHandle, Runtime, RuntimeBuilder};
 use asupersync::security::SecurityContext;
+use asupersync::time::{TimeSource, TimerDriver, TimerDriverHandle};
+use asupersync::types::Time;
 
 const PROFILE_TRANSFER_BYTES: usize = 1024 * 1024 * 1024;
 const PROFILE_PEAK_RSS_GROWTH_CEILING: u64 = 64 * 1024 * 1024;
@@ -227,6 +231,86 @@ fn files_are_identical(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// The clock of both ends of a transfer. It stands still while the blocking pool of either end has work.
+///
+/// So a time limit counts how long nothing happens, and not how long a slow disk needs for its syncs. An answer or a
+/// wake-up that got lost still runs into the limit: then both pools have nothing to do.
+#[derive(Debug)]
+struct IdleClock {
+    pools: Mutex<Vec<BlockingPoolHandle>>,
+    nanos: AtomicU64,
+}
+
+impl IdleClock {
+    /// The pools are looked at this often, and each look that finds them without work counts for as much.
+    const LOOK: Duration = Duration::from_nanos(Self::LOOK_NANOS);
+    const LOOK_NANOS: u64 = 1_000_000;
+    /// Only against a disk that never answers: after so much work without a pause the clock goes on.
+    const HANG: Duration = Duration::from_mins(5);
+
+    fn start() -> Arc<Self> {
+        let clock = Arc::new(Self {
+            pools: Mutex::default(),
+            nanos: AtomicU64::new(asupersync::time::wall_now().as_nanos()),
+        });
+        let looked_at = Arc::downgrade(&clock);
+        thread::spawn(move || {
+            let mut last_rest = Instant::now();
+            while let Some(clock) = looked_at.upgrade() {
+                let at_rest = clock
+                    .pools
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|pool| pool.pending_count() == 0 && pool.busy_threads() == 0);
+                if at_rest {
+                    last_rest = Instant::now();
+                }
+                if at_rest || last_rest.elapsed() > Self::HANG {
+                    clock.nanos.fetch_add(Self::LOOK_NANOS, Ordering::SeqCst);
+                }
+                drop(clock);
+                thread::sleep(Self::LOOK);
+            }
+        });
+        clock
+    }
+
+    /// A runtime for one end of a transfer that goes by this clock.
+    fn runtime(self: &Arc<Self>) -> Runtime {
+        let timers = TimerDriver::with_clock(Arc::clone(self));
+        let runtime = RuntimeBuilder::multi_thread()
+            .worker_threads(2)
+            .enable_platform_reactor(true)
+            .with_timer_driver(TimerDriverHandle::new(Arc::new(timers)))
+            .build()
+            .expect("the runtime of one end");
+        let pool = runtime.blocking_handle().expect("a blocking pool");
+        self.pools.lock().unwrap().push(pool);
+        runtime
+    }
+}
+
+impl TimeSource for IdleClock {
+    fn now(&self) -> Time {
+        Time::from_nanos(self.nanos.load(Ordering::SeqCst))
+    }
+}
+
+thread_local! {
+    static CLOCK: Arc<IdleClock> = IdleClock::start();
+}
+
+/// The clock of the test on this thread. A test starts both ends of a transfer from its own thread.
+fn clock() -> Arc<IdleClock> {
+    CLOCK.with(Arc::clone)
+}
+
+/// How long both ends had nothing to do since `started`, which [`clock`] gave.
+fn idle_since(started: Time) -> Duration {
+    Duration::from_nanos(clock().now().duration_since(started))
+}
+
 /// Spawn a receiver on its own runtime/thread; returns the bound control address
 /// and a join handle yielding the receive result.
 fn spawn_receiver(
@@ -248,12 +332,9 @@ fn spawn_receiver_with_options(
     thread::JoinHandle<Result<ReceiveReport, RqError>>,
 ) {
     let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
+    let clock = clock();
     let handle = thread::spawn(move || {
-        let runtime = RuntimeBuilder::multi_thread()
-            .worker_threads(2)
-            .enable_platform_reactor(true)
-            .build()
-            .expect("receiver runtime");
+        let runtime = clock.runtime();
         runtime.block_on(runtime.handle().spawn(async move {
             let cx = Cx::current().expect("receiver cx");
             let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -276,11 +357,7 @@ fn spawn_receiver_with_options(
 }
 
 fn run_sender(addr: SocketAddr, source: PathBuf, config: RqConfig) -> Result<SendReport, RqError> {
-    let runtime = RuntimeBuilder::multi_thread()
-        .worker_threads(2)
-        .enable_platform_reactor(true)
-        .build()
-        .expect("sender runtime");
+    let runtime = clock().runtime();
     runtime.block_on(runtime.handle().spawn(async move {
         let cx = Cx::current().expect("sender cx");
         send_path(&cx, addr, &source, config, "sender").await
@@ -293,11 +370,7 @@ fn run_sender_with_options(
     config: RqConfig,
     options: RqSendOptions,
 ) -> Result<SendReport, RqError> {
-    let runtime = RuntimeBuilder::multi_thread()
-        .worker_threads(2)
-        .enable_platform_reactor(true)
-        .build()
-        .expect("sender runtime");
+    let runtime = clock().runtime();
     runtime.block_on(runtime.handle().spawn(async move {
         let cx = Cx::current().expect("sender cx");
         asupersync::time::timeout(
@@ -449,14 +522,14 @@ fn authenticated_perfect_roundtrip_does_not_wait_for_close_timeout() {
     let src_file = src_dir.join("auth-payload.bin");
     std::fs::write(&src_file, &payload).unwrap();
 
-    let started = std::time::Instant::now();
+    let started = clock().now();
     let (addr, recv_handle) = spawn_receiver(dst_dir.clone(), auth_test_config());
     let send = run_sender(addr, src_file, auth_test_config()).expect("authenticated send succeeds");
     let recv = recv_handle
         .join()
         .expect("receiver thread")
         .expect("authenticated receive succeeds");
-    let elapsed = started.elapsed();
+    let elapsed = idle_since(started);
 
     assert!(
         elapsed < std::time::Duration::from_secs(5),
@@ -1290,11 +1363,11 @@ fn a_sender_learns_why_its_manifest_is_refused() {
             ..config.clone()
         };
         let (addr, receiver) = spawn_receiver(inbox.clone(), strict);
-        let started = std::time::Instant::now();
+        let started = clock().now();
         // At this rate the whole file needs more than sixteen seconds.
         let slowly = RqSendOptions::new().with_bandwidth_limit(Some(128 * 1024));
         let sent = run_sender_with_options(addr, source.clone(), config, slowly);
-        let elapsed = started.elapsed();
+        let elapsed = idle_since(started);
 
         let received = receiver.join().expect("receiver thread");
         assert!(

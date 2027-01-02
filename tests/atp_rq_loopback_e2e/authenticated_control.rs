@@ -34,11 +34,7 @@ fn strict_sender(
     source: PathBuf,
     config: RqConfig,
 ) -> Result<SendReport, RqError> {
-    let runtime = RuntimeBuilder::multi_thread()
-        .worker_threads(2)
-        .enable_platform_reactor(true)
-        .build()
-        .expect("strict sender runtime");
+    let runtime = clock().runtime();
     runtime.block_on(runtime.handle().spawn(async move {
         let cx = Cx::current().expect("strict sender context");
         asupersync::time::timeout(
@@ -210,12 +206,9 @@ fn proxy_at(
         let (client, _) = listener.accept().unwrap();
         let server = std::net::TcpStream::connect(receiver).unwrap();
         for stream in [&client, &server] {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(20)))
-                .unwrap();
-            stream
-                .set_write_timeout(Some(Duration::from_secs(20)))
-                .unwrap();
+            // The limits of the two ends decide. When one of them gives up, the relay ends too.
+            stream.set_read_timeout(Some(IdleClock::HANG)).unwrap();
+            stream.set_write_timeout(Some(IdleClock::HANG)).unwrap();
             stream.set_nodelay(true).unwrap();
         }
         let client_read = client.try_clone().unwrap();

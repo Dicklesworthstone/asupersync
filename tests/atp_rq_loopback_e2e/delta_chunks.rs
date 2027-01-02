@@ -68,11 +68,7 @@ fn sender_with_mode(
     config: RqConfig,
     mode: SenderMode,
 ) -> Result<SendReport, RqError> {
-    let runtime = RuntimeBuilder::multi_thread()
-        .worker_threads(2)
-        .enable_platform_reactor(true)
-        .build()
-        .expect("delta sender runtime");
+    let runtime = clock().runtime();
     runtime.block_on(runtime.handle().spawn(async move {
         let cx = Cx::current().expect("delta sender context");
         asupersync::time::timeout(cx.now(), Duration::from_secs(30), async {
@@ -323,6 +319,8 @@ enum Attack {
     TamperData,
     InterruptData,
     TamperCompletion,
+    /// The sender gets neither the proof nor the end of the connection.
+    WithholdProof,
     StripOffer,
     TamperOffer,
     ObserveSchema(&'static str),
@@ -344,6 +342,7 @@ impl Attack {
             Self::Pass => None,
             Self::TamperData | Self::InterruptData => Some(FrameType::ObjectData),
             Self::TamperCompletion => Some(FrameType::ObjectComplete),
+            Self::WithholdProof => Some(FrameType::Proof),
             Self::StripOffer | Self::TamperOffer | Self::ObserveSchema(_) => {
                 Some(FrameType::ObjectManifest)
             }
@@ -428,6 +427,11 @@ fn relay_direction(
                             to.write_all(&wire[..wire.len() / 2])?;
                             return Ok(());
                         }
+                        Attack::WithholdProof => {
+                            // The receiver hangs up after its proof. This relay hangs up after the sender.
+                            while to.read(&mut input)? > 0 {}
+                            return Ok(());
+                        }
                         Attack::StripOffer => {
                             frame.header.extensions.remove(&CHUNKS_OFFER_EXTENSION);
                         }
@@ -508,12 +512,9 @@ fn proxy(
         let (client, _) = listener.accept().unwrap();
         let server = std::net::TcpStream::connect(receiver).unwrap();
         for stream in [&client, &server] {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(15)))
-                .unwrap();
-            stream
-                .set_write_timeout(Some(Duration::from_secs(15)))
-                .unwrap();
+            // The limits of the two ends decide. When one of them gives up, the relay ends too.
+            stream.set_read_timeout(Some(IdleClock::HANG)).unwrap();
+            stream.set_write_timeout(Some(IdleClock::HANG)).unwrap();
             stream.set_nodelay(true).unwrap();
         }
         let client_read = client.try_clone().unwrap();
@@ -576,6 +577,34 @@ fn interrupted_changed_chunk_does_not_publish_partial_reconstruction() {
     assert!(observed.load(Ordering::SeqCst));
     assert!(sent.is_err() && received.is_err());
     assert_clean_destination(&destination, &baseline);
+}
+
+/// The time that the disks of both ends need does not count against the limit. The time without an answer does.
+#[test]
+fn a_proof_that_never_comes_ends_the_sender_at_its_limit() {
+    let baseline = payload(1, 0);
+    let updated = payload(1, 16_519);
+    let (_root, source, destination) = fixture("delta_no_proof", &updated, &baseline);
+    let (receiver_addr, receive) = receiver(destination.clone());
+    let (addr, relay, observed, _) = proxy(receiver_addr, Attack::WithholdProof);
+    let started = clock().now();
+    let sent = sender(addr, source, config());
+    let waited = idle_since(started);
+    let received = receive.join().unwrap().unwrap();
+    relay.join().unwrap();
+    assert!(observed.load(Ordering::SeqCst), "there was a signed proof");
+    let error = sent.unwrap_err().to_string();
+    assert!(
+        error.contains("timed out during receive changed-chunk proof after 5s"),
+        "{error}"
+    );
+    assert!(
+        (Duration::from_secs(5)..Duration::from_secs(10)).contains(&waited),
+        "{waited:?}"
+    );
+    // The receiver had everything and does not wait for the sender.
+    assert!(received.committed);
+    assert_clean_destination(&destination, &updated);
 }
 
 #[test]
