@@ -377,6 +377,11 @@ enum AtpCommand {
     /// Seed content for ATP cache and relay distribution
     Seed(AtpSeedArgs),
     /// Watch directory for changes and sync automatically
+    ///
+    /// Repeats a sync or a mirror of two local directories until SIGINT or SIGTERM, which lets the
+    /// cycle in progress finish. A second signal ends the program at once. Each cycle reads both
+    /// directories completely. A cycle is reported when it ends, if it changed something or left
+    /// something else alone than the one before.
     Watch(AtpWatchArgs),
     /// Serve ATP daemon for background transfers
     Serve(AtpServeArgs),
@@ -806,7 +811,7 @@ struct AtpWatchArgs {
     #[arg(value_name = "TARGET")]
     target: String,
 
-    /// Debounce interval in seconds
+    /// Seconds between two cycles
     #[arg(long = "debounce", default_value_t = 5)]
     debounce_seconds: u32,
 
@@ -822,23 +827,19 @@ struct AtpWatchArgs {
     #[arg(long = "allow-deletes", action = ArgAction::SetTrue)]
     allow_deletes: bool,
 
-    /// Override poll interval in milliseconds (defaults to debounce * 1000)
+    /// Milliseconds between two cycles, in place of --debounce
     #[arg(long = "poll-interval-ms")]
     poll_interval_ms: Option<u64>,
 
-    /// Maximum bounded watch reconciliation cycles to execute before returning
-    #[arg(long = "max-cycles", default_value_t = 1)]
-    max_cycles: u32,
-
-    /// Bounded event queue capacity (overflows trigger a bounded full-tree rescan)
-    #[arg(long = "queue-capacity", default_value_t = 256)]
-    queue_capacity: usize,
+    /// Stop after this many cycles; without it only a signal ends the watch
+    #[arg(long = "max-cycles", value_parser = clap::value_parser!(u32).range(1..))]
+    max_cycles: Option<u32>,
 
     /// Optional durable checkpoint file persisted across watch interruptions and restarts
     #[arg(long = "state-file")]
     state_file: Option<PathBuf>,
 
-    /// Show detailed sync reports
+    /// Report every cycle
     #[arg(long = "verbose", short = 'v', action = ArgAction::SetTrue)]
     verbose: bool,
 }
@@ -2209,7 +2210,7 @@ fn push_left_alone(out: &mut String, label: &str, mut entries: impl Iterator<Ite
     }
 }
 
-/// The lines for what one run, or the last cycle of a watch, has left alone.
+/// The lines for what one run, or one cycle of a watch, has left alone.
 fn push_run_left_alone(
     out: &mut String,
     conflicts: &[asupersync::atp::directory_reconcile::ReconcileConflict],
@@ -2271,43 +2272,64 @@ impl Outputtable for AtpDirectoryExecutionCliOutput {
     }
 }
 
+/// One record of `atp watch`.
 #[derive(Debug, serde::Serialize)]
-struct AtpWatchRunOutput {
-    schema_version: String,
-    source: String,
-    target: String,
-    mode: String,
-    debounce_seconds: u32,
-    poll_interval_ms: u64,
-    queue_capacity: usize,
-    cycles_executed: usize,
-    total_rescans: u64,
-    total_queue_overflows: u64,
-    converged: bool,
-    cycles: Vec<asupersync::atp::directory_reconcile::WatchCycleReport>,
+struct AtpWatchRecord<'a> {
+    schema_version: &'static str,
+    #[serde(flatten)]
+    event: AtpWatchEvent<'a>,
 }
 
-impl Outputtable for AtpWatchRunOutput {
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum AtpWatchEvent<'a> {
+    Cycle(&'a asupersync::atp::directory_reconcile::WatchCycleReport),
+    /// The last record.
+    Stopped {
+        reason: &'static str,
+        source: String,
+        target: String,
+        mode: &'a str,
+        poll_interval_ms: u64,
+        cycles_executed: u64,
+        total_rescans: u64,
+        total_queue_overflows: u64,
+        /// What the last cycle said.
+        converged: bool,
+    },
+}
+
+impl Outputtable for AtpWatchRecord<'_> {
     fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
         serde_json::to_value(self)
     }
 
     fn human_format(&self) -> String {
-        let mut out = format!(
-            "ATP Watch ({}):\n  Source: {}\n  Target: {}\n  Cycles: {}  Rescans: {}  Queue overflows: {}  Converged: {}",
-            self.mode,
-            self.source,
-            self.target,
-            self.cycles_executed,
-            self.total_rescans,
-            self.total_queue_overflows,
-            self.converged,
-        );
-        // What an earlier cycle has left alone may be in place by now.
-        if let Some(last) = self.cycles.last() {
-            push_run_left_alone(&mut out, &last.conflicts, &last.symlinks_not_copied);
+        match &self.event {
+            AtpWatchEvent::Cycle(cycle) => {
+                let mut out = format!(
+                    "Cycle {} ({}):\n  Entries changed: {}  Bytes transferred: {}  Converged: {}",
+                    cycle.cycle,
+                    cycle.trigger,
+                    cycle.entries_changed,
+                    cycle.bytes_transferred,
+                    cycle.converged,
+                );
+                push_run_left_alone(&mut out, &cycle.conflicts, &cycle.symlinks_not_copied);
+                out
+            }
+            AtpWatchEvent::Stopped {
+                reason,
+                source,
+                target,
+                mode,
+                cycles_executed,
+                converged,
+                ..
+            } => format!(
+                "ATP Watch ({mode}) stopped: {reason}\n  Source: {source}\n  Target: {target}\n  Cycles: {cycles_executed}  Converged: {converged}"
+            ),
         }
-        out
     }
 }
 
@@ -7236,11 +7258,16 @@ fn atp_seed(args: &AtpSeedArgs, output: &mut Output) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Repeats a sync or a mirror until a signal, or for `--max-cycles` (asupersync-bi2462.71).
 fn atp_watch(args: &AtpWatchArgs, output: &mut Output) -> Result<(), CliError> {
     use asupersync::atp::directory_reconcile::{
         BoundedDirectoryWatch, DIRECTORY_RECONCILE_SCHEMA_VERSION, ReconcileOptions,
-        resolve_local_directory_target,
+        WatchCycleReport, resolve_local_directory_target,
     };
+
+    /// The queue of the engine stays empty here: nothing reports events, each cycle compares the
+    /// two directories.
+    const QUEUE_CAPACITY: usize = 1;
 
     let target_dir = resolve_local_directory_target(&args.target).map_err(map_reconcile_error)?;
     let options = match args.mode.as_str() {
@@ -7269,40 +7296,66 @@ fn atp_watch(args: &AtpWatchArgs, output: &mut Output) -> Result<(), CliError> {
         args.source.clone(),
         target_dir.clone(),
         options,
-        args.queue_capacity,
+        QUEUE_CAPACITY,
         args.state_file.clone(),
     )
     .map_err(map_reconcile_error)?;
 
+    let stop = Arc::new(AtpServeStop::default());
+    // Installed before the first cycle, so that the first signal never cuts one off.
+    #[cfg(unix)]
+    let _signals = AtpServeSignalThread::start(Arc::clone(&stop))?;
+
+    let mut say = |event: AtpWatchEvent<'_>| {
+        let record = AtpWatchRecord {
+            schema_version: DIRECTORY_RECONCILE_SCHEMA_VERSION,
+            event,
+        };
+        output
+            .write(&record)
+            .and_then(|()| output.flush())
+            .map_err(output_write_error("ATP watch report"))
+    };
     let poll_interval_ms = args
         .poll_interval_ms
         .unwrap_or_else(|| u64::from(args.debounce_seconds).saturating_mul(1_000));
-    let cycles = watch
-        .run_bounded_poll_loop(
-            args.max_cycles.max(1),
-            std::time::Duration::from_millis(poll_interval_ms),
-        )
-        .map_err(map_reconcile_error)?;
-    let converged = cycles.last().is_some_and(|c| c.converged);
+    let mut cycles_executed = 0u64;
+    let mut before: Option<WatchCycleReport> = None;
+    let (reason, converged) = loop {
+        let cycle = watch.run_cycle(None).map_err(map_reconcile_error)?;
+        cycles_executed += 1;
+        let same_as_before = before.as_ref().is_some_and(|before| {
+            cycle.entries_changed == 0
+                && cycle.converged == before.converged
+                && cycle.conflicts == before.conflicts
+                && cycle.symlinks_not_copied == before.symlinks_not_copied
+        });
+        if args.verbose || !same_as_before {
+            say(AtpWatchEvent::Cycle(&cycle))?;
+        }
+        if args
+            .max_cycles
+            .is_some_and(|limit| cycles_executed >= u64::from(limit))
+        {
+            break ("max_cycles", cycle.converged);
+        }
+        if stop.requested_within(std::time::Duration::from_millis(poll_interval_ms)) {
+            break ("signal", cycle.converged);
+        }
+        before = Some(cycle);
+    };
     let checkpoint = watch.checkpoint();
-    let payload = AtpWatchRunOutput {
-        schema_version: DIRECTORY_RECONCILE_SCHEMA_VERSION.to_string(),
+    say(AtpWatchEvent::Stopped {
+        reason,
         source: args.source.display().to_string(),
         target: target_dir.display().to_string(),
-        mode: args.mode.clone(),
-        debounce_seconds: args.debounce_seconds,
+        mode: &args.mode,
         poll_interval_ms,
-        queue_capacity: args.queue_capacity,
-        cycles_executed: cycles.len(),
+        cycles_executed,
         total_rescans: checkpoint.rescans_total,
         total_queue_overflows: checkpoint.queue_overflows_total,
         converged,
-        cycles,
-    };
-    output
-        .write(&payload)
-        .map_err(output_write_error("ATP watch report"))?;
-    Ok(())
+    })
 }
 
 /// Resolves a leading `~` or `~/` in a directory argument against `home`
@@ -8158,6 +8211,8 @@ struct AtpServeStop {
     state: std::sync::Mutex<AtpServeStopState>,
     /// For those who only wait for the request.
     asked: asupersync::sync::Notify,
+    /// The same for a thread, see [`Self::requested_within`].
+    asked_thread: std::sync::Condvar,
 }
 
 #[derive(Default)]
@@ -8196,6 +8251,17 @@ impl AtpServeStop {
             cancel_atp_serve(&cx);
         }
         self.asked.notify_one();
+        self.asked_thread.notify_all();
+    }
+
+    /// Blocks the thread until there is a request, for at most `limit`, and tells whether there is
+    /// one.
+    fn requested_within(&self, limit: std::time::Duration) -> bool {
+        self.asked_thread
+            .wait_timeout_while(self.lock(), limit, |state| !state.requested)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+            .requested
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, AtpServeStopState> {
@@ -8216,11 +8282,13 @@ fn cancel_atp_serve(cx: &Cx) {
     );
 }
 
-/// Forwards SIGINT and SIGTERM to a running `atp serve` (br-asupersync-ylvfod).
+/// Forwards SIGINT and SIGTERM to a running `atp serve` (br-asupersync-ylvfod)
+/// or `atp watch`.
 ///
-/// The first signal cancels the serve task through [`AtpServeStop`]. A second
-/// one stops waiting for that drain: the process ends by the signal's default
-/// action, as it would with no handler (shell status 130 or 143).
+/// The first signal cancels the serve task through [`AtpServeStop`], or ends
+/// the watch after its current cycle. A second one stops waiting for that: the
+/// process ends by the signal's default action, as it would with no handler
+/// (shell status 130 or 143).
 #[cfg(unix)]
 struct AtpServeSignalThread {
     handle: signal_hook::iterator::Handle,

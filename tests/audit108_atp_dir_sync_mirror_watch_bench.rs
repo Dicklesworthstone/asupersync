@@ -9,6 +9,10 @@ use asupersync::atp::directory_reconcile::{
     BoundedDirectoryWatch, ReconcileBounds, ReconcileOptions, WatchSignal,
     capture_directory_snapshot,
 };
+#[cfg(unix)]
+use nix::sys::signal::{Signal, kill};
+#[cfg(unix)]
+use nix::unistd::Pid;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -17,8 +21,12 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::mpsc;
+#[cfg(unix)]
+use std::time::Duration;
 use tempfile::tempdir;
 
 fn asupersync_bin() -> PathBuf {
@@ -42,6 +50,15 @@ fn parse_stdout_json(output: &Output) -> Value {
             String::from_utf8_lossy(&output.stderr)
         )
     })
+}
+
+/// The records of a watch: one JSON object per line.
+fn watch_records(output: &Output) -> Vec<Value> {
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|err| panic!("{err} in {line:?}")))
+        .collect()
 }
 
 fn parse_stderr_json(output: &Output) -> Value {
@@ -478,33 +495,21 @@ fn acceptance_2_mid_transfer_mutation_watch_interruption_queue_overflow_rescan_a
         "10",
         "--max-cycles",
         "2",
-        "--queue-capacity",
-        "2",
         "--state-file",
         state_file.to_str().unwrap(),
     ]);
+    let records = watch_records(&watch_out);
+    let (first, stopped) = (&records[0], &records[records.len() - 1]);
+    assert_eq!(stopped["converged"], true);
     assert!(
-        watch_out.status.success(),
-        "restarted watch CLI failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&watch_out.stdout),
-        String::from_utf8_lossy(&watch_out.stderr)
-    );
-    let watch_json = parse_stdout_json(&watch_out);
-    assert_eq!(watch_json["converged"], true);
-    assert!(
-        watch_json["total_rescans"].as_u64().unwrap() >= 2,
-        "restarted watch must execute a bounded rescan: {watch_json}"
+        stopped["total_rescans"].as_u64().unwrap() >= 2,
+        "restarted watch must execute a bounded rescan: {stopped}"
     );
     // 4 overflowed PathChanged signals (signals 2..6 on capacity-2 queue) plus
     // 1 StreamInterrupted signal pushed while the queue was still at capacity.
-    assert_eq!(watch_json["total_queue_overflows"], 5);
-    assert!(watch_json["cycles"][0]["bounded_rescan_executed"]
-        .as_bool()
-        .unwrap());
-    assert!(watch_json["cycles"][0]["conflicts"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert_eq!(stopped["total_queue_overflows"], 5);
+    assert!(first["bounded_rescan_executed"].as_bool().unwrap());
+    assert!(first["conflicts"].as_array().unwrap().is_empty());
 
     // Confirm exact byte-for-byte convergence across the entire stabilized tree.
     let src_snap = capture_directory_snapshot(&src, &ReconcileBounds::default(), false).unwrap();
@@ -561,7 +566,7 @@ fn the_text_output_names_conflicts_and_symlinks() {
     for args in [
         &["sync", "source", "target", "--dry-run"][..],
         &["sync", "source", "target"],
-        &["watch", "source", "target"],
+        &["watch", "source", "target", "--max-cycles", "1"],
     ] {
         assert_eq!(named_in_text(root, args), left_alone, "{args:?}");
     }
@@ -598,7 +603,7 @@ fn a_watch_refuses_the_state_file_of_another_pair() {
         Command::new(asupersync_bin())
             .current_dir(directory)
             .args(["--format", "json", "atp", "watch", source, target])
-            .arg("--state-file")
+            .args(["--max-cycles", "1", "--state-file"])
             .arg(&state)
             .output()
             .expect("spawn asupersync CLI binary")
@@ -618,8 +623,169 @@ fn a_watch_refuses_the_state_file_of_another_pair() {
 
     // The same pair, seen from another working directory.
     let again = watch(&root.join("elsewhere"), "../source", "../target");
-    assert!(again.status.success(), "{again:?}");
-    assert_eq!(parse_stdout_json(&again)["total_rescans"], 2);
+    let records = watch_records(&again);
+    assert_eq!(records[records.len() - 1]["total_rescans"], 2);
+}
+
+#[test]
+fn a_watch_reports_only_what_is_new() {
+    let tmp = tempdir().expect("tempdir");
+    // Without --allow-updates this is the same conflict in each cycle.
+    write_rel(tmp.path(), "source/notes.txt", b"new");
+    write_rel(tmp.path(), "target/notes.txt", b"old");
+
+    for (more, reported) in [(&[][..], 1), (&["--verbose"][..], 3)] {
+        let output = Command::new(asupersync_bin())
+            .current_dir(tmp.path())
+            .args(["--format", "json", "atp", "watch", "source", "target"])
+            .args(["--poll-interval-ms", "1", "--max-cycles", "3"])
+            .args(more)
+            .output()
+            .expect("spawn asupersync CLI binary");
+        let records = watch_records(&output);
+        let (stopped, cycles) = records.split_last().expect("a record");
+
+        assert_eq!(cycles.len(), reported, "{records:?}");
+        for cycle in cycles {
+            assert_eq!(cycle["event"], "cycle");
+            assert_eq!(cycle["entries_changed"], 0);
+            assert_eq!(cycle["conflicts"][0]["path"], "notes.txt");
+        }
+        assert_eq!(stopped["event"], "stopped");
+        assert_eq!(stopped["reason"], "max_cycles");
+        assert_eq!(stopped["cycles_executed"], 3);
+        assert_eq!(stopped["converged"], false);
+    }
+}
+
+/// How long a watch may take for what comes next.
+#[cfg(unix)]
+const WATCH_LIMIT: Duration = Duration::from_secs(30);
+
+/// A mirror that runs until a signal, and the records it prints.
+#[cfg(unix)]
+struct RunningWatch {
+    child: Child,
+    records: mpsc::Receiver<Value>,
+}
+
+#[cfg(unix)]
+impl RunningWatch {
+    fn start(root: &Path, poll_interval_ms: &str) -> Self {
+        let mut child = Command::new(asupersync_bin())
+            .current_dir(root)
+            .args(["--format", "json", "atp", "watch", "source", "target"])
+            .args(["--mode", "mirror-with-deletes", "--allow-deletes"])
+            .args(["--poll-interval-ms", poll_interval_ms])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn asupersync CLI binary");
+        let stdout = child.stdout.take().expect("stdout of the watch");
+        let (send, records) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let line = line.expect("read a line");
+                let record = serde_json::from_str(&line).expect("one JSON object per line");
+                if send.send(record).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { child, records }
+    }
+
+    fn next(&self) -> Value {
+        self.records
+            .recv_timeout(WATCH_LIMIT)
+            .expect("one more record")
+    }
+
+    /// The next cycle that changed the target. One that met a file between its two scans changes
+    /// nothing and is reported as well.
+    fn next_change(&self) -> Value {
+        loop {
+            let record = self.next();
+            assert_eq!(record["event"], "cycle", "{record}");
+            if record["entries_changed"] != 0 {
+                return record;
+            }
+        }
+    }
+
+    /// Sends the signal and gives the last record.
+    fn stop(mut self, signal: Signal) -> Value {
+        let pid = i32::try_from(self.child.id()).expect("process id");
+        kill(Pid::from_raw(pid), signal).expect("signal the watch");
+        let last = loop {
+            let record = self.next();
+            if record["event"] != "cycle" {
+                break record;
+            }
+        };
+        assert_eq!(
+            self.records.recv_timeout(WATCH_LIMIT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        let status = self.child.wait().expect("the end of the watch");
+        assert_eq!(status.code(), Some(0), "{status}");
+        last
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RunningWatch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_watch_goes_on_until_a_signal() {
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path();
+    write_rel(root, "source/first.txt", b"first");
+    fs::create_dir(root.join("target")).expect("create the target");
+    // A scan may come at any moment, so a file appears as a whole.
+    let appears = |place: &str, content: &[u8]| {
+        write_rel(root, "draft", content);
+        fs::rename(root.join("draft"), root.join(place)).expect("put the file in place");
+    };
+
+    let watch = RunningWatch::start(root, "10");
+    assert_eq!(watch.next_change()["entries_changed"], 1);
+    assert_eq!(fs::read(root.join("target/first.txt")).unwrap(), b"first");
+
+    appears("source/second.txt", b"second");
+    assert_eq!(watch.next_change()["entries_changed"], 1);
+    assert_eq!(fs::read(root.join("target/second.txt")).unwrap(), b"second");
+
+    appears("target/stray.txt", b"stray");
+    let deletion = watch.next_change();
+    assert_eq!(deletion["entries_changed"], 1);
+    assert_eq!(deletion["bytes_transferred"], 0);
+    assert!(!root.join("target/stray.txt").exists());
+
+    let stopped = watch.stop(Signal::SIGTERM);
+    assert_eq!(stopped["event"], "stopped");
+    assert_eq!(stopped["reason"], "signal");
+    assert_eq!(stopped["converged"], true);
+    assert!(stopped["cycles_executed"].as_u64().unwrap() >= 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_ends_the_pause_of_a_watch() {
+    let tmp = tempdir().expect("tempdir");
+    write_rel(tmp.path(), "source/notes.txt", b"notes");
+    // One hour between two cycles, and `WATCH_LIMIT` for the last record.
+    let watch = RunningWatch::start(tmp.path(), "3600000");
+    assert_eq!(watch.next_change()["converged"], true);
+
+    let stopped = watch.stop(Signal::SIGINT);
+    assert_eq!(stopped["reason"], "signal");
+    assert_eq!(stopped["cycles_executed"], 1);
 }
 
 /// Acceptance test 3:

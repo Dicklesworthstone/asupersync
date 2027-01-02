@@ -53,8 +53,10 @@ artifacts.
     plan of a `--dry-run`. `sync` brings new files to the target, and replaces a file that differs
     only with `--allow-updates`. A file that the target has under another name is renamed there.
     `mirror` also replaces what differs, and needs `--allow-deletes` if the target has more than the
-    source. `watch` repeats one of the two. Nothing is written through a symlink, and symlinks are
-    not copied. The output names each conflict with its reason and each symlink that was not
+    source. `watch` (`asupersync-bi2462.71`) repeats one of the two until SIGINT or SIGTERM, or for
+    `--max-cycles`. It reads both folders completely each time, and reports only what is new: one
+    JSON object per line with `--format json`. Nothing is written through a symlink, and symlinks
+    are not copied. The output names each conflict with its reason and each symlink that was not
     copied, the text output up to twenty of each. With either, the exit code is still 0: a script
     has to read `converged` in the JSON output. A watch refuses the `--state-file` of a watch of
     two other folders. A target on another machine is still refused.

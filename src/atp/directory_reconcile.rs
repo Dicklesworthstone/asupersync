@@ -2135,6 +2135,8 @@ pub struct WatchCycleReport {
     pub plan_id: String,
     pub source_snapshot_hash: String,
     pub destination_snapshot_hash_after: String,
+    /// How many entries of the destination this cycle created, replaced, renamed or deleted.
+    pub entries_changed: usize,
     pub bytes_transferred: u64,
     pub conflicts: Vec<ReconcileConflict>,
     /// See [`BoundDirectoryPlan::symlinks_not_copied`].
@@ -2360,6 +2362,7 @@ impl BoundedDirectoryWatch {
             plan_id: String::new(),
             source_snapshot_hash: String::new(),
             destination_snapshot_hash_after: String::new(),
+            entries_changed: 0,
             bytes_transferred: 0,
             conflicts: Vec::new(),
             symlinks_not_copied: Vec::new(),
@@ -2370,6 +2373,11 @@ impl BoundedDirectoryWatch {
                 report.plan_id = done.plan_id;
                 report.source_snapshot_hash = done.source_snapshot_hash;
                 report.destination_snapshot_hash_after = done.destination_snapshot_hash_after;
+                report.entries_changed = done
+                    .effects
+                    .iter()
+                    .filter(|effect| effect.status == "applied")
+                    .count();
                 report.bytes_transferred = done.bytes_transferred;
                 report.conflicts = done.conflicts;
                 report.symlinks_not_copied = done.symlinks_not_copied;
@@ -2415,7 +2423,10 @@ impl BoundedDirectoryWatch {
         Ok(report)
     }
 
-    /// Run a bounded number of watch polling cycles (for CLI `atp watch`).
+    /// Run `max_cycles` cycles, with a sleep of `poll_interval` between two of them.
+    ///
+    /// The sleep blocks the thread, and nothing ends the run early. A caller that must be able to
+    /// stop calls [`Self::run_cycle`] in a loop of its own, as `asupersync atp watch` does.
     pub fn run_bounded_poll_loop(
         &mut self,
         max_cycles: u32,

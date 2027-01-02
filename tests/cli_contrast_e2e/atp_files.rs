@@ -393,7 +393,7 @@ pub const FILES: &[Row] = &[
         "another file has the same name",
         Ask::Files(two_trees, "source target --max-cycles 1"),
         [0, 0],
-        "/converged",
+        "@cycle/converged",
         ["true", "false"],
     ),
 ];

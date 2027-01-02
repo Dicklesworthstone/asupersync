@@ -4633,8 +4633,7 @@ fn atp_sync_mirror_watch_fail_closed_instead_of_fake_success() {
         allow_updates: false,
         allow_deletes: false,
         poll_interval_ms: Some(10),
-        max_cycles: 1,
-        queue_capacity: 16,
+        max_cycles: Some(1),
         state_file: None,
         verbose: true,
     };
