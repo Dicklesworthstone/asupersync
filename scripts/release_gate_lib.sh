@@ -18,7 +18,8 @@ GATE_DRY_RUN=false
 GATE_PARALLEL=false # true starts all commands at once
 GATE_VERBOSE=false
 GATE_TIMEOUT=10800  # seconds for each command, the wait for a worker included
-GATE_FEATURES=atp-cli,atpd-daemon,benchmark-adapters,cli,criterion-benches,http3,test-internals,tls
+# atp::transfer_actor exists only with tokio-compat, a feature that does not bring in Tokio.
+GATE_FEATURES=atp-cli,atpd-daemon,benchmark-adapters,cli,criterion-benches,http3,test-internals,tls,tokio-compat
 
 GATE_IDS=()
 declare -A GATE_PRIORITY=() GATE_TITLE=() GATE_KIND=() GATE_SUBJECT=() GATE_IGNORED=() GATE_JOB=()
@@ -53,7 +54,8 @@ gates_begin() {
 #
 # Declares a gate. KIND says what has to pass:
 #   unit FILTER [N]          the library's unit tests with FILTER in their name; N are ignored
-#   modules FILE...          a unit test in every public module that these module files declare
+#   modules FILE...          a unit test in every public module that these module files declare;
+#                            one that only passes on names of others needs none
 #   test TARGET[=N]...       every test of these integration targets; N are ignored
 #   doc                      the documentation tests
 #   bench TARGET [ARG...]    at least one benchmark of the target
@@ -121,14 +123,35 @@ tests_below() {
     echo "${path//\//::}::"
 }
 
-# public_modules FILE: the modules that the file declares as public. One that is compiled for
-# tests only is no part of the product.
-public_modules() {
+# source_of FILE: its text in the overlay, or else in the commit.
+source_of() {
     if [[ " ${SUITE_OVERLAYS[*]} " == *" $1 "* ]]; then
         cat "${GATE_ROOT}/$1"
     else
         git -C "$GATE_ROOT" show "${SUITE_COMMIT}:$1"
-    fi | awk '
+    fi
+}
+
+# only_reexports FILE MODULE: is there nothing but `use` in the file of this module, which FILE
+# declares? Then there is nothing in it that a test could run.
+only_reexports() {
+    local folder="${1%/mod.rs}" path
+    for path in "${folder}/$2/mod.rs" "${folder}/$2.rs"; do
+        in_commit "$path" || continue
+        source_of "$path" | sed 's|//.*||' | tr '\n' ' ' | awk '
+            BEGIN { RS = ";" }
+            { gsub(/#!?\[[^]]*\]/, ""); gsub(/^[ \t]+|[ \t]+$/, "") }
+            $0 != "" && $0 !~ /^(pub(\([^)]*\))? +)?use / { own = 1 }
+            END { exit own }'
+        return
+    done
+    return 1
+}
+
+# public_modules FILE: the modules that the file declares as public. One that is compiled for
+# tests only is no part of the product.
+public_modules() {
+    source_of "$1" | awk '
         /^[[:space:]]*(#\[|\/\/)/ { attributes = attributes $0; next }
         $1 == "pub" && $2 == "mod" && attributes !~ /cfg\((all\()?test[,)]/ { sub(/[;{].*/, "", $3); print $3 }
         { attributes = "" }'
@@ -273,7 +296,7 @@ judge_modules() {
             sed -nE "s/^test ${below}([A-Za-z0-9_]+)::.* \.\.\. ok.*/\1/p" | sort -u | tr '\n' ' ')"
         while read -r module; do
             count=$((count + 1))
-            [[ "$tested" == *" ${module} "* ]] || without+=("${below}${module}")
+            [[ "$tested" == *" ${module} "* ]] || only_reexports "$path" "$module" || without+=("${below}${module}")
         done < <(public_modules "$path")
     done
     if [[ "$count" -eq 0 ]]; then

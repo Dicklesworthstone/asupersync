@@ -60,10 +60,11 @@ under `src/` also runs `asupersync lab differential` in the `lab-differential` l
 batch runs the whole library suite with `test-internals` (`lib-all`). Head lanes run
 `--parallel` at a time; bisection is serial.
 
-Periodic lanes (`PERIODIC_LANES`, and a row for each Cargo feature with and without the
-default ones) cover what no batch touches. They have their own interval, file one P1 bead
-for lanes that fail together, and say nothing about a single commit. A suite among them
-goes through `scripts/run_all_e2e.sh` and is judged by the summary of that run.
+Periodic lanes (`PERIODIC_LANES`, one library run with every optional feature, and a row for
+each Cargo feature with and without the default ones) cover what no batch touches. They have
+their own interval, file one P1 bead for lanes that fail together, and say nothing about a
+single commit. A suite among them goes through `scripts/run_all_e2e.sh` and is judged by the
+summary of that run.
 """
 
 from __future__ import annotations
@@ -3073,21 +3074,6 @@ PERIODIC_LANES = (
         expected_targets=("scheduler_loom",),
         min_passed=27,
     ),
-    # Every unit test of the library with the optional protocols, codecs and databases on. `lib-all` runs them with the
-    # default features, and a batch asks only for the modules that it touches. The first run of this kind found four red
-    # tests, one of them red for a month (bi2462.336).
-    Periodic(
-        "lib-features",
-        (
-            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "--locked", "-p", "asupersync", "--no-fail-fast", "--features",
-            "http2-streaming,http3,test-internals,tls,tracing-integration,compression,metrics,cli,atp-cli,atpd-daemon,"
-            "postgres,mysql,sqlite,trace-compression,zstd", "--lib",
-        ),
-        dt.timedelta(days=7),
-        "test",
-        expected_targets=("lib",),
-        min_passed=32000,
-    ),
     # The unit tests inside the programs, which no `--lib` and no `--test` lane builds (bi2462.147.212). The parser
     # counts all programs as one target, so only the floor notices when one of the larger ones ran none.
     Periodic(
@@ -3181,6 +3167,31 @@ FEATURE_MATRIX_EXCEPTIONS = {
         for part in ("wasm-browser-preview", "wasm-runtime", "browser-io", "browser-trace")
     },
 }
+# Features that `lib-features` leaves out.
+LIB_FEATURE_EXCEPTIONS = {
+    **FEATURE_MATRIX_EXCEPTIONS,
+    "legacy-internal-test-harnesses": "modules kept as history, whose golden files were never committed (bi2462.24)",
+    "serialization-golden-harnesses": "part of the same modules",
+    "ci-cross-platform": "turns both of them on",
+}
+
+
+def lib_features(features: list[str]) -> Periodic:
+    """Every unit test of the library with every optional feature on, weekly. `lib-all` runs them with the
+    default features, and a batch asks only for the modules that it touches. The first run of this kind
+    found four red tests, one of them red for a month (bi2462.336). It had its features from a list, and
+    about 1,300 unit tests stood behind features that nobody had added to it (e1res7)."""
+    return Periodic(
+        "lib-features",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "--locked", "-p", "asupersync", "--no-fail-fast", "--features",
+            ",".join(sorted(set(features) - LIB_FEATURE_EXCEPTIONS.keys())), "--lib",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=("lib",),
+        min_passed=32000,
+    )
 
 
 def feature_matrix(features: list[str], jobs: int) -> list[Periodic]:
@@ -3217,9 +3228,11 @@ def bridge_matrix(features: list[str], jobs: int) -> list[Periodic]:
 
 
 def periodic_rows(head: str, jobs: int) -> list[Periodic]:
+    features = list(manifest_at(head).get("features", {}))
     return [
         *PERIODIC_LANES,
-        *feature_matrix(list(manifest_at(head).get("features", {})), jobs),
+        lib_features(features),
+        *feature_matrix(features, jobs),
         *bridge_matrix(list(manifest_at(head, "asupersync-tokio-compat/").get("features", {})), jobs),
     ]
 

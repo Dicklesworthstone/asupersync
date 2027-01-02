@@ -390,7 +390,8 @@ make_release() {
     mv "${folder}/tests/atpd_live_cli.rs" "${folder}/bin/"
     touch "${folder}/README.md" "${folder}/docs/ATP_PROOF_LANE_MANIFEST.md" "${folder}/docs/ATP_GOVERNANCE_V2.md"
     printf 'bin/\nartifacts/\n' > "${folder}/.gitignore"
-    # Three public modules, two of them with the same name. The other two need no test.
+    # Five public modules, two of them with the same name. `names` declares nothing of its own and
+    # needs no test, like the modules that are private or for tests only.
     cat > "${folder}/src/atp/mod.rs" << 'END'
 pub mod alpha;
 /// pub mod in_a_comment;
@@ -400,7 +401,17 @@ mod internal;
 #[cfg(all(test, feature = "beta"))]
 pub mod only_tests;
 END
-    echo 'pub mod alpha;' > "${folder}/src/net/atp/mod.rs"
+    printf 'pub mod %s;\n' alpha names kinds > "${folder}/src/net/atp/mod.rs"
+    cat > "${folder}/src/net/atp/names.rs" << 'END'
+//! The names of another module; this one has no `struct` and no `fn`.
+pub use crate::atp::alpha::{
+    First, // the first
+    Second,
+};
+#[cfg(feature = "beta")]
+pub(crate) use crate::atp::beta as other;
+END
+    printf 'pub use super::names::First;\npub struct Third;\n' > "${folder}/src/net/atp/kinds.rs"
 
     cat > "${folder}/bin/rch" << 'END'
 #!/usr/bin/env bash
@@ -427,7 +438,7 @@ end_of_run() {
     lines="" passed=0 failed=0 ignored=0
 }
 if [ "$kind" = lib ]; then
-    case " ${targets[*]} " in *" atp:: "*) targets+=(atp::alpha atp::beta net::atp::alpha) ;; esac
+    case " ${targets[*]} " in *" atp:: "*) targets+=(atp::alpha atp::beta net::atp::alpha net::atp::kinds) ;; esac
 fi
 for target in "${targets[@]}"; do
     name="${target}::"
@@ -578,10 +589,13 @@ gate_02_release_enhanced() {
 
     BEAD=asupersync-29z8su STEP_ENV=()
     release_step "every public module has a unit test" good 1 "D1: missing" "$ENHANCED" --documentation-only --no-bead
-    check "the gate counts the modules" "$(of_gate D2 verdict) $(of_gate D2 count)" "pass 3"
+    check "the gate counts the modules" "$(of_gate D2 verdict) $(of_gate D2 count)" "pass 5"
     STEP_ENV=(STAND_IN_EMPTY=atp::alpha)
     release_step "a module without a test, and one with the same name has some" planted 1 \
-        "D2: fail, no unit test passed in 1 of 3 modules: atp::alpha" "$ENHANCED" --documentation-only --no-bead
+        "D2: fail, no unit test passed in 1 of 5 modules: atp::alpha" "$ENHANCED" --documentation-only --no-bead
+    STEP_ENV=(STAND_IN_EMPTY=net::atp::kinds)
+    release_step "a module without a test that passes on names and declares a type" planted 1 \
+        "D2: fail, no unit test passed in 1 of 5 modules: net::atp::kinds" "$ENHANCED" --documentation-only --no-bead
     STEP_ENV=(STAND_IN_REFUSED=1)
     release_step "no worker ran the tests of the modules" planted 1 "D2: fail, atp:::" "$ENHANCED" --documentation-only --no-bead
 }

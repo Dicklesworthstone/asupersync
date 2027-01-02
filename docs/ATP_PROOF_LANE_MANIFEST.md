@@ -20,7 +20,7 @@ test, a benchmark or a script that does not exist.
   RCH_REQUIRE_REMOTE=1 rch exec --base COMMIT --clean-overlay --no-overlay -- \
     env CARGO_TARGET_DIR="${RCH_TARGET_BASE:-${TMPDIR:-/tmp}}/rch_target_atp_release_gates" \
     cargo test --locked -p asupersync \
-    --features atp-cli,atpd-daemon,benchmark-adapters,cli,criterion-benches,http3,test-internals,tls ...
+    --features atp-cli,atpd-daemon,benchmark-adapters,cli,criterion-benches,http3,test-internals,tls,tokio-compat ...
   ```
 
 - All unit-test lanes of a script share one such command, and all lanes made of integration
@@ -154,7 +154,7 @@ reach, about throughput, or about other implementations of a protocol unless the
 
 ### D2: Proof Lane Coverage
 - **Command**: `cargo test --lib -- atp:: net::atp::`
-- **Guarantee**: Every public module that `src/atp/mod.rs` and `src/net/atp/mod.rs` declare has a unit test of its own that passed in this run. The gate names those without one.
+- **Guarantee**: Every public module that `src/atp/mod.rs` and `src/net/atp/mod.rs` declare has a unit test of its own that passed in this run. The gate names those without one. A module whose file holds nothing but `use` needs none.
 - **Does not show**: That the tests of a module are sufficient. One test is enough for this gate.
 
 ### D3: Definition of Done

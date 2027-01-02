@@ -344,3 +344,130 @@ impl AtpdTopology {
             .all(|child| child.parent_region == self.root_region)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    // `tests/atp_atpd_appspec.rs` includes this file, and has no `crate::atp`.
+    use super::super::atpd::AtpdAppSpec;
+    use super::*;
+
+    /// The topology of `atpd` with its optional roles. Its root is region 1.
+    fn daemon() -> AtpdTopology {
+        let spec = AtpdAppSpec::default_daemon(AtpdRegionId::new(1))
+            .with_relay()
+            .with_rendezvous();
+        AtpdTopology {
+            root_region: spec.root_region,
+            children: spec.children,
+        }
+    }
+
+    fn child(topology: &mut AtpdTopology, role: AtpdChildRole) -> &mut AtpdChildSpec {
+        topology
+            .children
+            .iter_mut()
+            .find(|child| child.role == role)
+            .expect("the daemon has this role")
+    }
+
+    #[test]
+    fn a_child_starts_after_what_it_needs_and_stops_before_it() {
+        let mut topology = daemon();
+        // Declared the other way round, only the dependencies can give the order.
+        topology.children.reverse();
+
+        let started = topology.start_order().expect("start order");
+        assert_eq!(started.len(), 10);
+        let position = |role| started.iter().position(|other| *other == role);
+        for child in &topology.children {
+            for needed in &child.depends_on {
+                assert!(
+                    position(*needed) < position(child.role),
+                    "{:?} needs {needed:?}: {started:?}",
+                    child.role
+                );
+            }
+        }
+
+        let mut stopped = topology.stop_order().expect("stop order");
+        stopped.reverse();
+        assert_eq!(stopped, started);
+    }
+
+    #[test]
+    fn a_broken_topology_is_refused_with_its_reason() {
+        type Break = fn(&mut AtpdTopology);
+        let cases: [(Break, AtpdTopologyError); 7] = [
+            (
+                |topology| {
+                    let mut twin = child(topology, AtpdChildRole::PathManager).clone();
+                    twin.region = AtpdRegionId::new(99);
+                    topology.children.push(twin);
+                },
+                AtpdTopologyError::DuplicateRole(AtpdChildRole::PathManager),
+            ),
+            (
+                |topology| {
+                    let taken = child(topology, AtpdChildRole::IdentityManager).region;
+                    child(topology, AtpdChildRole::PeerDirectory).region = taken;
+                },
+                AtpdTopologyError::DuplicateRegion(AtpdRegionId::new(2)),
+            ),
+            (
+                |topology| {
+                    child(topology, AtpdChildRole::CacheSeeder).parent_region =
+                        AtpdRegionId::new(99);
+                },
+                AtpdTopologyError::DetachedChild {
+                    role: AtpdChildRole::CacheSeeder,
+                    parent: AtpdRegionId::new(99),
+                    expected: AtpdRegionId::new(1),
+                },
+            ),
+            (
+                |topology| {
+                    topology
+                        .children
+                        .retain(|child| child.role != AtpdChildRole::InboxMailbox);
+                },
+                AtpdTopologyError::MissingRequiredRole(AtpdChildRole::InboxMailbox),
+            ),
+            (
+                |topology| {
+                    topology
+                        .children
+                        .retain(|child| child.role != AtpdChildRole::RelayService);
+                    child(topology, AtpdChildRole::PathManager)
+                        .depends_on
+                        .push(AtpdChildRole::RelayService);
+                },
+                AtpdTopologyError::MissingDependency {
+                    role: AtpdChildRole::PathManager,
+                    dependency: AtpdChildRole::RelayService,
+                },
+            ),
+            (
+                |topology| {
+                    child(topology, AtpdChildRole::IdentityManager)
+                        .depends_on
+                        .push(AtpdChildRole::DiagnosticsEndpoint);
+                },
+                AtpdTopologyError::DependencyCycle,
+            ),
+            (
+                |topology| {
+                    child(topology, AtpdChildRole::TransferSupervisor).stop_actions =
+                        vec![AtpdStopAction::StopChild];
+                },
+                AtpdTopologyError::TransferDrainMissing,
+            ),
+        ];
+
+        assert_eq!(daemon().validate(), Ok(()));
+        for (damage, reason) in cases {
+            let mut topology = daemon();
+            damage(&mut topology);
+            assert_eq!(topology.validate(), Err(reason));
+        }
+    }
+}

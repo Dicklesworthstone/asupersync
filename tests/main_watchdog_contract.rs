@@ -3932,6 +3932,50 @@ fn the_feature_matrix_checks_every_feature_of_the_manifest_or_says_why_not() {
     }
 }
 
+/// About 1,300 unit tests stood behind features that the list of the weekly library run did not name.
+#[test]
+fn the_weekly_library_run_turns_on_every_feature_or_says_why_not() {
+    let probed = python(
+        "import tomllib\n\
+         real = list(tomllib.loads(pathlib.Path('Cargo.toml').read_text())['features'])\n\
+         def listed(features):\n\
+         \x20   row = w.lib_features(features)\n\
+         \x20   return [row.id, row.argv[row.argv.index('--features') + 1].split(','), row.argv[-1]]\n\
+         # The script asks git for the manifest, and a copy of the sources on a worker has no repository.\n\
+         w.manifest_at = lambda sha, folder='': tomllib.loads(pathlib.Path(folder, 'Cargo.toml').read_text())\n\
+         planted = ['novel', 'default', 'loom-tests', 'wasm-runtime', 'legacy-internal-test-harnesses', 'another']\n\
+         rows = [row.id for row in w.periodic_rows('HEAD', 4)]\n\
+         print(json.dumps({'planted': listed(planted), 'real': real, 'on': listed(real)[1],\n\
+         \x20   'exceptions': w.LIB_FEATURE_EXCEPTIONS, 'in_calendar': rows.count('lib-features')}))\n",
+    );
+    assert_eq!(
+        probed["planted"],
+        json!(["lib-features", ["another", "novel"], "--lib"]),
+        "a new feature needs no entry anywhere"
+    );
+    assert_eq!(probed["in_calendar"], 1);
+
+    let names = |key: &str| -> Vec<String> {
+        serde_json::from_value(probed[key].clone()).expect("a list of names")
+    };
+    let (real, on) = (names("real"), names("on"));
+    let exceptions = probed["exceptions"].as_object().expect("exceptions");
+    for feature in &real {
+        assert_ne!(
+            on.contains(feature),
+            exceptions.contains_key(feature),
+            "{feature}"
+        );
+    }
+    for (name, reason) in exceptions {
+        assert!(real.contains(name), "`{name}` is no feature any more");
+        assert!(
+            reason.as_str().is_some_and(|text| text.len() > 10),
+            "{name}: {reason}"
+        );
+    }
+}
+
 /// `hyper-bridge` of the Tokio bridge compiled only together with `tokio-io` (bi2462.307).
 #[test]
 fn the_matrix_checks_every_feature_of_the_tokio_bridge_alone() {
