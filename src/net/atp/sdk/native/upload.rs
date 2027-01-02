@@ -315,7 +315,16 @@ async fn read_source<R: AsyncRead + Unpin>(
                 Poll::Pending => Poll::Pending,
             },
             Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(NativeUploadError::Io(error))),
+            Poll::Ready(Err(error)) => {
+                // A socket looks for the cancellation itself and can see it
+                // before the check above does (asupersync-bi2462.358).
+                if error.kind() == io::ErrorKind::Interrupted
+                    && let Err(cancelled) = checkpoint(cx)
+                {
+                    return Poll::Ready(Err(cancelled));
+                }
+                Poll::Ready(Err(NativeUploadError::Io(error)))
+            }
         }
     })
     .await

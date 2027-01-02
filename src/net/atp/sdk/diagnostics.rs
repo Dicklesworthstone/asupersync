@@ -6,16 +6,17 @@
 
 #![allow(dead_code)]
 
+use super::transfer::cancelled_outcome;
 use super::{AtpSdk, AtpSession, SdkMode};
 use crate::atp::path::PathCandidateId;
 use crate::cx::Cx;
-use crate::net::atp::protocol::{AtpError, AtpOutcome, PeerId, PlatformError};
+use crate::net::atp::protocol::{AtpOutcome, PeerId};
 use crate::net::quic_core::ProtectedHeaderPrefix;
 use crate::net::stun::{
     STUN_MAX_MESSAGE_LEN, STUN_TRANSACTION_ID_LEN, StunError, encode_binding_request,
     parse_binding_response,
 };
-use crate::types::{CancelReason, Time};
+use crate::types::Time;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -906,7 +907,7 @@ pub struct PathMonitor {
 impl PathMonitor {
     async fn start(session: AtpSession, cx: Cx, interval_ms: u64) -> AtpOutcome<Self> {
         if cx.checkpoint().is_err() {
-            return AtpOutcome::Err(AtpError::Platform(PlatformError::OperatingSystemError));
+            return cancelled_outcome(&cx);
         }
 
         crate::runtime::yield_now().await;
@@ -922,7 +923,7 @@ impl PathMonitor {
     /// Sample the session path state once and update the latest diagnosis.
     pub async fn tick(&mut self, cx: &Cx) -> AtpOutcome<PathDiagnosis> {
         if cx.checkpoint().is_err() {
-            return AtpOutcome::Err(AtpError::Platform(PlatformError::OperatingSystemError));
+            return cancelled_outcome(cx);
         }
 
         let diagnosis = diagnose_session_path(&self.session);
@@ -1320,10 +1321,7 @@ fn probe_checkpoint(cx: &Cx) -> Result<(), ProbeCancelled> {
 fn measured_outcome<T>(cx: &Cx, result: Result<T, ProbeCancelled>) -> AtpOutcome<T> {
     match result {
         Ok(value) => AtpOutcome::ok(value),
-        Err(ProbeCancelled) => AtpOutcome::cancelled(
-            cx.cancel_reason()
-                .unwrap_or_else(CancelReason::parent_cancelled),
-        ),
+        Err(ProbeCancelled) => cancelled_outcome(cx),
     }
 }
 

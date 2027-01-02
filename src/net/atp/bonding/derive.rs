@@ -15,7 +15,7 @@ use std::path::Path;
 use crate::atp::object::MetadataPolicy;
 use crate::cx::Cx;
 use crate::net::atp::channel_bonding::transfer_id_hex;
-use crate::net::atp::transport_common::plan_transfer;
+use crate::net::atp::transport_common::{PlanError, plan_transfer};
 use crate::net::atp::transport_rq::{
     ManifestEntry, RqConfig, RqError, TransferManifest, source_metadata_manifest_with_config,
 };
@@ -43,8 +43,9 @@ use super::BondTransferDescriptor;
 /// # Errors
 ///
 /// Returns [`RqError::Source`] when the source cannot be walked/hashed or when
-/// the derived descriptor fails its own self-consistency validation, and
-/// [`RqError::TooLarge`] when the source exceeds `max_bytes`.
+/// the derived descriptor fails its own self-consistency validation,
+/// [`RqError::TooLarge`] when the source exceeds `max_bytes`, and
+/// [`RqError::Cancelled`] when `cx` is cancelled.
 pub async fn derive_bonded_descriptor(
     cx: &Cx,
     source: &Path,
@@ -83,7 +84,13 @@ pub async fn derive_bonded_descriptor(
         descriptor_config.preserve_hardlinks,
     )
     .await
-    .map_err(|error| RqError::Source(format!("bond descriptor derivation: {error}")))?;
+    .map_err(|error| match error {
+        // The source is not at fault (asupersync-bi2462.358).
+        PlanError::Cancelled => RqError::Cancelled,
+        error @ PlanError::Source(_) => {
+            RqError::Source(format!("bond descriptor derivation: {error}"))
+        }
+    })?;
     if plan.total_bytes > max_bytes {
         return Err(RqError::TooLarge {
             size: plan.total_bytes,

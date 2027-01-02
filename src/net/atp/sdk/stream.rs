@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+use super::transfer::cancelled_outcome;
 use super::{AtpSession, TransferId, TransferProgress};
 use crate::channel::mpsc;
 use crate::cx::Cx;
@@ -156,18 +157,18 @@ pub enum ReaderState {
 impl AtpSession {
     /// Create an ATP writer for streaming large data to the remote peer.
     pub async fn create_writer(&self, cx: &Cx, config: StreamConfig) -> AtpOutcome<AtpWriter> {
-        try_atp!(cx.checkpoint(), |_| AtpError::Platform(
-            PlatformError::OperatingSystemError
-        ));
+        if cx.checkpoint().is_err() {
+            return cancelled_outcome(cx);
+        }
         let _ = config;
         AtpOutcome::Err(AtpError::Protocol(ProtocolError::NotImplemented))
     }
 
     /// Create an ATP reader for receiving streamed data from the remote peer.
     pub async fn create_reader(&self, cx: &Cx, config: StreamConfig) -> AtpOutcome<AtpReader> {
-        try_atp!(cx.checkpoint(), |_| AtpError::Platform(
-            PlatformError::OperatingSystemError
-        ));
+        if cx.checkpoint().is_err() {
+            return cancelled_outcome(cx);
+        }
         let _ = config;
         AtpOutcome::Err(AtpError::Protocol(ProtocolError::NotImplemented))
     }

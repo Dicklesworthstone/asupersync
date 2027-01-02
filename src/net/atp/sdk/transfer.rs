@@ -299,8 +299,8 @@ impl TransferProgressReporter {
 }
 
 /// A failed checkpoint is cancellation, not an operating-system error
-/// (asupersync-bi2462.127).
-fn cancelled_outcome<T>(cx: &Cx) -> AtpOutcome<T> {
+/// (asupersync-bi2462.127, asupersync-bi2462.358).
+pub(super) fn cancelled_outcome<T>(cx: &Cx) -> AtpOutcome<T> {
     AtpOutcome::Cancelled(
         cx.cancel_reason()
             .unwrap_or_else(CancelReason::parent_cancelled),

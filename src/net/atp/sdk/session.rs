@@ -1,5 +1,6 @@
 //! ATP session management and lifecycle.
 
+use super::transfer::cancelled_outcome;
 use super::{AtpSdk, SdkMode, SessionConfig};
 use crate::cx::Cx;
 use crate::net::atp::protocol::{
@@ -164,9 +165,7 @@ impl AtpSdk {
         options: SessionOptions,
     ) -> AtpOutcome<AtpSession> {
         if cx.checkpoint().is_err() {
-            return AtpOutcome::Err(AtpError::Platform(
-                crate::net::atp::protocol::PlatformError::OperatingSystemError,
-            ));
+            return cancelled_outcome(cx);
         }
 
         let nonce = generate_transfer_nonce(cx);
@@ -229,9 +228,7 @@ impl AtpSdk {
         options: SessionOptions,
     ) -> AtpOutcome<AtpSession> {
         if cx.checkpoint().is_err() {
-            return AtpOutcome::Err(AtpError::Platform(
-                crate::net::atp::protocol::PlatformError::OperatingSystemError,
-            ));
+            return cancelled_outcome(cx);
         }
 
         if daemon_endpoint_is_reachable(&self.mode).is_err() {
@@ -321,9 +318,7 @@ impl AtpSession {
     /// Close the session gracefully.
     pub async fn close(&self, cx: &Cx) -> AtpOutcome<()> {
         if cx.checkpoint().is_err() {
-            return AtpOutcome::Err(AtpError::Platform(
-                crate::net::atp::protocol::PlatformError::OperatingSystemError,
-            ));
+            return cancelled_outcome(cx);
         }
         match &self.mode {
             SdkMode::InProcess => AtpOutcome::Err(AtpError::Protocol(

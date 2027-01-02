@@ -18,6 +18,15 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **ATP SDK: a cancelled call gives its reason (`asupersync-bi2462.358`)**: `open_session`,
+    `close`, `create_writer`, `create_reader`, `start_path_monitoring` and the `tick` of its monitor
+    answered a cancelled context with `AtpError::Platform(OperatingSystemError)`. They now answer
+    `AtpOutcome::Cancelled` with the reason of the context, like the transfer calls since v0.6.0. A
+    bonded transfer said "bonded transfer cancelled" for every cancellation, and called one that
+    came while it read the source an error of the disk. It now gives the real reason, for example a
+    missed deadline. An upload whose source notices the cancellation first reports `Cancelled`, not
+    `Io`. v0.4.3 to v0.7.0 have the old answers. Code that looks for `OperatingSystemError` to find
+    a cancelled call has to look for `Cancelled`.
   - **Kafka: a raw property cannot switch off a security check (`asupersync-bi2462.211`)**:
     `with_property` of a producer or consumer passed everything on to librdkafka. So
     `metadata.broker.list` could name a remote broker without TLS, and

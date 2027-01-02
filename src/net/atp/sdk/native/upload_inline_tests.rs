@@ -222,6 +222,56 @@ mod source_clock {
         assert!(owner.inner.read().cancel_waker_registrations.is_empty());
     }
 
+    /// A socket that finds its task cancelled while it is read.
+    struct InterruptedReader(Option<Cx>);
+
+    impl AsyncRead for InterruptedReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(owner) = &self.0 {
+                owner.cancel_with(
+                    crate::types::CancelKind::User,
+                    Some("source owner cancelled"),
+                );
+            }
+            Poll::Ready(Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")))
+        }
+    }
+
+    /// br-asupersync-bi2462.358: the source can see the cancellation before
+    /// the upload does. That was reported as an I/O error, without the reason.
+    #[test]
+    fn a_source_that_sees_the_cancellation_first_does_not_hide_its_reason() {
+        for cancelled in [true, false] {
+            let (owner, _, _) = virtual_owner(Time::from_nanos(100), 22);
+            let mut reader = InterruptedReader(cancelled.then(|| owner.clone()));
+            let mut buffer = [0_u8; 1];
+            let mut read = Box::pin(read_source(
+                &owner,
+                &mut reader,
+                &mut buffer,
+                Duration::from_nanos(10),
+            ));
+            let mut task = Context::from_waker(Waker::noop());
+            let Poll::Ready(Err(error)) = read.as_mut().poll(&mut task) else {
+                panic!("the failed read ends the upload");
+            };
+            match error {
+                NativeUploadError::Cancelled {
+                    reason: Some(reason),
+                } if cancelled => assert_eq!(Some(reason), owner.cancel_reason()),
+                // Without a cancellation it is an error of the source.
+                NativeUploadError::Io(error) if !cancelled => {
+                    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                }
+                other => panic!("cancelled={cancelled}: {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn driverless_source_owner_keeps_its_wall_clock_budget_under_foreign_time() {
         let owner = {

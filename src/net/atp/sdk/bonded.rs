@@ -55,6 +55,7 @@ use crate::security::{AUTH_KEY_SIZE, AuthKey, SecurityContext};
 use crate::types::cancel::CancelReason;
 
 use super::TransferPhase;
+use super::transfer::cancelled_outcome;
 
 /// Default bonded control listen port, matching the CLI's `bond-recv --listen`
 /// default of `0.0.0.0:8473`.
@@ -72,6 +73,10 @@ const DEFAULT_BONDED_ACCEPT_TIMEOUT_SECS: u64 = 60;
 /// (`try_send`) so a slow reader can never stall the transfer; a generous
 /// buffer keeps the handful of round-boundary snapshots from being dropped.
 const BONDED_PROGRESS_CHANNEL_CAPACITY: usize = 64;
+
+/// The reason of [`BondedReceiveHandle::cancel`], and of a cancellation whose
+/// context gives none.
+const BONDED_CANCELLED: &str = "bonded transfer cancelled";
 
 /// Which leg of a bonded transfer this builder drives.
 #[derive(Debug, Clone)]
@@ -373,7 +378,8 @@ impl BondedTransfer {
     /// per-donor progress from a receiver.
     ///
     /// Threads `cx` straight into the transport, so a cancellation of `cx`
-    /// unwinds the transfer cleanly (nothing is committed).
+    /// unwinds the transfer cleanly (nothing is committed) and is reported as
+    /// [`AtpOutcome::Cancelled`] with the reason of `cx`.
     pub async fn run(self, cx: &Cx) -> AtpOutcome<BondedReport> {
         if matches!(self.leg, BondedLeg::Receive { .. }) && self.donor_bandwidth_limit.is_some() {
             cx.trace(
@@ -420,8 +426,14 @@ impl BondedTransfer {
         let (progress_tx, progress_rx) = mpsc::channel(BONDED_PROGRESS_CHANNEL_CAPACITY);
         let (bound_tx, bound_rx) = mpsc::channel(1);
         let spawn_result = cx.spawn(move |child| async move {
-            self.run_receive(&child, Some(progress_tx), Some(bound_tx))
-                .await
+            let received = self
+                .run_receive(&child, Some(progress_tx), Some(bound_tx))
+                .await;
+            match received {
+                Ok(report) => AtpOutcome::Ok(report),
+                // Only the child's own context knows why it was cancelled.
+                Err(err) => rq_error_to_atp_outcome(&child, err),
+            }
         });
         match spawn_result {
             Ok(task) => AtpOutcome::Ok(BondedReceiveHandle {
@@ -430,6 +442,7 @@ impl BondedTransfer {
                 task,
                 cx: cx.clone(),
             }),
+            Err(_) if cx.checkpoint().is_err() => cancelled_outcome(cx),
             Err(_) => AtpOutcome::Err(AtpError::Platform(PlatformError::OperatingSystemError)),
         }
     }
@@ -616,7 +629,7 @@ impl BondedTransferProgress {
 pub struct BondedReceiveHandle {
     progress_rx: mpsc::Receiver<BondedTransferProgress>,
     bound_rx: mpsc::Receiver<SocketAddr>,
-    task: TaskHandle<Result<BondedReceiveReport, RqError>>,
+    task: TaskHandle<AtpOutcome<BondedReceiveReport>>,
     cx: Cx,
 }
 
@@ -641,16 +654,19 @@ impl BondedReceiveHandle {
     /// checkpoint and commits nothing. This only requests cancellation —
     /// [`BondedReceiveHandle::wait_for_completion`] resolves the clean unwind.
     pub async fn cancel(&self) -> AtpOutcome<()> {
-        self.task.abort();
+        self.task
+            .abort_with_reason(CancelReason::user(BONDED_CANCELLED));
         AtpOutcome::Ok(())
     }
 
     /// Wait for the receiver to finish and return its terminal report.
+    ///
+    /// A cancelled receiver reports [`AtpOutcome::Cancelled`] with the reason
+    /// of its own context, for example the deadline that it missed.
     pub async fn wait_for_completion(self) -> AtpOutcome<BondedReceiveReport> {
         let Self { mut task, cx, .. } = self;
         match task.join(&cx).await {
-            Ok(Ok(report)) => AtpOutcome::Ok(report),
-            Ok(Err(err)) => rq_error_to_atp_outcome(&cx, err),
+            Ok(outcome) => outcome,
             Err(JoinError::Cancelled(reason)) => AtpOutcome::Cancelled(reason),
             Err(JoinError::Panicked(payload)) => AtpOutcome::Panicked(payload),
             Err(JoinError::PolledAfterCompletion) => {
@@ -727,16 +743,21 @@ fn sdk_auth_key_from_hex(key_hex: &str) -> Result<AuthKey, RqError> {
 /// Map a transport [`RqError`] into the SDK's [`AtpOutcome`] taxonomy, routing
 /// cancellation (explicit or the `poll_accept` interrupt) to the cancel
 /// channel and preserving the original message via a `cx` trace.
+///
+/// `cx` has to be the context that the transfer ran with: the reason of the
+/// cancellation is there (asupersync-bi2462.358).
 fn rq_error_to_atp_outcome<T>(cx: &Cx, err: RqError) -> AtpOutcome<T> {
     cx.trace(&format!("atp bonded sdk error: {err}"));
+    let cancelled = || {
+        AtpOutcome::Cancelled(
+            cx.cancel_reason()
+                .unwrap_or_else(|| CancelReason::user(BONDED_CANCELLED)),
+        )
+    };
     match err {
-        RqError::Cancelled => {
-            AtpOutcome::Cancelled(CancelReason::user("bonded transfer cancelled"))
-        }
+        RqError::Cancelled => cancelled(),
         RqError::Io(io) => match io.kind() {
-            std::io::ErrorKind::Interrupted => {
-                AtpOutcome::Cancelled(CancelReason::user("bonded transfer cancelled"))
-            }
+            std::io::ErrorKind::Interrupted => cancelled(),
             std::io::ErrorKind::TimedOut => {
                 AtpOutcome::Err(AtpError::Transport(TransportError::ConnectionTimeout))
             }

@@ -198,11 +198,13 @@ fn bonded_sdk_two_donor_loopback_reports_progress_and_commits() {
     );
 }
 
-/// (d) cancel-correctness: spawn a receiver waiting for donors, cancel it
-/// through the handle, and assert it unwinds cleanly (no hang, no commit).
-#[test]
-fn bonded_sdk_receiver_cancel_unwinds_clean() {
-    let root = bonded_sdk_tmp("cancel");
+/// Spawn a receiver that waits for donors, stop it with `stop`, and return the
+/// reason that it reports. It must unwind cleanly (no hang, no commit).
+fn reason_of_a_stopped_receiver(
+    label: &str,
+    stop: impl FnOnce(&BondedReceiveHandle) + Send + 'static,
+) -> CancelReason {
+    let root = bonded_sdk_tmp(label);
     let recv_copy_dir = root.join("recv-copy");
     let dst_dir = root.join("dst");
     for dir in [&recv_copy_dir, &dst_dir] {
@@ -216,7 +218,7 @@ fn bonded_sdk_receiver_cancel_unwinds_clean() {
 
     let committed_path = dst_dir.join("payload.bin");
     let runtime = build_test_runtime();
-    let outcome = runtime.block_on(runtime.handle().spawn(async move {
+    let report = runtime.block_on(runtime.handle().spawn(async move {
         let cx = Cx::current().expect("bonded sdk cancel cx");
         let mut handle = match BondedTransfer::receive(dst_dir, recv_copy_dir.join("payload.bin"))
             .expect_donors(2)
@@ -237,28 +239,51 @@ fn bonded_sdk_receiver_cancel_unwinds_clean() {
         // then cancel: no donors will ever connect.
         let bound = handle.control_addr().await;
         assert!(bound.is_some(), "receiver must bind before cancel");
-        let cancel = handle.cancel().await;
-        let report = handle.wait_for_completion().await;
-        (cancel, report)
+        stop(&handle);
+        handle.wait_for_completion().await
     }));
 
-    let (cancel, report) = outcome;
-    assert!(
-        matches!(cancel, AtpOutcome::Ok(())),
-        "cancel request must succeed"
-    );
-    // A cancelled receiver unwinds clean: the cancellation surfaces as
-    // Cancelled (explicit checkpoint or the poll_accept interrupt mapped to
-    // Cancelled) — never a committed Ok.
-    match report {
-        AtpOutcome::Cancelled(_) => {}
-        AtpOutcome::Err(_) => {}
-        other => panic!("cancelled receiver must unwind clean, got {other:?}"),
-    }
     assert!(
         !committed_path.exists(),
         "a cancelled bonded transfer must commit nothing"
     );
+    // The cancellation surfaces as Cancelled, whether a checkpoint or the
+    // interrupted accept noticed it first.
+    match report {
+        AtpOutcome::Cancelled(reason) => reason,
+        other => panic!("cancelled receiver must unwind clean, got {other:?}"),
+    }
+}
+
+/// (d) cancel-correctness through the handle.
+#[test]
+fn bonded_sdk_receiver_cancel_unwinds_clean() {
+    let reason = reason_of_a_stopped_receiver("cancel", |handle| {
+        let cancel = futures_lite::future::block_on(handle.cancel());
+        assert!(
+            matches!(cancel, AtpOutcome::Ok(())),
+            "cancel request must succeed"
+        );
+    });
+    assert_eq!(reason.kind, crate::types::CancelKind::User);
+    assert_eq!(reason.message.as_deref(), Some("bonded transfer cancelled"));
+}
+
+/// br-asupersync-bi2462.358: whatever else stops the receiver, the report
+/// gives that reason. It always said "bonded transfer cancelled".
+#[test]
+fn bonded_sdk_receiver_reports_why_its_task_was_stopped() {
+    for stopped_by in [
+        CancelReason::deadline().with_message("the transfer took too long"),
+        CancelReason::shutdown().with_message("the host goes down"),
+    ] {
+        let given = stopped_by.clone();
+        let reason = reason_of_a_stopped_receiver("stopped", move |handle| {
+            handle.task.abort_with_reason(given);
+        });
+        assert_eq!(reason.kind, stopped_by.kind);
+        assert_eq!(reason.message, stopped_by.message);
+    }
 }
 
 /// Small helper so a spawn-failure panic can name the outcome without
