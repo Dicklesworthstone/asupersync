@@ -383,15 +383,18 @@ fn run_worker(config: ConsumerConfig, mut receipt: WorkerReceipt) {
     }
     if let Some(operations) = &consumer.broker_ops {
         operations.retire_and_wait();
+        // The calls that the body left behind have ended, and the member is
+        // about to leave its group. A metadata snapshot that the body handed
+        // out must not enroll offsets from here on.
+        consumer
+            .closed
+            .store(true, std::sync::atomic::Ordering::Release);
         // Admission is now fenced, so the legacy Drop cannot obtain a lease.
         // Perform its group-leave protocol here with the sole retained handle.
         if let Some(native) = &consumer.consumer {
             let _guard = operations.lock();
             super::leave_group_bounded(native);
         }
-        consumer
-            .closed
-            .store(true, std::sync::atomic::Ordering::Release);
     }
     drop(consumer);
     receipt.lifetime.finish(None);
@@ -906,6 +909,84 @@ mod tests {
                     assert!(report.unreleased.is_none());
                     enclosing.close().await.unwrap();
                 });
+                assert!(runtime.diagnostics().find_leaked_obligations().is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn scoped_kafka_group_metadata_ends_before_its_member_leaves_the_group() {
+        for multithread in [false, true] {
+            bounded(move || {
+                let (send_operations, await_operations) =
+                    std::sync::mpsc::channel::<Arc<super::super::BrokerOperations>>();
+                let (held, mut wait_held) = oneshot::channel();
+                let (leaving, mut wait_leaving) = oneshot::channel();
+                let (unlock, await_unlock) = std::sync::mpsc::channel();
+                // Nobody uses the consumer after its body, so the next one that
+                // asks for this lock is the worker, right before it leaves.
+                let holder = std::thread::spawn(move || {
+                    let operations = await_operations
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                    let _lock = operations.serial.lock();
+                    *operations.before_lock.lock() = Some(leaving);
+                    held.send_blocking(()).unwrap();
+                    await_unlock.recv_timeout(Duration::from_secs(20)).unwrap();
+                });
+                let builder = if multithread {
+                    RuntimeBuilder::new().worker_threads(2)
+                } else {
+                    RuntimeBuilder::current_thread()
+                };
+                let runtime = builder.blocking_threads(1, 2).build().unwrap();
+                let owner = runtime.request_cx_with_budget(Budget::INFINITE);
+                runtime.block_on_with_cx(owner.clone(), async move {
+                    let enclosing = owner
+                        .open_child_region(ChildRegionSpec::inherit())
+                        .await
+                        .unwrap();
+                    let (captured, mut wait_captured) = oneshot::channel();
+                    let mut handle = KafkaConsumer::spawn_scoped(
+                        enclosing.cx(),
+                        config(),
+                        BracketConfig::new(u32::MAX),
+                        move |body_cx, consumer| -> BracketUseFuture<'_, u32, KafkaError> {
+                            Box::pin(async move {
+                                let metadata = consumer.group_metadata_for_state_test();
+                                metadata
+                                    .check_membership()
+                                    .expect("the snapshot is valid while the body runs");
+                                captured.send_blocking(metadata).unwrap();
+                                send_operations
+                                    .send(Arc::clone(consumer.broker_ops.as_ref().unwrap()))
+                                    .unwrap();
+                                wait_held.recv(&body_cx).await.unwrap();
+                                Outcome::Ok(41)
+                            })
+                        },
+                    )
+                    .unwrap();
+                    let metadata = wait_captured.recv(&owner).await.unwrap();
+                    wait_leaving.recv(&owner).await.unwrap();
+                    let leaving = metadata.check_membership();
+                    assert!(
+                        matches!(&leaving, Err(KafkaError::Config(message))
+                            if message == "consumer is closed"),
+                        "a member that leaves must not enroll offsets \
+                         (multithread={multithread}): {leaving:?}"
+                    );
+                    unlock.send(()).unwrap();
+                    let report = handle.join().await.unwrap();
+                    assert!(matches!(
+                        report.usage.as_ref().unwrap().outcome,
+                        Outcome::Ok(41)
+                    ));
+                    assert!(report.is_success());
+                    assert!(metadata.check_membership().is_err());
+                    enclosing.close().await.unwrap();
+                });
+                holder.join().unwrap();
                 assert!(runtime.diagnostics().find_leaked_obligations().is_empty());
             });
         }
