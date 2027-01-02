@@ -862,6 +862,64 @@ fn protobuf_wire_field_key_boundaries_br_asupersync_5z2scg_1_1() {
     );
 }
 
+/// `decode_varint` and the encoder have checks of their own. These bytes go
+/// through the decoder that reads the message of a peer.
+#[test]
+fn the_decoder_refuses_a_varint_above_64_bits_and_a_field_number_above_29() {
+    fn first_varint(wire: &[u8]) -> Result<(u32, u64), ProtobufWireError> {
+        let mut message = ProtobufWireMessage::new(wire, generous_limits(64))?;
+        let field = message.decoder().next_field()?.expect("one field");
+        Ok((field.field_number(), field.as_varint()?))
+    }
+    fn ten_bytes(key: &[u8], tenth: u8) -> Vec<u8> {
+        [key, &[0xff; 9], &[tenth]].concat()
+    }
+    fn with_number(number: u64) -> Vec<u8> {
+        let (mut key, mut wire) = (number << 3, Vec::new());
+        while key >= 0x80 {
+            wire.push(key.to_le_bytes()[0] | 0x80);
+            key >>= 7;
+        }
+        wire.extend([key.to_le_bytes()[0], 1]);
+        wire
+    }
+
+    // Nine bytes hold 63 bits, so the tenth has room for one more.
+    assert_eq!(first_varint(&ten_bytes(&[0x08], 0x01)), Ok((1, u64::MAX)));
+    // A value, the length of a payload, and the key itself.
+    let keys: [(&[u8], usize); 3] = [(&[0x08], 1), (&[0x0a], 1), (&[], 0)];
+    for tenth in [0x02, 0x7f, 0x81] {
+        for (key, offset) in keys {
+            assert_eq!(
+                first_varint(&ten_bytes(key, tenth)),
+                Err(ProtobufWireError::VarintOverflow { offset }),
+                "tenth byte {tenth:#x} after the key {key:?}"
+            );
+        }
+    }
+
+    let highest = u64::from(MAX_PROTOBUF_FIELD_NUMBER);
+    assert_eq!(
+        first_varint(&with_number(highest)),
+        Ok((MAX_PROTOBUF_FIELD_NUMBER, 1))
+    );
+    // The third one is 1 in its lower 32 bits.
+    for field_number in [
+        highest + 1,
+        u64::from(u32::MAX),
+        (1 << 32) + 1,
+        u64::MAX >> 3,
+    ] {
+        assert_eq!(
+            first_varint(&with_number(field_number)),
+            Err(ProtobufWireError::InvalidFieldNumber {
+                offset: 0,
+                field_number,
+            })
+        );
+    }
+}
+
 #[test]
 fn map_admission_preserves_exact_wire_budgets_without_consuming_them() {
     for tag in [1, 16, MAX_PROTOBUF_FIELD_NUMBER] {
