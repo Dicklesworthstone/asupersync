@@ -1283,8 +1283,11 @@ impl ServerBuilder {
     /// force. Explicitly registered v1 or v1alpha services take precedence in
     /// either call order and retain their own policies and admission caps.
     ///
-    /// Serve the result with [`Server::bind_registered_duplex_http2`] or
-    /// [`Server::serve_duplex_http2`]. Other listeners do not implement this
+    /// Serve the result with [`Server::serve_duplex_http2_in`] and a context
+    /// that carries a [`RemoteCap`](crate::remote::RemoteCap), as the
+    /// [module guide](super::reflection_rpc) shows. [`Server::serve_duplex_http2`]
+    /// starts its connections without that capability, so every reflection query
+    /// is refused there. Listeners for unary calls do not implement this
     /// bidirectional protocol. Native server message limits still apply in
     /// addition to `config`. Repeated calls replace the pending catalog and
     /// limits; registration itself opens no sockets and creates no tasks.

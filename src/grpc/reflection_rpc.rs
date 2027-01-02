@@ -3,7 +3,8 @@
 //! [`ReflectionService::rpc_service`] opts an existing registry into the v1
 //! protocol. [`ReflectionRpcService::v1alpha`] exposes the same catalog under
 //! the older v1alpha service name. Register either or both with `ServerBuilder`
-//! and serve via `bind_registered_duplex_http2` / `serve_duplex_http2`.
+//! and serve them as shown below, with a context that carries a
+//! [`RemoteCap`](crate::remote::RemoteCap).
 //!
 //! # Register a precompiled schema with the server
 //!
@@ -43,17 +44,52 @@
 //! }
 //! ```
 //!
-//! Serve this server through
-//! [`bind_registered_duplex_http2`](super::Server::bind_registered_duplex_http2)
-//! or [`serve_duplex_http2`](super::Server::serve_duplex_http2). The builder adds
-//! both callable protocol versions with one shared admission cap and includes
-//! application services added later. Its final reflection authorization policy
-//! applies in either builder-call order; without one, reflection stays locked.
-//! The serving context must carry REMOTE authority, and normal server
-//! interceptors still authenticate the request. Explicitly added reflection
-//! services keep their own policies. For per-query metadata-aware authorization,
-//! configure a [`ReflectionRpcService`] directly instead.
+//! The builder adds both callable protocol versions with one shared admission
+//! cap and includes application services added later. Its final reflection
+//! authorization policy applies in either builder-call order; without one,
+//! reflection stays locked. Normal server interceptors still authenticate the
+//! request. Explicitly added reflection services keep their own policies. For
+//! per-query metadata-aware authorization, configure a
+//! [`ReflectionRpcService`] directly instead.
 //!
+//! # Serve it with the REMOTE capability
+//!
+//! Besides your policy, every query needs the REMOTE capability in the context
+//! of its request. A connection inherits it from the context that owns the
+//! listener, so give that context a [`RemoteCap`](crate::remote::RemoteCap):
+//!
+//! ```no_run
+//! use asupersync::cx::Cx;
+//! use asupersync::grpc::{Server, ServerDuplexConfig};
+//! use asupersync::http::h1::server::HostPolicy;
+//! use asupersync::remote::RemoteCap;
+//! use std::sync::Arc;
+//!
+//! async fn serve(server: Arc<Server>, cx: &Cx) -> std::io::Result<()> {
+//!     let cx = cx.clone().with_remote_cap(RemoteCap::new());
+//!     // The names that clients use for this server, without the port.
+//!     let hosts = HostPolicy::allow_list(vec!["localhost".to_owned()]);
+//!     server
+//!         .serve_duplex_http2_in(&cx, "127.0.0.1:50051", hosts, ServerDuplexConfig::default())
+//!         .await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! To bind first, call
+//! [`bind_registered_duplex_http2`](super::Server::bind_registered_duplex_http2)
+//! and then
+//! [`run_streaming_produced_in`](crate::http::h2::listener::Http2Listener::run_streaming_produced_in)
+//! with this context. All services of the server then see the capability.
+//! [`RemoteCap::new`](crate::remote::RemoteCap::new) connects it to no other
+//! machine.
+//!
+//! [`serve_duplex_http2`](super::Server::serve_duplex_http2) and
+//! `run_streaming_produced` start the connections from the runtime, without the
+//! capability. There, each query is refused with `PERMISSION_DENIED` and the
+//! text "requires REMOTE capability", also when your policy allows it.
+//!
+//! # Authorization and limits
 //!
 //! The registry's existing `ListServices` authorization gate protects EVERY
 //! query, under the explicit request context, and a descriptor lookup must

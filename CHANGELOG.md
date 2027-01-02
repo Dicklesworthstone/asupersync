@@ -27,6 +27,13 @@ artifacts.
     them. Visitors without a session get the same headers as before. v0.4.3 to v0.7.0 have the old
     code: there, serve public files outside the `SessionLayer`, or let the proxy refuse to store
     responses with `Set-Cookie`.
+  - **Documentation: gRPC reflection needs a serving context with REMOTE (`asupersync-m5xrg1`)**: the
+    guide of `grpc::reflection_rpc` said to serve reflection with `serve_duplex_http2`. Connections
+    of that call never have the REMOTE capability, so every reflection query was refused with
+    "requires REMOTE capability", also when the policy of the application allowed it. The guide now
+    shows the call that works: `serve_duplex_http2_in` with `cx.with_remote_cap(RemoteCap::new())`.
+    The code is the same. In v0.6.0 to v0.7.0, bind with `bind_registered_duplex_http2` and pass
+    such a context to `run_streaming_produced_in`.
   - **`asupersync atp sync`, `mirror` and `watch` work between two local folders (GitHub #108,
     `asupersync-r5lt5v`, `asupersync-orhgxy`)**: up to v0.7.0 they refused to run, except for the
     plan of a `--dry-run`. `sync` brings new files to the target, and replaces a file that differs

@@ -1809,6 +1809,153 @@ mod reflection_builder {
         WireReply::decode(bytes.as_ref()).unwrap()
     }
 
+    /// What owns the connections of the listener.
+    #[derive(Clone, Copy, Debug)]
+    enum Owner {
+        Runtime,
+        Context,
+        ContextWithRemote,
+    }
+
+    /// Asks a real listener for its services: the final status and the replies.
+    fn list_services_over_tcp(
+        workers: usize,
+        path: &'static str,
+        owner: Owner,
+    ) -> (Status, Vec<WireReply>) {
+        let runtime = if workers == 1 {
+            RuntimeBuilder::current_thread()
+        } else {
+            RuntimeBuilder::new().worker_threads(workers)
+        }
+        .build()
+        .unwrap();
+        let handle = runtime.handle().clone();
+        let server = Arc::new(
+            Server::builder()
+                .add_service(CatalogService)
+                .enable_reflection_with_auth(|_, _| Ok(()))
+                .enable_reflection_rpc(catalog(), ReflectionRpcConfig::default())
+                .unwrap()
+                .build(),
+        );
+        let answer = runtime.block_on(runtime.handle().spawn(async move {
+            let cx = Cx::current().unwrap();
+            let listener = server
+                .bind_registered_duplex_http2(
+                    "127.0.0.1:0",
+                    HostPolicy::allow_all(),
+                    ServerDuplexConfig::default(),
+                )
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Stop(listener.shutdown_signal());
+            let client_cx = cx.clone();
+            let client = async move {
+                let _stop = stop;
+                let socket = TcpStream::connect(addr).await.unwrap();
+                let mut call = NativeDuplexStream::new(
+                    &client_cx,
+                    socket,
+                    "localhost",
+                    path,
+                    Request::new(()),
+                    IdentityCodec,
+                    NativeStreamConfig {
+                        timeout: Some(LIMIT),
+                        ..NativeStreamConfig::default()
+                    },
+                )
+                .unwrap();
+                let mut asked = false;
+                let mut closed = false;
+                let mut replies = Vec::new();
+                // A refused call ends with an error; its status is read below.
+                while let Ok(Some(event)) = call.next_event().await {
+                    if let NativeDuplexEvent::Message(message) = event {
+                        replies.push(WireReply::decode(message.as_ref()).unwrap());
+                    }
+                    if !closed && call.request_ready() {
+                        if asked {
+                            call.close_requests().unwrap();
+                            closed = true;
+                        } else {
+                            call.queue_message(&Bytes::from_static(LIST)).unwrap();
+                            asked = true;
+                        }
+                    }
+                }
+                (call.status().unwrap().clone(), replies)
+            };
+            let serve = async move {
+                match owner {
+                    Owner::Runtime => listener.run_streaming_produced(&handle).await,
+                    Owner::Context => listener.run_streaming_produced_in(&cx).await,
+                    Owner::ContextWithRemote => {
+                        let cx = cx.with_remote_cap(RemoteCap::new());
+                        listener.run_streaming_produced_in(&cx).await
+                    }
+                }
+            };
+            let (served, answer) = futures_lite::future::zip(serve, client).await;
+            served.unwrap();
+            answer
+        }));
+        shutdown_native(runtime);
+        answer
+    }
+
+    // The other tests call the handler with a context that has the capability.
+    // Here it has to come from the listener, as the guide of the module says.
+    #[test]
+    fn reflection_over_tcp_answers_when_the_serving_context_carries_remote() {
+        for workers in [1, 2] {
+            for path in [V1, ALPHA] {
+                bounded_case(move || {
+                    let (status, replies) =
+                        list_services_over_tcp(workers, path, Owner::ContextWithRemote);
+                    assert_eq!(status.code(), Code::Ok, "{status:?}");
+                    let names = replies
+                        .into_iter()
+                        .flat_map(|reply| reply.services.unwrap().services)
+                        .map(|service| service.name)
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        names,
+                        [
+                            "demo.Echo",
+                            ReflectionRpcService::NAME,
+                            ReflectionRpcV1AlphaService::NAME,
+                        ]
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn reflection_over_tcp_is_refused_when_the_connections_lack_remote() {
+        for workers in [1, 2] {
+            for owner in [Owner::Runtime, Owner::Context] {
+                bounded_case(move || {
+                    let (status, replies) = list_services_over_tcp(workers, V1, owner);
+                    // The policy allows everybody, so this is the capability.
+                    assert_eq!(
+                        status.code(),
+                        Code::PermissionDenied,
+                        "{owner:?}: {status:?}"
+                    );
+                    assert!(
+                        status.message().contains("requires REMOTE capability"),
+                        "{owner:?}: {status:?}"
+                    );
+                    assert!(replies.is_empty(), "{owner:?}");
+                });
+            }
+        }
+    }
+
     #[test]
     fn callable_reflection_builder_tracks_later_services_and_final_auth_in_both_orders() {
         for auth_after in [false, true] {
