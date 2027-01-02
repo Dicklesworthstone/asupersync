@@ -41,6 +41,18 @@ struct CountingAllocator;
 thread_local! {
     static ALLOC_COUNT: Cell<u64> = const { Cell::new(0) };
     static ALLOC_BYTES: Cell<u64> = const { Cell::new(0) };
+    // Bytes allocated less bytes freed on this thread, and the highest value
+    // since `peak_during` began. Below zero if it frees what others allocated.
+    static LIVE_BYTES: Cell<i64> = const { Cell::new(0) };
+    static PEAK_LIVE_BYTES: Cell<i64> = const { Cell::new(0) };
+}
+
+fn count_live_bytes(change: i64) {
+    let live = LIVE_BYTES.with(|live| {
+        live.set(live.get().saturating_add(change));
+        live.get()
+    });
+    PEAK_LIVE_BYTES.with(|peak| peak.set(peak.get().max(live)));
 }
 
 // Disabled for all existing audits. The native paired measurement opts in
@@ -95,10 +107,12 @@ unsafe impl GlobalAlloc for CountingAllocator {
             bytes.set(bytes.get().saturating_add(layout.size() as u64));
         });
         count_native_cost_allocation(layout.size());
+        count_live_bytes(layout.size() as i64);
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count_live_bytes(-(layout.size() as i64));
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -2006,6 +2020,135 @@ fn chain_copy_across_the_boundary_allocates_like_a_contiguous_copy() {
         crossing_allocs = crossing_allocs,
         contiguous_allocs = contiguous_allocs
     );
+}
+
+/// Runs `work` and returns the most bytes this thread had allocated at one
+/// time meanwhile, beyond what it had before. A buffer that grows counts old
+/// and new together: `realloc` of `CountingAllocator` allocates, copies, frees.
+#[cfg(feature = "zstd")]
+fn peak_during<R>(work: impl FnOnce() -> R) -> (R, usize) {
+    let before = LIVE_BYTES.with(Cell::get);
+    PEAK_LIVE_BYTES.with(|peak| peak.set(before));
+    let result = work();
+    let peak = PEAK_LIVE_BYTES.with(Cell::get) - before;
+    let peak = usize::try_from(peak).expect("a peak is not below its start");
+    (result, peak)
+}
+
+/// What a Zstandard decoder may hold besides window and output: the encoded
+/// block and the literals, each at most 128 KiB in a buffer that doubles as it
+/// grows (128 + 256 KiB at once), a decoded block of 128 KiB, and its tables.
+#[cfg(feature = "zstd")]
+const ZSTD_WORKSPACE: usize = 8 * 128 * 1024;
+
+/// Text of `length` bytes that compresses, but not into a few long matches.
+#[cfg(feature = "zstd")]
+fn zstd_text(length: usize) -> Vec<u8> {
+    let mut state = 7_u64;
+    let mut text = Vec::with_capacity(length + 8);
+    while text.len() < length {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        text.extend_from_slice(format!("{:x} ", (state >> 40) % 5000).as_bytes());
+    }
+    text.truncate(length);
+    text
+}
+
+/// The streaming Zstandard decoder never holds more than the frame's window,
+/// the output limit and its workspace (br-asupersync-t1fblr.9). Its history
+/// used to double past that.
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_stream_decoder_holds_at_most_a_window_and_the_output_limit() {
+    use asupersync_zstd::{
+        DecodeLimits, EncodeParams, Level, StreamDecoder, StreamStatus, Xxh64,
+        encode_all_with_window, xxh64,
+    };
+
+    let _guard = ALLOC_TEST_GUARD.lock();
+    init_test("zstd_stream_decoder_holds_at_most_a_window_and_the_output_limit");
+
+    // 140 blocks of 100,000 equal bytes in a frame with a window of 8 MiB that
+    // does not say how long it is. The block size keeps the buffer's length
+    // off the powers of two, where doubling happens to fit.
+    let mut runs = vec![0x28, 0xb5, 0x2f, 0xfd, 0, (23 - 10) << 3];
+    for block in 0..140_u32 {
+        let header = (100_000 << 3) | (1 << 1) | u32::from(block == 139);
+        runs.extend_from_slice(&header.to_le_bytes()[..3]);
+        runs.push(b'r');
+    }
+    let text = zstd_text(3_000_000);
+    let compressed = encode_all_with_window(&text, &EncodeParams::new(Level::Fast), 20)
+        .expect("a window of 1 MiB is enough for any input");
+    assert_eq!(compressed[4] & 0x20, 0, "the frame has a window of its own");
+
+    for (name, wire, window, plain) in [
+        ("runs", runs, 8 << 20, vec![b'r'; 14_000_000]),
+        ("text", compressed, 1 << 20, text),
+    ] {
+        let (digest, peak) = peak_during(|| {
+            let mut decoder = StreamDecoder::new(DecodeLimits::new(plain.len()));
+            let mut digest = Xxh64::new(0);
+            let mut output = [0_u8; 4096];
+            for mut chunk in wire.chunks(1000) {
+                while !chunk.is_empty() {
+                    let step = decoder.decode(chunk, &mut output).expect("valid frame");
+                    digest.update(&output[..step.output_written]);
+                    chunk = &chunk[step.input_read..];
+                }
+            }
+            loop {
+                let step = decoder.finish(&mut output).expect("complete frame");
+                digest.update(&output[..step.output_written]);
+                if step.status == StreamStatus::Finished {
+                    break digest.digest();
+                }
+            }
+        });
+        assert_eq!(digest, xxh64(&plain, 0), "{name}: decoded bytes");
+        let most = window + plain.len() + ZSTD_WORKSPACE;
+        assert!(
+            peak > window && peak <= most,
+            "{name}: {peak} bytes at once, at most {most} allowed"
+        );
+    }
+    test_complete!("zstd_stream_decoder_holds_at_most_a_window_and_the_output_limit");
+}
+
+/// Decoding into one buffer holds at most twice the output limit: the output,
+/// and while it grows, the shorter buffer it is copied from. For a frame whose
+/// window is its content, that is the window plus the output limit
+/// (br-asupersync-t1fblr.9).
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_one_shot_decoder_holds_at_most_twice_the_output_limit() {
+    use asupersync_zstd::{
+        DecodeLimits, EncodeParams, Level, decode_all, encode_all, encode_all_with_window,
+    };
+
+    let _guard = ALLOC_TEST_GUARD.lock();
+    init_test("zstd_one_shot_decoder_holds_at_most_twice_the_output_limit");
+    let text = zstd_text(3_000_000);
+    let params = EncodeParams::new(Level::Fast);
+    let whole = encode_all(&text, &params);
+    assert_eq!(whole[4] & 0x20, 0x20, "the window is the content");
+    let windowed = encode_all_with_window(&text, &params, 20)
+        .expect("a window of 1 MiB is enough for any input");
+    assert_eq!(windowed[4] & 0x20, 0, "the frame has a window of its own");
+    for (name, wire) in [("whole", whole), ("windowed", windowed)] {
+        let limits = DecodeLimits::new(text.len());
+        let (plain, peak) = peak_during(|| decode_all(&wire, &limits).expect("valid frame"));
+        assert!(plain == text, "{name}: decoded bytes");
+        assert_eq!(plain.capacity(), text.len(), "{name}: the output's buffer");
+        let most = 2 * text.len() + ZSTD_WORKSPACE;
+        assert!(
+            peak >= text.len() && peak <= most,
+            "{name}: {peak} bytes at once, at most {most} allowed"
+        );
+    }
+    test_complete!("zstd_one_shot_decoder_holds_at_most_twice_the_output_limit");
 }
 
 #[test]

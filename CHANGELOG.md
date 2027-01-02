@@ -18,6 +18,12 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **`asupersync-zstd`: the streaming decoder keeps to its memory bound (`asupersync-t1fblr.9`)**:
+    `StreamDecoder` keeps the last window of its output. The buffer for it doubled whenever it was
+    full, so a frame with a window of 8 MiB could take about 32 MiB. It now takes at most two
+    windows and one block of 128 KiB, and never more than the output limit allows. v0.6.0 to v0.7.0
+    have the old growth. `decode_all` is unchanged: its buffer doubles up to the output limit, so
+    while it grows, the old and the new buffer together take at most twice that limit.
   - **`atp`: refuse everything unsigned over RQ (`asupersync-e880xo`)**: with
     `--rq-authenticated-control` on both sides, `send`, `recv` and `serve` accept only what is
     signed with the shared key for this one transfer: the handshake, the list of files, each UDP

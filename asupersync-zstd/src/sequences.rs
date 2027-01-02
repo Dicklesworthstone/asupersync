@@ -854,8 +854,8 @@ mod tests {
         let history: Vec<u8> = (0..300_u16)
             .map(|i| u8::try_from(i * 7 % 251).unwrap())
             .collect();
-        for offset in [1, 2, 3, 5, 8, 64, 255, 300] {
-            for length in [0, 1, 2, 3, 7, 64, 255, 256, 1000, 70_000] {
+        for offset in [1, 2, 3, 5, 7, 8, 16, 64, 255, 300] {
+            for length in (0..=300).chain([1000, 70_000]) {
                 let mut expected = history.clone();
                 for _ in 0..length {
                     expected.push(expected[expected.len() - offset]);
@@ -1017,6 +1017,59 @@ mod tests {
         assert_eq!(out, expected);
         // The modes byte follows the 1- or 2-byte sequence count.
         section[if sequences.len() < 128 { 1 } else { 2 }]
+    }
+
+    /// A sequence count that does not fit the bit stream, and sequences that
+    /// want more literals than the block has, are malformed input
+    /// (br-asupersync-t1fblr.8).
+    #[test]
+    fn a_wrong_sequence_count_and_missing_literals_are_refused() {
+        let mut encoded = Vec::new();
+        encode_sequences(
+            &[
+                EncodedSequence {
+                    literals_length: 1,
+                    offset_value: 103,
+                    match_length: 5,
+                },
+                EncodedSequence {
+                    literals_length: 2,
+                    offset_value: 203,
+                    match_length: 9,
+                },
+            ],
+            &mut encoded,
+        )
+        .unwrap();
+        assert_eq!(encoded[0], 2, "the section starts with the count");
+        let decode = |count: u8, literals: &[u8]| {
+            let mut section = encoded.clone();
+            section[0] = count;
+            let mut out = vec![b'x'; 300];
+            let bounds = BlockBounds {
+                frame_start: 0,
+                window: usize::MAX,
+                block_maximum: usize::MAX,
+                limit: usize::MAX,
+            };
+            let mut state = SequenceState::new().unwrap();
+            decode_sequences(&section, literals, &mut state, &mut out, bounds).map(|()| out.len())
+        };
+        assert_eq!(decode(2, b"abc"), Ok(300 + 3 + 5 + 9));
+        assert_eq!(
+            decode(2, b"ab"),
+            Err(DecodeError::Malformed("sequence reads past the literals"))
+        );
+        assert_eq!(
+            decode(1, b"abc"),
+            Err(DecodeError::Malformed(
+                "sequence bitstream not exactly consumed"
+            ))
+        );
+        // The third sequence is made of the zeros that follow the end of the
+        // stream. What it says does not matter: it is refused.
+        let third = decode(3, &b"l".repeat(70_000));
+        assert!(matches!(third, Err(DecodeError::Malformed(_))), "{third:?}");
     }
 
     #[test]

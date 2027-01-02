@@ -61,9 +61,10 @@ pub struct SessionConfig {
     /// Session timeout in milliseconds. Not applied yet: no session times
     /// out on this value.
     pub session_timeout_ms: u64,
-    /// Reserved for ATP compression. No transport compresses yet, so this
-    /// currently has no effect, and sessions do not offer
+    /// Reserved: it currently has no effect, and sessions do not offer
     /// [`AtpFeature::Compression`](crate::net::atp::protocol::AtpFeature::Compression).
+    /// A transfer is compressed if the options of its sender say so, for
+    /// example `QuicSendOptions::with_compression`.
     pub enable_compression: bool,
     /// Enable repair symbols for error correction.
     pub enable_repair: bool,

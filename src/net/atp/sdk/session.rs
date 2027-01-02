@@ -245,10 +245,10 @@ impl AtpSdk {
     }
 
     fn get_supported_features(&self) -> Vec<AtpFeature> {
-        // No ATP transport compresses yet, so `enable_compression` does not
-        // offer `AtpFeature::Compression` (owner decision 2026-10-13,
-        // br-asupersync-t1fblr.1). The in-house zstd codec will negotiate
-        // its own capability.
+        // `enable_compression` does not offer `AtpFeature::Compression` (owner
+        // decision 2026-10-13, br-asupersync-t1fblr.1). The transports
+        // negotiate zstd in their own handshakes, if the options of the sender
+        // ask for it.
         let mut features = vec![AtpFeature::EncryptionPolicy, AtpFeature::ProofBundles];
 
         if self.default_config.enable_repair {

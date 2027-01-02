@@ -1,7 +1,8 @@
 //! Differential tests against libzstd 1.5.7, a dev-only oracle (owner decision
 //! 2026-10-13, br-asupersync-t1fblr.11): libzstd decodes every frame this crate
-//! writes, this crate decodes every frame libzstd writes at every level, and on
-//! damaged frames the two decoders never disagree about bytes they both accept.
+//! writes, this crate decodes every frame libzstd writes at every level, and
+//! what this crate accepts of 10,000 damaged frames, libzstd decodes to the same
+//! bytes.
 
 use asupersync_zstd::{DecodeLimits, EncodeParams, Level, decode_all, encode_all};
 
@@ -112,6 +113,32 @@ fn libzstd_decodes_every_double_fast_frame() {
     check_encoded_frames(Level::DoubleFast);
 }
 
+/// Stored frames: the shared inputs, sizes around every multiple of the block
+/// size up to 1 MiB, and 200 sizes anywhere below (br-asupersync-t1fblr.15).
+#[test]
+fn both_decoders_read_every_stored_frame() {
+    const BLOCK: usize = 128 * 1024;
+    check_encoded_frames(Level::Store);
+    let random = noise(301, 8 * BLOCK + 1, 0xFF);
+    let zeros = vec![0; random.len()];
+    let mut rng = Lcg(302);
+    let sizes = (1..=8)
+        .flat_map(|blocks| [blocks * BLOCK - 1, blocks * BLOCK, blocks * BLOCK + 1])
+        .chain((0..200).map(|_| rng.below(8 * BLOCK)));
+    for len in sizes {
+        for data in [&random[..len], &zeros[..len]] {
+            let params = EncodeParams::new(Level::Store).with_checksum(len.is_multiple_of(2));
+            let frame = encode_all(data, &params);
+            let ours = decode_all(&frame, &DecodeLimits::new(len))
+                .unwrap_or_else(|error| panic!("{len} bytes: {error}"));
+            assert!(ours == data, "{len} bytes: other bytes");
+            let theirs = zstd::bulk::decompress(&frame, len.max(1))
+                .unwrap_or_else(|error| panic!("{len} bytes: libzstd: {error}"));
+            assert!(theirs == data, "{len} bytes: libzstd decoded other bytes");
+        }
+    }
+}
+
 fn check_encoded_frames(level: Level) {
     for (name, data) in inputs() {
         for checksum in [true, false] {
@@ -167,8 +194,9 @@ fn every_libzstd_level_decodes() {
     }
 }
 
-/// Damaged frames: this decoder never panics, and when both decoders accept
-/// the same bytes they produce the same output.
+/// Damaged frames: this decoder never panics, and what it accepts, libzstd
+/// accepts too and decodes to the same bytes. The other way round there is no
+/// such rule: this decoder refuses windows above its limit.
 #[test]
 fn damaged_frames_never_disagree() {
     const CAPACITY: usize = 1 << 20;
@@ -178,8 +206,8 @@ fn damaged_frames_never_disagree() {
         .map(|(_, data)| data)
         .filter(|data| data.len() <= 64 * 1024)
         .collect();
-    let mut both = 0;
-    for round in 0..2_000 {
+    let mut accepted = 0;
+    for round in 0..10_000 {
         let data = &sources[rng.below(sources.len())];
         let mut frame = if round % 2 == 0 {
             zstd::bulk::compress(data, 1 + i32::try_from(rng.below(3)).unwrap_or(0))
@@ -195,20 +223,18 @@ fn damaged_frames_never_disagree() {
                 _ => frame.truncate(at.max(1)),
             }
         }
-        let ours = decode_all(&frame, &DecodeLimits::new(CAPACITY));
-        let theirs = zstd::bulk::decompress(&frame, CAPACITY);
-        if let (Ok(ours), Ok(theirs)) = (&ours, &theirs) {
-            both += 1;
+        if let Ok(ours) = decode_all(&frame, &DecodeLimits::new(CAPACITY)) {
+            accepted += 1;
+            let theirs = zstd::bulk::decompress(&frame, CAPACITY).unwrap_or_else(|error| {
+                panic!("round {round}: libzstd refuses a frame that this decoder accepts: {error}")
+            });
             assert!(
                 ours == theirs,
                 "round {round}: decoders disagree on a damaged frame"
             );
         }
     }
-    assert!(
-        both > 0,
-        "some damaged frames should still decode on both sides"
-    );
+    assert!(accepted > 0, "some damaged frames should still decode");
 }
 
 #[test]

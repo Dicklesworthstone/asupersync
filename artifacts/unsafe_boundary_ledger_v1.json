@@ -5375,27 +5375,27 @@
         },
         {
           "kind": "unsafe_impl",
-          "line": 75,
+          "line": 87,
           "pattern": "unsafe impl GlobalAlloc for CountingAllocator {"
         },
         {
           "kind": "unsafe_fn",
-          "line": 76,
+          "line": 88,
           "pattern": "unsafe fn alloc(&self, layout: Layout) -> *mut u8 {"
         },
         {
           "kind": "unsafe_block",
-          "line": 98,
+          "line": 111,
           "pattern": "unsafe { System.alloc(layout) }"
         },
         {
           "kind": "unsafe_fn",
-          "line": 101,
+          "line": 114,
           "pattern": "unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {"
         },
         {
           "kind": "unsafe_block",
-          "line": 102,
+          "line": 116,
           "pattern": "unsafe { System.dealloc(ptr, layout) }"
         }
       ]

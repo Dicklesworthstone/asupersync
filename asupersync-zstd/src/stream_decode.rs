@@ -124,6 +124,24 @@ impl FrameState {
                     let unproduced = declared.saturating_sub(self.produced);
                     (remaining.min(unproduced), DecodeError::ContentSizeMismatch)
                 });
+        let block_maximum = self.window.min(MAX_BLOCK_OUTPUT);
+        // `history` doubles while that keeps it within a window and a block.
+        // The next step goes straight to the most this frame can still need
+        // here. So even while a step copies the old buffer into the new one,
+        // the two together take at most a window, a block and the output limit.
+        let extra = allowance.min(if kind == 2 { block_maximum } else { size });
+        let needed = start.saturating_add(extra);
+        if needed > self.history.capacity()
+            && needed.saturating_mul(2) > self.window.saturating_add(block_maximum)
+        {
+            let two_windows = self.window.saturating_mul(2);
+            let most = two_windows
+                .saturating_add(block_maximum)
+                .min(start.saturating_add(allowance));
+            self.history
+                .try_reserve_exact(most - start)
+                .map_err(|_| DecodeError::OutputTooLarge)?;
+        }
         match kind {
             0 | 1 if size > allowance => return Err(overflow),
             0 => self.history.extend_from_slice(block),
@@ -132,7 +150,7 @@ impl FrameState {
                 let bounds = BlockBounds {
                     frame_start: 0,
                     window: self.window,
-                    block_maximum: self.window.min(MAX_BLOCK_OUTPUT),
+                    block_maximum,
                     limit: start.saturating_add(allowance),
                 };
                 decode_compressed_block(
@@ -181,7 +199,9 @@ impl FrameState {
 /// including decoded bytes not yet emitted. The window limit is checked before
 /// constructing frame state. Buffer lengths are bounded by two windows plus
 /// one decoded block, one encoded block, and the codec's bounded literals and
-/// entropy-table workspace; allocation capacity may exceed buffer length.
+/// entropy-table workspace. The allocation for the decoded bytes keeps to the
+/// same two windows plus one block; those for the encoded block and for the
+/// literals may have up to twice their length.
 /// Skippable frame payloads are discarded incrementally, never buffered.
 ///
 /// **Output is provisional until `FrameFinished`.** A checksum, content-size,
@@ -536,7 +556,7 @@ mod tests {
                 plain.extend_from_slice(&out[..step.output_written]);
                 assert!(plain.len() <= limits.max_output);
                 if let Some(frame) = &decoder.frame {
-                    assert!(frame.history.len() <= frame.window * 2 + MAX_BLOCK_OUTPUT);
+                    assert!(frame.history.capacity() <= frame.window * 2 + MAX_BLOCK_OUTPUT);
                     assert!(frame.literals.len() <= MAX_BLOCK_OUTPUT);
                 }
                 assert!(decoder.input.len() <= MAX_BLOCK_OUTPUT);
@@ -647,6 +667,33 @@ mod tests {
                 expected
             );
         }
+    }
+
+    /// Two blocks of 1000 bytes fill the buffer just short of two windows of
+    /// 1 KiB, so the third needs more room. Doubling the buffer would take
+    /// nearly four windows (br-asupersync-t1fblr.9).
+    #[test]
+    fn the_history_takes_at_most_two_windows_and_a_block() {
+        let mut wire = vec![0x28, 0xb5, 0x2f, 0xfd, 0, 0];
+        for block in 0..50 {
+            block_header(1000, 1, block == 49, &mut wire);
+            wire.push(b'x');
+        }
+        let mut decoder = StreamDecoder::new(DecodeLimits::new(50_000));
+        let mut out = [0_u8; 1000];
+        let (mut read, mut written, mut highest) = (0, 0, 0);
+        while written < 50_000 {
+            let step = decoder.decode(&wire[read..], &mut out).unwrap();
+            read += step.input_read;
+            written += step.output_written;
+            if let Some(frame) = &decoder.frame {
+                highest = highest.max(frame.history.capacity());
+            }
+        }
+        assert!(
+            (2001..=3 * 1024).contains(&highest),
+            "{highest} bytes allocated"
+        );
     }
 
     #[test]
