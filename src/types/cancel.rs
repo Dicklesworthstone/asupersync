@@ -850,6 +850,12 @@ impl CancelReason {
     /// Returns the root cause of this cancellation (the end of the chain).
     ///
     /// If there is no cause chain, returns `self`.
+    ///
+    /// The runtime keeps only the nearest levels of a chain, by default 16
+    /// ([`CancelAttributionConfig::max_chain_depth`]). In a region that lies 16
+    /// or more levels below the cancelled one, the end of the chain is therefore
+    /// another `ParentCancelled` and not the first cause. [`Self::truncated`] is
+    /// true in such a reason.
     #[must_use]
     pub fn root_cause(&self) -> &Self {
         let mut current = self;
@@ -867,6 +873,8 @@ impl CancelReason {
     }
 
     /// Returns true if this reason or any cause in the chain matches the given kind.
+    ///
+    /// A cause that was cut off does not count: see [`Self::root_cause`].
     #[must_use]
     pub fn any_cause_is(&self, kind: CancelKind) -> bool {
         self.chain().any(|r| r.kind == kind)

@@ -27,10 +27,27 @@ impl Certificate {
     /// It is usable with TLS 1.2 and TLS 1.3; it is not `tls-unique` or the
     /// connection-specific RFC 9266 `tls-exporter` binding.
     ///
+    /// # Servers that change their certificate
+    ///
+    /// For a resumed session the client uses the certificate of the session's
+    /// first handshake, also when the server has another one by now. The server
+    /// is not told which one that was. If sessions or tickets outlive a change
+    /// of the certificate, the two sides compute different bindings for them,
+    /// and authentication fails until they have expired. To avoid that, switch
+    /// session resumption off in the server's `rustls::ServerConfig`, or use
+    /// `tls-exporter` with TLS 1.3, which does not depend on a certificate.
+    ///
     /// # Errors
     ///
-    /// Returns [`TlsError::Certificate`] for malformed, oversized, trailing, or
-    /// inconsistent certificate encodings, including malformed PSS parameters.
+    /// An error must end the authentication. Do not continue without channel
+    /// binding as if the peer had not offered it: that is the downgrade which
+    /// the binding is there to prevent.
+    ///
+    /// Returns [`TlsError::Certificate`] for an empty or oversized input, an
+    /// encoding that the X.509 parser refuses, bytes after the certificate, two
+    /// signature algorithm fields that disagree, or malformed PSS parameters.
+    /// This is no complete check of the DER rules: the parser accepts some
+    /// irregular encodings inside the certificate. They are part of the hash.
     /// Returns [`TlsError::Configuration`] for unsupported signature hashes,
     /// mask generators, or EdDSA. PSS with different message and MGF1 hashes is
     /// also rejected: RFC 5929 leaves multi-hash signatures undefined.

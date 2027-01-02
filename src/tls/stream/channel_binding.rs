@@ -35,6 +35,9 @@ impl<IO> TlsStream<IO> {
     ///
     /// # Errors
     ///
+    /// An error must end an authentication that asked for channel binding. Do
+    /// not continue without one.
+    ///
     /// Returns [`TlsError::Rustls`] with [`rustls::Error::HandshakeNotComplete`]
     /// before the stream handshake completes, [`TlsError::Configuration`] if
     /// TLS 1.3 was not negotiated, or [`TlsError::Io`] with
@@ -70,13 +73,18 @@ impl<IO> TlsStream<IO> {
 
     /// Returns RFC 5929 `tls-server-end-point` data for an open TLS client.
     ///
-    /// Uses the authenticated peer's leaf certificate from this connection,
-    /// not a configured root, public key, or TLS cipher-suite hash. The result
+    /// Uses the leaf certificate that the server presented, not a configured
+    /// root, public key, or TLS cipher-suite hash. For a resumed session this is
+    /// the certificate of the session's first handshake. The result
     /// is raw digest bytes with the certificate-signature-dependent length;
     /// see [`crate::tls::Certificate::tls_server_end_point_channel_binding`].
     /// Unlike `tls-exporter`, the result is certificate-specific: connections
     /// authenticated by the same certificate normally have the same binding.
     /// There is no implicit fallback between these distinct binding types.
+    ///
+    /// How far the certificate was checked depends on the verifier of the
+    /// connector. If a custom verifier accepts every certificate, this is the
+    /// binding of whatever certificate the other side showed.
     ///
     /// Supports TLS 1.2 and TLS 1.3. The handshake, including the final transport
     /// flush, must have completed. This synchronous operation performs no I/O
@@ -88,6 +96,9 @@ impl<IO> TlsStream<IO> {
     /// server leaf selected for that connection (accounting for SNI/rotation).
     ///
     /// # Errors
+    ///
+    /// An error must end an authentication that asked for channel binding. Do
+    /// not continue without one.
     ///
     /// Returns [`TlsError::Rustls`] with [`rustls::Error::HandshakeNotComplete`]
     /// until the stream handshake completes, or [`TlsError::Io`] with

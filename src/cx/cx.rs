@@ -5287,10 +5287,12 @@ impl<Caps> Cx<Caps> {
 
     /// Gets the root cause of cancellation.
     ///
-    /// This is the original trigger that initiated the cancellation, regardless
-    /// of how many parent regions the cancellation propagated through. For example,
+    /// This is the original trigger that initiated the cancellation, also if it
+    /// propagated through several parent regions. For example,
     /// if a grandchild task was cancelled due to a parent timeout, `root_cancel_cause()`
     /// returns the original Timeout reason, not the intermediate ParentCancelled reasons.
+    /// The trigger is lost only in regions nested very deeply, by default 16 levels below
+    /// the cancelled one: see [`CancelReason::root_cause`].
     ///
     /// Returns `None` if the context is not cancelled.
     ///
@@ -5347,9 +5349,10 @@ impl<Caps> Cx<Caps> {
 
     /// Checks if any cause in the chain is a specific kind.
     ///
-    /// This searches the entire cause chain, from the immediate reason to the
-    /// root cause. This is useful for checking if a specific condition (like
-    /// a timeout) anywhere in the hierarchy caused this cancellation.
+    /// This searches the cause chain from the immediate reason to its end. This
+    /// is useful for checking if a specific condition (like a timeout) anywhere
+    /// in the hierarchy caused this cancellation. The runtime limits the length
+    /// of a chain: see [`CancelReason::root_cause`].
     ///
     /// # Example
     ///
