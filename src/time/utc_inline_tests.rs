@@ -777,3 +777,138 @@ fn serde_persisted_timestamps_preserve_instants_and_optional_absence() {
     assert!(error.to_string().contains("byte 29"));
     assert!(error.to_string().contains("nine fractional digits"));
 }
+
+/// Pseudo-random inputs near the grammar, compared with chrono in both directions: what this
+/// parser accepts is the same instant there, and what it rejects is rejected there as well, except
+/// where the documented profile is narrower (br-asupersync-5z2scg.6.3).
+#[test]
+fn generated_rfc3339_inputs_agree_with_an_independent_parser() {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+
+    const ROUNDS: u32 = 100_000;
+    const YEARS: [u32; 8] = [0, 1, 1900, 1970, 2000, 2023, 2024, 9999];
+    // Characters with a meaning in the grammar, and some that only look like them.
+    const EDITS: [char; 20] = [
+        '0', '1', '5', '6', '9', '-', ':', '+', '.', 'T', 't', 'Z', 'z', ' ', ',', '/', '\0',
+        '\u{2212}', '\u{ff10}', 'é',
+    ];
+
+    // SplitMix64: the same inputs in every run.
+    let mut state = 0_u64;
+    let mut below = |bound: usize| {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((mixed ^ (mixed >> 31)) % bound as u64) as usize
+    };
+
+    let mut outcomes: BTreeMap<&str, u32> = BTreeMap::new();
+    for _ in 0..ROUNDS {
+        // An offset can lead out of the supported range only on its first and last day. Every
+        // other component reaches a little beyond what is valid.
+        let mut input = match below(8) {
+            0 => "0000-01-01".to_owned(),
+            1 => "9999-12-31".to_owned(),
+            _ => format!(
+                "{:04}-{:02}-{:02}",
+                YEARS[below(YEARS.len())],
+                below(14),
+                below(33)
+            ),
+        };
+        let (hour, minute, second) = (below(25), below(61), below(62));
+        write!(input, "T{hour:02}:{minute:02}:{second:02}").unwrap();
+        if below(2) == 0 {
+            input.push('.');
+            for _ in 0..below(12) {
+                input.push(char::from(b'0' + below(10) as u8));
+            }
+        }
+        match below(8) {
+            0..=2 => input.push('Z'),
+            3 => input.push('z'),
+            sign @ 4..=6 => {
+                let sign = if sign == 4 { '+' } else { '-' };
+                write!(input, "{sign}{:02}:{:02}", below(25), below(61)).unwrap();
+            }
+            _ => {}
+        }
+        let mut characters: Vec<char> = input.chars().collect();
+        for _ in 0..below(3) {
+            let position = below(characters.len());
+            match below(3) {
+                0 => characters[position] = EDITS[below(EDITS.len())],
+                1 => characters.insert(position + below(2), EDITS[below(EDITS.len())]),
+                _ => {
+                    characters.remove(position);
+                }
+            }
+        }
+        let input: String = characters.into_iter().collect();
+
+        let reference = chrono::DateTime::parse_from_rfc3339(&input);
+        let outcome = match UtcTimestamp::parse_rfc3339(&input) {
+            Ok(timestamp) => {
+                let reference = reference
+                    .unwrap_or_else(|error| panic!("accepted {input:?}, chrono says {error}"));
+                assert_eq!(timestamp.unix_seconds(), reference.timestamp(), "{input:?}");
+                assert_eq!(
+                    timestamp.subsec_nanos(),
+                    reference.timestamp_subsec_nanos(),
+                    "{input:?}"
+                );
+                assert_eq!(
+                    UtcTimestamp::parse_rfc3339(&timestamp.to_rfc3339()),
+                    Ok(timestamp),
+                    "{input:?}"
+                );
+                "accepted"
+            }
+            Err(error) => {
+                assert!(error.byte_offset() <= input.len(), "{input:?}: {error}");
+                // Chrono also takes a space for the 'T' and U+2212 for the minus sign.
+                let wider_syntax =
+                    input.as_bytes().get(10) == Some(&b' ') || input.contains('\u{2212}');
+                let (outcome, narrower_profile) = match error.kind() {
+                    UtcParseErrorKind::InputTooLong => {
+                        assert!(input.len() > UtcTimestamp::MAX_RFC3339_LEN, "{input:?}");
+                        ("too long", true)
+                    }
+                    UtcParseErrorKind::UnsupportedLeapSecond => {
+                        assert_eq!(&input[17..19], "60", "{input:?}");
+                        ("leap second", true)
+                    }
+                    UtcParseErrorKind::ExcessPrecision => {
+                        let fraction = &input.as_bytes()[20..30];
+                        assert!(fraction.iter().all(u8::is_ascii_digit), "{input:?}");
+                        ("precision", true)
+                    }
+                    UtcParseErrorKind::TimestampOutOfRange => {
+                        let seconds = reference.as_ref().map(chrono::DateTime::timestamp);
+                        let range =
+                            UtcTimestamp::MIN.unix_seconds()..=UtcTimestamp::MAX.unix_seconds();
+                        assert!(
+                            seconds.is_ok_and(|seconds| !range.contains(&seconds)),
+                            "{input:?}"
+                        );
+                        ("range", true)
+                    }
+                    UtcParseErrorKind::UnexpectedEnd => ("end", false),
+                    UtcParseErrorKind::Expected(_) => ("syntax", false),
+                    UtcParseErrorKind::InvalidComponent(_) => ("component", false),
+                    UtcParseErrorKind::TrailingInput => ("trailing", false),
+                };
+                assert!(
+                    reference.is_err() || narrower_profile || wider_syntax,
+                    "rejected {input:?} ({error}), chrono accepts it"
+                );
+                outcome
+            }
+        };
+        *outcomes.entry(outcome).or_default() += 1;
+    }
+    // Nothing above says much unless the inputs reach every outcome.
+    assert_eq!(outcomes.len(), 9, "{outcomes:?}");
+    assert!(outcomes["accepted"] > ROUNDS / 10, "{outcomes:?}");
+}
