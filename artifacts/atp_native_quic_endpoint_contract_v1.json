@@ -834,11 +834,11 @@
       "source_markers": [
         {
           "file": "Cargo.toml",
-          "marker": "quic = []"
+          "marker": "quic = [\"full-runtime\"]"
         },
         {
           "file": "Cargo.toml",
-          "marker": "http3 = [\"quic\"]"
+          "marker": "http3 = [\"quic\", \"service-protocols\"]"
         },
         {
           "file": "src/net/quic_native/mod.rs",
