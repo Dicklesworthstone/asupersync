@@ -18,6 +18,13 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **QUIC: a server learns that a client refused its connection IDs (`asupersync-ncbhg3`)**: a
+    client refuses a server whose transport parameters name other connection IDs than the handshake
+    used, for example because somebody on the path answered the server's Retry himself. `connect`
+    returned the error, but the server was not told: its side of the handshake completed, and it
+    kept the connection until the idle timeout. The client now closes with
+    `TRANSPORT_PARAMETER_ERROR` before the server's side completes, so `accept` fails at once. The
+    errors of `connect` are the same as before. v0.6.0 to v0.7.0 have the old behaviour.
   - **zstd: smaller frames for logs, JSON and other records (`asupersync-t1fblr.21`,
     `asupersync-t1fblr.22`)**: `Level::Fast` of `asupersync-zstd` missed short repeats between
     similar lines. HTTP responses and ATP transfers use it. Generated JSON lines and log lines were

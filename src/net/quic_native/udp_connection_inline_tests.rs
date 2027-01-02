@@ -178,6 +178,27 @@ async fn authenticated_udp_pair_with_parameters(
     client_parameters: &TransportParameters,
     server_parameters: &TransportParameters,
 ) -> (NativeQuicUdpConnection, NativeQuicUdpConnection) {
+    let (client, server) = udp_handshake_with_parameters(
+        client_connection_config,
+        server_connection_config,
+        client_parameters,
+        server_parameters,
+    )
+    .await;
+    (client.unwrap(), server.unwrap())
+}
+
+/// What `connect` and `accept` each return. The client uses the connection IDs
+/// `initial` and `client`, the server uses `server`.
+async fn udp_handshake_with_parameters(
+    client_connection_config: NativeQuicConnectionConfig,
+    server_connection_config: NativeQuicConnectionConfig,
+    client_parameters: &TransportParameters,
+    server_parameters: &TransportParameters,
+) -> (
+    Result<NativeQuicUdpConnection, NativeQuicUdpConnectionError>,
+    Result<NativeQuicUdpConnection, NativeQuicUdpConnectionError>,
+) {
     let cx = Cx::current().unwrap_or_else(Cx::for_testing);
     let mut client_encoded = Vec::new();
     client_parameters.encode(&mut client_encoded).unwrap();
@@ -207,7 +228,7 @@ async fn authenticated_udp_pair_with_parameters(
     )
     .unwrap();
     let initial_cid = ConnectionId::new(b"initial").unwrap();
-    let (client, server) = zip(
+    zip(
         NativeQuicUdpConnection::connect(
             &cx,
             client_socket,
@@ -233,8 +254,68 @@ async fn authenticated_udp_pair_with_parameters(
             alpn,
         ),
     )
-    .await;
-    (client.unwrap(), server.unwrap())
+    .await
+}
+
+/// asupersync-ncbhg3: a client that refused the server's connection IDs (RFC
+/// 9000 section 7.3) kept that to itself. `accept` returned a connection that
+/// nobody was at the other end of, until its idle timeout. Now `accept` fails
+/// with the client's TRANSPORT_PARAMETER_ERROR, and `connect` keeps the errors
+/// it had.
+#[test]
+fn a_server_is_told_that_the_client_refused_its_connection_ids() {
+    let config = NativeQuicConnectionConfig::default();
+    let server_with = |id: u64, cid: &[u8]| TransportParameters {
+        unknown: vec![UnknownTransportParameter {
+            id,
+            value: cid.to_vec(),
+        }],
+        ..TransportParameters::default()
+    };
+    block_on(async {
+        let client = TransportParameters::default();
+        // The right ones are accepted.
+        for (id, cid) in [(0x00, b"initial".as_slice()), (0x0f, b"server".as_slice())] {
+            let server = server_with(id, cid);
+            authenticated_udp_pair_with_parameters(config, config, &client, &server).await;
+        }
+        for (id, cid, refusal) in [
+            (
+                0x00,
+                b"another".as_slice(),
+                Some("original_destination_cid_mismatch"),
+            ),
+            (0x0f, b"other1".as_slice(), None),
+            (
+                0x10,
+                b"retry1".as_slice(),
+                Some("retry_source_cid_without_retry"),
+            ),
+        ] {
+            let server = server_with(id, cid);
+            let (connected, accepted) =
+                udp_handshake_with_parameters(config, config, &client, &server).await;
+            match (connected, refusal) {
+                (
+                    Err(NativeQuicUdpConnectionError::Handshake(
+                        QuicTlsError::CryptoProviderFailure { code, .. },
+                    )),
+                    Some(refusal),
+                ) => assert_eq!(code, refusal, "parameter {id:#x}"),
+                (Err(NativeQuicUdpConnectionError::TransportParameters(text)), None) => assert_eq!(
+                    text,
+                    "peer initial_source_connection_id does not match authenticated peer CID"
+                ),
+                (connected, _) => panic!("parameter {id:#x}: connect returned {connected:?}"),
+            }
+            match accepted {
+                Err(NativeQuicUdpConnectionError::Handshake(
+                    QuicTlsError::CryptoProviderFailure { code, .. },
+                )) => assert_eq!(code, "peer_closed", "parameter {id:#x}"),
+                accepted => panic!("parameter {id:#x}: accept returned {accepted:?}"),
+            }
+        }
+    });
 }
 
 /// `connect` to a server that answers the first Initial with `error_code`.

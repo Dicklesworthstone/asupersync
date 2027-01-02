@@ -63,8 +63,8 @@ use super::endpoint::{
 };
 use super::endpoint_api::QuicConnection;
 use super::handshake_driver::{
-    PROTOCOL_VIOLATION, QuicHandshakeDriver, TRANSPORT_PARAMETER_ERROR,
-    client_handshake_over_udp_with_early_data, connection_refused_initial,
+    INITIAL_SOURCE_CID_MISMATCH_CODE, PROTOCOL_VIOLATION, QuicHandshakeDriver,
+    TRANSPORT_PARAMETER_ERROR, connection_refused_initial, drive_client_handshake,
     server_handshake_over_udp_with_early_data,
 };
 use super::managed_endpoint::{
@@ -452,8 +452,13 @@ impl NativeQuicUdpConnection {
     /// `initial_source_connection_id` (`0x0f`) is not `local_cid` (nothing is
     /// sent), or when it has none and the server closes the handshake with
     /// TRANSPORT_PARAMETER_ERROR or PROTOCOL_VIOLATION, the two codes RFC 9000
-    /// section 7.3 prescribes for that. Every other handshake failure is
-    /// [`NativeQuicUdpConnectionError::Handshake`].
+    /// section 7.3 prescribes for that. The same variant when the server's
+    /// `initial_source_connection_id` is not the connection ID it uses. Every
+    /// other handshake failure is [`NativeQuicUdpConnectionError::Handshake`].
+    ///
+    /// A server whose transport parameters name other connection IDs than this
+    /// handshake used is told so with TRANSPORT_PARAMETER_ERROR before its side
+    /// of the handshake completes.
     pub async fn connect(
         cx: &Cx,
         endpoint: QuicUdpEndpoint,
@@ -488,13 +493,14 @@ impl NativeQuicUdpConnection {
             }
         }
         let mut endpoint = endpoint;
-        let early_one_rtt_packets = match client_handshake_over_udp_with_early_data(
+        let early_one_rtt_packets = match drive_client_handshake(
             cx,
             &mut endpoint,
             peer_addr,
             &mut driver,
             initial_dcid,
             local_cid,
+            true,
         )
         .await
         {
@@ -514,14 +520,18 @@ impl NativeQuicUdpConnection {
                          QuicHandshakeDriver::client_for_connection_id"
                     )));
                 }
+                if matches!(
+                    error,
+                    super::tls::QuicTlsError::CryptoProviderFailure {
+                        code: INITIAL_SOURCE_CID_MISMATCH_CODE,
+                        ..
+                    }
+                ) {
+                    return Err(peer_source_cid_mismatch());
+                }
                 return Err(NativeQuicUdpConnectionError::Handshake(error));
             }
         };
-        // ATP's links call the handshake directly with their own parameter
-        // encoding, so this standard-encoding check lives here, not in it.
-        driver
-            .verify_server_connection_ids(initial_dcid)
-            .map_err(NativeQuicUdpConnectionError::Handshake)?;
         Self::from_completed_handshake(
             cx,
             endpoint,
@@ -733,9 +743,7 @@ impl NativeQuicUdpConnection {
         if peer_parameters.unknown.iter().any(|parameter| {
             parameter.id == 0x0f && parameter.value.as_slice() != peer_cid.as_bytes()
         }) {
-            return Err(NativeQuicUdpConnectionError::TransportParameters(
-                "peer initial_source_connection_id does not match authenticated peer CID".into(),
-            ));
+            return Err(peer_source_cid_mismatch());
         }
         if role == StreamRole::Server && peer_parameters.initial_source_connection_id().is_none() {
             // RFC 9000 section 7.3 wants this refused, but no published
@@ -1841,6 +1849,12 @@ struct BoundTransportParameters {
     /// `initial_max_stream_data_*` values. A peer may use all of what was
     /// advertised (RFC 9000 §4.1), whatever `config.recv_window` says.
     recv_windows: StreamWindows,
+}
+
+fn peer_source_cid_mismatch() -> NativeQuicUdpConnectionError {
+    NativeQuicUdpConnectionError::TransportParameters(
+        "peer initial_source_connection_id does not match authenticated peer CID".into(),
+    )
 }
 
 /// The server's stateless_reset_token (RFC 9000 section 18.2). Only a server

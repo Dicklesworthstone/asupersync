@@ -154,6 +154,9 @@ pub(crate) const INITIAL_FRAME_DECODE_CODE: &str = "initial_frame_decode";
 /// bytes already buffered at the same offsets, or exceed the offset, byte or
 /// range limits.
 pub(crate) const INITIAL_CRYPTO_REJECTED_CODE: &str = "initial_crypto_rejected";
+/// Failure code: the server's initial_source_connection_id is not the Source
+/// Connection ID its packets carry (RFC 9000 section 7.3).
+pub(crate) const INITIAL_SOURCE_CID_MISMATCH_CODE: &str = "initial_source_cid_mismatch";
 /// Failure code: the peer closed the connection with CRYPTO_ERROR during the
 /// handshake, i.e. its TLS stack sent an alert (RFC 9001 section 4.8).
 /// [`QuicHandshakeDriver::peer_close_error_code`] has the exact code.
@@ -1462,11 +1465,12 @@ impl QuicHandshakeDriver {
 
     /// RFC 9000 section 7.3 for a client whose peer uses the standard
     /// transport-parameter encoding: a server's original_destination_connection_id
-    /// must be this client's first Destination Connection ID, and its
+    /// must be this client's first Destination Connection ID, its
+    /// initial_source_connection_id the one its packets carry, and its
     /// retry_source_connection_id is legal only after an accepted Retry
-    /// ([`Self::verify_completed_retry`] matches it then). Both are checked when
-    /// present, not required: asupersync servers through 0.5.0 send neither.
-    pub(crate) fn verify_server_connection_ids(
+    /// ([`Self::verify_completed_retry`] matches it then). All are checked when
+    /// present, not required: asupersync servers through 0.5.0 send none.
+    fn verify_server_connection_ids(
         &self,
         original_dcid: ConnectionId,
     ) -> Result<(), QuicTlsError> {
@@ -1479,6 +1483,12 @@ impl QuicHandshakeDriver {
             let code = match parameter.id {
                 0x00 if parameter.value.as_slice() != original_dcid.as_bytes() => {
                     "original_destination_cid_mismatch"
+                }
+                0x0f if self
+                    .peer_connection_id
+                    .is_some_and(|cid| parameter.value.as_slice() != cid.as_bytes()) =>
+                {
+                    INITIAL_SOURCE_CID_MISMATCH_CODE
                 }
                 0x10 if self.retry_source_cid.is_none() => "retry_source_cid_without_retry",
                 _ => continue,
@@ -1844,9 +1854,25 @@ impl QuicHandshakeDriver {
     /// stack raised an alert.
     ///
     /// The error code is CRYPTO_ERROR, `0x0100` plus the alert (RFC 9001
-    /// section 4.8). It travels in a transport close (type 0x1c, the only one
-    /// RFC 9000 section 10.2.3 allows before 1-RTT) that names the CRYPTO
-    /// frame. Empty when TLS raised no alert.
+    /// section 4.8). Empty when TLS raised no alert.
+    pub(crate) fn assemble_crypto_error_close(
+        &mut self,
+        peer: SocketAddr,
+        src_cid: ConnectionId,
+        packet_number: &mut u64,
+    ) -> Vec<OutgoingPacket> {
+        let Some(alert) = self.tls.alert() else {
+            return Vec::new();
+        };
+        let error_code = CRYPTO_ERROR_BASE + u64::from(u8::from(alert));
+        self.assemble_handshake_close(error_code, peer, src_cid, packet_number)
+    }
+
+    /// The CONNECTION_CLOSE packets that end a handshake with `error_code`.
+    /// Empty before the peer's first authenticated packet.
+    ///
+    /// The code travels in a transport close (type 0x1c, the only one RFC 9000
+    /// section 10.2.3 allows before 1-RTT) that names the CRYPTO frame.
     ///
     /// RFC 9000 section 10.2.3 picks the spaces. A client sends in the
     /// highest space it has keys for: a client with Handshake keys has the
@@ -1854,19 +1880,20 @@ impl QuicHandshakeDriver {
     /// still lack Handshake keys sends in Initial and Handshake. Only a
     /// client's Initial is padded (RFC 9000 section 14.1); a close is not
     /// ack-eliciting.
-    pub(crate) fn assemble_crypto_error_close(
+    fn assemble_handshake_close(
         &mut self,
+        error_code: u64,
         peer: SocketAddr,
         src_cid: ConnectionId,
         packet_number: &mut u64,
     ) -> Vec<OutgoingPacket> {
-        let (Some(alert), Some(dst_cid)) = (self.tls.alert(), self.peer_connection_id) else {
+        let Some(dst_cid) = self.peer_connection_id else {
             return Vec::new();
         };
         let mut payload = BytesMut::new();
         let encoded = QuicFrame::ConnectionClose {
-            error_code: VarInt::from_u64_unchecked(CRYPTO_ERROR_BASE + u64::from(u8::from(alert))),
-            // The CRYPTO frame type: its data drew the alert.
+            error_code: VarInt::from_u64_unchecked(error_code),
+            // The CRYPTO frame type: its data drew the refusal.
             frame_type: Some(VarInt::from_u64_unchecked(0x06)),
             reason_phrase: Bytes::new(),
         }
@@ -2156,6 +2183,23 @@ pub async fn client_handshake_over_udp_with_early_data(
     dcid: ConnectionId,
     client_scid: ConnectionId,
 ) -> Result<Vec<ReceivedPacket>, QuicTlsError> {
+    drive_client_handshake(cx, endpoint, server_addr, driver, dcid, client_scid, false).await
+}
+
+/// [`client_handshake_over_udp_with_early_data`], which also checks the
+/// connection IDs in the server's transport parameters when
+/// `standard_parameters` says that the server uses the encoding of RFC 9000
+/// section 18. ATP's links have their own encoding and pass `false`; after a
+/// Retry the standard parameters are required either way.
+pub(crate) async fn drive_client_handshake(
+    cx: &Cx,
+    endpoint: &mut QuicUdpEndpoint,
+    server_addr: SocketAddr,
+    driver: &mut QuicHandshakeDriver,
+    dcid: ConnectionId,
+    client_scid: ConnectionId,
+    standard_parameters: bool,
+) -> Result<Vec<ReceivedPacket>, QuicTlsError> {
     driver.install_initial_keys(dcid.as_bytes())?;
     // Retry changes packet protection, not the TLS handshake message. Keep the
     // first flight's plaintext until the server's Initial rules out Retry.
@@ -2190,7 +2234,6 @@ pub async fn client_handshake_over_udp_with_early_data(
 
     while flights < HANDSHAKE_MAX_FLIGHTS {
         if driver.is_complete() {
-            driver.verify_completed_retry(dcid, accepted_retry)?;
             // Retain the final flight (client Finished): if it was lost on the
             // wire the server cannot complete, and only the data plane will
             // observe the evidence (the server's retransmitted long-header
@@ -2345,6 +2388,28 @@ pub async fn client_handshake_over_udp_with_early_data(
                     return Err(err);
                 }
             };
+            // TLS completes only here, when it reads the server's Finished,
+            // which authenticates the transport parameters. This client's own
+            // Finished is still unsent, so a server that is refused now never
+            // completes the handshake, and it still has the Handshake keys it
+            // needs to read why (asupersync-ncbhg3).
+            if driver.is_complete() {
+                let mut checked = driver.verify_completed_retry(dcid, accepted_retry);
+                if standard_parameters && checked.is_ok() {
+                    checked = driver.verify_server_connection_ids(dcid);
+                }
+                if let Err(err) = checked {
+                    let close = driver.assemble_handshake_close(
+                        TRANSPORT_PARAMETER_ERROR,
+                        server_addr,
+                        client_scid,
+                        &mut packet_number,
+                    );
+                    // The refusal stands whether or not the close gets out.
+                    let _ = endpoint.send_batch(cx, &close).await;
+                    return Err(err);
+                }
+            }
             // Only a coalesced 1-RTT packet addressed to this client is handed
             // to the data plane: padding, a malformed long-header trailer or
             // a packet for another connection is not.
@@ -2395,7 +2460,6 @@ pub async fn client_handshake_over_udp_with_early_data(
     }
 
     if driver.is_complete() {
-        driver.verify_completed_retry(dcid, accepted_retry)?;
         driver.final_flight = last_flight.packets;
         Ok(early_one_rtt)
     } else {

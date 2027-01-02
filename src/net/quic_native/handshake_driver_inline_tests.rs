@@ -981,7 +981,7 @@ fn client_retry_zero_length_cid_rekeys_identical_initial_without_tls_restart() {
     client.restart_initial_after_retry(retry, &initial);
     let replay = client.pump_outbound().unwrap();
     assert_eq!(replay.len(), initial.len());
-    assert_eq!(replay[0].data, initial[0].data);
+    // What the packet carries is compared below, as the server decrypts it.
     let retried_packet = client
         .assemble_handshake_packet(&replay[0], retry_cid, client_cid, 1)
         .unwrap();
@@ -1158,7 +1158,8 @@ fn client_retry_join_crypto(ranges: &BTreeMap<u64, Vec<u8>>) -> Vec<u8> {
 
 /// A real socket peer owns an independent server TLS driver. It witnesses
 /// the original ClientHello before sending Retry, inspects the re-encrypted
-/// Initials, then completes certificate-verified TLS with the native client.
+/// Initials, then completes certificate-verified TLS with the native client,
+/// or reads in place of the client's Finished why it was refused.
 fn run_client_retry_native(
     workers: usize,
     token_len: Option<usize>,
@@ -1226,9 +1227,13 @@ fn run_client_retry_native(
             pending_first = None;
             let retry = client_retry_wire(original_cid, client_cid, retry_cid, token);
             // A correctly signed Retry from another socket is not this
-            // peer. The remaining rejects all come from the real address.
+            // peer. It arrives first and names another CID and token, so a
+            // client that took it would fail the checks on its next Initial.
+            // The remaining rejects all come from the real address.
             let stray = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            stray.send_to(&retry, client_addr).unwrap();
+            let stray_retry = client_retry_wire(original_cid, client_cid, other_cid, b"stray");
+            assert!(validated_client_retry(&stray_retry, original_cid, client_cid).is_some());
+            stray.send_to(&stray_retry, client_addr).unwrap();
             let mut bad_tag = retry.clone();
             *bad_tag.last_mut().unwrap() ^= 1;
             for rejected in [
@@ -1285,7 +1290,19 @@ fn run_client_retry_native(
                 initial_numbers.insert(header.packet_number);
                 client_retry_crypto_bytes(&plaintext, &mut repeated_crypto);
             }
-            server.recv_handshake_packet(&packet).unwrap();
+            if let Err(error) = server.recv_handshake_packet(&packet) {
+                assert_eq!(failure_code(&error), PEER_CLOSE_CODE);
+                // The client has Handshake keys by now, and so has the server.
+                assert_eq!(prefix.packet_type, LongPacketType::Handshake);
+                assert!(!server.is_complete(), "the refusal replaces the Finished");
+                assert_eq!(client_retry_join_crypto(&repeated_crypto), original_hello);
+                return (
+                    initial_numbers.len(),
+                    original_hello.len(),
+                    initial_sent,
+                    server.peer_close_error_code(),
+                );
+            }
             for segment in server.pump_outbound().unwrap() {
                 if segment.level == HandshakeLevel::OneRtt {
                     continue;
@@ -1315,7 +1332,12 @@ fn run_client_retry_native(
                         "token must force ClientHello fragmentation"
                     );
                 }
-                return (initial_numbers.len(), original_hello.len(), initial_sent);
+                return (
+                    initial_numbers.len(),
+                    original_hello.len(),
+                    initial_sent,
+                    None,
+                );
             }
         }
         panic!("Retry peer did not complete TLS");
@@ -1383,10 +1405,18 @@ fn run_client_retry_native(
         assert_eq!(cx.timer_driver().unwrap().pending_count(), 0);
         result
     });
-    let (initial_packets, hello_bytes, initial_sent) = peer.join().unwrap();
+    let (initial_packets, hello_bytes, initial_sent, told) = peer.join().unwrap();
     assert!(
         initial_sent,
         "peer sent an authenticated Initial before the late Retry"
+    );
+    // A server whose connection IDs are refused learns it in the handshake
+    // (RFC 9000 section 7.3) instead of keeping the connection until its idle
+    // timeout (asupersync-ncbhg3).
+    assert_eq!(
+        told,
+        invalid_parameter.map(|_| TRANSPORT_PARAMETER_ERROR),
+        "what the server was told about parameter {invalid_parameter:x?}"
     );
     match invalid_parameter {
         None => result.expect("native caller establishes despite ignored Retry datagrams"),
@@ -1424,7 +1454,8 @@ fn run_client_retry_native(
         "Retry test leaves no runtime tasks or obligations"
     );
     eprintln!(
-        "bead=asupersync-bi2462.108 scenario=client_retry workers={workers} token_len={token_len:?} invalid_parameter={invalid_parameter:?} initial_packets={initial_packets} identical_client_hello_bytes={hello_bytes} tls_peer_complete=true runtime_quiescent=true"
+        "bead=asupersync-bi2462.108 scenario=client_retry workers={workers} token_len={token_len:?} invalid_parameter={invalid_parameter:?} initial_packets={initial_packets} identical_client_hello_bytes={hello_bytes} tls_peer_complete={} runtime_quiescent=true",
+        told.is_none()
     );
 }
 
