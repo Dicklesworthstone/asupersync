@@ -7,11 +7,19 @@ the receipt that goes into the release bead before `cargo publish`.
    crates that ship), `CHANGELOG.md` has a dated `[vX.Y.Z]` section and a
    Version Timeline bullet, README's crates.io snippet shows the new version.
    Receipt: the commit hash.
-2. **Compatibility floor.** Public surface compared against `v0.4.3`
-   (`artifacts/api_surface_map_v1.json` regenerated with
-   `python3 scripts/generate_api_surface_map.py` and diffed); any removed
-   or changed public item is a release hold unless the owner approved it in
-   writing. Receipt: the diff summary in the bead.
+2. **Compatibility floor.** Public surface compared against `v0.4.3` and the
+   last release, through `rch` on the release commit, with
+   `ASUPERSYNC_API_BASES=0.4.3,LAST_RELEASE` and
+   `ASUPERSYNC_API_PROFILES=default,wide`: `cargo test -p asupersync
+   --test public_api_diff_contract -- --ignored --nocapture
+   the_public_surface_only_grew` (the whole command is at the head of
+   `scripts/public_api_diff.py`). It fails as long as one line is printed.
+   Any removed or changed public item is a release hold unless the owner
+   approved it in writing. Then `artifacts/api_surface_map_v1.json` is
+   regenerated with `python3 scripts/generate_api_surface_map.py`; it lists the
+   exports of the crate root only and does not replace the comparison.
+   Receipt: the lines with the numbers, and for each line its reason or the
+   approval, in the bead.
 3. **Gates on the exact commit.** `cargo check --all-targets --all-features
    --keep-going`, `cargo clippy --all-targets --all-features -- -D warnings`,
    the same lints for the other members with `cargo clippy --workspace
@@ -23,7 +31,11 @@ the receipt that goes into the release bead before `cargo publish`.
    the release commit. Receipt: rch summary lines with worker and duration.
 4. **Downstream canary.** At least one opted-in consumer built against the
    release candidate (a `default-features = false` consumer and one with
-   `tls`). Receipt: the consumer, commit, and `cargo check` result.
+   `tls`). It is a project with its own dependencies, not our fixture in
+   `tests/fixtures`, and it is checked without `--all-targets`: another crate
+   or a dev-dependency can switch on `asupersync/test-internals` for the whole
+   build, and that hid the break of v0.5.0.
+   Receipt: the consumer, commit, and `cargo check` result.
 5. **Package.** Before the dry run, on the release commit:
    `python3 scripts/check_crate_package.py` is green (every module file is in
    its package, every package holds the project's `LICENSE`, and none is above

@@ -319,3 +319,122 @@ fn every_planted_break_is_flagged_in_its_class() {
         "nothing in BROKEN is a plain addition: {lines:?}"
     );
 }
+
+/// A package that is called `asupersync` and holds nothing but `source`.
+fn package(dir: &Path, name: &str, source: &str) -> PathBuf {
+    let folder = dir.join(name);
+    std::fs::create_dir_all(folder.join("src")).expect("create the package");
+    std::fs::write(
+        folder.join("Cargo.toml"),
+        "[package]\nname = \"asupersync\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    )
+    .expect("write its manifest");
+    std::fs::write(folder.join("src/lib.rs"), source).expect("write its source");
+    folder
+}
+
+fn compare(head: &Path, base: &str) -> (i32, String, String) {
+    let output = Command::new("python3")
+        .args(["scripts/public_api_diff.py", "compare", "--head"])
+        .arg(head)
+        .arg(base)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("python3 must run the comparison");
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).expect("utf-8 output");
+    let (stdout, stderr) = (text(output.stdout), text(output.stderr));
+    let code = output.status.code().expect("compare exited normally");
+    eprintln!("compare exit={code}\n{stdout}{stderr}");
+    (code, stdout, stderr)
+}
+
+#[test]
+fn compare_builds_both_sides() {
+    let dir = scratch();
+    let base = package(&dir, "base", BASE);
+    let base = base.to_str().expect("a utf-8 path");
+    let header = format!("== default against {base}");
+    let differences = |out: &str| -> Vec<String> {
+        out.lines()
+            .filter(|l| ["- ", "! ", "~- ", "~+ "].iter().any(|m| l.starts_with(m)))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let (code, out, _) = compare(&package(&dir, "additive", ADDITIVE), base);
+    assert_eq!(code, 0, "only additions: the gate must pass");
+    assert!(out.lines().any(|l| l == header), "no {header:?} in {out}");
+    assert_eq!(differences(&out), Vec::<String>::new());
+
+    let (code, out, _) = compare(&package(&dir, "broken", BROKEN), base);
+    assert_eq!(code, 1, "a broken surface must fail the gate");
+    assert!(out.lines().any(|l| l == header), "no {header:?} in {out}");
+    let found = differences(&out);
+    for expected in [
+        "- impl asupersync::Handle: core::fmt::Debug [impl<T: core::fmt::Debug>]",
+        "! variant asupersync::pool::Event::Reset",
+    ] {
+        assert!(found.iter().any(|l| l == expected), "missing {expected:?}");
+    }
+}
+
+/// A side that cannot be built or found is no result. It must not read like "nothing has changed".
+#[test]
+fn compare_without_both_sides_is_no_result() {
+    let dir = scratch();
+    let good = package(&dir, "good", BASE);
+    let broken_build = package(&dir, "broken_build", "pub fn lost() -> Missing {}");
+    let empty = package(&dir, "empty", "fn private() {}");
+    let path = |p: &Path| p.to_str().expect("a utf-8 path").to_owned();
+    for (head, base) in [
+        (&good, path(&empty)),
+        (&good, path(&broken_build)),
+        (&broken_build, path(&good)),
+        (&good, path(&dir.join("nowhere"))),
+        (&good, "4a623b4".to_owned()),
+    ] {
+        let (code, out, err) = compare(head, &base);
+        assert_eq!(code, 3, "head {}, base {base}", head.display());
+        assert!(err.contains("not compared: "), "no reason in {err}");
+        assert!(
+            !out.contains("==") && !out.contains("removed="),
+            "reads like a result: {out}"
+        );
+    }
+}
+
+/// The comparison of this crate. It builds the documentation of the crate and of every base, so it
+/// runs only on request, see the head of the script. A base is a release or a pushed commit.
+#[test]
+#[ignore = "builds the documentation of whole crates: name the bases in ASUPERSYNC_API_BASES"]
+fn the_public_surface_only_grew() {
+    let list = |name: &str| -> Vec<String> {
+        std::env::var(name)
+            .unwrap_or_default()
+            .split(',')
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let bases = list("ASUPERSYNC_API_BASES");
+    assert!(
+        !bases.is_empty(),
+        "name a base in ASUPERSYNC_API_BASES, for example 0.4.3,0.7.0"
+    );
+    let mut command = Command::new("python3");
+    command
+        .args(["scripts/public_api_diff.py", "compare"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    for profile in list("ASUPERSYNC_API_PROFILES") {
+        command.args(["--profile", &profile]);
+    }
+    let status = command
+        .args(bases)
+        .status()
+        .expect("python3 must run the comparison");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "1: the lines above are gone or changed. 3: there is no result."
+    );
+}

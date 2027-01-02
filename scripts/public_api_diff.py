@@ -23,31 +23,56 @@ compared the public surface below the crate root. This is that comparison.
                            (review: a relaxation is compatible, a tightening is not)
                        +   an addition
                      Exit 1 when anything is -, ! or ~; 0 when the surface only grew.
+  compare [--head DIR] [--profile NAME]... BASE...
+                     Render the rustdoc JSON of DIR (this checkout if not given) and
+                     of each BASE with the pinned toolchain, and print what `diff`
+                     prints, with the additions only as a number. BASE is a release
+                     (0.4.3), a pushed commit (all 40 digits) or a folder with the
+                     package. The profiles are sets of features: default, wide, small.
+                     Exit 0 when the surface only grew against every BASE, 1 when it
+                     did not, 3 when a side could not be fetched or built. Then there
+                     is no result for that BASE, and no line that looks like one.
 
-The lane (rustdoc JSON needs the pinned nightly; both sides must use the SAME
-toolchain so the JSON format_version matches):
+`compare` runs Cargo, so in this repository it runs on an RCH worker. An ignored test
+starts it there, on the exact commit:
 
-  cargo +nightly-2026-12-12 rustdoc -p asupersync --lib [--features ...] \
-      -- -Zunstable-options --output-format json          # -> target/doc/asupersync.json
+  RCH_REQUIRE_REMOTE=1 rch exec --base SHA --clean-overlay --no-overlay -- env \
+      CARGO_TARGET_DIR=... ASUPERSYNC_API_BASES=0.4.3,0.7.0 cargo test -p asupersync \
+      --test public_api_diff_contract -- --ignored --nocapture the_public_surface_only_grew
 
-Build BASE from the crates.io package of the release (curl
-https://static.crates.io/crates/asupersync/asupersync-0.4.3.crate, extract, append an
-empty `[workspace]` table, run the same command in it), HEAD from the tree under
-test, then run `python3 scripts/public_api_diff.py diff base.json head.json`.
-`cargo rustdoc` is not an RCH-interceptable command; run the whole sequence as
-`rch exec --job --result-dir <dir> -- bash -c '...'`, which downloads its own clean
-sources because `--job` takes no `--base`. The contract test
-tests/public_api_diff_contract.rs renders its fixtures with the pinned rustdoc, so
-a JSON format change fails there first.
+For a landing, name the commit that `main` had before it: what is printed then comes
+from the landing alone. The other tests of tests/public_api_diff_contract.rs render
+their fixtures with the pinned rustdoc, so a JSON format change fails there first.
 """
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
+import os
 import re
+import subprocess
 import sys
+import tempfile
+import time
+from pathlib import Path
 from typing import Any
 
+ROOT = Path(__file__).resolve().parent.parent
+CRATE = "asupersync"
+REPOSITORY = "Dicklesworthstone/asupersync"
+AGENT = f"asupersync-agent (+https://github.com/{REPOSITORY})"
+# A published package never changes. Any other release is compared as well, and its digest is printed.
+PACKAGES = {
+    "0.4.3": "6b5c1591494d83c382a0ac874d35748fcae8d61b572706ac54d52eedb56f5c30",
+    "0.7.0": "dd9be531765145b804069bc42322f736ef5b03e73717f0ff139110126eca7bf2",
+}
+PROFILES = {
+    "default": [],
+    "wide": ["--features", "tls,metrics,cli,sqlite,postgres,mysql,messaging-fabric,compression,trace-compression"],
+    "small": ["--no-default-features", "--features", "proc-macros"],
+}
 MAX_DEPTH = 24
 # Auto traits stable code cannot name or bound on; their presence is not part of the compatible surface.
 # (StructuralPartialEq is kept: losing it forbids using the type's constants as match patterns.)
@@ -450,27 +475,126 @@ def classify(base: set[str], head: set[str]) -> tuple[list[str], list[tuple[list
     return gone, [changed_by_key[k] for k in sorted(changed_by_key)], breaking, plain
 
 
+def report(base: set[str], head: set[str], every_addition: bool) -> tuple[int, str]:
+    """Print the differences. Returns the exit code and the line with the numbers."""
+    gone, changed, breaking, plain = classify(base, head)
+    for line in gone:
+        print(f"- {line}")
+    for line in breaking:
+        print(f"! {line}")
+    for old, new in changed:
+        for line in old:
+            print(f"~- {line}")
+        for line in new:
+            print(f"~+ {line}")
+    for line in plain if every_addition else ():
+        print(f"+ {line}")
+    counts = (f"# base={len(base)} head={len(head)} removed={len(gone)} breaking_additions={len(breaking)} "
+              f"changed={len(changed)} added={len(plain)}")
+    return (1 if gone or breaking or changed else 0), counts
+
+
+class NotCompared(Exception):
+    """A side could not be fetched or built, so there is no result."""
+
+
+def run(command: list[str], **options: Any) -> None:
+    try:
+        done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                              check=False, **options)
+    except OSError as error:
+        raise NotCompared(f"{command[0]} did not start: {error}") from error
+    if done.returncode != 0:
+        tail = "\n".join(done.stdout.splitlines()[-60:])
+        raise NotCompared(f"{' '.join(command)}\nended with {done.returncode}:\n{tail}")
+
+
+def package(base: str, work: Path) -> Path:
+    """The folder with the package of a release, of a pushed commit, or the folder that `base` is itself."""
+    if Path(base).is_dir():
+        return Path(base).resolve()
+    release = re.fullmatch(r"\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", base) is not None
+    if release:
+        url = f"https://static.crates.io/crates/{CRATE}/{CRATE}-{base}.crate"
+    elif re.fullmatch(r"[0-9a-f]{40}", base):
+        url = f"https://codeload.github.com/{REPOSITORY}/tar.gz/{base}"
+    else:
+        raise NotCompared(f"{base} is no release, no commit with all its 40 digits, and no folder")
+    archive = work / f"{base}.tar.gz"
+    run(["curl", "-sSfL", "--max-time", "600", "-A", AGENT, "-o", str(archive), url])
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if digest != PACKAGES.get(base, digest):
+        raise NotCompared(f"the package of {base} has the digest {digest}, not {PACKAGES[base]}")
+    print(f"# {base}: {url} sha256={digest}", flush=True)
+    run(["tar", "-xzf", str(archive), "-C", str(work)])
+    folder = work / f"{CRATE}-{base}"
+    if release:  # a package has no workspace table, and Cargo would look for one in the folders above
+        with (folder / "Cargo.toml").open("a", encoding="utf-8") as manifest:
+            manifest.write("\n[workspace]\n")
+    return folder
+
+
+def rendered(folder: Path, profile: str, work: Path) -> tuple[int, set[str]]:
+    """The version of the JSON format and the surface of the package in `folder`."""
+    channel = re.search(r'^channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"), re.MULTILINE)
+    if channel is None:
+        raise NotCompared("rust-toolchain.toml names no channel")
+    target = work / "target"
+    started = time.monotonic()
+    run(["cargo", "rustdoc", "-p", CRATE, "--lib", *PROFILES[profile], "--", "-Zunstable-options", "--output-format", "json"],
+        cwd=folder, env=dict(os.environ, CARGO_TARGET_DIR=str(target), RUSTUP_TOOLCHAIN=channel[1]))
+    # All sides write the same file. It is moved away, so that a run that wrote nothing cannot pass for the one before.
+    json_file = work / "rendered.json"
+    try:
+        (target / "doc" / f"{CRATE}.json").replace(json_file)
+        doc = json.loads(json_file.read_text(encoding="utf-8"))
+        version, facts = doc["format_version"], set(Surface(doc).build())
+    except (OSError, ValueError, LookupError, TypeError, AttributeError) as error:
+        # Without this, Python would end with 1, which here means "the surface has a break".
+        raise NotCompared(f"no rustdoc JSON for {folder} that this script can read: {error!r}") from error
+    if not facts:
+        raise NotCompared(f"{folder} has no public item")
+    print(f"# {folder.name}, {profile}: {len(facts)} facts in {time.monotonic() - started:.0f} s", flush=True)
+    return version, facts
+
+
+def compare(head: Path, profiles: list[str], bases: list[str]) -> int:
+    worst = 0
+    with tempfile.TemporaryDirectory(prefix="public_api_") as name:
+        work = Path(name)
+        folders = {base: package(base, work) for base in bases}
+        for profile in profiles:
+            head_format, head_facts = rendered(head, profile, work)
+            for base, folder in folders.items():
+                base_format, base_facts = rendered(folder, profile, work)
+                if base_format != head_format:
+                    raise NotCompared(f"{base} was rendered in format {base_format}, the head in {head_format}")
+                print(f"== {profile} against {base}")
+                code, counts = report(base_facts, head_facts, every_addition=False)
+                print(counts, flush=True)
+                worst = max(worst, code)
+    return worst
+
+
 def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[0] == "surface":
         sys.stdout.write("".join(line + "\n" for line in surface(argv[1])))
         return 0
     if len(argv) == 3 and argv[0] == "diff":
-        base, head = set(surface(argv[1])), set(surface(argv[2]))
-        gone, changed, breaking, plain = classify(base, head)
-        for line in gone:
-            print(f"- {line}")
-        for line in breaking:
-            print(f"! {line}")
-        for old, new in changed:
-            for line in old:
-                print(f"~- {line}")
-            for line in new:
-                print(f"~+ {line}")
-        for line in plain:
-            print(f"+ {line}")
-        print(f"# base={len(base)} head={len(head)} removed={len(gone)} breaking_additions={len(breaking)} "
-              f"changed={len(changed)} added={len(plain)}", file=sys.stderr)
-        return 1 if gone or breaking or changed else 0
+        code, counts = report(set(surface(argv[1])), set(surface(argv[2])), every_addition=True)
+        print(counts, file=sys.stderr)
+        return code
+    if argv and argv[0] == "compare":
+        parser = argparse.ArgumentParser(prog="public_api_diff.py compare")
+        parser.add_argument("--head", type=Path, default=ROOT)
+        parser.add_argument("--profile", action="append", choices=list(PROFILES))
+        parser.add_argument("bases", nargs="+", metavar="BASE")
+        options = parser.parse_args(argv[1:])
+        try:
+            return compare(options.head.resolve(), options.profile or ["default"], options.bases)
+        except NotCompared as error:
+            print(f"not compared: {error}", file=sys.stderr)
+            return 3
     print(__doc__, file=sys.stderr)
     return 2
 
