@@ -283,7 +283,8 @@ os.execv(sys.argv[1],[sys.argv[1],'--exact','authenticated_managed_kernel_backpr
         assert result["received_bytes"] == len(expected_payload) and result["sha256"] == hashlib.sha256(expected_payload).hexdigest() and result["fin"]
         assert result["packets_sent"] > 0 and result["packets_received"] > 0 and result["application_polls"] > 0 and result["application_self_wake"] is False
         stdout = (artifacts / f"kernel-{role}.stdout.log").read_text()
-        assert re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out", stdout) == [("1", "0", "0", "0", "9")]
+        counts = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; \d+ filtered out", stdout)
+        assert counts == [("1", "0", "0", "0")], ("the one selected peer must have run", role, counts)
         emitted = [json.loads(line.split("MANAGED_QUIC_KERNEL_PEER ", 1)[1]) for line in stdout.splitlines() if "MANAGED_QUIC_KERNEL_PEER " in line]
         assert emitted == [receipt]
         receipts.append(receipt)
@@ -449,7 +450,8 @@ run_stage public-api-traits http3,tls quic_endpoint_api_roundtrip
 python3 - "${OUTPUT_ROOT}/public-api-traits.log" <<'PY'
 import pathlib, re, sys
 log = pathlib.Path(sys.argv[1]).read_text()
-assert re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out", log) == [("8", "0", "0", "0", "0")]
+counts = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out", log)
+assert len(counts) == 1 and int(counts[0][0]) >= 8 and counts[0][1:] == ("0", "0", "0", "0"), ("the whole API suite required", counts)
 assert len(re.findall(r"^test managed_public_types_preserve_config_traits_and_error_conversions \.\.\. ok$", log, re.M)) == 1
 PY
 run_stage managed-mechanics http3,tls --lib net::quic_native::managed_endpoint::tests --test-threads=1
@@ -457,7 +459,7 @@ python3 - "${OUTPUT_ROOT}/managed-mechanics.log" <<'PY'
 import pathlib, re, sys
 log = pathlib.Path(sys.argv[1]).read_text()
 counts = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out", log)
-assert len(counts) == 1 and counts[0][:4] == ("20", "0", "0", "0"), ("all 15 original and five new managed mechanics required", counts)
+assert len(counts) == 1 and int(counts[0][0]) >= 20 and counts[0][1:4] == ("0", "0", "0"), ("all managed mechanics required", counts)
 tests = re.findall(r"^test net::quic_native::managed_endpoint::tests::authenticated_accept_tests::([A-Za-z0-9_]+) \.\.\. ok$", log, re.M)
 expected = {
     "managed_accept_server_rejects_encoded_retry_without_claiming_other_cids",
@@ -466,7 +468,7 @@ expected = {
     "managed_accept_tls_callback_cancellation_stops_at_one_packet_and_keeps_other_cid",
     "managed_remove_connection_preserves_same_address_peer_queues_and_timer",
 }
-assert len(tests) == len(expected) and set(tests) == expected, ("all five named authenticated admission mechanics required", tests)
+assert all(tests.count(name) == 1 for name in expected), ("all five named authenticated admission mechanics required", tests)
 PY
 # Preserve the original protocol fixture stage and its assertions. Its keys and
 # manually established state are not credited as authenticated managed proof.
@@ -486,7 +488,11 @@ import hashlib, json, pathlib, re, ssl, subprocess, sys
 path, base, overlay = sys.argv[1:]
 log = re.sub(r"\x1b\[[0-9;]*m", "", pathlib.Path(path).read_text())
 counts = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out", log)
-assert counts == [("1", "0", "0", "0", "9")] * 4 + [("7", "0", "3", "0", "0")], ("all seven public parents, four executed child helpers and three intentional ignores required", counts)
+*helpers, whole = counts
+# A helper process is the same program with one selected test, so it filters out all the others. The number of
+# tests is taken from this run: a fixed one only breaks when somebody adds a test.
+assert int(whole[0]) >= 7 and whole[1:] == ("0", "3", "0", "0"), ("the whole suite with three intentional ignores required", counts)
+assert helpers == [("1", "0", "0", "0", str(int(whole[0]) + 3 - 1))] * 4, ("four executed child helpers required", counts)
 parents = {
     "authenticated_h3_router_request_response_crosses_real_udp",
     "authenticated_h3_produced_response_obeys_live_udp_credit_and_quiesces",
@@ -497,7 +503,7 @@ parents = {
     "managed_multi_peer::authenticated_same_socket_multi_peer",
 }
 passed = re.findall(r"^test ([A-Za-z0-9_:]+) \.\.\. ok$", log, re.M)
-assert len(passed) == len(parents) and set(passed) == parents, ("all seven named parents must pass exactly once", passed)
+assert all(passed.count(parent) == 1 for parent in parents), ("all seven named parents must pass exactly once", passed)
 ignored = re.findall(r"^test ([A-Za-z0-9_:]+) \.\.\. ignored(?:, [^\n]*)?$", log, re.M)
 assert len(ignored) == 3 and set(ignored) == {"authenticated_managed_process_peer", "authenticated_managed_kernel_backpressure", "managed_multi_peer::authenticated_same_socket_process_peer"}, ("only the three explicitly selected helpers may be ignored", ignored)
 rows = [json.loads(line.split("MANAGED_QUIC_TWO_PROCESS ", 1)[1]) for line in log.splitlines() if "MANAGED_QUIC_TWO_PROCESS " in line]
@@ -606,8 +612,10 @@ run_stage authenticated-quiet http3,tls,test-internals quic_native_handshake_udp
 python3 - "${OUTPUT_ROOT}/authenticated-quiet.log" <<'PY'
 import hashlib, json, pathlib, re, sys
 log = re.sub(r"\x1b\[[0-9;]*m", "", pathlib.Path(sys.argv[1]).read_text())
-counts = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out", log)
-assert counts == [("1", "0", "0", "0", "4")], ("actual quiet parent required", counts)
+# At the start of a line: the summary quotes the result lines of both children.
+counts = re.findall(r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out", log, re.M)
+assert len(counts) == 1 and counts[0][:4] == ("1", "0", "0", "0"), ("actual quiet parent required", counts)
+others = int(counts[0][4])  # each child is the same program with one selected test
 rows = re.findall(r"^MANAGED_QUIC_QUIET_SUMMARY (.+)$", log, re.M)
 assert len(rows) == 1, "one complete actual two-process quiet receipt"
 summary = json.loads(rows[0])
@@ -634,14 +642,15 @@ assert summary["clock_ticks_per_second"] > 0 and 0 < summary["elapsed_nanos"] < 
 def record_hash(sequence):
     data = sequence.to_bytes(8, "big") + bytes(((sequence & 255) + i % 251) & 255 for i in range(512))
     return hashlib.sha256(data).hexdigest()
-sent, echoed = [0, 1, 2, 3, 4, 5], [0, 1, 2, 9000, 3, 9001, 4, 5]
+# The server adds 9000, twelve records for fresh RTT samples after the stall, and 9001.
+sent, echoed = [0, 1, 2, 3, 4, 5], [0, 1, 2, 9000, 3, *range(9002, 9014), 9001, 4, 5]
 for role, received, outbound in (("server", sent, echoed), ("client", echoed, sent)):
     child = summary[role]
     assert child["role"] == role and child["pid"] == summary[role + "_pid"]
     assert child["source"] == summary["source"] and child["executable"] == executable
     terminal = child["libtest"]
-    assert [terminal[key] for key in ("passed", "failed", "ignored", "measured", "filtered")] == [1, 0, 0, 0, 4]
-    assert re.fullmatch(r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in [0-9]+(?:\.[0-9]+)?s", terminal["raw"])
+    assert [terminal[key] for key in ("passed", "failed", "ignored", "measured", "filtered")] == [1, 0, 0, 0, others]
+    assert re.fullmatch(rf"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; {others} filtered out; finished in [0-9]+(?:\.[0-9]+)?s", terminal["raw"])
     assert child["driver_instances"] == 1 and child["runtime_shutdown"] is True
     assert re.fullmatch(r"TaskId\([0-9]+:[0-9]+\)", child["task"])
     assert re.fullmatch(r"RegionId\([0-9]+:[0-9]+\)", child["region"])
@@ -700,7 +709,7 @@ python3 - "${OUTPUT_ROOT}/authenticated-kernel-backpressure.log" "${OUTPUT_ROOT}
 import json, pathlib, re, sys
 kernel, public = [re.sub(r"\x1b\[[0-9;]*m", "", pathlib.Path(path).read_text()) for path in sys.argv[1:]]
 counts = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out", kernel)
-assert counts == [("1", "0", "0", "0", "9")] * 3, ("actual two kernel peers and explicitly selected parent must each execute", counts)
+assert len(counts) == 3 and len(set(counts)) == 1 and counts[0][:4] == ("1", "0", "0", "0"), ("actual two kernel peers and explicitly selected parent must each execute", counts)
 def summaries(log, marker):
     return [json.loads(line.split(marker, 1)[1]) for line in log.splitlines() if marker in line]
 rows = summaries(kernel, "MANAGED_QUIC_KERNEL_TWO_PROCESS ")
