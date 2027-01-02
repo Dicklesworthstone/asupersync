@@ -4313,6 +4313,26 @@ fn decision_ledger_lists_owner_decisions_nothing_has_implemented() {
     assert_eq!(rows[0]["implemented_by"], sha(2));
 }
 
+/// A row of the calendar runs a week after the change that broke it. A suite that was renamed, or a
+/// new one in another workspace member, shows here at once (bi2462.302).
+#[test]
+fn the_calendar_names_the_suites_that_exist() {
+    let probed = python(
+        "import tomllib\n\
+         root = tomllib.loads(pathlib.Path('Cargo.toml').read_text())\n\
+         members = [m for m in root['workspace']['members'] if m != '.']\n\
+         browser = '#![cfg(target_arch = \"wasm32\")]'\n\
+         suites = sorted(f.stem for m in members for f in pathlib.Path(m, 'tests').glob('*.rs') \
+         if browser not in f.read_text())\n\
+         named = {t['name'] for t in root['test']} | {f.stem for f in pathlib.Path('tests').glob('*.rs')}\n\
+         asked = {b for row in w.PERIODIC_LANES if '--manifest-path' not in row.argv \
+         for a, b in zip(row.argv, row.argv[1:]) if a == '--test'}\n\
+         print(json.dumps([suites, sorted(asked - named), len(asked) > 20]))\n",
+    );
+    let member_suites = python("print(json.dumps(list(w.MEMBER_SUITES)))\n");
+    assert_eq!(probed, json!([member_suites, [], true]));
+}
+
 #[test]
 fn script_documents_its_non_claims() {
     let source = std::fs::read_to_string(

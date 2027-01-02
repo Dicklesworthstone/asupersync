@@ -2834,6 +2834,17 @@ CLI_JOURNEY_SUITES = ("atp_cli_journey", "cli_journeys_e2e")
 
 ATP_NETWORK_SUITES = ("atp_network_e2e", "audit107_atp_cli_durable_state", "audit109_atp_peer_discovery_share_pair_seed")
 
+LAB_GOLDEN_SUITES = (
+    "lab_explorer_golden", "lab_scenario_runner_dump_snapshot", "lab_scenario_runner_golden", "lab_scenario_runner_report_golden",
+)
+
+MEMBER_SUITES = (
+    "abi_exports", "adoption_funnel", "artifact_layout", "bi2462_223_compat_safety", "cli_contrast", "compile_fail_tests",
+    "comprehensive", "dictionary_interop", "entry", "golden_vectors", "h1_request_building_conformance_exit_codes",
+    "join_concurrency_lab_proof", "lab_test", "libzstd_differential", "lifecycle_faults_cli", "macro_spawn_closure",
+    "proto_message", "raptorq_rfc6330_cli_contract", "scenario_includes_cli", "trace_recover_cli",
+)
+
 PERIODIC_LANES = (
     Periodic("suite[gate-controls]", ("scripts/run_all_e2e.sh", "--suite", "gate-controls"), dt.timedelta(days=1)),
     # Whether the benchmarks became slower than the recorded commit, on a host that recorded them (bi2462.243).
@@ -3064,6 +3075,32 @@ PERIODIC_LANES = (
         "test",
         expected_targets=("lib",),
         min_passed=500,
+    ),
+    # What the lab writes about an exploration and a scenario. Three of these four golden suites stayed stale for months
+    # after deliberate changes: a change in `src/lab/` does not select them, and the rotation needs weeks to come to them
+    # (bi2462.302).
+    Periodic(
+        "lab-goldens",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "--locked", "-p", "asupersync", "--no-fail-fast", "--features",
+            "test-internals", *(part for suite in LAB_GOLDEN_SUITES for part in ("--test", suite)),
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=LAB_GOLDEN_SUITES,
+        min_passed=5,
+    ),
+    # The tests of the other workspace members. A batch runs those of a member that it touches, but most of them test the
+    # runtime through its public API, and a change there broke one in frankenlab that nobody saw (bi2462.302).
+    Periodic(
+        "member-tests",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "--locked", "--workspace", "--exclude", "asupersync", "--no-fail-fast",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=MEMBER_SUITES,
+        min_passed=200,
     ),
     # This tree's entry macros on the published runtime 0.4.3, which accepts them (bi2462.190). The library's test
     # program runs them; the examples show that an explicit drain does not compile there.
