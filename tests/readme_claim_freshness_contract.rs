@@ -422,7 +422,8 @@ fn public_docs_match_the_shipped_contracts() {
         "Supported root macros in `proc-macros` builds are `scope!`, `spawn!`, `join!`, `join_all!`, `race!`, and `select!`; the root also exports the `#[main]`, `#[test]`, and `#[lab_test]` entry attributes.",
         "Opt-In Adaptive Cancel Preemption (Discounted UCB1)",
         "`{4, 8, 16, 32, 64}`",
-        "`cell.get_or_init(|| async { ... }).await`",
+        // In a table of the README: a bare `|` would end the cell.
+        r"`cell.get_or_init(\|\| async { ... }).await`",
         "pub fn masked<F, R>(&self, f: F) -> R;",
         "Object pool with obligation-tracked checkout and return-on-drop",
         "`send_path` refuses before any network I/O; `receive_once` rejects an accepted connection before any handshake, UDP exchange, or data transfer.",
@@ -459,7 +460,9 @@ fn public_docs_match_the_shipped_contracts() {
 
     // race! names its engine method from these parts since c3e02f310 added
     // factory races: every expansion still calls a `race_drained*` method.
-    assert!(race.contains(
+    // rustfmt decides where the lines of this statement end.
+    let race_words = race.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(race_words.contains(
         "let prefix = if factories { \"race_drained_with\" } else { \"race_drained\" };"
     ));
     assert!(race.contains("(#cx).#method(vec![#(#boxed_futures),*]).await"));

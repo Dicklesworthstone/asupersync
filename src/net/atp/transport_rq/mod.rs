@@ -12669,9 +12669,9 @@ async fn prepare_control_source_transfer(
     })
 }
 
-/// The `ObjectComplete` that will follow the source stream of `manifest`, with
-/// placeholders for the digests. It takes as many bytes as the real one.
-fn source_trailer_with_placeholders(manifest: &TransferManifest) -> RqRoundComplete {
+/// The `ObjectComplete` that will follow the source stream of `manifest`, before
+/// its digests are known. It takes as many bytes as the real one.
+fn source_trailer_of_final_size(manifest: &TransferManifest) -> RqRoundComplete {
     let logical = |rel_path: &str, size| ObjectCompleteLogicalDigest {
         rel_path: rel_path.to_string(),
         size,
@@ -12718,7 +12718,7 @@ where
     control::preflight(
         &Frame::empty(FrameType::ObjectComplete)
             .map_err(|error| RqError::Frame(error.to_string()))?,
-        control::json_size(&source_trailer_with_placeholders(manifest))?,
+        control::json_size(&source_trailer_of_final_size(manifest))?,
         control.join.negotiated,
     )?;
     let chunk_bytes =

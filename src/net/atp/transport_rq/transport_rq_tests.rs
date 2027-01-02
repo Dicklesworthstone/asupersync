@@ -7857,7 +7857,7 @@ fn assert_trailer_was_foreseen(
         merkle_root_hex: Some(report.merkle_root_hex),
     };
     assert_eq!(
-        control::json_size(&source_trailer_with_placeholders(manifest)).expect("size"),
+        control::json_size(&source_trailer_of_final_size(manifest)).expect("size"),
         serde_json::to_vec(&sent).expect("trailer").len()
     );
 }
