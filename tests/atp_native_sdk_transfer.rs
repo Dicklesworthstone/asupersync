@@ -16,10 +16,11 @@
 #![recursion_limit = "256"]
 
 use asupersync::Cx;
-use asupersync::net::atp::protocol::PeerId;
+use asupersync::net::atp::protocol::{AtpError, AtpOutcome, PeerId, TransportError};
 use asupersync::net::atp::sdk::{
-    AtpSdk, NativeReceiveOutcome, NativeReceiveOutcomeTask, NativeSendProgress,
-    NativeTransferClient, NativeTransferError, SessionConfig,
+    ActiveTransfer, AtpSdk, NativeReceiveOutcome, NativeReceiveOutcomeTask, NativeReceiveTask,
+    NativeSendOperation, NativeSendProgress, NativeTransferClient, NativeTransferError,
+    SessionConfig, TransferId, TransferOptions, TransferPhase, TransferProgress,
 };
 use asupersync::net::atp::transport_common::{FilterRule, FilterSet};
 use asupersync::net::atp::transport_quic::native_link::{QuicClientTls, QuicServerTls};
@@ -29,21 +30,21 @@ use asupersync::net::atp::transport_quic::{
 use asupersync::net::quic_native::handshake_driver::{ATP_QUIC_ALPN, client_config, server_config};
 use asupersync::runtime::{JoinError, RuntimeBuilder};
 use asupersync::types::CancelReason;
-use futures_lite::future::zip;
+use futures_lite::future::{poll_once, zip};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use std::future::Future;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(feature = "zstd")]
 use {
     asupersync::net::atp::sdk::native::NativeUploadOptions,
     asupersync::net::atp::transport_common::CompressionMode,
-    asupersync::net::atp::transport_quic::QuicSendOptions, std::sync::atomic::AtomicBool,
-    std::thread::JoinHandle,
+    asupersync::net::atp::transport_quic::QuicSendOptions,
 };
 
 // Public fixture key, not a production credential. The CA/leaf chain is shared
@@ -1519,27 +1520,40 @@ fn native_sdk_rejected_spawn_retires_sender_and_receiver_admission() {
     });
 }
 
-/// A UDP relay between a native sender and its receiver that counts the
-/// bytes the sender puts on the wire, compressed or not.
-#[cfg(feature = "zstd")]
-struct CountingProxy {
-    addr: std::net::SocketAddr,
+/// A UDP relay between a native sender and its receiver. It counts the bytes
+/// of the sender that it passes on, compressed or not, and keeps packets back
+/// as [`Hold`] says until [`Relay::release`]. What it keeps back is lost, as
+/// on a real network: after the release QUIC has to send it again.
+struct Relay {
+    addr: SocketAddr,
     sent: Arc<AtomicU64>,
+    held: Arc<AtomicU64>,
+    released: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
-#[cfg(feature = "zstd")]
-impl CountingProxy {
-    fn spawn(receiver: std::net::SocketAddr) -> Self {
-        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind counting proxy");
+/// What a [`Relay`] keeps back once `after` bytes of the sender have passed:
+/// the receiver's packets, or everything.
+#[derive(Clone, Copy, Debug)]
+struct Hold {
+    after: u64,
+    replies_only: bool,
+}
+
+impl Relay {
+    fn spawn(receiver: SocketAddr, hold: Option<Hold>) -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind relay");
         socket
             .set_read_timeout(Some(Duration::from_millis(20)))
-            .expect("proxy read timeout");
-        let addr = socket.local_addr().expect("proxy local addr");
+            .expect("relay read timeout");
+        let addr = socket.local_addr().expect("relay local addr");
         let sent = Arc::new(AtomicU64::new(0));
+        let held = Arc::new(AtomicU64::new(0));
+        let released = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
-        let (thread_sent, thread_stop) = (Arc::clone(&sent), Arc::clone(&stop));
+        let (thread_sent, thread_held) = (Arc::clone(&sent), Arc::clone(&held));
+        let (thread_released, thread_stop) = (Arc::clone(&released), Arc::clone(&stop));
         let handle = std::thread::spawn(move || {
             let mut sender = None;
             let mut buf = vec![0_u8; 65_536];
@@ -1547,34 +1561,642 @@ impl CountingProxy {
                 let Ok((len, from)) = socket.recv_from(&mut buf) else {
                     continue;
                 };
-                if from == receiver {
-                    if let Some(sender) = sender {
-                        let _ = socket.send_to(&buf[..len], sender);
-                    }
-                } else {
+                let is_reply = from == receiver;
+                if !is_reply {
                     sender = Some(from);
+                }
+                if hold.is_some_and(|hold| {
+                    !thread_released.load(Ordering::Relaxed)
+                        && thread_sent.load(Ordering::Relaxed) >= hold.after
+                        && (is_reply || !hold.replies_only)
+                }) {
+                    thread_held.fetch_add(1, Ordering::Relaxed);
+                } else if !is_reply {
                     thread_sent.fetch_add(len as u64, Ordering::Relaxed);
                     let _ = socket.send_to(&buf[..len], receiver);
+                } else if let Some(sender) = sender {
+                    let _ = socket.send_to(&buf[..len], sender);
                 }
             }
         });
         Self {
             addr,
             sent,
+            held,
+            released,
             stop,
             handle: Some(handle),
         }
     }
+
+    /// Packets kept back so far.
+    fn held(&self) -> u64 {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::Relaxed);
+    }
 }
 
-#[cfg(feature = "zstd")]
-impl Drop for CountingProxy {
+impl Drop for Relay {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
+}
+
+/// Only a test that hangs meets this limit.
+const HANG: Duration = Duration::from_secs(60);
+
+/// The two handles of the SDK that own a running send.
+#[derive(Clone, Copy, Debug)]
+enum Handle {
+    Operation,
+    Transfer,
+}
+
+/// Where a [`Relay`] holds a send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// No packet of the sender has arrived.
+    Start,
+    /// Part of the file has arrived, and nothing passes in either direction.
+    Midway,
+    /// The receiver has published the whole file. Its receipt does not arrive.
+    Receipt,
+}
+
+impl Stage {
+    const fn hold(self) -> Hold {
+        match self {
+            Self::Start => Hold {
+                after: 0,
+                replies_only: false,
+            },
+            Self::Midway => Hold {
+                after: 256 * 1024,
+                replies_only: false,
+            },
+            // More than the handshake and the manifest, less than the file.
+            Self::Receipt => Hold {
+                after: 64 * 1024,
+                replies_only: true,
+            },
+        }
+    }
+
+    /// A sender counts a byte as queued once the receiver has granted the
+    /// credit for it, at most 4 MiB ahead of what has arrived. So the file
+    /// that is held midway can never be queued as a whole.
+    fn file(self) -> Vec<u8> {
+        let length = match self {
+            Self::Midway => 5 * 1024 * 1024,
+            Self::Start | Self::Receipt => 128 * 1024 + 17,
+        };
+        (0_u8..=250).cycle().take(length).collect()
+    }
+}
+
+/// A transport send behind an [`ActiveTransfer`].
+struct ObservedTransfer {
+    transfer: ActiveTransfer,
+    /// The newest update: the handle gives each one away once.
+    seen: Option<(u64, u64)>,
+    /// What the transport itself returned to the worker.
+    returned: Arc<Mutex<Option<Result<SendReport, NativeTransferError>>>>,
+}
+
+/// A running send behind one of the handles.
+enum Sending {
+    Operation(Box<NativeSendOperation>),
+    Transfer(Box<ObservedTransfer>),
+}
+
+impl Sending {
+    fn open(
+        handle: Handle,
+        cx: &Cx,
+        client: &NativeTransferClient,
+        remote: SocketAddr,
+        source: PathBuf,
+    ) -> Self {
+        let scope = cx.scope();
+        match handle {
+            Handle::Operation => Self::Operation(Box::new(
+                client
+                    .open_send_path(cx, &scope, remote, source)
+                    .expect("admit the send"),
+            )),
+            Handle::Transfer => {
+                let id = TransferId::new("held-send");
+                let returned = Arc::new(Mutex::new(None));
+                let (client, worker_id) = (client.clone(), id.clone());
+                let worker_returned = Arc::clone(&returned);
+                let transfer = ActiveTransfer::spawn_worker(
+                    cx,
+                    &scope,
+                    id,
+                    TransferOptions::default(),
+                    move |child, reporter| async move {
+                        let at = |phase, bytes_transferred, total_bytes| TransferProgress {
+                            transfer_id: worker_id.clone(),
+                            bytes_transferred,
+                            total_bytes,
+                            speed_bytes_per_sec: 0,
+                            eta_ms: None,
+                            phase,
+                            active_paths: 1,
+                            repair_symbols_active: false,
+                        };
+                        let sent = client
+                            .send_path_with_progress(&child, remote, &source, |seen| {
+                                let _ = reporter.report(at(
+                                    TransferPhase::DataTransfer,
+                                    seen.raw_bytes_queued,
+                                    seen.total_raw_bytes,
+                                ));
+                            })
+                            .await;
+                        let outcome = match &sent {
+                            Ok(report) => AtpOutcome::Ok(at(
+                                TransferPhase::Completed,
+                                report.bytes_sent,
+                                report.bytes_sent,
+                            )),
+                            Err(NativeTransferError::Transport(QuicTransportError::Cancelled)) => {
+                                AtpOutcome::Cancelled(
+                                    child.cancel_reason().expect("only a request cancels"),
+                                )
+                            }
+                            // Every other failure here is a peer that has fallen silent.
+                            Err(_) => AtpOutcome::Err(AtpError::Transport(
+                                TransportError::ConnectionTimeout,
+                            )),
+                        };
+                        *worker_returned.lock().unwrap() = Some(sent);
+                        outcome
+                    },
+                )
+                .expect("admit the worker");
+                Self::Transfer(Box::new(ObservedTransfer {
+                    transfer,
+                    seen: None,
+                    returned,
+                }))
+            }
+        }
+    }
+
+    /// The newest counter of queued bytes and the file's size. Afterwards the
+    /// handle has no progress left to give.
+    async fn progress(&mut self) -> Option<(u64, u64)> {
+        match self {
+            Self::Operation(operation) => operation
+                .progress()
+                .map(|seen| (seen.raw_bytes_queued, seen.total_raw_bytes)),
+            Self::Transfer(observed) => {
+                while let Some(Some(update)) =
+                    poll_once(observed.transfer.next_progress_snapshot()).await
+                {
+                    let seen = update.progress;
+                    observed.seen = Some((seen.bytes_transferred, seen.total_bytes));
+                }
+                observed.seen
+            }
+        }
+    }
+
+    /// Whether the handle calls the send over, when asked and when awaited.
+    async fn is_over(&mut self) -> bool {
+        match self {
+            Self::Operation(operation) => {
+                operation.terminal().is_some() || poll_once(operation.finish()).await.is_some()
+            }
+            Self::Transfer(observed) => {
+                observed.transfer.is_complete().await
+                    || poll_once(observed.transfer.wait_for_terminal())
+                        .await
+                        .is_some()
+            }
+        }
+    }
+
+    async fn cancel(&mut self) {
+        match self {
+            Self::Operation(operation) => {
+                let reason = CancelReason::user("cancelled before its receipt");
+                let terminal = operation.cancel_and_wait(reason.clone()).await;
+                match &terminal.join {
+                    Ok(()) => {}
+                    Err(JoinError::Cancelled(actual)) => assert_eq!(actual, &reason),
+                    Err(other) => panic!("a cancelled send ended with {other:?}"),
+                }
+            }
+            Self::Transfer(observed) => {
+                assert!(matches!(
+                    observed.transfer.cancel().await,
+                    AtpOutcome::Ok(())
+                ));
+            }
+        }
+    }
+
+    /// Awaits the end and returns what the transport returned, its error as
+    /// text. The handle itself must report the same kind of end.
+    async fn end(&mut self, cx: &Cx) -> Result<SendReport, String> {
+        let as_text = |returned: &Result<SendReport, NativeTransferError>| match returned {
+            Ok(report) => Ok(report.clone()),
+            Err(error) => Err(error.to_string()),
+        };
+        match self {
+            Self::Operation(operation) => {
+                let terminal = asupersync::time::timeout(cx.now(), HANG, operation.finish())
+                    .await
+                    .expect("the send never ended");
+                let returned = terminal
+                    .outcome
+                    .as_ref()
+                    .expect("the operation keeps what the transport returned");
+                assert!(
+                    returned.is_err() || terminal.join.is_ok(),
+                    "a confirmed send with a failed join: {terminal:?}"
+                );
+                as_text(returned)
+            }
+            Self::Transfer(observed) => {
+                let returned = Arc::clone(&observed.returned);
+                let terminal = asupersync::time::timeout(
+                    cx.now(),
+                    HANG,
+                    observed.transfer.wait_for_terminal(),
+                )
+                .await
+                .expect("the send never ended");
+                let returned = as_text(
+                    returned
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .expect("a terminal transfer whose transport has not returned"),
+                );
+                match (&returned, &terminal.outcome) {
+                    (Ok(report), AtpOutcome::Ok(progress)) => {
+                        assert_eq!(progress.bytes_transferred, report.bytes_sent);
+                    }
+                    (Err(_), AtpOutcome::Err(_) | AtpOutcome::Cancelled(_)) => {}
+                    other => panic!("the handle and its transport disagree: {other:?}"),
+                }
+                returned
+            }
+        }
+    }
+
+    /// The end stays visible, however often the handle is asked and although
+    /// all progress has been taken. `ActiveTransfer` also names it once in a
+    /// last update.
+    async fn assert_end_is_kept(&mut self, cx: &Cx, ended: &Result<SendReport, String>) {
+        for _ in 0..3 {
+            self.progress().await;
+            assert!(self.is_over().await);
+            let again = self.end(cx).await;
+            assert_eq!(format!("{again:?}"), format!("{ended:?}"));
+        }
+        if let Self::Transfer(observed) = self {
+            let last = observed.transfer.next_progress().await;
+            let expected = match ended {
+                Ok(_) => TransferPhase::Completed,
+                Err(error) if error == "transfer cancelled" => TransferPhase::Cancelled,
+                Err(_) => TransferPhase::Failed,
+            };
+            assert_eq!(last.map(|last| last.phase), Some(expected));
+            assert!(observed.transfer.next_progress().await.is_none());
+            assert!(observed.transfer.is_complete().await);
+        }
+    }
+}
+
+/// A real send to a real receiver, through a [`Relay`] that holds it.
+struct HeldSend {
+    name: String,
+    stage: Stage,
+    file: Vec<u8>,
+    destination: PathBuf,
+    sender: NativeTransferClient,
+    sending: Sending,
+    receiver: NativeTransferClient,
+    receive: NativeReceiveTask,
+    relay: Relay,
+    started: Instant,
+}
+
+impl HeldSend {
+    /// Each side gives up once it has heard nothing from the other for `silence`.
+    async fn open(cx: &Cx, handle: Handle, stage: Stage, silence: Duration) -> Self {
+        let root = fixture("held-send");
+        let file = stage.file();
+        let source = root.join("payload.bin");
+        std::fs::write(&source, &file).unwrap();
+        let destination = root.join("received");
+        let limited = |mut config: QuicConfig| {
+            config.chunk_size = 64 * 1024;
+            config.idle_timeout = silence;
+            config
+        };
+        let handshake = Duration::from_secs(20);
+        let sender = native_client(
+            "held-send-sender",
+            limited(sender_config("localhost", handshake)),
+            1,
+        );
+        let receiver = native_client("held-send-receiver", limited(receiver_config(handshake)), 1);
+        let bound = receiver
+            .bind_receiver(
+                cx,
+                "127.0.0.1:0".parse().unwrap(),
+                destination.clone(),
+                QuicReceiveOptions::default(),
+            )
+            .await
+            .expect("bind the receiver");
+        let relay = Relay::spawn(bound.local_addr(), Some(stage.hold()));
+        let receive = bound.spawn(cx, &cx.scope()).expect("admit the receiver");
+        let sending = Sending::open(handle, cx, &sender, relay.addr, source);
+        Self {
+            name: format!("{handle:?}, {stage:?}"),
+            stage,
+            file,
+            destination,
+            sender,
+            sending,
+            receiver,
+            receive,
+            relay,
+            started: Instant::now(),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        u64::try_from(self.file.len()).unwrap()
+    }
+
+    fn is_published(&self) -> bool {
+        std::fs::read(self.destination.join("payload.bin")).is_ok_and(|found| found == self.file)
+    }
+
+    /// Waits until the relay holds the send where its stage says.
+    async fn reached(&mut self, cx: &Cx) {
+        let size = self.size();
+        let mut at_publication = None;
+        loop {
+            let name = &self.name;
+            assert!(!self.sending.is_over().await, "{name}: over too early");
+            let seen = self.sending.progress().await;
+            let held = self.relay.held();
+            assert!(
+                self.started.elapsed() < HANG,
+                "{name}: not reached, progress {seen:?}, {held} packets held"
+            );
+            let there = match self.stage {
+                Stage::Start => held > 0,
+                Stage::Midway => held > 0 && seen.is_some_and(|(queued, _)| queued > 0),
+                // The relay has kept back what the receiver sent after it had published.
+                Stage::Receipt => {
+                    seen == Some((size, size))
+                        && self.is_published()
+                        && held > *at_publication.get_or_insert(held)
+                }
+            };
+            if there {
+                return;
+            }
+            asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+        }
+    }
+
+    /// While the relay holds the send its handle calls it running, however
+    /// often it is asked, with all progress taken and even with a full counter.
+    async fn assert_not_over(&mut self, cx: &Cx) {
+        let size = self.size();
+        for _ in 0..100 {
+            let name = &self.name;
+            assert!(
+                !self.sending.is_over().await,
+                "{name}: called over without a receipt"
+            );
+            let seen = self.sending.progress().await;
+            let fits = match self.stage {
+                Stage::Start => seen.is_none(),
+                Stage::Midway => {
+                    seen.is_some_and(|(queued, total)| queued < total && total == size)
+                }
+                Stage::Receipt => seen == Some((size, size)),
+            };
+            assert!(fits, "{name}: progress {seen:?} of {size}");
+            asupersync::time::sleep(cx.now(), Duration::from_millis(2)).await;
+        }
+        assert_eq!(self.sender.active_transfers(), 1);
+        assert_eq!(self.receiver.active_transfers(), 1);
+    }
+
+    /// Awaits both sides, checks that neither has left anything behind, and
+    /// prints one row.
+    async fn finish(mut self, cx: &Cx) -> (Result<SendReport, String>, Result<(), String>) {
+        let sent = self.sending.end(cx).await;
+        let sender_ms = self.started.elapsed().as_millis();
+        self.sending.assert_end_is_kept(cx, &sent).await;
+        let received = asupersync::time::timeout(cx.now(), HANG, self.receive.join(cx))
+            .await
+            .expect("the receiver never ended");
+        let received = match received {
+            Ok(Ok(report)) => {
+                assert!(report.committed);
+                assert_eq!(report.bytes_received, self.size());
+                assert_content(&report, &self.destination, "payload.bin", &self.file);
+                if let Ok(sent) = &sent {
+                    assert!(sent.receipt.committed && sent.receipt.sha_ok);
+                    assert!(sent.receipt.merkle_ok);
+                    assert_eq!(sent.transfer_id, report.transfer_id);
+                    assert_eq!(sent.receipt.bytes_received, report.bytes_received);
+                }
+                Ok(())
+            }
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+        let left: Vec<_> = std::fs::read_dir(&self.destination)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        println!(
+            "E2E_ROW {}",
+            serde_json::json!({
+                "schema_version": 1,
+                "bead_id": "asupersync-bi2462.54",
+                "scenario_id": "held-send",
+                "step": self.name,
+                "commit": std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned()),
+                "duration_ms": u64::try_from(self.started.elapsed().as_millis()).ok(),
+                "sender_ms": u64::try_from(sender_ms).ok(),
+                "file_bytes": self.size(),
+                "sender_bytes_passed_on": self.relay.sent.load(Ordering::Relaxed),
+                "packets_held": self.relay.held(),
+                "merkle_root": sent.as_ref().ok().map(|report| &report.merkle_root_hex),
+                "sender": sent.as_ref().err().map_or("confirmed", String::as_str),
+                "receiver": received.as_ref().err().map_or("published", String::as_str),
+                "left_in_destination": &left,
+            })
+        );
+        let expected: &[&str] = if received.is_ok() {
+            &["payload.bin"]
+        } else {
+            &[]
+        };
+        assert_eq!(left, expected, "{}: staging was left behind", self.name);
+        assert_eq!(self.sender.active_transfers(), 0);
+        assert_eq!(self.receiver.active_transfers(), 0);
+        (sent, received)
+    }
+}
+
+/// Runs `case` with both handles at once, each in a runtime of its own.
+fn on_both_handles(case: impl Fn(Handle) + Sync) {
+    std::thread::scope(|threads| {
+        for handle in [Handle::Operation, Handle::Transfer] {
+            let case = &case;
+            threads.spawn(move || case(handle));
+        }
+    });
+}
+
+/// Bead asupersync-bi2462.54. Progress is never a result: no handle calls a
+/// send over while its first packet, the middle of its file, or the receipt
+/// for a file that is already published is held back. Once the relay lets go,
+/// the same send ends with the peer's receipt.
+#[test]
+fn native_sdk_a_held_send_is_not_over_until_the_peer_confirms_it() {
+    on_both_handles(|handle| {
+        for (workers, stage) in [(1, Stage::Start), (2, Stage::Midway), (1, Stage::Receipt)] {
+            run_native(workers, async move {
+                let cx = Cx::current().unwrap();
+                let mut send = HeldSend::open(&cx, handle, stage, Duration::from_secs(20)).await;
+                send.reached(&cx).await;
+                send.assert_not_over(&cx).await;
+                send.relay.release();
+                let (sent, received) = send.finish(&cx).await;
+                sent.expect("the receipt arrives after the release");
+                received.expect("the receiver publishes");
+            });
+        }
+    });
+}
+
+/// The older call, which takes the handle, waits for the same end: neither the
+/// emptied queue of updates nor the full counter in the last one is enough.
+#[test]
+fn native_sdk_wait_for_completion_stays_pending_until_the_peer_confirms() {
+    run_native(2, async {
+        let cx = Cx::current().unwrap();
+        let silence = Duration::from_secs(20);
+        let mut send = HeldSend::open(&cx, Handle::Transfer, Stage::Receipt, silence).await;
+        send.reached(&cx).await;
+        let size = send.size();
+        let HeldSend {
+            sending: Sending::Transfer(observed),
+            mut receive,
+            relay,
+            ..
+        } = send
+        else {
+            unreachable!("opened as a transfer");
+        };
+        let mut completion = Box::pin(observed.transfer.wait_for_completion());
+        for _ in 0..100 {
+            let early = poll_once(&mut completion).await;
+            assert!(early.is_none(), "completed without a receipt: {early:?}");
+            asupersync::time::sleep(cx.now(), Duration::from_millis(2)).await;
+        }
+        relay.release();
+        let completed = asupersync::time::timeout(cx.now(), HANG, completion)
+            .await
+            .expect("the transfer never completed")
+            .expect("a completed transfer has a last progress");
+        assert_eq!(completed.phase, TransferPhase::Completed);
+        assert_eq!(completed.bytes_transferred, size);
+        let received = receive.join(&cx).await.unwrap();
+        assert!(received.expect("the receiver publishes").committed);
+    });
+}
+
+/// The receiver has published the file, but its receipt never arrives. The
+/// sender says so once it has heard nothing for its time limit. It neither
+/// reports a success nor waits for ever, and the published file stays.
+#[test]
+fn native_sdk_a_lost_receipt_is_an_error_although_the_file_is_published() {
+    on_both_handles(|handle| {
+        run_native(2, async move {
+            let cx = Cx::current().unwrap();
+            let silence = Duration::from_secs(5);
+            let mut send = HeldSend::open(&cx, handle, Stage::Receipt, silence).await;
+            send.reached(&cx).await;
+            let (sent, received) = send.finish(&cx).await;
+            let error = sent.expect_err("no receipt has arrived");
+            assert!(
+                error.starts_with(
+                    "native QUIC error: transport timeout during receive stream-source proof \
+                     after 5s (source_stream_proof_timeout:"
+                ),
+                "{handle:?}: {error}"
+            );
+            received.expect("the file is published");
+        });
+    });
+}
+
+/// The peer disappears with part of the file. The sender ends with a timeout,
+/// and the receiver leaves no partial file.
+#[test]
+fn native_sdk_a_peer_that_disappears_midway_ends_the_send_with_a_timeout() {
+    on_both_handles(|handle| {
+        run_native(2, async move {
+            let cx = Cx::current().unwrap();
+            let silence = Duration::from_secs(5);
+            let mut send = HeldSend::open(&cx, handle, Stage::Midway, silence).await;
+            send.reached(&cx).await;
+            send.receive
+                .abort_with_reason(CancelReason::user("the peer disappears"));
+            let (sent, received) = send.finish(&cx).await;
+            let error = sent.expect_err("the peer has gone");
+            assert!(
+                error.starts_with("[ASUP-E804] transport timeout during ")
+                    && error.ends_with(" after 5s"),
+                "{handle:?}: {error}"
+            );
+            received.expect_err("the peer was stopped");
+        });
+    });
+}
+
+/// A cancel between the publication and the receipt is neither a success nor
+/// a rollback: the sender ends as cancelled, and the published file stays.
+#[test]
+fn native_sdk_a_cancel_before_the_receipt_is_neither_a_success_nor_a_rollback() {
+    on_both_handles(|handle| {
+        run_native(1, async move {
+            let cx = Cx::current().unwrap();
+            let silence = Duration::from_secs(5);
+            let mut send = HeldSend::open(&cx, handle, Stage::Receipt, silence).await;
+            send.reached(&cx).await;
+            send.sending.cancel().await;
+            let (sent, received) = send.finish(&cx).await;
+            let error = sent.expect_err("cancelled before its receipt");
+            assert_eq!(error, "transfer cancelled", "{handle:?}");
+            received.expect("the file is published");
+        });
+    });
 }
 
 /// How [`counted_transfer`] sends.
@@ -1587,8 +2209,8 @@ enum Route {
     Upload,
 }
 
-/// A transfer from a client made with `options`, through a
-/// [`CountingProxy`]; returns both reports and the sender's wire bytes.
+/// A transfer from a client made with `options`, through a [`Relay`]; returns
+/// both reports and the sender's wire bytes.
 #[cfg(feature = "zstd")]
 async fn counted_transfer(
     source: PathBuf,
@@ -1620,7 +2242,7 @@ async fn counted_transfer(
         )
         .await
         .expect("bind actual receiver before advertising its address");
-    let proxy = CountingProxy::spawn(receiver.local_addr());
+    let proxy = Relay::spawn(receiver.local_addr(), None);
     let progress = Arc::new(Mutex::new(ObservedProgress::default()));
     let observed = Arc::clone(&progress);
     let observe = move |snapshot| observed.lock().unwrap().record(snapshot);
