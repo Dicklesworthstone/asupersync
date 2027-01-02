@@ -1,226 +1,149 @@
-#!/bin/bash
-# ATP Dependency Audit - Release Gate Implementation
-# Ensures no unauthorized external dependencies in ATP/native core
+#!/usr/bin/env bash
+# ATP Dependency Audit: no external QUIC stack and no Tokio runtime below the ATP core.
+#
+# The dependency graph decides, not a search for words in the sources: this crate has modules
+# of its own named h3 and quic. The graph comes from scripts/detect_forbidden_quic_deps.sh.
+#
+# Usage: scripts/dependency_audit.sh [--atp-core-only | --check-quic-deps]
+#   --atp-core-only     leave out the notes about all crates in Cargo.lock and the unsafe code
+#   --check-quic-deps   check the dependency graph only
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+SCOPE=all
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --atp-core-only) SCOPE=core ;;
+        --check-quic-deps) SCOPE=graph ;;
+        --help)
+            sed -n '2,/^$/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
 AUDIT_LOG="${PROJECT_ROOT}/artifacts/dependency_audit_$(date +%Y%m%d_%H%M%S).log"
-
-# Initialize audit log
 mkdir -p "${PROJECT_ROOT}/artifacts"
-echo "ATP Dependency Audit - $(date)" > "$AUDIT_LOG"
-echo "=======================================" >> "$AUDIT_LOG"
+{
+    echo "ATP Dependency Audit - $(date)"
+    echo "======================================="
+} > "$AUDIT_LOG"
 
-# Color codes for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
-# Audit result tracking
+PASSED=0
 VIOLATIONS=0
 WARNINGS=0
 
 log_violation() {
     echo -e "${RED}VIOLATION:${NC} $1" | tee -a "$AUDIT_LOG"
-    ((VIOLATIONS++))
+    VIOLATIONS=$((VIOLATIONS + 1))
 }
 
 log_warning() {
     echo -e "${YELLOW}WARNING:${NC} $1" | tee -a "$AUDIT_LOG"
-    ((WARNINGS++))
+    WARNINGS=$((WARNINGS + 1))
 }
 
 log_success() {
     echo -e "${GREEN}PASS:${NC} $1" | tee -a "$AUDIT_LOG"
+    PASSED=$((PASSED + 1))
 }
-
-echo "Starting ATP dependency audit..." | tee -a "$AUDIT_LOG"
-
-# Check for forbidden external QUIC crates
-echo "\n1. Checking for external QUIC crates..." | tee -a "$AUDIT_LOG"
-
-FORBIDDEN_QUIC_CRATES=(
-    "quinn"
-    "quiche"
-    "quinn-proto"
-    "quinn-udp"
-    "h3"
-    "h3-quinn"
-    "s2n-quic"
-    "msquic"
-    "neqo"
-)
 
 cd "$PROJECT_ROOT"
 
-# Check Cargo.toml files
-for crate_name in "${FORBIDDEN_QUIC_CRATES[@]}"; do
-    if grep -r "^$crate_name\s*=" Cargo.toml Cargo.lock 2>/dev/null; then
-        log_violation "Found forbidden external QUIC crate: $crate_name"
-    fi
-done
+check_dependency_graph() {
+    local output code=0 profile
+    echo "Checking the dependency graph..." | tee -a "$AUDIT_LOG"
+    output="$("$SCRIPT_DIR/detect_forbidden_quic_deps.sh" --audit-only 2>&1)" || code=$?
+    printf '%s\n' "$output" >> "$AUDIT_LOG"
+    while IFS= read -r profile; do
+        log_success "No external QUIC stack and no forbidden runtime in the profile ${profile}"
+    done < <(printf '%s\n' "$output" | sed -n $'s/\x1b\\[[0-9;]*m//g; s/^ *✓ No violations found for //p')
+    case "$code" in
+        0) ;;
+        1)
+            while IFS= read -r profile; do
+                log_violation "$profile"
+            done < <(printf '%s\n' "$output" | sed -n $'s/\x1b\\[[0-9;]*m//g; s/^VIOLATION: //p')
+            # The exit code counts even when no line names a crate.
+            [[ "$VIOLATIONS" -gt 0 ]] || log_violation "the dependency graph holds a forbidden crate"
+            ;;
+        *) log_violation "the dependency graph could not be read (exit code ${code}), see ${AUDIT_LOG}" ;;
+    esac
+}
 
-# Check source code for forbidden imports
-QUIC_IMPORTS=$(find src/ -name "*.rs" -exec grep -l "use.*\(quinn\|quiche\|h3\|s2n_quic\|msquic\|neqo\)" {} \; 2>/dev/null || true)
-if [[ -n "$QUIC_IMPORTS" ]]; then
-    log_violation "Found external QUIC imports in: $QUIC_IMPORTS"
-else
-    log_success "No external QUIC crate dependencies found"
-fi
-
-# Check for forbidden Tokio runtime paths in ATP/native core
-echo "\n2. Checking for Tokio runtime dependencies..." | tee -a "$AUDIT_LOG"
-
-ATP_CORE_DIRS=(
-    "src/net/atp/"
-    "src/atp/"
-    "src/native/"
-)
-
-TOKIO_VIOLATIONS=""
-for dir in "${ATP_CORE_DIRS[@]}"; do
-    if [[ -d "$dir" ]]; then
-        # Check for direct tokio runtime usage
-        TOKIO_USAGE=$(find "$dir" -name "*.rs" -exec grep -l "tokio::runtime\|Runtime::new\|Handle::current" {} \; 2>/dev/null || true)
-        if [[ -n "$TOKIO_USAGE" ]]; then
-            TOKIO_VIOLATIONS="$TOKIO_VIOLATIONS $TOKIO_USAGE"
-        fi
-
-        # Check for tokio feature flags that enable runtime
-        RUNTIME_FEATURES=$(find "$dir" -name "Cargo.toml" -exec grep -l 'tokio.*=.*"rt\|rt-multi-thread"' {} \; 2>/dev/null || true)
-        if [[ -n "$RUNTIME_FEATURES" ]]; then
-            TOKIO_VIOLATIONS="$TOKIO_VIOLATIONS $RUNTIME_FEATURES"
-        fi
-    fi
-done
-
-if [[ -n "$TOKIO_VIOLATIONS" ]]; then
-    log_violation "Found Tokio runtime usage in ATP core: $TOKIO_VIOLATIONS"
-else
-    log_success "No Tokio runtime dependencies in ATP core"
-fi
-
-# Check for approved vs forbidden dependencies
-echo "\n3. Validating dependency whitelist..." | tee -a "$AUDIT_LOG"
-
-# ATP core should only use these approved crates
-APPROVED_DEPS=(
-    "serde"
-    "sha2"
-    "blake3"
-    "hex"
-    "bytes"
-    "futures"
-    "pin-project"
-    "thiserror"
-    "tracing"
-    "uuid"
-    "smallvec"
-    "hashbrown"
-    "parking_lot"
-)
-
-# Extract actual dependencies from Cargo.lock
-if [[ -f "Cargo.lock" ]]; then
-    ACTUAL_DEPS=$(grep "^name = " Cargo.lock | sed 's/name = "\(.*\)"/\1/' | sort -u)
-
-    # Check for unexpected dependencies
-    while IFS= read -r dep; do
-        # Skip internal crates and approved deps
-        if [[ "$dep" == "asupersync"* ]] || [[ " ${APPROVED_DEPS[*]} " =~ " ${dep} " ]]; then
+# Tokio may be a test dependency, but the sources of the ATP core do not use its runtime.
+# src/atp/benchmark is not core: only the opt-in feature benchmark-adapters compiles it.
+check_core_sources() {
+    local dir found=""
+    echo "Checking the sources of the ATP core..." | tee -a "$AUDIT_LOG"
+    for dir in src/net/atp src/atp; do
+        if [[ ! -d "$dir" ]]; then
+            log_violation "the folder ${dir} of the ATP core does not exist"
             continue
         fi
+        found+="$(grep -rlE --include='*.rs' '\btokio::(runtime|spawn|task|net|time|sync|io|fs|process|signal)\b' "$dir" |
+            grep -v '^src/atp/benchmark/' || true) "
+    done
+    if [[ -n "${found// /}" ]]; then
+        log_violation "The ATP core uses the Tokio runtime in: ${found//$'\n'/ }"
+    else
+        log_success "The sources of the ATP core do not use the Tokio runtime"
+    fi
+}
 
-        # Flag potentially problematic dependencies
-        case "$dep" in
-            tokio|async-std|smol|futures-executor)
-                log_warning "Runtime dependency detected: $dep (verify usage is appropriate)"
+# Nothing here fails the audit: other checks own these questions.
+note_all_dependencies() {
+    local crate unsafe_files
+    echo "Notes about all crates and the unsafe code..." | tee -a "$AUDIT_LOG"
+    while IFS= read -r crate; do
+        case "$crate" in
+            tokio | async-std | smol | futures-executor)
+                log_warning "Cargo.lock holds the runtime ${crate}; the dependency graph above shows that production does not use it"
                 ;;
-            openssl|rustls|native-tls)
-                log_warning "TLS dependency detected: $dep (verify not bypassing ATP crypto)"
-                ;;
-            *)
-                # Let other deps pass but log them
-                echo "INFO: External dependency: $dep" >> "$AUDIT_LOG"
+            openssl | rustls | native-tls)
+                log_warning "Cargo.lock holds the TLS crate ${crate}; verify that it does not bypass ATP's own checks"
                 ;;
         esac
-    done <<< "$ACTUAL_DEPS"
-else
-    log_warning "Cargo.lock not found - cannot validate dependency list"
+    done < <(sed -n 's/^name = "\(.*\)"/\1/p' Cargo.lock | sort -u)
+    unsafe_files="$(grep -rlE --include='*.rs' '\b(unsafe|transmute|from_raw|uninitialized)\b' src || true)"
+    printf 'Files with unsafe code or its words:\n%s\n' "$unsafe_files" >> "$AUDIT_LOG"
+    log_warning "$(printf '%s' "$unsafe_files" | grep -c '') files name unsafe code; artifacts/unsafe_boundary_ledger_v1.json reviews it"
+}
+
+check_dependency_graph
+if [[ "$SCOPE" != graph ]]; then
+    check_core_sources
+fi
+if [[ "$SCOPE" == all ]]; then
+    note_all_dependencies
 fi
 
-# Check cross-platform capability requirements
-echo "\n4. Checking cross-platform capabilities..." | tee -a "$AUDIT_LOG"
-
-PLATFORM_FEATURES=(
-    "cfg(unix)"
-    "cfg(windows)"
-    "cfg(target_os"
-)
-
-PLATFORM_CODE=""
-for feature in "${PLATFORM_FEATURES[@]}"; do
-    FEATURE_USAGE=$(find src/ -name "*.rs" -exec grep -l "$feature" {} \; 2>/dev/null || true)
-    if [[ -n "$FEATURE_USAGE" ]]; then
-        PLATFORM_CODE="$PLATFORM_CODE $FEATURE_USAGE"
-    fi
-done
-
-if [[ -n "$PLATFORM_CODE" ]]; then
-    log_success "Platform-specific code found (requires cross-platform testing)"
-    echo "Platform-specific files: $PLATFORM_CODE" >> "$AUDIT_LOG"
-else
-    log_success "No platform-specific code detected"
-fi
-
-# Check for security-sensitive code
-echo "\n5. Security audit..." | tee -a "$AUDIT_LOG"
-
-SECURITY_PATTERNS=(
-    "unsafe"
-    "transmute"
-    "from_raw"
-    "uninitialized"
-)
-
-SECURITY_ISSUES=""
-for pattern in "${SECURITY_PATTERNS[@]}"; do
-    PATTERN_USAGE=$(find src/ -name "*.rs" -exec grep -l "\b$pattern\b" {} \; 2>/dev/null || true)
-    if [[ -n "$PATTERN_USAGE" ]]; then
-        SECURITY_ISSUES="$SECURITY_ISSUES $pattern:($PATTERN_USAGE)"
-    fi
-done
-
-if [[ -n "$SECURITY_ISSUES" ]]; then
-    log_warning "Security-sensitive code found: $SECURITY_ISSUES"
-    echo "Verify all unsafe code has proper justification and review" >> "$AUDIT_LOG"
-else
-    log_success "No security-sensitive patterns detected"
-fi
-
-# Generate audit summary
-echo "\n=======================================" >> "$AUDIT_LOG"
-echo "AUDIT SUMMARY" >> "$AUDIT_LOG"
-echo "=======================================" >> "$AUDIT_LOG"
-echo "Violations: $VIOLATIONS" >> "$AUDIT_LOG"
-echo "Warnings: $WARNINGS" >> "$AUDIT_LOG"
-echo "Audit completed: $(date)" >> "$AUDIT_LOG"
-
-# Final result
-echo ""
-echo "======================================="
-if [[ $VIOLATIONS -eq 0 ]]; then
-    echo -e "${GREEN}DEPENDENCY AUDIT PASSED${NC}"
-    echo "Warnings: $WARNINGS"
-    echo "Full audit log: $AUDIT_LOG"
-    exit 0
-else
-    echo -e "${RED}DEPENDENCY AUDIT FAILED${NC}"
+{
+    echo ""
+    echo "======================================="
+    echo "AUDIT SUMMARY"
+    echo "======================================="
+    echo "Passed: $PASSED"
     echo "Violations: $VIOLATIONS"
     echo "Warnings: $WARNINGS"
-    echo "Full audit log: $AUDIT_LOG"
-    exit 1
+} | tee -a "$AUDIT_LOG"
+echo "Full audit log: $AUDIT_LOG"
+if [[ $VIOLATIONS -eq 0 && $PASSED -gt 0 ]]; then
+    echo -e "${GREEN}DEPENDENCY AUDIT PASSED${NC}"
+    exit 0
 fi
+echo -e "${RED}DEPENDENCY AUDIT FAILED${NC}"
+exit 1

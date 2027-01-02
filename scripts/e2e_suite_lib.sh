@@ -13,6 +13,14 @@ SUITE_TIMEOUT="${SUITE_TIMEOUT:-2340}"
 # Optional fields of e2e-suite-summary-v3 that the functions below fill, as JSON.
 SUITE_FIELDS='{}'
 
+# From 5.1 on, bash writes a here-document or here-string into a pipe before anything reads it,
+# and waits for ever when the pipe has less room than that. It happened on a Mac with many
+# processes. At compatibility level 5.0 bash writes a temporary file. Every script that the
+# suite starts inherits the level.
+if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] > 500)); then
+    export BASH_COMPAT=5.0
+fi
+
 # run_in_time COMMAND [ARGUMENT...]
 #
 # Runs a step with what is left of SUITE_TIMEOUT. Ends with 124 when the time is

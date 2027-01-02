@@ -1,109 +1,52 @@
-#!/bin/bash
-# ATP Release Gates - Master Release Qualification Script
-# Orchestrates all release gates and proof lane validation
+#!/usr/bin/env bash
+# ATP Release Gates: dependencies, platforms, advisories, documentation, performance and the
+# proof lanes, one gate each.
+#
+# Only a run without a mode can approve a release, and only when every gate ran, passed and
+# counted at least one check. scripts/release_gate_lib.sh holds that rule and runs the gates.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
-GATE_LOG="${PROJECT_ROOT}/artifacts/release_gates_$(date +%Y%m%d_%H%M%S).log"
-
-# Color codes
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-NC='\033[0m'
-
-# Gate tracking
-GATES_PASSED=0
-GATES_FAILED=0
-GATES_SKIPPED=0
-
-log_gate() {
-    local status="$1"
-    local gate="$2"
-    local message="$3"
-
-    case "$status" in
-        PASS)
-            echo -e "${GREEN}[PASS]${NC} $gate: $message" | tee -a "$GATE_LOG"
-            ((GATES_PASSED++))
-            ;;
-        FAIL)
-            echo -e "${RED}[FAIL]${NC} $gate: $message" | tee -a "$GATE_LOG"
-            ((GATES_FAILED++))
-            ;;
-        SKIP)
-            echo -e "${YELLOW}[SKIP]${NC} $gate: $message" | tee -a "$GATE_LOG"
-            ((GATES_SKIPPED++))
-            ;;
-        INFO)
-            echo -e "${BLUE}[INFO]${NC} $gate: $message" | tee -a "$GATE_LOG"
-            ;;
-    esac
-}
-
-print_banner() {
-    echo -e "${CYAN}"
-    echo "=========================================="
-    echo "   ATP RELEASE GATES VALIDATION"
-    echo "=========================================="
-    echo -e "${NC}"
-}
+source "${SCRIPT_DIR}/e2e_suite_lib.sh"
+source "${SCRIPT_DIR}/release_gate_lib.sh"
 
 usage() {
-    echo "Usage: $0 [OPTIONS]"
-    echo ""
-    echo "Validate ATP release gates and proof lane requirements."
-    echo ""
-    echo "Options:"
-    echo "  --proof-lanes-only    Run only proof lane validation"
-    echo "  --dependency-only     Run only dependency audit"
-    echo "  --platform-only       Run only cross-platform tests"
-    echo "  --quick              Skip long-running tests"
-    echo "  --verbose            Enable verbose output"
-    echo "  --help               Show this help message"
-    echo ""
-    echo "Gate Categories:"
-    echo "  1. Dependency Audit   - Validate no forbidden dependencies"
-    echo "  2. Cross-Platform     - Verify platform compatibility"
-    echo "  3. Proof Lanes        - Execute complete proof lane matrix"
-    echo "  4. Security           - Security validation checks"
-    echo "  5. Documentation      - Documentation completeness"
-    echo "  6. Performance        - Performance regression checks"
+    cat << 'USAGE'
+Usage: scripts/atp_release_gates.sh [OPTIONS]
+
+Runs the ATP release gates on the commit E2E_BASE (default: HEAD). Cargo runs on RCH workers.
+Without a mode it runs all gates and can approve a release.
+
+Modes, which leave gates out and never approve:
+  --proof-lanes-only    Run only the proof lanes
+  --dependency-only     Run only the dependency audit
+  --platform-only       Run only the cross-platform test
+  --quick               Leave out the two benchmark gates
+
+Options:
+  --dry-run             Print the commands and run nothing
+  --parallel            Start all commands at once
+  --verbose             Print the end of the log of each gate that did not pass
+  --help                Show this help
+
+Exit code: 0 when all gates of the mode passed, 1 when one did not. An approval is the line
+"Release APPROVED" and "approved": true in artifacts/atp_release_gates/<run>/report.json.
+USAGE
 }
 
-# Parse command line options
-PROOF_LANES_ONLY=false
-DEPENDENCY_ONLY=false
-PLATFORM_ONLY=false
-QUICK_MODE=false
-VERBOSE=false
-
 while [[ $# -gt 0 ]]; do
-    case $1 in
-        --proof-lanes-only)
-            PROOF_LANES_ONLY=true
-            shift
+    case "$1" in
+        --proof-lanes-only | --dependency-only | --platform-only | --quick)
+            if [[ -n "$GATE_MODE" ]]; then
+                echo "Error: Only one mode can be specified" >&2
+                exit 2
+            fi
+            GATE_MODE="${1#--}"
             ;;
-        --dependency-only)
-            DEPENDENCY_ONLY=true
-            shift
-            ;;
-        --platform-only)
-            PLATFORM_ONLY=true
-            shift
-            ;;
-        --quick)
-            QUICK_MODE=true
-            shift
-            ;;
-        --verbose)
-            VERBOSE=true
-            shift
-            ;;
+        --dry-run) GATE_DRY_RUN=true ;;
+        --parallel) GATE_PARALLEL=true ;;
+        --verbose) GATE_VERBOSE=true ;;
         --help)
             usage
             exit 0
@@ -111,268 +54,78 @@ while [[ $# -gt 0 ]]; do
         *)
             echo "Unknown option: $1" >&2
             usage >&2
-            exit 1
+            exit 2
             ;;
     esac
+    shift
 done
+GATE_MODE="${GATE_MODE:-full}"
 
-# Initialize gate log
-mkdir -p "${PROJECT_ROOT}/artifacts"
-{
-    echo "ATP Release Gates Validation"
-    echo "Started: $(date)"
-    echo "Working Directory: $PROJECT_ROOT"
-    echo "Git Commit: $(git rev-parse HEAD 2>/dev/null || echo 'N/A')"
-    echo "=========================================="
-} > "$GATE_LOG"
+dependency_gate() {
+    gate DEPENDENCY-AUDIT required "" script scripts/dependency_audit.sh
+}
 
-run_dependency_audit() {
-    log_gate INFO "DEPENDENCY-AUDIT" "Starting dependency audit..."
+platform_gate() {
+    gate CROSS-PLATFORM required "" script scripts/cross_platform_test.sh
+}
 
-    if [[ -x "$SCRIPT_DIR/dependency_audit.sh" ]]; then
-        if "$SCRIPT_DIR/dependency_audit.sh" >>"$GATE_LOG" 2>&1; then
-            log_gate PASS "DEPENDENCY-AUDIT" "All dependency checks passed"
-        else
-            log_gate FAIL "DEPENDENCY-AUDIT" "Dependency violations found - check audit log"
+other_gates() {
+    # Ends with 75 when cargo-audit or cargo-deny is missing or has another version.
+    gate SECURITY required "" script scripts/ci/audit_dependencies.sh run
+    gate DOCUMENTS required "" files README.md CONTRIBUTING.md docs/ATP_PROOF_LANE_MANIFEST.md \
+        docs/ATP_GOVERNANCE_V2.md
+    gate DOCUMENTATION-TESTS required "" doc
+}
+
+proof_lanes() {
+    # Ignored: two tests that others start as processes of their own.
+    gate LANE-quic_conformance required "" test quic_frame_codec_wire_conformance \
+        quic_datagram_frame_rfc9221_wire_conformance quic_native_handshake_udp_loopback=1 quic_h3_wire_e2e=1
+    gate LANE-atp_protocol_codec required "" unit atp::protocol
+    gate LANE-manifest_merkle required "" unit atp::manifest
+    gate LANE-crash_safety required "" test atp_checkpoint_recovery atp_receiver_journal
+    gate LANE-resume_transfer required "" test atp_live_resume atp_resume_service
+    gate LANE-path_graph required "" unit atp::path
+    gate LANE-relay_forwarding required "" unit atp::relay
+    # Ignored: regenerate_goldens, which writes files, and test_performance_regression.
+    gate LANE-raptorq_repair required "" unit raptorq 2
+    gate LANE-lab_scenarios required "" unit lab::scenario
+    gate LANE-deterministic_replay required "" unit lab::replay
+    gate LANE-cli_ux required "" test atp_cli_journey
+    gate LANE-daemon_shutdown required "" test atp_daemon_signal_shutdown
+    gate LANE-security_validation required "" test atpd_live_cli
+}
+
+benchmark_lane() {
+    gate LANE-benchmarks required "" bench atp_lab_benchmarks --test
+}
+
+if [[ "$GATE_MODE" == full ]]; then
+    GATE_FULL=true
+fi
+gates_begin atp_release_gates
+case "$GATE_MODE" in
+    dependency-only) dependency_gate ;;
+    platform-only) platform_gate ;;
+    proof-lanes-only)
+        proof_lanes
+        benchmark_lane
+        ;;
+    full | quick)
+        dependency_gate
+        platform_gate
+        other_gates
+        proof_lanes
+        if [[ "$GATE_MODE" == full ]]; then
+            benchmark_lane
+            gate PERFORMANCE required "" bench atp_j5_workflows_bench
         fi
-    else
-        log_gate FAIL "DEPENDENCY-AUDIT" "dependency_audit.sh script not found or not executable"
-    fi
-}
-
-run_cross_platform_tests() {
-    log_gate INFO "CROSS-PLATFORM" "Starting cross-platform compatibility tests..."
-
-    if [[ -x "$SCRIPT_DIR/cross_platform_test.sh" ]]; then
-        if "$SCRIPT_DIR/cross_platform_test.sh" >>"$GATE_LOG" 2>&1; then
-            log_gate PASS "CROSS-PLATFORM" "Platform compatibility validated"
-        else
-            log_gate FAIL "CROSS-PLATFORM" "Platform compatibility issues found"
-        fi
-    else
-        log_gate FAIL "CROSS-PLATFORM" "cross_platform_test.sh script not found or not executable"
-    fi
-}
-
-run_proof_lanes() {
-    log_gate INFO "PROOF-LANES" "Starting proof lane matrix execution..."
-
-    cd "$PROJECT_ROOT"
-
-    local proof_lanes=(
-        "quic_conformance:QUIC Conformance"
-        "atp_protocol_codec:ATP Protocol Codec"
-        "manifest_merkle:Manifest/Merkle Integrity"
-        "crash_safety:Disk Crash Safety"
-        "resume_transfer:Resume Capability"
-        "path_graph:Path Graph Verification"
-        "relay_forwarding:Relay Forwarding"
-        "raptorq_repair:RaptorQ Repair"
-        "lab_scenarios:Lab Scenarios"
-        "deterministic_replay:Deterministic Replay"
-        "cli_ux:CLI User Experience"
-        "daemon_shutdown:Daemon Shutdown"
-        "benchmarks:Performance Benchmarks"
-        "security_validation:Security Validation"
-    )
-
-    local lane_failures=0
-
-    for lane_spec in "${proof_lanes[@]}"; do
-        local lane_name="${lane_spec%%:*}"
-        local lane_desc="${lane_spec#*:}"
-
-        log_gate INFO "PROOF-LANE-$lane_name" "Executing $lane_desc..."
-
-        # Check if specific test exists, otherwise skip
-        local test_command=""
-        case "$lane_name" in
-            quic_conformance)
-                test_command="cargo test --test quic_conformance"
-                ;;
-            atp_protocol_codec)
-                test_command="cargo test --test atp_protocol_codec"
-                ;;
-            manifest_merkle)
-                test_command="cargo test --test manifest_merkle"
-                ;;
-            crash_safety)
-                test_command="cargo test --test crash_safety"
-                ;;
-            resume_transfer)
-                test_command="cargo test --test resume_transfer"
-                ;;
-            cli_ux)
-                test_command="cargo test --test cli_ux"
-                ;;
-            benchmarks)
-                if [[ "$QUICK_MODE" == "true" ]]; then
-                    log_gate SKIP "PROOF-LANE-$lane_name" "Skipped in quick mode"
-                    continue
-                fi
-                test_command="cargo test --test benchmarks"
-                ;;
-            *)
-                # For now, use general test pattern
-                test_command="cargo test --lib $(echo "$lane_name" | tr '_' '-')"
-                ;;
-        esac
-
-        if [[ -n "$test_command" ]]; then
-            if timeout 1800 $test_command >>"$GATE_LOG" 2>&1; then
-                log_gate PASS "PROOF-LANE-$lane_name" "$lane_desc completed successfully"
-            else
-                log_gate FAIL "PROOF-LANE-$lane_name" "$lane_desc failed - generating replay artifacts"
-
-                # Generate replay artifacts for failed proof lanes
-                if [[ -x "$SCRIPT_DIR/generate_replay_artifacts.sh" ]]; then
-                    "$SCRIPT_DIR/generate_replay_artifacts.sh" -t "proof_lane_${lane_name}" proof-lane "$test_command" >>"$GATE_LOG" 2>&1 || true
-                fi
-
-                ((lane_failures++))
-            fi
-        else
-            log_gate SKIP "PROOF-LANE-$lane_name" "Test command not defined"
-        fi
-    done
-
-    if [[ $lane_failures -eq 0 ]]; then
-        log_gate PASS "PROOF-LANES" "All proof lanes passed"
-    else
-        log_gate FAIL "PROOF-LANES" "$lane_failures proof lanes failed"
-    fi
-}
-
-run_security_checks() {
-    log_gate INFO "SECURITY" "Starting security validation..."
-
-    cd "$PROJECT_ROOT"
-
-    # Check for unsafe code that needs review
-    local unsafe_count
-    unsafe_count=$(find src/ -name "*.rs" -exec grep -c "unsafe" {} \; 2>/dev/null | awk '{sum += $1} END {print sum+0}')
-
-    if [[ $unsafe_count -gt 0 ]]; then
-        log_gate INFO "SECURITY" "Found $unsafe_count unsafe blocks - ensure all have proper justification"
-    fi
-
-    # Run cargo audit if available
-    if command -v cargo-audit >/dev/null; then
-        if cargo audit >>"$GATE_LOG" 2>&1; then
-            log_gate PASS "SECURITY" "No known vulnerabilities in dependencies"
-        else
-            log_gate FAIL "SECURITY" "Security vulnerabilities found in dependencies"
-        fi
-    else
-        log_gate SKIP "SECURITY" "cargo-audit not available"
-    fi
-
-    log_gate PASS "SECURITY" "Security validation completed"
-}
-
-run_documentation_checks() {
-    log_gate INFO "DOCUMENTATION" "Validating documentation completeness..."
-
-    cd "$PROJECT_ROOT"
-
-    # Check for required documentation files
-    local required_docs=(
-        "README.md"
-        "CONTRIBUTING.md"
-        "artifacts/ATP_PROOF_LANE_MANIFEST.md"
-        "artifacts/ATP_GOVERNANCE.md"
-    )
-
-    local missing_docs=0
-    for doc in "${required_docs[@]}"; do
-        if [[ -f "$doc" ]]; then
-            log_gate PASS "DOCUMENTATION" "Found required document: $doc"
-        else
-            log_gate FAIL "DOCUMENTATION" "Missing required document: $doc"
-            ((missing_docs++))
-        fi
-    done
-
-    # Check documentation tests
-    if cargo test --doc >>"$GATE_LOG" 2>&1; then
-        log_gate PASS "DOCUMENTATION" "All documentation tests passed"
-    else
-        log_gate FAIL "DOCUMENTATION" "Documentation tests failed"
-        ((missing_docs++))
-    fi
-
-    if [[ $missing_docs -eq 0 ]]; then
-        log_gate PASS "DOCUMENTATION" "Documentation validation completed"
-    else
-        log_gate FAIL "DOCUMENTATION" "$missing_docs documentation issues found"
-    fi
-}
-
-run_performance_checks() {
-    if [[ "$QUICK_MODE" == "true" ]]; then
-        log_gate SKIP "PERFORMANCE" "Skipped in quick mode"
-        return
-    fi
-
-    log_gate INFO "PERFORMANCE" "Running performance regression checks..."
-
-    cd "$PROJECT_ROOT"
-
-    # Basic performance smoke test
-    if cargo test --release --test benchmarks >>"$GATE_LOG" 2>&1; then
-        log_gate PASS "PERFORMANCE" "Performance tests passed"
-    else
-        log_gate FAIL "PERFORMANCE" "Performance regression detected"
-    fi
-}
-
-# Main execution logic
-main() {
-    print_banner
-
-    log_gate INFO "RELEASE-GATES" "Starting ATP release gate validation"
-
-    if [[ "$DEPENDENCY_ONLY" == "true" ]]; then
-        run_dependency_audit
-    elif [[ "$PLATFORM_ONLY" == "true" ]]; then
-        run_cross_platform_tests
-    elif [[ "$PROOF_LANES_ONLY" == "true" ]]; then
-        run_proof_lanes
-    else
-        # Run all gates in order
-        run_dependency_audit
-        run_cross_platform_tests
-        run_security_checks
-        run_documentation_checks
-        run_performance_checks
-        run_proof_lanes
-    fi
-
-    # Generate final summary
-    echo "" | tee -a "$GATE_LOG"
-    echo "==========================================" | tee -a "$GATE_LOG"
-    echo "RELEASE GATES SUMMARY" | tee -a "$GATE_LOG"
-    echo "==========================================" | tee -a "$GATE_LOG"
-    echo "Passed: $GATES_PASSED" | tee -a "$GATE_LOG"
-    echo "Failed: $GATES_FAILED" | tee -a "$GATE_LOG"
-    echo "Skipped: $GATES_SKIPPED" | tee -a "$GATE_LOG"
-    echo "Completed: $(date)" | tee -a "$GATE_LOG"
-    echo "" | tee -a "$GATE_LOG"
-
-    if [[ $GATES_FAILED -eq 0 ]]; then
-        echo -e "${GREEN}🎉 ATP RELEASE GATES: ALL PASSED${NC}"
-        echo -e "${GREEN}ATP is ready for release${NC}"
-        echo -e "${BLUE}Full gate log: $GATE_LOG${NC}"
-        exit 0
-    else
-        echo -e "${RED}❌ ATP RELEASE GATES: $GATES_FAILED FAILURES${NC}"
-        echo -e "${RED}ATP is NOT ready for release${NC}"
-        echo -e "${BLUE}Full gate log: $GATE_LOG${NC}"
-        echo ""
-        echo "Fix all failing gates before proceeding with release."
-        exit 1
-    fi
-}
-
-# Execute main function
-main "$@"
+        ;;
+esac
+gates_run
+code=0
+gates_report || code=$?
+if [[ "$code" -ne 0 ]]; then
+    echo "To record a replay of a failed command: scripts/generate_replay_artifacts.sh proof-lane '<command>'"
+fi
+exit "$code"

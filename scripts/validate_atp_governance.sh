@@ -29,15 +29,15 @@ log_check() {
     case "$status" in
         PASS)
             echo -e "${GREEN}[PASS]${NC} $check: $message" | tee -a "$VALIDATION_LOG"
-            ((CHECKS_PASSED++))
+            CHECKS_PASSED=$((CHECKS_PASSED + 1))
             ;;
         FAIL)
             echo -e "${RED}[FAIL]${NC} $check: $message" | tee -a "$VALIDATION_LOG"
-            ((CHECKS_FAILED++))
+            CHECKS_FAILED=$((CHECKS_FAILED + 1))
             ;;
         WARN)
             echo -e "${YELLOW}[WARN]${NC} $check: $message" | tee -a "$VALIDATION_LOG"
-            ((WARNINGS++))
+            WARNINGS=$((WARNINGS + 1))
             ;;
         INFO)
             echo -e "${BLUE}[INFO]${NC} $check: $message" | tee -a "$VALIDATION_LOG"
@@ -81,16 +81,16 @@ validate_architecture_docs() {
     local components_implemented=0
 
     # Count documented components
-    if grep -q "ATP Workflows" "$arch_doc"; then ((components_documented++)); fi
-    if grep -q "ATP Command Tree" "$arch_doc"; then ((components_documented++)); fi
-    if grep -q "ATPD Daemon" "$arch_doc"; then ((components_documented++)); fi
-    if grep -q "Object Graph" "$arch_doc"; then ((components_documented++)); fi
+    if grep -q "ATP Workflows" "$arch_doc"; then components_documented=$((components_documented + 1)); fi
+    if grep -q "ATP Command Tree" "$arch_doc"; then components_documented=$((components_documented + 1)); fi
+    if grep -q "ATPD Daemon" "$arch_doc"; then components_documented=$((components_documented + 1)); fi
+    if grep -q "Object Graph" "$arch_doc"; then components_documented=$((components_documented + 1)); fi
 
     # Count implemented components
-    if [[ -f "$PROJECT_ROOT/src/cli/atp_workflows.rs" ]]; then ((components_implemented++)); fi
-    if [[ -f "$PROJECT_ROOT/src/cli/atp_command_tree.rs" ]]; then ((components_implemented++)); fi
-    if [[ -f "$PROJECT_ROOT/src/bin/atpd.rs" ]]; then ((components_implemented++)); fi
-    if find "$PROJECT_ROOT/src" -name "*object*" -type f | grep -q .; then ((components_implemented++)); fi
+    if [[ -f "$PROJECT_ROOT/src/cli/atp_workflows.rs" ]]; then components_implemented=$((components_implemented + 1)); fi
+    if [[ -f "$PROJECT_ROOT/src/cli/atp_command_tree.rs" ]]; then components_implemented=$((components_implemented + 1)); fi
+    if [[ -f "$PROJECT_ROOT/src/bin/atpd.rs" ]]; then components_implemented=$((components_implemented + 1)); fi
+    if find "$PROJECT_ROOT/src" -name "*object*" -type f | grep -q .; then components_implemented=$((components_implemented + 1)); fi
 
     if [[ $components_documented -eq $components_implemented ]]; then
         log_check "PASS" "arch_docs" "Component documentation aligned with implementation ($components_documented components)"
@@ -103,7 +103,7 @@ validate_architecture_docs() {
 validate_proof_lane_manifest() {
     log_check "INFO" "proof_lanes" "Validating proof lane manifest completeness"
 
-    local manifest_file="${PROJECT_ROOT}/artifacts/ATP_PROOF_LANE_MANIFEST.md"
+    local manifest_file="${PROJECT_ROOT}/docs/ATP_PROOF_LANE_MANIFEST.md"
     if [[ ! -f "$manifest_file" ]]; then
         log_check "FAIL" "proof_lanes" "Proof lane manifest missing: $manifest_file"
         return
@@ -121,7 +121,7 @@ validate_proof_lane_manifest() {
     local sections_found=0
     for section in "${required_sections[@]}"; do
         if grep -q "$section" "$manifest_file"; then
-            ((sections_found++))
+            sections_found=$((sections_found + 1))
         else
             log_check "WARN" "proof_lanes" "Missing section: $section"
         fi
@@ -240,7 +240,7 @@ validate_governance_docs() {
         local gov_sections_found=0
         for section in "${required_gov_sections[@]}"; do
             if grep -q "$section" "$governance_doc"; then
-                ((gov_sections_found++))
+                gov_sections_found=$((gov_sections_found + 1))
             else
                 log_check "WARN" "governance" "Missing governance section: $section"
             fi
@@ -283,10 +283,10 @@ validate_bead_integration() {
     # Check for bead creation in failure scenarios
     local scripts_with_bead_creation=0
     if grep -q "br create" "${PROJECT_ROOT}/scripts/atp_dogfood_coordinator.sh" 2>/dev/null; then
-        ((scripts_with_bead_creation++))
+        scripts_with_bead_creation=$((scripts_with_bead_creation + 1))
     fi
     if grep -q "br create" "${PROJECT_ROOT}/scripts/atp_enhanced_release_gates.sh" 2>/dev/null; then
-        ((scripts_with_bead_creation++))
+        scripts_with_bead_creation=$((scripts_with_bead_creation + 1))
     fi
 
     if [[ $scripts_with_bead_creation -gt 0 ]]; then
@@ -306,16 +306,17 @@ validate_implementation_completeness() {
 
     # 1. ATP architecture docs from reality
     if [[ -f "${PROJECT_ROOT}/docs/ATP_ARCHITECTURE.md" ]]; then
-        ((criteria_met++))
+        criteria_met=$((criteria_met + 1))
         log_check "PASS" "completeness" "✓ Architecture docs generated from implementation reality"
     else
         log_check "FAIL" "completeness" "✗ Architecture docs missing"
     fi
 
     # 2. Proof lane manifest mapping
-    if [[ -f "${PROJECT_ROOT}/artifacts/ATP_PROOF_LANE_MANIFEST.md" ]] &&
-       grep -q "Command.*Guarantee" "${PROJECT_ROOT}/artifacts/ATP_PROOF_LANE_MANIFEST.md"; then
-        ((criteria_met++))
+    local manifest_file="${PROJECT_ROOT}/docs/ATP_PROOF_LANE_MANIFEST.md"
+    if [[ "$(count_matches -F '**Command**' "$manifest_file")" -gt 0 &&
+        "$(count_matches -F '**Command**' "$manifest_file")" -eq "$(count_matches -F '**Guarantee**' "$manifest_file")" ]]; then
+        criteria_met=$((criteria_met + 1))
         log_check "PASS" "completeness" "✓ Proof lane manifest maps tests to guarantees"
     else
         log_check "FAIL" "completeness" "✗ Proof lane manifest incomplete"
@@ -323,7 +324,7 @@ validate_implementation_completeness() {
 
     # 3. CI or local dogfood uses ATP (from ATP-M2)
     if [[ -x "${PROJECT_ROOT}/scripts/atp_dogfood_coordinator.sh" ]]; then
-        ((criteria_met++))
+        criteria_met=$((criteria_met + 1))
         log_check "PASS" "completeness" "✓ ATP dogfood for real artifact flows implemented"
     else
         log_check "FAIL" "completeness" "✗ ATP dogfooding missing"
@@ -332,7 +333,7 @@ validate_implementation_completeness() {
     # 4. Release gates with dependencies/tokio/replay/benchmarks
     if [[ -x "${PROJECT_ROOT}/scripts/atp_enhanced_release_gates.sh" ]] &&
        grep -q "dependency.*audit\|tokio\|deterministic\|benchmark" "${PROJECT_ROOT}/scripts/atp_enhanced_release_gates.sh"; then
-        ((criteria_met++))
+        criteria_met=$((criteria_met + 1))
         log_check "PASS" "completeness" "✓ Release gates include ATP-specific requirements"
     else
         log_check "FAIL" "completeness" "✗ Enhanced release gates incomplete"
@@ -341,7 +342,7 @@ validate_implementation_completeness() {
     # 5. Future planning in beads not prose
     if [[ -f "${PROJECT_ROOT}/docs/ATP_GOVERNANCE_V2.md" ]] &&
        grep -q "bead.*planning\|bead.*track" "${PROJECT_ROOT}/docs/ATP_GOVERNANCE_V2.md"; then
-        ((criteria_met++))
+        criteria_met=$((criteria_met + 1))
         log_check "PASS" "completeness" "✓ Governance ensures bead-driven planning updates"
     else
         log_check "FAIL" "completeness" "✗ Bead-driven planning governance incomplete"
@@ -373,7 +374,7 @@ generate_validation_report() {
     local report_file="${PROJECT_ROOT}/artifacts/atp_governance_validation_$(date +%Y%m%d_%H%M%S).json"
     cat > "$report_file" << EOF
 {
-  "validation_timestamp": "$(date -u --iso-8601=seconds)",
+  "validation_timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "commit_hash": "$(git rev-parse HEAD)",
   "results": {
     "passed": $CHECKS_PASSED,

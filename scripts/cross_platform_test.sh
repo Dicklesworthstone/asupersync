@@ -1,11 +1,16 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ATP Cross-Platform Capability Test
 # Validates ATP behavior consistency across supported platforms
+#
+# Cargo runs on RCH workers, on the commit E2E_BASE (default: HEAD). `Passed`, `Skipped` and
+# `Failed` count these runs only. What this host itself can do is noted beside them.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+source "${SCRIPT_DIR}/e2e_suite_lib.sh"
+suite_select_commit "$PROJECT_ROOT"
 TEST_LOG="${PROJECT_ROOT}/artifacts/cross_platform_test_$(date +%Y%m%d_%H%M%S).log"
 
 # Initialize test log
@@ -44,8 +49,18 @@ log_info() {
     echo -e "${BLUE}INFO:${NC} $1" | tee -a "$TEST_LOG"
 }
 
+# What this host can do says nothing about ATP, so it does not count.
+log_probe() {
+    echo -e "${BLUE}HOST:${NC} $1" | tee -a "$TEST_LOG"
+}
+
 cargo_target_dir() {
-    printf '%s' "${CARGO_TARGET_DIR:-${PROJECT_ROOT}/target/cross_platform_cargo}"
+    printf '%s' "${CARGO_TARGET_DIR:-${RCH_TARGET_BASE:-${TMPDIR:-/tmp}}/rch_target_cross_platform}"
+}
+
+remote_cargo() {
+    env RCH_REQUIRE_REMOTE=1 rch exec "${SUITE_SOURCE[@]}" -- \
+        env "CARGO_TARGET_DIR=$(cargo_target_dir)" cargo "$@"
 }
 
 run_cargo_check() {
@@ -53,8 +68,16 @@ run_cargo_check() {
     shift
 
     log_info "Running cargo check: $label"
-    if CARGO_TARGET_DIR="$(cargo_target_dir)" cargo check "$@" >> "$TEST_LOG" 2>&1; then
+    local cargo_output lacks
+    if cargo_output="$(remote_cargo check "$@" 2>&1)"; then
+        printf '%s\n' "$cargo_output" >> "$TEST_LOG"
         log_pass "$label compiles"
+        return
+    fi
+    printf '%s\n' "$cargo_output" >> "$TEST_LOG"
+    lacks="$(grep -m 1 -oE 'target may not be installed|failed to find tool "[^"]+"' <<< "$cargo_output")" || true
+    if [[ -n "$lacks" ]]; then
+        log_skip "$label: the worker cannot build it: $lacks"
     else
         log_failure "$label compilation failed"
     fi
@@ -66,7 +89,7 @@ run_cargo_test() {
 
     log_info "Running cargo test: $label"
     local cargo_output
-    if cargo_output="$(CARGO_TARGET_DIR="$(cargo_target_dir)" cargo test "$@" 2>&1)"; then
+    if cargo_output="$(remote_cargo test "$@" 2>&1)"; then
         printf '%s\n' "$cargo_output" >> "$TEST_LOG"
         if grep -Eq "running 0 tests|0 passed; 0 failed; 0 ignored; .* filtered out" <<< "$cargo_output"; then
             log_failure "$label ran zero tests"
@@ -114,31 +137,31 @@ test_filesystem_caps() {
     # Test sparse file support
     if command -v fallocate >/dev/null 2>&1; then
         if fallocate -l 1G "$test_dir/sparse_test" 2>/dev/null; then
-            log_pass "Sparse file support available"
+            log_probe "Sparse file support available"
         else
-            log_skip "Sparse file support not available"
+            log_probe "Sparse file support not available"
         fi
     else
-        log_skip "fallocate not available for sparse file test"
+        log_probe "fallocate not available for sparse file test"
     fi
 
     # Test symlink support
-    if ln -s "target" "$test_dir/symlink_test" 2>/dev/null; then
-        log_pass "Symlink support available"
+    if [[ -L "$test_dir/symlink_test" ]] || ln -s "target" "$test_dir/symlink_test" 2>/dev/null; then
+        log_probe "Symlink support available"
     else
-        log_skip "Symlink support not available"
+        log_probe "Symlink support not available"
     fi
 
     # Test extended attributes
     if command -v setfattr >/dev/null 2>&1; then
         touch "$test_dir/xattr_test"
         if setfattr -n user.test -v "value" "$test_dir/xattr_test" 2>/dev/null; then
-            log_pass "Extended attributes support available"
+            log_probe "Extended attributes support available"
         else
-            log_skip "Extended attributes not available"
+            log_probe "Extended attributes not available"
         fi
     else
-        log_skip "Extended attributes tools not available"
+        log_probe "Extended attributes tools not available"
     fi
 
     log_info "Filesystem probe artifacts retained under $test_dir"
@@ -150,9 +173,9 @@ test_network_caps() {
 
     # Test IPv6 support
     if ping6 -c 1 ::1 >/dev/null 2>&1; then
-        log_pass "IPv6 support available"
+        log_probe "IPv6 support available"
     else
-        log_skip "IPv6 not available"
+        log_probe "IPv6 not available"
     fi
 
     # Test UDP socket binding
@@ -162,12 +185,12 @@ test_network_caps() {
             sleep 0.1
             kill $nc_pid 2>/dev/null || true
             wait $nc_pid 2>/dev/null || true
-            log_pass "UDP socket binding available"
+            log_probe "UDP socket binding available"
         else
-            log_skip "UDP socket binding test failed"
+            log_probe "UDP socket binding test failed"
         fi
     else
-        log_skip "netcat not available for network testing"
+        log_probe "netcat not available for network testing"
     fi
 
     # Test SO_REUSEPORT with the canonical Rust coverage instead of a shell stub.
@@ -183,6 +206,7 @@ test_network_caps() {
         macos)
             run_cargo_test \
                 "SO_REUSEPORT Unix socket option" \
+                --target aarch64-apple-darwin \
                 --lib \
                 net::tcp::socket::tests::test_listen_with_reuseport \
                 -- \
@@ -248,6 +272,7 @@ test_atp_caps() {
                 "macOS native feature surface" \
                 --package asupersync \
                 --lib \
+                --target aarch64-apple-darwin \
                 --no-default-features \
                 --features "native-runtime,process"
             ;;
@@ -262,13 +287,10 @@ test_atp_caps() {
     esac
 }
 
+# A worker without the Rust target, or without x86_64-w64-mingw32-gcc for the C code of ring
+# and libsqlite3-sys, skips the check. The tools of this host do not matter.
 test_windows_cross_compile_surface() {
     local windows_target="x86_64-pc-windows-gnu"
-
-    if ! rustup target list --installed 2>/dev/null | grep -qx "$windows_target"; then
-        log_skip "Windows GNU Rust target not installed: $windows_target"
-        return
-    fi
 
     run_cargo_check \
         "Windows GNU pure-Rust/native source surface" \
@@ -278,17 +300,13 @@ test_windows_cross_compile_surface() {
         --no-default-features \
         --features "native-runtime,process,quic,http3,compression,tracing-integration"
 
-    if tool_exists x86_64-w64-mingw32-gcc; then
-        run_cargo_check \
-            "Windows GNU native-C feature surface (TLS + SQLite)" \
-            --package asupersync \
-            --lib \
-            --target "$windows_target" \
-            --no-default-features \
-            --features "tls,sqlite"
-    else
-        log_skip "Windows GNU native-C feature surface requires x86_64-w64-mingw32-gcc for ring/libsqlite3-sys"
-    fi
+    run_cargo_check \
+        "Windows GNU native-C feature surface (TLS + SQLite)" \
+        --package asupersync \
+        --lib \
+        --target "$windows_target" \
+        --no-default-features \
+        --features "tls,sqlite"
 }
 
 # Test performance characteristics
@@ -299,16 +317,16 @@ test_performance_caps() {
 
     # Test if we can measure time precisely
     if tool_exists time; then
-        log_pass "High-resolution timing available"
+        log_probe "High-resolution timing available"
     else
-        log_skip "High-resolution timing not available"
+        log_probe "High-resolution timing not available"
     fi
 
     # Test memory mapping
     if tool_exists mmap || [[ "$PLATFORM" != "unknown" ]]; then
-        log_pass "Memory mapping capabilities available"
+        log_probe "Memory mapping capabilities available"
     else
-        log_skip "Memory mapping capabilities unknown"
+        log_probe "Memory mapping capabilities unknown"
     fi
 
     # Test CPU features (if available)
@@ -316,13 +334,13 @@ test_performance_caps() {
         local cpu_features
         cpu_features=$(lscpu | grep "Flags" | head -1 || echo "")
         if [[ -n "$cpu_features" ]]; then
-            log_pass "CPU feature detection available"
+            log_probe "CPU feature detection available"
             echo "CPU features: $cpu_features" >> "$TEST_LOG"
         else
-            log_skip "CPU feature detection not available"
+            log_probe "CPU feature detection not available"
         fi
     else
-        log_skip "CPU information not available"
+        log_probe "CPU information not available"
     fi
 }
 
@@ -371,7 +389,7 @@ generate_capability_matrix() {
 }
 EOF
 
-    log_pass "Capability matrix generated: $matrix_file"
+    log_info "Capability matrix generated: $matrix_file"
 }
 
 # Main execution
@@ -396,7 +414,7 @@ main() {
     echo "Failed: $FAILURES" | tee -a "$TEST_LOG"
     echo "Test completed: $(date)" | tee -a "$TEST_LOG"
 
-    if [[ $FAILURES -eq 0 ]]; then
+    if [[ $FAILURES -eq 0 && $PASSED -gt 0 ]]; then
         echo -e "${GREEN}CROSS-PLATFORM TEST PASSED${NC}"
         echo "Full test log: $TEST_LOG"
         exit 0

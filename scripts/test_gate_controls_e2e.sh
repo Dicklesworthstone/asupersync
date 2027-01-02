@@ -5,7 +5,8 @@
 #
 # This is part A, the scenarios without a Cargo job. So far it holds four:
 #   E2E-GATE-02  scripts/main_watchdog.py tests-ran, which tells gate scripts whether
-#                the tests that they name have run (asupersync-bi2462.184)
+#                the tests that they name have run (asupersync-bi2462.184), and the two
+#                scripts that approve an ATP release with it (asupersync-bi2462.235)
 #   E2E-GATE-03  scripts/run_all_e2e.sh and the suite's side of its contract,
 #                scripts/e2e_suite_lib.sh (asupersync-bi2462.291)
 #   E2E-GATE-04  scripts/main_watchdog.py evaluate: which commits a run answers, and what
@@ -101,11 +102,15 @@ suites_of() {
 # overlays on top. A path that an older commit does not have is left out.
 from_commit() {
     local folder="$1" path overlay
+    local -a present=()
     shift
+    mapfile -t present < <(git -C "$PROJECT_ROOT" ls-tree -r --name-only "$SUITE_COMMIT" -- "$@")
+    if [[ "${#present[@]}" -gt 0 ]]; then
+        # tar stops at the end mark while git may still write what fills the last block: without
+        # a reader for that, 1 of 25 of these pipes ended with SIGPIPE.
+        git -C "$PROJECT_ROOT" archive "$SUITE_COMMIT" "${present[@]}" | { tar -x -C "$folder" && cat > /dev/null; }
+    fi
     for path in "$@"; do
-        if git -C "$PROJECT_ROOT" cat-file -e "${SUITE_COMMIT}:${path}" 2>/dev/null; then
-            git -C "$PROJECT_ROOT" archive "$SUITE_COMMIT" "$path" | tar -x -C "$folder"
-        fi
         for overlay in "${SUITE_OVERLAYS[@]}"; do
             if [[ "$overlay" == "$path" ]]; then
                 cp "${PROJECT_ROOT}/${path}" "${folder}/${path}"
@@ -283,6 +288,417 @@ gate_02() {
     { cargo_log "alpha 3 0 0" "beta 4 0 0" | sed '/case_4/,$d'; remote_end 0; } |
         verdict "cut off, but the command ended with 0" planted beta "the output ends before the test summary of: beta" 0 \
             --target alpha --target beta
+    gate_02_filters
+}
+
+# lib_log INSIDE LINE...: a run of the library's unit tests with these lines, `NAME RESULT`.
+# INSIDE is what the first test prints before its result.
+lib_log() {
+    local inside="$1" line first=1
+    shift
+    printf '     Running unittests src/lib.rs (/t/debug/deps/asupersync-0123456789abcdef)\n\nrunning %s tests\n' $#
+    for line in "$@"; do
+        printf 'test %s ... ' "${line% *}"
+        if [[ "$first" == 1 ]]; then printf '%s' "$inside"; fi
+        first=0
+        printf '%s\n' "${line##* }"
+    done
+    printf '\ntest result: %s. %s passed; %s failed; %s ignored; 0 measured; 9 filtered out; finished in 0.01s\n\n' \
+        "$(if [[ "$* " == *" FAILED "* ]]; then echo FAILED; else echo ok; fi)" \
+        "$(printf '%s\n' "$@" | grep -c ' ok$')" "$(printf '%s\n' "$@" | grep -c ' FAILED$')" \
+        "$(printf '%s\n' "$@" | grep -c ' ignored$')"
+}
+
+# Several gates share one run of unit tests, and each is judged by the tests of its own filter.
+gate_02_filters() {
+    BEAD=asupersync-bi2462.235
+    local inner=$'\nrunning 1 test\ntest a::one ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s\n\n'
+    local each='[.filters[] | .filter, .passed, .verdict] | join(" ")'
+
+    # As the tests of the crate do that need a process of their own. The outer run then looked
+    # unfinished.
+    verdict "a test starts its own binary again" good "" '"verdict": "pass"' 0 --target lib --filter a:: --filter b:: \
+        < <(lib_log "$inner" "a::one ok" "a::two ok" "b::one ok"; remote_end 0)
+    check "each filter counts its own tests" "$(jq -r "$each" <<< "$OUTPUT")" "a:: 2 pass b:: 1 pass"
+    verdict "the outer run stops after an inner one" planted lib "the output ends before the test summary of: lib" 0 \
+        --target lib --filter a:: --filter b:: \
+        < <(lib_log "$inner" "a::one ok" "a::two ok" "b::one ok" | sed '/a::two/,$d'; remote_end 0)
+    check "a run that stops counts for no filter" "$(jq -r '[.filters[].verdict] | join(" ")' <<< "$OUTPUT")" "fail fail"
+    verdict "a test of one filter fails" planted lib "b::one" 101 --target lib --filter a:: --filter b:: --filter c:: \
+        < <(lib_log "" "a::one ok" "b::one FAILED" "b::two ok"; remote_end 101)
+    check "only its own filter and the empty one are blamed" "$(jq -r "$each" <<< "$OUTPUT")" \
+        "a:: 1 pass b:: 1 fail c:: 0 fail"
+    verdict "more tests are ignored than declared" planted lib "2 tests ignored, 1 declared" 0 \
+        --target lib --filter a:: --filter b:: --ignored a::=0 --ignored b::=1 \
+        < <(lib_log "" "a::one ok" "b::one ok" "b::two ignored" "b::three ignored"; remote_end 0)
+    check "the other filter is not blamed" "$(jq -r "$each" <<< "$OUTPUT")" "a:: 1 pass b:: 1 fail"
+    verdict "the ignored tests moved to another filter" planted "" "a::: 1 tests ignored, 0 declared" 0 \
+        --target lib --filter a:: --filter b:: --ignored a::=0 --ignored b::=1 \
+        < <(lib_log "" "a::one ok" "a::two ignored" "b::one ok"; remote_end 0)
+    verdict "each filter ignores what it declares" good "" '"verdict": "pass"' 0 \
+        --target lib --filter a:: --filter b:: --ignored a::=0 --ignored b::=2 \
+        < <(lib_log "" "a::one ok" "b::one ok" "b::two ignored" "b::three ignored"; remote_end 0)
+}
+
+# release_step NAME INPUT EXIT TEXT SCRIPT [ARGUMENT...]: runs a release gate script in the small
+# repository RELEASE, in which every gate passes, unless STEP_ENV says otherwise. It has to end
+# with EXIT and to print TEXT. Only a step that expects an approval may see one.
+RELEASE="" CALLS="" REPORT=""
+FULL=scripts/atp_release_gates.sh
+ENHANCED=scripts/atp_enhanced_release_gates.sh
+release_step() {
+    local name="$1" input="$2" want_exit="$3" text="$4" approved=false got_exit=0 error="" began=$SECONDS
+    shift 4
+    : > "$CALLS"
+    OUTPUT="$(cd "$RELEASE" && run_in_time env -u E2E_BASE -u E2E_OVERLAY_PATHS -u CARGO_TARGET_DIR \
+        "PATH=${RELEASE}/bin:${PATH}" "${STEP_ENV[@]}" bash "$@" 2>&1)" || got_exit=$?
+    REPORT="$(sed -n 's/^Report: //p' <<< "$OUTPUT")"
+    if [[ "$text" == "Release APPROVED: " ]]; then approved=true; fi
+    if [[ "$got_exit" -ne "$want_exit" ]]; then
+        error="exit code ${got_exit} instead of ${want_exit}"
+    elif [[ "$OUTPUT" != *"$text"* ]]; then
+        error="does not print: ${text}"
+    elif [[ "$approved" == false && "$OUTPUT" == *"APPROVED: "* ]]; then
+        error="approves the release"
+    elif [[ "$want_exit" -ne 2 && "$(jq -r '.approved' "$REPORT" 2>/dev/null)" != "$approved" ]]; then
+        error="the report disagrees about the approval"
+    fi
+    record "$name" "$input" "$got_exit" "$text" "$error" $((SECONDS - began))
+}
+
+# of_gate ID FIELD: what the report of the last step says about a gate.
+of_gate() {
+    jq -r --arg id "$1" --arg field "$2" '.gates[] | select(.gate == $id) | .[$field]' "$REPORT" 2>/dev/null || true
+}
+
+# release_git ARGUMENT...: never another repository than RELEASE.
+release_git() {
+    git --git-dir="${RELEASE}/.git" --work-tree="$RELEASE" -c core.hooksPath=/dev/null -c commit.gpgsign=false \
+        -c user.name=stand-in -c user.email=stand-in@example.invalid "$@"
+}
+
+# make_release NAME: the repository of the release steps. One test target and one document that
+# the gates name are absent until complete_release.
+make_release() {
+    local folder="${ARTIFACT_DIR}/$1" script
+    RELEASE="$folder" CALLS="${folder}/bin/calls.txt"
+    mkdir -p "${folder}/bin" "${folder}/scripts/ci" "${folder}/tests" "${folder}/benches" "${folder}/docs"
+    from_commit "$folder" "$FULL" "$ENHANCED" scripts/release_gate_lib.sh scripts/e2e_suite_lib.sh scripts/main_watchdog.py
+    # The targets are those of the commit: a gate that names one which does not exist shows here.
+    git -C "$PROJECT_ROOT" ls-tree --name-only "$SUITE_COMMIT" tests/ benches/ | grep '\.rs$' |
+        (cd "$folder" && xargs touch)
+    mv "${folder}/tests/atpd_live_cli.rs" "${folder}/bin/"
+    touch "${folder}/README.md" "${folder}/docs/ATP_PROOF_LANE_MANIFEST.md" "${folder}/docs/ATP_GOVERNANCE_V2.md"
+    printf 'bin/\nartifacts/\n' > "${folder}/.gitignore"
+
+    cat > "${folder}/bin/rch" << 'END'
+#!/usr/bin/env bash
+# As `rch`: a green run of all that the Cargo command names. STAND_IN_EMPTY names a filter or
+# target without tests, STAND_IN_RED one with a failed test, STAND_IN_IGNORED one with another
+# ignored test. STAND_IN_REFUSED: no worker. STAND_IN_SLOW: it takes this many seconds.
+set -u
+printf '%s\n' "$*" >> "$(dirname "$0")/calls.txt"
+if [ -n "${STAND_IN_REFUSED:-}" ] || [ "${RCH_REQUIRE_REMOTE:-}" != 1 ]; then echo "[RCH] refused: no_free_slots"; exit 103; fi
+sleep "${STAND_IN_SLOW:-0}"
+kind="" targets=() code=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --lib | --doc) kind="${1#--}"; targets=("$kind") ;;
+        --test | --bench) kind="${1#--}"; targets+=("$2"); shift ;;
+        --) shift; if [ "$kind" = lib ]; then targets=("$@"); fi; if [ -n "$kind" ]; then break; else continue; fi ;;
+    esac
+    shift
+done
+lines="" passed=0 failed=0 ignored=0
+end_of_run() {
+    printf '\nrunning %s tests\n%s\ntest result: %s. %s passed; %s failed; %s ignored; 0 measured; %s filtered out; finished in 0.01s\n' \
+        $((passed + failed + ignored)) "$lines" "$([ "$failed" = 0 ] && echo ok || echo FAILED)" "$passed" "$failed" "$ignored" "$1"
+    lines="" passed=0 failed=0 ignored=0
+}
+for target in "${targets[@]}"; do
+    name="${target}::"
+    case "$kind" in
+        test) printf '     Running tests/%s.rs (/t/debug/deps/%s-0123456789abcdef)\n' "$target" "$target"; name="" ;;
+        doc) printf '   Doc-tests asupersync\n'; name="src/lib.rs - "; lines+="test src/lib.rs - other (line 9) ... ignored"$'\n'; ignored=1 ;;
+        bench) if [ "${STAND_IN_EMPTY:-}" != "$target" ]; then echo "Testing one/two"; echo "Success"; fi; continue ;;
+    esac
+    if [ "${STAND_IN_EMPTY:-}" != "$target" ]; then
+        lines+="test ${name}case_1 ... ok"$'\n'"test ${name}case_2 ... ok"$'\n'
+        passed=$((passed + 2))
+    fi
+    case "$target" in
+        raptorq) hidden=2 ;;
+        quic_native_handshake_udp_loopback | quic_h3_wire_e2e) hidden=1 ;;
+        *) hidden=0 ;;
+    esac
+    if [ "${STAND_IN_IGNORED:-}" = "$target" ]; then hidden=$((hidden + 1)); fi
+    while [ "$hidden" -gt 0 ]; do
+        lines+="test ${name}hidden_${hidden} ... ignored"$'\n'
+        ignored=$((ignored + 1)) hidden=$((hidden - 1))
+    done
+    if [ "${STAND_IN_RED:-}" = "$target" ]; then lines+="test ${name}case_red ... FAILED"$'\n'; failed=$((failed + 1)) code=101; fi
+    if [ "$kind" != lib ]; then end_of_run 0; fi
+done
+if [ "$kind" = lib ]; then
+    echo "     Running unittests src/lib.rs (/t/debug/deps/asupersync-0123456789abcdef)"
+    end_of_run 9
+fi
+echo "  2026-01-01T00:00:00Z  INFO rch::hook: Remote command finished: exit=$code in 1000ms"
+exit "$code"
+END
+    cat > "${folder}/bin/check.sh" << 'END'
+#!/usr/bin/env bash
+# As a script behind a gate: three passed checks. STAND_IN_RED names the script that finds a
+# fault, STAND_IN_ABSENT the one without its tool, STAND_IN_SKIPS the one that skips a check.
+me="$(basename "$0")"
+if [ "${STAND_IN_RED:-}" = "$me" ]; then printf 'Passed: 2\nVIOLATION: planted\n'; exit 1; fi
+if [ "${STAND_IN_ABSENT:-}" = "$me" ]; then echo "blocked: cargo-audit is not installed"; exit 75; fi
+if [ "$me" = audit_dependencies.sh ]; then printf '{\n  "status": "pass"\n}\n'; exit 0; fi
+echo "Passed: 3"
+if [ "${STAND_IN_SKIPS:-}" = "$me" ]; then echo "Skipped: 1"; fi
+END
+    cat > "${folder}/bin/br" << 'END'
+#!/usr/bin/env bash
+# As `br`: with STAND_IN_BEAD an open bead has every title that is looked for.
+printf 'br %s\n' "$*" >> "$(dirname "$0")/calls.txt"
+if [ "$1" = list ]; then
+    if [ -n "${STAND_IN_BEAD:-}" ]; then echo '{"issues":[{"id":"x-1"}]}'; else echo '{"issues":[]}'; fi
+fi
+END
+    for script in dependency_audit cross_platform_test validate_dod ci/audit_dependencies; do
+        cp "${folder}/bin/check.sh" "${folder}/scripts/${script}.sh"
+    done
+    chmod 755 "${folder}"/bin/rch "${folder}"/bin/br "${folder}"/scripts/*.sh "${folder}"/scripts/ci/*.sh
+    git init --quiet --initial-branch=main "$folder"
+    release_git add .
+    release_git commit --quiet --message "without a test target and a document"
+}
+
+complete_release() {
+    mv "${RELEASE}/bin/atpd_live_cli.rs" "${RELEASE}/tests/"
+    touch "${RELEASE}/CONTRIBUTING.md"
+    release_git add .
+    release_git commit --quiet --message "complete"
+}
+
+# not_passed: the gates that did not pass in the last step.
+not_passed() {
+    jq -r '[.gates[] | select(.verdict != "pass") | .gate] | join(" ")' "$REPORT" 2>/dev/null || true
+}
+
+gate_02_release() {
+    BEAD=asupersync-bi2462.235 SCENARIO=E2E-GATE-02 GATE="$FULL"
+    local -a STEP_ENV=()
+    make_release release
+    release_step "a test target does not exist" planted 1 "does not exist: the test target atpd_live_cli" "$FULL"
+    check "it is left out of the shared command" "$(grep -c 'atpd_live_cli' "$CALLS")" 0
+    check "and the gates beside it are judged" "$(of_gate LANE-cli_ux verdict) $(of_gate LANE-cli_ux count)" "pass 2"
+    check "a document that does not exist" "$(of_gate DOCUMENTS reason)" "does not exist: CONTRIBUTING.md"
+
+    complete_release
+    release_step "all gates pass" good 0 "Release APPROVED: " "$FULL"
+    check "each gate counts its checks" "$(jq -r '[(.gates | length), ([.gates[] | select(.count > 0 and .verdict == "pass")] | length)] | join(" ")' "$REPORT" 2>/dev/null)" "20 20"
+    check "all unit gates share one command, all test targets another" "$(grep -c '^exec ' "$CALLS")" 5
+    check "each command names the commit" "$(grep -c "^exec --base $(release_git rev-parse HEAD) --clean-overlay --no-overlay -- env" "$CALLS")" 5
+    release_step "all commands at once" good 0 "Release APPROVED: " "$FULL" --parallel
+    release_step "--dry-run runs nothing" good 0 "No release approval" "$FULL" --dry-run
+    check "no command started" "$(grep -c '' "$CALLS")" 0
+    check "no gate passed" "$(jq -r '[.gates[] | .verdict] | unique | join(" ")' "$REPORT" 2>/dev/null)" not_run
+    release_step "--quick leaves gates out" good 0 "the mode quick leaves gates out" "$FULL" --quick
+    release_step "an unknown option" planted 2 "Unknown option: --fast" "$FULL" --fast
+    echo "edited" >> "${RELEASE}/README.md"
+    release_step "the working tree differs from the commit" planted 1 "the working tree, which some gates read, differs" "$FULL"
+}
+
+gate_02_release_red() {
+    BEAD=asupersync-bi2462.235 SCENARIO=E2E-GATE-02 GATE="$FULL"
+    local -a STEP_ENV=()
+    make_release release_red
+    complete_release
+    STEP_ENV=(STAND_IN_RED=atp::relay)
+    release_step "a unit test fails" planted 1 "LANE-relay_forwarding: fail, atp::relay: 1 failed: atp::relay::case_red" "$FULL"
+    check "the other gates of its command pass" "$(not_passed)" "LANE-relay_forwarding"
+    STEP_ENV=(STAND_IN_RED=atp_live_resume)
+    release_step "an integration test fails" planted 1 "LANE-resume_transfer: fail, atp_live_resume:" "$FULL"
+    STEP_ENV=(STAND_IN_IGNORED=quic_h3_wire_e2e)
+    release_step "one more test is ignored" planted 1 "LANE-quic_conformance: fail, quic_h3_wire_e2e: 2 tests ignored, 1 declared" "$FULL"
+    STEP_ENV=(STAND_IN_EMPTY=lab::replay)
+    release_step "a filter matches no test" planted 1 "LANE-deterministic_replay: fail, lab::replay: no test matches" "$FULL"
+    STEP_ENV=(STAND_IN_EMPTY=atp_lab_benchmarks)
+    release_step "a benchmark measures nothing" planted 1 "LANE-benchmarks: fail, no benchmark ran" "$FULL"
+    STEP_ENV=(STAND_IN_SKIPS=cross_platform_test.sh)
+    release_step "a script skips a check" planted 1 "CROSS-PLATFORM: skipped, 1 of its checks did not run" "$FULL"
+    STEP_ENV=(STAND_IN_ABSENT=audit_dependencies.sh)
+    release_step "the advisory scanner is not installed" planted 1 "SECURITY: skipped, blocked: cargo-audit is not installed" "$FULL"
+    STEP_ENV=(STAND_IN_RED=dependency_audit.sh)
+    release_step "a script finds a fault" planted 1 "DEPENDENCY-AUDIT: fail, exit code 1: VIOLATION: planted" "$FULL"
+    STEP_ENV=(STAND_IN_REFUSED=1)
+    release_step "RCH has no worker" planted 1 "LANE-crash_safety: fail" "$FULL"
+    check "no gate of a Cargo command passes" "$(jq -r '[.gates[] | select(.command | contains("rch exec")) | .verdict] | unique | join(" ")' "$REPORT" 2>/dev/null)" fail
+}
+
+gate_02_release_enhanced() {
+    BEAD=asupersync-bi2462.235 SCENARIO=E2E-GATE-02 GATE="$ENHANCED"
+    local -a STEP_ENV=()
+    make_release release_enhanced
+    complete_release
+    release_step "--critical-only leaves gates out" good 0 "the mode critical-only leaves gates out" "$ENHANCED" --critical-only
+    check "its gates passed" "$(jq -r '[.gates[] | .gate, .verdict] | join(" ")' "$REPORT" 2>/dev/null)" "P1 pass P2 pass P3 pass S1 pass S3 pass"
+    check "and no bead was filed" "$(grep -c '^br create' "$CALLS")" 0
+    STEP_ENV=(STAND_IN_RED=atp::journal)
+    release_step "one HIGH gate fails" planted 1 "P4: fail, atp::journal: 1 failed: atp::journal::case_red" "$ENHANCED" --high-priority
+    check "a bead names the gates" "$(grep -o '^br create --title .* --type' "$CALLS")" \
+        "br create --title ATP release gates do not pass: P4 D1 D2 --type"
+    STEP_ENV=(STAND_IN_RED=atp::journal STAND_IN_BEAD=1)
+    release_step "the same failure again" planted 1 "No new bead" "$ENHANCED" --high-priority
+    check "one bead is enough" "$(grep -c '^br create' "$CALLS")" 0
+    STEP_ENV=()
+    release_step "--full with gates that do not exist" planted 1 "R2: missing, does not exist: scripts/atp_stress_test.sh" "$ENHANCED" --full --no-bead
+    check "exactly these gates are open" "$(not_passed)" "R2 D1 D2"
+    STEP_ENV=(STAND_IN_SLOW=30)
+    release_step "a command exceeds --timeout" planted 1 "P1: fail" "$ENHANCED" --critical-only --no-bead --timeout 1
+}
+
+# script_step NAME INPUT EXIT TEXT SCRIPT [ARGUMENT...]: runs a script in FOLDER, whose bin/ holds
+# the stand-ins. It has to end with EXIT and to print TEXT.
+FOLDER=""
+script_step() {
+    local name="$1" input="$2" want_exit="$3" text="$4" got_exit=0 error="" began=$SECONDS
+    shift 4
+    OUTPUT="$(cd "$FOLDER" && run_in_time env -u CARGO_TARGET_DIR -u E2E_OVERLAY_PATHS "E2E_BASE=${SUITE_COMMIT}" \
+        "PATH=${FOLDER}/bin:${PATH}" "${STEP_ENV[@]}" bash "$@" 2>&1)" || got_exit=$?
+    if [[ "$got_exit" -ne "$want_exit" ]]; then
+        error="exit code ${got_exit} instead of ${want_exit}"
+    elif [[ "$OUTPUT" != *"$text"* ]]; then
+        error="does not print: ${text}"
+    fi
+    record "$name" "$input" "$got_exit" "$text" "$error" $((SECONDS - began))
+}
+
+gate_02_audit() {
+    BEAD=asupersync-bi2462.235 SCENARIO=E2E-GATE-02 GATE="scripts/dependency_audit.sh"
+    local folder="${ARTIFACT_DIR}/audit" audit=scripts/dependency_audit.sh
+    local -a STEP_ENV=()
+    mkdir -p "${folder}/bin" "${folder}/scripts" "${folder}/artifacts" "${folder}/src/atp" "${folder}/src/net/atp"
+    from_commit "$folder" "$audit" scripts/detect_forbidden_quic_deps.sh scripts/count_matches.sh
+    touch "${folder}/Cargo.toml" "${folder}/artifacts/proof_lane_manifest_v1.json" "${folder}/src/net/atp/mod.rs"
+    printf '[[package]]\nname = "asupersync"\n' > "${folder}/Cargo.lock"
+    echo 'use crate::net::h3::Frame; // not the crate h3' > "${folder}/src/atp/mod.rs"
+    cat > "${folder}/bin/rch" << 'END'
+#!/usr/bin/env bash
+# As `rch exec ... cargo tree`: this crate and those in STAND_IN_TREE, drawn as Cargo draws
+# them. STAND_IN_BROKEN: Cargo cannot read the graph.
+if [ -n "${STAND_IN_BROKEN:-}" ]; then echo "error: failed to load the lock file"; exit 101; fi
+edge="├── "
+case " $* " in *" --prefix none "*) edge="" ;; esac
+echo "asupersync v0.7.0 (/p)"
+for crate in serde ${STAND_IN_TREE:-} zlib; do echo "${edge}${crate} v1.2.3"; done
+END
+    chmod 755 "${folder}"/bin/rch "${folder}"/scripts/*.sh
+
+    FOLDER="$folder"
+    script_step "no external QUIC stack" good 0 "DEPENDENCY AUDIT PASSED" "$audit" --atp-core-only
+    check "it counts what it checked" "$(grep '^Passed: ' <<< "$OUTPUT")" "Passed: 5"
+    STEP_ENV=(STAND_IN_TREE=quinn)
+    script_step "quinn in the dependency graph" planted 1 "Forbidden QUIC crate detected: quinn" "$audit" --atp-core-only
+    STEP_ENV=(STAND_IN_TREE=tokio)
+    script_step "tokio in the dependency graph" planted 1 "Forbidden Tokio crate in production profile: tokio" "$audit"
+    STEP_ENV=(STAND_IN_BROKEN=1)
+    script_step "the graph cannot be read" planted 1 "the dependency graph could not be read" "$audit" --check-quic-deps
+    STEP_ENV=(STAND_IN_TREE=quinn-proto)
+    GATE=scripts/detect_forbidden_quic_deps.sh
+    script_step "quinn-proto alone" planted 1 "Forbidden QUIC crate detected: quinn-proto" "$GATE" --audit-only
+    GATE=scripts/dependency_audit.sh STEP_ENV=()
+    echo 'use tokio::net::UdpSocket;' > "${folder}/src/net/atp/mod.rs"
+    script_step "the core uses a Tokio socket" planted 1 "The ATP core uses the Tokio runtime in: src/net/atp/mod.rs" "$audit"
+    script_step "an unknown option" planted 2 "Unknown option: --atp-core" "$audit" --atp-core
+}
+
+# The scripts behind the release gates, and those with the same fault: a counter that starts at
+# zero ended them at their first check.
+gate_02_scripts() {
+    BEAD=asupersync-bi2462.235 SCENARIO=E2E-GATE-02
+    local folder="${ARTIFACT_DIR}/scripts" path ends counters=""
+    local -a STEP_ENV=() scripts=()
+    FOLDER="$folder"
+    mkdir -p "${folder}/bin" "${folder}/scripts" "${folder}/tests" "${folder}/docs" "${folder}/artifacts" "${folder}/benches"
+
+    GATE="every script that stops on errors"
+    mapfile -t scripts < <(git -C "$PROJECT_ROOT" ls-tree -r --name-only "$SUITE_COMMIT" scripts | grep '\.sh$')
+    from_commit "$folder" "${scripts[@]}" "${SUITE_OVERLAYS[@]}"
+    for path in "${scripts[@]}"; do
+        if grep -qE '^set -[a-z]*e' "${folder}/${path}"; then
+            ends="$(grep -E '\(\([A-Za-z_][A-Za-z_0-9]*(\+\+|--)\)\)' "${folder}/${path}" | grep -cvE '\)\) *\|\| *(true|:)|^ *#')" || true
+            if [[ "$ends" -gt 0 ]]; then counters+="${path} "; fi
+        fi
+    done
+    check "no counter ends a script" "$counters" ""
+
+    # A project in which each part of ATP has a test.
+    for path in src/net/quic_native src/net/atp/protocol src/atp/journal src/runtime/scheduler src/raptorq \
+        src/net/atp/path src/bin/atpd_live src/cli src/atp/sdk src/net/atp/sdk src/atp/mailbox src/atp/swarm \
+        src/atp/adapter src/lab; do
+        mkdir -p "${folder}/${path}"
+        echo '#[cfg(test)] mod tests {}' > "${folder}/${path}/mod.rs"
+    done
+    for path in src/atp/object.rs src/atp/manifest.rs src/atp/path.rs src/bin/atpd.rs; do
+        echo '#[cfg(test)] mod tests {}' > "${folder}/${path}"
+    done
+    echo 'struct Replay; fn log() { tracing::info!("x"); }' > "${folder}/src/lab/replay.rs"
+    touch "${folder}/tests/alpha.rs"
+    # shellcheck disable=SC2016  # the backticks are Markdown
+    printf -- '- **Command**: `cargo test --test alpha`\n- **Guarantee**: x\n' > "${folder}/docs/ATP_PROOF_LANE_MANIFEST.md"
+    printf '#!/bin/sh\nexit "${STAND_IN_AUDIT:-0}"\n' > "${folder}/scripts/dependency_audit.sh"
+    # What this host can do is not the question, and nothing here may build on it.
+    for path in cargo fallocate setfattr nc ping6 lscpu; do
+        printf '#!/bin/sh\necho "$0 $*" >> "%s/bin/local.txt"\nexit 1\n' "$folder" > "${folder}/bin/${path}"
+    done
+    cat > "${folder}/bin/rch" << 'END'
+#!/usr/bin/env bash
+# As `rch exec`: each check and test passes. STAND_IN_RED: they fail. STAND_IN_NO_WINDOWS: the
+# worker has no Rust target for Windows.
+if [ -n "${STAND_IN_RED:-}" ]; then echo "error: could not compile"; exit 101; fi
+case "$*" in
+    *windows*) if [ -n "${STAND_IN_NO_WINDOWS:-}" ]; then echo "note: the target may not be installed"; exit 101; fi ;;
+    *"cargo test"*) printf 'running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out\n' ;;
+esac
+END
+    printf '#!/bin/sh\nexit 1\n' > "${folder}/bin/atp"
+    chmod 755 "${folder}"/bin/* "${folder}"/scripts/*.sh
+
+    GATE=scripts/validate_dod.sh
+    script_step "each part has evidence" good 0 "ATP DEFINITION OF DONE: NO VIOLATION FOUND" "$GATE"
+    script_step "one part only" good 0 "Scope: only surface scheduler" "$GATE" --surface scheduler
+    check "it was checked" "$(grep '^Passed: ' <<< "$OUTPUT")" "Passed: 1"
+    script_step "--report-only checks nothing" good 0 "NOT VALIDATED" "$GATE" --report-only
+    check "and claims nothing" "$(jq -r .compliance_status "${folder}/artifacts/dod_compliance_report.json" 2>/dev/null)" NOT_VALIDATED
+    script_step "evidence without a check" planted 2 "No check for the evidence: lab_tests" "$GATE" --evidence lab_tests
+    STEP_ENV=(STAND_IN_AUDIT=1)
+    script_step "the dependency audit fails" planted 1 "dependency_audit.sh --atp-core-only failed" "$GATE"
+    STEP_ENV=()
+    # shellcheck disable=SC2016
+    printf -- '- **Command**: `cargo test --test nowhere`\n- **Guarantee**: x\n' >> "${folder}/docs/ATP_PROOF_LANE_MANIFEST.md"
+    script_step "a proof lane names a test that does not exist" planted 1 "tests/nowhere.rs does not exist" "$GATE"
+    mv "${folder}/src/raptorq" "${folder}/src/raptorq_moved"
+    script_step "a part of ATP moved" planted 1 "raptorq_repair: src/raptorq does not exist" "$GATE" --surface raptorq_repair
+
+    GATE=scripts/cross_platform_test.sh
+    script_step "each platform compiles" good 0 "CROSS-PLATFORM TEST PASSED" "$GATE"
+    check "Cargo ran on workers only" "$(grep -c '/cargo ' "${folder}/bin/local.txt")" 0
+    STEP_ENV=(STAND_IN_NO_WINDOWS=1)
+    script_step "no worker has the target for Windows" good 0 "Skipped: 2" "$GATE"
+    STEP_ENV=(STAND_IN_RED=1)
+    script_step "nothing compiles" planted 1 "ATP/native core compilation failed" "$GATE"
+
+    GATE=scripts/test_runner.sh
+    script_step "each suite fails, and each one runs" planted 1 "5 test suite(s) failed" "$GATE"
+    GATE=scripts/atp_dogfood_coordinator.sh
+    script_step "the build for a transfer fails" planted 1 "Failed to build project for artifact generation" "$GATE" --no-beads build-artifacts
+    script_step "nothing to transfer is no success" planted 1 "1 of 1 dogfood transfer(s) did not run" "$GATE" --no-beads fuzz-corpora
+    STEP_ENV=()
+    GATE=scripts/validate_atp_governance.sh
+    script_step "absent documents, and it ends with a summary" planted 1 "ATP Governance validation FAILED" "$GATE"
+    check "it reads the manifest that Git tracks" "$(grep -c 'Proof lane manifest maps tests to guarantees' <<< "$OUTPUT")" 1
 }
 
 # lane_step NAME INPUT EXIT TEXT [ARGUMENT...]: runs scripts/ci/lanes/run_lane.sh with stand-ins
@@ -627,6 +1043,14 @@ gate_03_limits() {
         "$(($(sed -n '/^declare -A SUITE_TIMEOUTS=(/,/^)/s/^ *\[http\]=//p' "${PROJECT}/scripts/run_all_e2e.sh") - 60))"
     check "replay command names no limit" \
         "$(jq -r '.[0].replay_command | contains("E2E_TIMEOUT")' "$(manifest)")" false
+
+    # Here-documents of a suite lie in files: a pipe can be too small for them, and then bash
+    # waits for ever. This script has loaded the library, so its own level is taken back first.
+    local BEAD=asupersync-uhgfem
+    plant "$http" <<< 'if [ -p /dev/fd/0 ] <<< "$(printf "%*s" 3000 "")"; then status=failed code=1; fi'
+    STEP_ENV=(BASH_COMPAT=)
+    step "a here-document goes through no pipe" good 0 "$http" "Status: PASSED" --suite http
+    STEP_ENV=()
 }
 
 # Several suites in one run: 2 before 1 before 3 before 0.
@@ -671,6 +1095,8 @@ gate_03_scripts() {
     done
     STEP_ENV=("PATH=${PROJECT}/bin:${PATH}" STAND_IN_BASES=2)
     step "two stages build two commits" planted 1 "" "FAIL (exit 1)" --suite distributed
+    STEP_ENV=("PATH=${PROJECT}/bin:${PATH}" STAND_IN_PROCESS_TESTS=5)
+    step "one of six process tests is gone" planted 1 "" "FAIL (exit 1)" --suite distributed
     STEP_ENV=()
 }
 
@@ -680,8 +1106,11 @@ write_stand_ins() {
     cat > "${ARTIFACT_DIR}/rch.sh" << 'END'
 #!/usr/bin/env bash
 # Prints what a green stage prints. STAND_IN_SLEEP: takes so long. STAND_IN_BASES:
-# every call names another commit.
+# every call names another commit. The distributed suite insists on six tests with
+# processes of their own; STAND_IN_PROCESS_TESTS: so many are left.
 set -u
+tests=3
+case " $* " in *" --test distributed_process_e2e "*) tests="${STAND_IN_PROCESS_TESTS:-6}" ;; esac
 calls="$(dirname "$0")/calls.txt"
 printf '%s\n' "$*" >> "$calls"
 base=""
@@ -694,10 +1123,10 @@ if [ -n "${STAND_IN_BASES:-}" ]; then base="$(printf '%040d' "$(grep -c '' "$cal
 if [ -n "$base" ]; then
     echo "[RCH] clean-overlay receipt: base=${base} overlay-fingerprint=0"
 fi
-echo 'running 3 tests'
+echo "running ${tests} tests"
 echo 'test one::a ... E2E_ROW {"scenario_id":"E2E-X-01","step":"one","observed_outcome":"passed"}'
 echo ok
-echo 'test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+echo "test result: ok. ${tests} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
 END
     cp "${ARTIFACT_DIR}/rch.sh" "$1/rch"
     printf '#!/bin/sh\nexit 0\n' > "$1/docker"
@@ -811,7 +1240,7 @@ build_06() {
 }
 
 # Each part has folders of its own, so all of them run at the same time.
-PARTS=(gate_02 gate_02_lanes gate_04 gate_03_names gate_03_refused gate_03_groups gate_03_limits gate_03_several gate_03_scripts build_06)
+PARTS=(gate_02 gate_02_release gate_02_release_red gate_02_release_enhanced gate_02_audit gate_02_scripts gate_02_lanes gate_04 gate_03_names gate_03_refused gate_03_groups gate_03_limits gate_03_several gate_03_scripts build_06)
 gate_exit=0
 pids=()
 for part in "${PARTS[@]}"; do

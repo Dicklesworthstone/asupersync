@@ -143,7 +143,7 @@ for module in "${ALL_ATP_FILES[@]}"; do
         # Check for test module or #[test] attributes
         if grep -q "#\[test\]" "$module" || grep -q "#\[cfg(test)\]" "$module"; then
             echo -e "  ✅ $module has tests"
-            ((MODULES_WITH_TESTS++))
+            MODULES_WITH_TESTS=$((MODULES_WITH_TESTS + 1))
         fi
     fi
 done

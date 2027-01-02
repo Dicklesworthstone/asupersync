@@ -1051,6 +1051,31 @@ def classify_suite(clean: str, result: dict[str, Any], lane: dict[str, Any]) -> 
     return result
 
 
+def without_inner_runs(lines: list[str]) -> list[str]:
+    """The output without the first and last line of each run that a test started.
+
+    A test that starts its own binary prints a whole run inside the outer one, which then
+    looked as if it had stopped early: a green run of the library was never green. A result
+    line ends the newest open run that selected as many tests as it counts, and every run
+    that began after that one is inside it. A run that no result ends stays: its binary
+    crashed, or the output stops early.
+    """
+    runs: list[list[int]] = []  # first line, number of selected tests, last line or -1
+    inner: set[int] = set()
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if started := LIBTEST_BLOCK_RE.match(stripped):
+            runs.append([index, int(started.group(1)), -1])
+        elif result := TEST_RESULT_RE.match(stripped):
+            total = sum(int(result.group(part)) for part in (2, 3, 4, 5))
+            outer = next((k for k in reversed(range(len(runs))) if runs[k][1:] == [total, -1]), None)
+            if outer is not None:
+                inner.update(place for first, _, last in runs[outer + 1 :] for place in (first, last))
+                del runs[outer + 1 :]
+                runs[outer][2] = index
+    return [line for index, line in enumerate(lines) if index not in inner]
+
+
 def libtest_blocks(lines: list[str]) -> list[dict[str, Any]]:
     """The counts of each `running N tests` block, in print order. `finished` is False when
     the output ends (or the next block starts) before the block's `test result:` line."""
@@ -1216,7 +1241,7 @@ def classify_lane_output(text: str, client_exit: int, lane: dict[str, Any]) -> d
     fails, `ran_s` how long the remote command took and `queued_s` how long it took to start.
     """
     clean = ANSI_RE.sub("", text)
-    lines = clean.splitlines()
+    lines = without_inner_runs(clean.splitlines())
     remote_exits = [int(m.group(1)) for m in REMOTE_EXIT_RE.finditer(clean)]
     remote_exit = remote_exits[-1] if remote_exits else None
     remote_times, wall = REMOTE_TIME_RE.findall(clean), WALL_TIME_RE.search(clean)
@@ -4857,8 +4882,8 @@ def tests_ran(text: str, client_exit: int, targets: list[str], filters: list[str
             row["reason"] = reason
         elif counts is None:
             row["reason"] = "the log does not say which result block belongs to this target"
-        elif row["ignored"] != ignored.get(name, 0):
-            row["reason"] = f"{row['ignored']} tests ignored, {ignored.get(name, 0)} declared"
+        elif row["ignored"] != (declared := ignored.get(name, sum(ignored.get(chosen, 0) for chosen in filters))):
+            row["reason"] = f"{row['ignored']} tests ignored, {declared} declared"
         elif row["filtered"] and not filters:
             row["reason"] = f"{row['filtered']} tests filtered out, no filter declared"
         # One filter selected every test that ran; of several, one may have matched nothing.
@@ -4867,13 +4892,59 @@ def tests_ran(text: str, client_exit: int, targets: list[str], filters: list[str
         row["verdict"] = "fail" if "reason" in row else "pass"
         rows.append(row)
     passed = green and all(row["verdict"] == "pass" for row in rows)
-    return {
+    report = {
         "verdict": "pass" if passed else "fail",
         "reason": reason if not green else "; ".join(f"{row['target']}: {row['reason']}" for row in rows if "reason" in row),
         "worker": outcome["worker"],
         "remote_exit": outcome["remote_exit"],
         "targets": rows,
     }
+    if filters and targets == ["lib"]:
+        report["filters"] = filter_rows(text, client_exit, outcome, filters, ignored, reason)
+        if passed and (blamed := [f"{row['filter']}: {row['reason']}" for row in report["filters"] if "reason" in row]):
+            report.update(verdict="fail", reason="; ".join(blamed))
+    return report
+
+
+def filter_rows(
+    text: str, client_exit: int, outcome: dict[str, Any], filters: list[str], ignored: dict[str, int], reason: str
+) -> list[dict[str, Any]]:
+    """What each name filter of one run of unit tests selected, for gates that share the run.
+
+    Beside a filter that failed or matched nothing, one that did its part is not blamed. All
+    are, when the run did not end or its log does not name every failed and every ignored
+    test. Output of a test can cut the line of a passed one apart, which only lowers a count.
+    The number of ignored tests counts for a filter that `ignored` names.
+    """
+    results: dict[str, str] = {}
+    for line in ANSI_RE.sub("", text).splitlines():
+        if (found := EXECUTED_TEST_RE.match(line.strip())) and results.get(found.group(1)) != "FAILED":
+            results[found.group(1)] = found.group(2)
+        elif found := IGNORED_TEST_RE.match(line.strip()):
+            results[found.group(1)] = "ignored"
+    total, lib = Counter(results.values()), outcome["targets"].get("lib")
+    if not lib or not lib["finished"] or not (lib["failed"] or outcome["remote_exit"] == client_exit == 0):
+        trouble = reason
+    elif (total["FAILED"], total["ignored"]) != (lib["failed"], lib["ignored"]):
+        trouble = "the log does not name every failed and every ignored test"
+    else:
+        trouble = ""
+    rows = []
+    for name in filters:
+        chosen = {test: result for test, result in results.items() if name in test}
+        count = Counter(chosen.values())
+        row = {"filter": name, "passed": count["ok"], "failed": count["FAILED"], "ignored": count["ignored"]}
+        if trouble:
+            row["reason"] = trouble
+        elif row["failed"]:
+            row["reason"] = f"{row['failed']} failed: " + ", ".join(sorted(test for test, result in chosen.items() if result == "FAILED")[:3])
+        elif not row["passed"]:
+            row["reason"] = "no test passed" if row["ignored"] else "no test matches"
+        elif row["ignored"] != ignored.get(name, row["ignored"]):
+            row["reason"] = f"{row['ignored']} tests ignored, {ignored[name]} declared"
+        row["verdict"] = "fail" if "reason" in row else "pass"
+        rows.append(row)
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -4935,7 +5006,7 @@ def main(argv: list[str]) -> int:
     t.add_argument("--exit-code", type=int, required=True, help="exit code of the command that wrote the log")
     t.add_argument("--target", action="append", required=True, help="test target that must run; `lib` for unit tests, `doc` for doctests")
     t.add_argument("--filter", action="append", default=[], help="a name filter the command passed to libtest")
-    t.add_argument("--ignored", action="append", default=[], metavar="TARGET=N", help="declare that N tests of the target are ignored")
+    t.add_argument("--ignored", action="append", default=[], metavar="NAME=N", help="declare that N tests of the target, or of the filter for `lib`, are ignored")
     args = parser.parse_args(argv)
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
 

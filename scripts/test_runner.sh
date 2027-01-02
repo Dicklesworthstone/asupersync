@@ -89,11 +89,11 @@ run_test_suite() {
 
 FAILURES=0
 
-run_test_suite "unit" "" || ((FAILURES++))
-run_test_suite "conformance" "conformance" || ((FAILURES++))
-PROPTEST_CASES=${PROPTEST_CASES:-1000} run_test_suite "property" "property_test" || ((FAILURES++))
-run_test_suite "tower" "tower_adapter_" "test-internals,tower" || ((FAILURES++))
-run_test_suite "e2e" "e2e_" || ((FAILURES++))
+run_test_suite "unit" "" || FAILURES=$((FAILURES + 1))
+run_test_suite "conformance" "conformance" || FAILURES=$((FAILURES + 1))
+PROPTEST_CASES=${PROPTEST_CASES:-1000} run_test_suite "property" "property_test" || FAILURES=$((FAILURES + 1))
+run_test_suite "tower" "tower_adapter_" "test-internals,tower" || FAILURES=$((FAILURES + 1))
+run_test_suite "e2e" "e2e_" || FAILURES=$((FAILURES + 1))
 
 echo ""
 echo "═══════════════════════════════════════════════════════════════"

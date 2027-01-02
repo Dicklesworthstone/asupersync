@@ -139,13 +139,13 @@ check_prerequisites() {
 # Transfer build artifacts using ATP
 dogfood_build_artifacts() {
     log_dogfood "INFO" "build" "Starting build artifacts dogfood transfer"
-    ((TRANSFERS_ATTEMPTED++))
+    TRANSFERS_ATTEMPTED=$((TRANSFERS_ATTEMPTED + 1))
 
     # Build project to generate artifacts
     local build_start=$(date +%s)
     if ! rch exec -- env "CARGO_TARGET_DIR=${TARGET_DIR}" cargo build --release --all-targets 2>/dev/null; then
         log_dogfood "FAILURE" "build" "Failed to build project for artifact generation"
-        ((TRANSFERS_FAILED++))
+        TRANSFERS_FAILED=$((TRANSFERS_FAILED + 1))
         return 1
     fi
     local build_end=$(date +%s)
@@ -177,7 +177,7 @@ dogfood_build_artifacts() {
         local transfer_duration=$((transfer_end - transfer_start))
 
         log_dogfood "SUCCESS" "build" "ATP transfer completed in ${transfer_duration}s with proof"
-        ((TRANSFERS_SUCCESSFUL++))
+        TRANSFERS_SUCCESSFUL=$((TRANSFERS_SUCCESSFUL + 1))
 
         # Generate replay artifacts
         atp replay "${PROJECT_ROOT}/artifacts/build_transfer_proof_${DOGFOOD_SESSION_ID}.json" \
@@ -191,7 +191,7 @@ dogfood_build_artifacts() {
         local transfer_duration=$((transfer_end - transfer_start))
 
         log_dogfood "FAILURE" "build" "ATP transfer failed after ${transfer_duration}s (exit code: $atp_result)"
-        ((TRANSFERS_FAILED++))
+        TRANSFERS_FAILED=$((TRANSFERS_FAILED + 1))
 
         # Create bead for failure if enabled
         if [[ "$ENABLE_BEAD_CREATION" == "true" ]]; then
@@ -206,7 +206,7 @@ dogfood_build_artifacts() {
 # Transfer test results using ATP
 dogfood_test_results() {
     log_dogfood "INFO" "test" "Starting test results dogfood transfer"
-    ((TRANSFERS_ATTEMPTED++))
+    TRANSFERS_ATTEMPTED=$((TRANSFERS_ATTEMPTED + 1))
 
     # Run tests to generate results
     local test_start=$(date +%s)
@@ -216,7 +216,7 @@ dogfood_test_results() {
     if ! rch exec -- env "CARGO_TARGET_DIR=${TARGET_DIR}" \
         cargo test --all-targets -- --format=json > "${test_output_dir}/test_results.json" 2>&1; then
         log_dogfood "FAILURE" "test" "Test execution failed"
-        ((TRANSFERS_FAILED++))
+        TRANSFERS_FAILED=$((TRANSFERS_FAILED + 1))
         return 1
     fi
     local test_end=$(date +%s)
@@ -238,11 +238,11 @@ dogfood_test_results() {
         --output-format json > "${PROJECT_ROOT}/artifacts/test_transfer_proof_${DOGFOOD_SESSION_ID}.json"; then
 
         log_dogfood "SUCCESS" "test" "Test results transferred via ATP with proof"
-        ((TRANSFERS_SUCCESSFUL++))
+        TRANSFERS_SUCCESSFUL=$((TRANSFERS_SUCCESSFUL + 1))
         return 0
     else
         log_dogfood "FAILURE" "test" "ATP transfer of test results failed"
-        ((TRANSFERS_FAILED++))
+        TRANSFERS_FAILED=$((TRANSFERS_FAILED + 1))
 
         if [[ "$ENABLE_BEAD_CREATION" == "true" ]]; then
             create_failure_bead "test-results" "ATP test results transfer failed" \
@@ -256,7 +256,7 @@ dogfood_test_results() {
 # Synchronize fuzz corpora using ATP
 dogfood_fuzz_corpora() {
     log_dogfood "INFO" "fuzz" "Starting fuzz corpora dogfood sync"
-    ((TRANSFERS_ATTEMPTED++))
+    TRANSFERS_ATTEMPTED=$((TRANSFERS_ATTEMPTED + 1))
 
     local fuzz_dir="${PROJECT_ROOT}/fuzz"
     if [[ ! -d "$fuzz_dir" ]]; then
@@ -290,11 +290,11 @@ dogfood_fuzz_corpora() {
         --output-format json > "${PROJECT_ROOT}/artifacts/fuzz_sync_proof_${DOGFOOD_SESSION_ID}.json"; then
 
         log_dogfood "SUCCESS" "fuzz" "Fuzz corpora synced via ATP ($corpus_count corpora)"
-        ((TRANSFERS_SUCCESSFUL++))
+        TRANSFERS_SUCCESSFUL=$((TRANSFERS_SUCCESSFUL + 1))
         return 0
     else
         log_dogfood "FAILURE" "fuzz" "ATP fuzz sync failed"
-        ((TRANSFERS_FAILED++))
+        TRANSFERS_FAILED=$((TRANSFERS_FAILED + 1))
 
         if [[ "$ENABLE_BEAD_CREATION" == "true" ]]; then
             create_failure_bead "fuzz-corpora" "ATP fuzz corpus sync failed" \
@@ -308,7 +308,7 @@ dogfood_fuzz_corpora() {
 # Archive proof bundles using ATP
 dogfood_proof_bundles() {
     log_dogfood "INFO" "proof" "Starting proof bundle dogfood archival"
-    ((TRANSFERS_ATTEMPTED++))
+    TRANSFERS_ATTEMPTED=$((TRANSFERS_ATTEMPTED + 1))
 
     # Find existing proof artifacts
     local proof_files=()
@@ -338,11 +338,11 @@ dogfood_proof_bundles() {
         --output-format json > "${PROJECT_ROOT}/artifacts/proof_archive_${DOGFOOD_SESSION_ID}.json"; then
 
         log_dogfood "SUCCESS" "proof" "Proof bundles archived via ATP ($proof_count files)"
-        ((TRANSFERS_SUCCESSFUL++))
+        TRANSFERS_SUCCESSFUL=$((TRANSFERS_SUCCESSFUL + 1))
         return 0
     else
         log_dogfood "FAILURE" "proof" "ATP proof bundle archival failed"
-        ((TRANSFERS_FAILED++))
+        TRANSFERS_FAILED=$((TRANSFERS_FAILED + 1))
 
         if [[ "$ENABLE_BEAD_CREATION" == "true" ]]; then
             create_failure_bead "proof-bundles" "ATP proof bundle archival failed" \
@@ -408,7 +408,7 @@ EOF
         rm -f "/tmp/dogfood_failure_${DOGFOOD_SESSION_ID}.md"
 
         log_dogfood "INFO" "bead" "Created bead $bead_id for $component failure"
-        ((BEADS_CREATED++))
+        BEADS_CREATED=$((BEADS_CREATED + 1))
     else
         log_dogfood "WARNING" "bead" "Failed to create bead for $component failure"
     fi
@@ -441,9 +441,14 @@ print_status_report() {
     echo "  Structured log: $DOGFOOD_LOG.jsonl"
 
     # Determine exit code
-    if [[ $TRANSFERS_FAILED -eq 0 ]]; then
+    if [[ "$MODE" == status ]]; then
+        exit 0
+    elif [[ $TRANSFERS_SUCCESSFUL -gt 0 && $TRANSFERS_SUCCESSFUL -eq $TRANSFERS_ATTEMPTED ]]; then
         echo -e "${GREEN}✓ All dogfood transfers successful${NC}"
         exit 0
+    elif [[ $TRANSFERS_FAILED -eq 0 ]]; then
+        echo -e "${RED}✗ $((TRANSFERS_ATTEMPTED - TRANSFERS_SUCCESSFUL)) of $TRANSFERS_ATTEMPTED dogfood transfer(s) did not run${NC}"
+        exit 1
     else
         echo -e "${RED}✗ $TRANSFERS_FAILED dogfood transfer(s) failed${NC}"
         exit 1

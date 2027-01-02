@@ -54,7 +54,7 @@ This document establishes the governance framework that ensures ATP documentatio
 - **Quarterly**: Comprehensive accuracy review by component owners
 - **Semi-annual**: Full architectural evolution assessment
 
-### Proof Lane Manifest (`artifacts/ATP_PROOF_LANE_MANIFEST.md`)
+### Proof Lane Manifest (`docs/ATP_PROOF_LANE_MANIFEST.md`)
 
 **Governance Authority:** ATP Release Engineering Team
 **Update Authority:** Component owners for their proof lanes
@@ -72,7 +72,7 @@ This document establishes the governance framework that ensures ATP documentatio
 - Coverage gaps require explicit exemption or remediation plan
 
 **Review Process:**
-1. **Automatic**: Proof lane execution on every commit
+1. **By hand**: `scripts/atp_enhanced_release_gates.sh` and `scripts/atp_release_gates.sh` run the proof lanes; nothing runs them for every commit
 2. **Weekly**: Coverage gap analysis and remediation planning
 3. **Monthly**: Performance threshold review and adjustment
 4. **Quarterly**: Comprehensive proof lane architecture review

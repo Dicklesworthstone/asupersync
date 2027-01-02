@@ -970,7 +970,25 @@ const REMOTE_OK: &str = "  Remote command finished: exit=0 in 1000ms\n";
 fn a_target_that_ran_no_test_is_not_covered_by_a_green_neighbour() {
     let alpha = target_header("alpha_native") + &libtest_block(2, 0, 0);
     let beta = target_header("beta_native");
+    // A test that starts its own binary prints a whole run inside the outer one.
+    let inner = libtest_block(1, 0, 2);
+    let around_inner =
+        libtest_block(3, 0, 0).replace("test result", &(inner.clone() + "test result"));
     let cases = [
+        (
+            "a-run-inside-a-test",
+            alpha.clone() + &beta + &around_inner,
+            "green",
+            json!([]),
+            "every expected target passed a test",
+        ),
+        (
+            "cut-off-after-the-inner-run",
+            alpha.clone() + &beta + "running 3 tests\n" + &inner,
+            "no-evidence",
+            json!([]),
+            "the log does not say which target ran no test",
+        ),
         (
             "both-ran",
             alpha.clone() + &beta + &libtest_block(3, 1, 0),
@@ -1154,11 +1172,15 @@ fn a_gate_script_passes_only_when_every_named_target_ran_all_its_tests() {
     let alpha = |passed, ignored, filtered| {
         target_header("alpha_native") + &libtest_block(passed, ignored, filtered) + REMOTE_OK
     };
-    let lib = target_header("lib") + &libtest_block(5, 0, 900) + REMOTE_OK;
+    // For unit tests the names count too: each filter must have passed a test of its own.
+    let names = ["a", "b", "c", "d", "e"].map(|name| format!("test net::{name} ... ok\n"));
+    let lib = target_header("lib")
+        + &libtest_block(5, 0, 900).replace("test result", &(names.concat() + "test result"))
+        + REMOTE_OK;
     let no_target =
         "error: no test target named `alpha_native`\n  Remote command finished: exit=101 in 1ms\n";
     let named = ["--target", "alpha_native"];
-    let cases: [(&str, String, &str, Vec<&str>, Option<&str>); 11] = [
+    let cases: [(&str, String, &str, Vec<&str>, Option<&str>); 12] = [
         ("ran", alpha(3, 0, 0), "0", named.to_vec(), None),
         (
             "empty",
@@ -1208,6 +1230,13 @@ fn a_gate_script_passes_only_when_every_named_target_ran_all_its_tests() {
             "0",
             vec!["--target", "lib", "--filter", "net"],
             None,
+        ),
+        (
+            "filter-without-a-test",
+            lib.clone(),
+            "0",
+            vec!["--target", "lib", "--filter", "fs"],
+            Some("fs: no test matches"),
         ),
         (
             "caller-failed",

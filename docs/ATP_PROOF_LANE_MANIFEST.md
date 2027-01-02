@@ -1,381 +1,211 @@
-# ATP Proof Lane Manifest v2.0
+# ATP Proof Lane Manifest
 
-*Updated from implementation reality as of commit 5a1df9e81*
+The proof lanes of ATP: which tests or scripts each one runs, and what a pass shows. Two
+scripts run them, one gate for each lane:
 
-This manifest defines the complete set of proof lanes required for ATP release qualification. Each proof lane maps specific test commands to concrete guarantees about ATP behavior and correctness.
+- `scripts/atp_enhanced_release_gates.sh` runs the lanes P1 to D3.
+- `scripts/atp_release_gates.sh` runs the lanes `LANE-*`, the dependency audit, the platform
+  check, the advisory scan and the documentation tests.
+
+Both test one commit, `E2E_BASE` or `HEAD`, and not the files in the working tree. They read
+this list from their own code. `scripts/validate_dod.sh` fails when a command below names a
+test, a benchmark or a script that does not exist.
+
+## How a Lane Is Judged
+
+- Cargo runs on an RCH worker, never on this host. A command below that starts with `cargo`
+  stands for this one:
+
+  ```bash
+  RCH_REQUIRE_REMOTE=1 rch exec --base COMMIT --clean-overlay --no-overlay -- \
+    env CARGO_TARGET_DIR="${RCH_TARGET_BASE:-${TMPDIR:-/tmp}}/rch_target_atp_release_gates" \
+    cargo test --locked -p asupersync \
+    --features atp-cli,atpd-daemon,benchmark-adapters,cli,criterion-benches,http3,test-internals,tls ...
+  ```
+
+- All unit-test lanes of a script share one such command, and all lanes made of integration
+  tests share another. Each lane is judged by its own tests alone.
+- A lane passes only when its command succeeded and at least one of its checks ran. It does
+  not pass when a test is ignored without being declared, when its filter matches no test, or
+  when its script skipped a check.
+- A commit is approved only when the script ran all its gates and every one passed. `missing`,
+  `skipped` and `not_run` block the approval. A mode that leaves gates out never approves.
+
+A pass says something about the tests that ran. It is no statement about code that they do not
+reach, about throughput, or about other implementations of a protocol unless the lane says so.
 
 ## Core Protocol Proof Lanes
 
-### P1: QUIC Conformance - Native Implementation  
-- **Command**: `rch exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_p1" cargo test --lib net::quic_native --features test-internals`
-- **Guarantee**: ATP native QUIC implementation conforms to RFC 9000/9001/9002 requirements with zero external dependencies
-- **Artifacts**: RFC conformance matrix, wire protocol test vectors, handshake validation
-- **Validation**: `scripts/dependency_audit.sh --check-quic-deps`
-- **Dependencies**: Native QUIC implementation only (no quinn, no s2n-quic, no external crates)
-- **Expected Result**: PASS with zero external QUIC dependencies detected
+### P1: Native QUIC
+- **Command**: `cargo test --lib -- net::quic_native`
+- **Guarantee**: The unit tests of the native QUIC code pass: connections, streams, loss recovery, the TLS handshake driver, endpoints.
+- **Does not show**: Conformance with a foreign implementation. No other QUIC stack takes part.
 
-### P2: ATP Protocol Codec - Wire Format
-- **Command**: `rch exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_p2" cargo test --lib cli::atp_command_tree`
-- **Guarantee**: ATP wire protocol encoding/decoding is deterministic, canonical, and cross-platform compatible
-- **Artifacts**: Protocol codec test vectors, deterministic serialization validation, cross-platform compatibility matrix
-- **Validation**: Deterministic canonicalization across architectures
-- **Dependencies**: ATP protocol specification, cross-platform test harness
-- **Expected Result**: PASS with deterministic output across all target platforms
+### P2: ATP Protocol Codec
+- **Command**: `cargo test --lib -- atp::protocol`
+- **Guarantee**: The unit tests of the wire format pass: frames, variable-length integers, sessions, transcripts, QUIC frames and transport parameters.
+- **Does not show**: Compatibility between two released versions of ATP.
 
-### P3: Manifest Integrity - Merkle Tree Verification
-- **Command**: `rch exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_p3" cargo test --lib atp::manifest`  
-- **Guarantee**: Manifest Merkle trees are canonical, tamper-evident, and cryptographically sound
-- **Artifacts**: Merkle tree test vectors, tamper detection validation, canonical form verification
-- **Validation**: Blake3 cryptographic verification, deterministic tree construction
-- **Dependencies**: Cryptographic hash verification, content-defined chunking
-- **Expected Result**: PASS with all integrity checks verified
+### P3: Manifest Integrity
+- **Command**: `cargo test --lib -- atp::manifest`
+- **Guarantee**: A manifest has one canonical form, and a change of a bound field changes its Merkle root.
+- **Does not show**: That a transfer refuses a changed manifest. The lanes A1 and `LANE-resume_transfer` run transfers.
 
-### P4: Crash Safety - Journal Recovery
-- **Command**: `rch exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_p4" cargo test --lib atp::journal --features test-internals`
-- **Guarantee**: ATP survives unexpected shutdowns without data corruption or state inconsistency
-- **Artifacts**: Crashpack reports, fsync validation, journal replay verification, recovery test scenarios
-- **Validation**: Simulated crash scenarios, journal replay consistency
-- **Dependencies**: Append-only journal, crash simulation harness
-- **Expected Result**: PASS with 100% successful recovery across all crash scenarios
+### P4: Crash Safety
+- **Command**: `cargo test --lib -- atp::journal`
+- **Guarantee**: The unit tests of the journal pass: sparse writes, the append-only journal, recovery, atomic commit.
+- **Does not show**: What happens when a process is killed. `LANE-crash_safety` does that.
 
-### P5: Resume Capability - Transfer Continuation  
-- **Command**: `rch exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_p5" cargo test --lib atp::transfer --features test-internals`
-- **Guarantee**: Interrupted transfers can resume without data loss or redundant work
-- **Artifacts**: Resume test scenarios, state transition validation, chunk tracking verification
-- **Validation**: Interrupted transfer simulation, state consistency checks
-- **Dependencies**: Transfer state management, chunk tracking, progress oracles
-- **Expected Result**: PASS with 100% successful resume across interruption patterns
+### P5: Resume
+- **Command**: `cargo test --lib -- atp::transfer`
+- **Guarantee**: The unit tests of the transfer service pass: offers, answers, cancellation, resumption by the owner.
+- **Does not show**: A reconnect over a real network connection. `LANE-resume_transfer` does that.
 
-### P6: Dogfooding Validation - Real Artifact Flows
-- **Command**: `scripts/atp_dogfood_coordinator.sh full --dry-run && cargo test --test atp_dogfood_integration`
-- **Guarantee**: ATP handles real Asupersync artifacts with proof generation and replay capability
-- **Artifacts**: Dogfood proof artifacts, real artifact transfer validation, CI integration verification
-- **Validation**: End-to-end workflows with real artifacts, proof artifact integrity
-- **Dependencies**: ATP-M2 dogfooding implementation, real artifact generation
-- **Expected Result**: PASS with proof artifacts generated for all workflows
+### P6: Dogfooding
+- **Command**: `cargo test --test atp_dogfood_integration`
+- **Guarantee**: The workflow coordinator stores and archives build artifacts, a data set, a fuzz corpus and a proof bundle, and `scripts/atp_dogfood_coordinator.sh` starts.
+- **Does not show**: A transfer between two hosts. The artifacts are small files that the test writes.
 
-### P7: Relay Protocol - Encrypted Forwarding
-- **Command**: `rch exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_p7" cargo test --lib atp::relay --features test-internals`
-- **Guarantee**: Relay nodes forward encrypted data without access to plaintext or ability to tamper undetected
-- **Artifacts**: Relay encryption validation, tamper detection tests, privacy verification
-- **Validation**: Cryptographic isolation verification, tamper evidence generation
-- **Dependencies**: Multi-node test harness, encryption validation
-- **Expected Result**: PASS with verified encryption and tamper detection
+### P7: Relay
+- **Command**: `cargo test --lib -- atp::relay`
+- **Guarantee**: The relay forwards opaque bytes unchanged and keeps its quotas and expiry times.
+- **Does not show**: Encryption between the two ends. The relay never sees whether its bytes are encrypted.
 
-### P8: RaptorQ Repair - Forward Error Correction  
-- **Command**: `rch exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_p8" cargo test --lib raptorq --features test-internals`
-- **Guarantee**: RaptorQ repair symbols enable data recovery under configurable loss scenarios
-- **Artifacts**: Repair symbol generation validation, data recovery test scenarios, systematic decoding verification
-- **Validation**: Configurable loss simulation, repair symbol authentication, decoding correctness
-- **Dependencies**: RaptorQ implementation, manifest integration, symbol authentication
-- **Expected Result**: PASS with successful recovery across all tested loss patterns
+### P8: RaptorQ
+- **Command**: `cargo test --lib -- raptorq`
+- **Guarantee**: The unit tests of the encoder and decoder pass, with recovery from lost symbols and the tables of RFC 6330. Two tests are declared as ignored: one writes golden files, one measures time.
+- **Does not show**: The speed of the codec.
 
-### P9: Swarm Coordination - Multi-Peer Protocol
-- **Command**: `rch exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_p9" cargo test --lib atp::swarm --features test-internals`
-- **Guarantee**: Multi-peer swarm protocol coordinates chunk distribution without central authority
-- **Artifacts**: Swarm coordination test scenarios, peer selection validation, distributed consensus verification
-- **Validation**: Multi-peer test harness, coordination protocol verification, incentive mechanism testing
-- **Dependencies**: Multi-peer test infrastructure, distributed coordination algorithms
-- **Expected Result**: PASS with verified coordination across peer count scenarios
+### P9: Swarm
+- **Command**: `cargo test --lib -- atp::swarm`
+- **Guarantee**: The unit tests of piece maps, peer selection and the end game pass.
+- **Does not show**: A transfer with several peers over a network.
 
-### P10: Cache Management - Capability-Scoped Storage
-- **Command**: `rch exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_p10" cargo test --lib atp::cache --features test-internals`
-- **Guarantee**: Cache operations respect capability boundaries and quota limits
-- **Artifacts**: Cache access control validation, quota enforcement testing, capability scope verification
-- **Validation**: Capability boundary testing, quota limit enforcement, access control verification
-- **Dependencies**: Capability security model, quota management, access control framework
-- **Expected Result**: PASS with strict capability boundary enforcement
+### P10: Cache
+- **Command**: `cargo test --lib -- atp::cache`
+- **Guarantee**: The cache keeps scopes apart, refuses access without authority, keeps its size limit and checks digests.
+- **Does not show**: Behaviour on a full disk.
 
 ## Application & Integration Proof Lanes
 
-### A1: CLI Command Completeness
-- **Command**: `rch exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_a1" cargo test --lib cli::atp_command_tree`
-- **Guarantee**: All ATP CLI commands have complete implementations with error handling
-- **Artifacts**: CLI test coverage report, command validation matrix, error scenario verification
-- **Validation**: Complete command tree execution, error handling verification
-- **Dependencies**: ATP CLI implementation, command tree structure
-- **Expected Result**: PASS with 100% command implementation coverage
+### A1: CLI
+- **Command**: `cargo test --test atp_cli_journey --test atp_files_e2e`
+- **Guarantee**: Real `asupersync` and `atp` processes send and receive files over loopback, and the digests agree. On Linux the journey also covers local sync, mirror and watch.
+- **Does not show**: Transfers over a link with loss or delay.
 
-### A2: Workflow Coordinator Integration
-- **Command**: `rch exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_a2" cargo test --lib cli::atp_workflows`
-- **Guarantee**: Workflow coordinator properly integrates with ATP core services
-- **Artifacts**: Workflow integration validation, service coordination verification, error propagation testing
-- **Validation**: End-to-end workflow execution, service integration verification
-- **Dependencies**: ATP workflow coordinator, core service integration
-- **Expected Result**: PASS with successful workflow execution and proper error handling
+### A2: Workflow Coordinator
+- **Command**: `cargo test --lib -- cli::atp_workflows`
+- **Guarantee**: The unit tests of the coordinator pass: creation, digests, retention times, and the cache policy that it hands on.
+- **Does not show**: Whole workflows. P6 runs them.
 
-### A3: ATPD Daemon Service
-- **Command**: `scripts/run_atp_atpd_appspec_e2e.sh`
-- **Guarantee**: ATPD daemon provides reliable always-on ATP services
-- **Artifacts**: Daemon lifecycle validation, service reliability testing, resource management verification
-- **Validation**: Daemon startup/shutdown, long-running stability, resource limits
-- **Dependencies**: ATPD implementation, service management framework
-- **Expected Result**: PASS with stable daemon operation and proper resource management
+### A3: atpd
+- **Command**: `cargo test --test atp_atpd_appspec --test atp_daemon_signal_shutdown`
+- **Guarantee**: The declared process tree of atpd has a fixed order of start and stop, and the real daemons drain and end with 0 on SIGINT and SIGTERM.
+- **Does not show**: Days of operation.
 
-### A4: Cross-Platform Compatibility  
-- **Command**: `scripts/cross_platform_test.sh --atp-focus`
-- **Guarantee**: ATP functions correctly across Linux, macOS, Windows, and WASM targets
-- **Artifacts**: Cross-platform test results, platform-specific behavior documentation, compatibility matrix
-- **Validation**: Platform-specific test execution, behavior consistency verification
-- **Dependencies**: Cross-platform test infrastructure, platform-specific implementations
-- **Expected Result**: PASS across all supported platforms with documented behavior differences
+### A4: Platforms
+- **Command**: `scripts/cross_platform_test.sh`
+- **Guarantee**: The crate compiles for Linux, macOS, Windows and wasm32 on workers that have the target, and the tests that the script names pass.
+- **Does not show**: Tests that ran on Windows or in a browser. A platform without a worker counts as skipped, and a skipped check blocks the approval.
 
 ## Security & Compliance Proof Lanes
 
-### S1: Dependency Audit - Zero External Dependencies
+### S1: Dependency Audit
 - **Command**: `scripts/dependency_audit.sh --atp-core-only`
-- **Guarantee**: ATP core has zero external QUIC or async runtime dependencies
-- **Artifacts**: Dependency tree analysis, external crate detection, compliance report
-- **Validation**: Automated dependency scanning, external crate prohibition verification
-- **Dependencies**: Dependency audit tooling, crate analysis
-- **Expected Result**: PASS with zero prohibited dependencies detected
+- **Guarantee**: The dependency graph of four production profiles holds no external QUIC stack and no Tokio, and the sources of the ATP core do not use Tokio.
+- **Does not show**: Advisories. The gate `SECURITY` runs `scripts/ci/audit_dependencies.sh run`.
 
-### S2: Cryptographic Verification
-- **Command**: `rch exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_s2" cargo test --lib atp::crypto --features test-internals`
-- **Guarantee**: All cryptographic operations use approved algorithms with proper implementation
-- **Artifacts**: Cryptographic test vectors, algorithm validation, implementation correctness verification
-- **Validation**: Test vector validation, algorithm compliance verification, side-channel resistance testing
-- **Dependencies**: Cryptographic test vectors, algorithm specifications
-- **Expected Result**: PASS with verified cryptographic correctness
+### S2: Encryption
+- **Command**: `cargo test --lib -- atp::crypto`
+- **Guarantee**: A sealed object opens only unchanged and as itself, and nonces, tags and policies of the wrong form are refused.
+- **Does not show**: Resistance against side channels, or a review of the design.
 
-### S3: Capability Security Enforcement
-- **Command**: `rch exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_s3" cargo test --lib cx::capability --features test-internals`
-- **Guarantee**: Capability security model prevents unauthorized access and ambient authority
-- **Artifacts**: Capability enforcement validation, access control testing, privilege escalation prevention
-- **Validation**: Capability boundary testing, unauthorized access prevention, ambient authority elimination
-- **Dependencies**: Capability security implementation, access control framework
-- **Expected Result**: PASS with strict capability enforcement and zero ambient authority
+### S3: Capabilities
+- **Command**: `cargo test --lib -- cx::cap`
+- **Guarantee**: Typed capability sets order as documented, and a ticket without its requirements is refused.
+- **Does not show**: That no code has ambient authority.
 
 ## Performance & Reliability Proof Lanes
 
-### R1: Performance Benchmarks
-- **Command**: `rch exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_r1" cargo bench --features criterion-benches --bench atp_j5_workflows_bench`
-- **Guarantee**: ATP meets performance targets for throughput, latency, and resource utilization
-- **Artifacts**: Performance benchmark results, regression detection, resource utilization metrics
-- **Validation**: Benchmark execution, performance threshold verification, regression analysis
-- **Dependencies**: Performance benchmarking infrastructure, baseline measurements
-- **Expected Result**: PASS with performance meeting established thresholds
+### R1: Benchmarks
+- **Command**: `cargo bench --bench atp_j5_workflows_bench`
+- **Guarantee**: The benchmarks of the workflows run to their end and report times.
+- **Does not show**: A threshold, a comparison with an earlier version, or a comparison with rsync. For the last one see `docs/atp_bench_matrix_spec.md`.
 
-### R2: Stress Testing - Resource Limits
-- **Command**: `scripts/atp_stress_test.sh --resource-limits`
-- **Guarantee**: ATP handles resource exhaustion gracefully without corruption or hangs
-- **Artifacts**: Stress test results, resource limit behavior validation, graceful degradation verification
-- **Validation**: Resource exhaustion simulation, graceful degradation testing, recovery verification
-- **Dependencies**: Stress testing infrastructure, resource monitoring
-- **Expected Result**: PASS with graceful handling of all resource limit scenarios
+### R2: Stress
+- **Command**: missing: `scripts/atp_stress_test.sh` was never written
+- **Guarantee**: None. The gate R2 blocks the approval until a stress test exists.
 
-### R3: Deterministic Replay
-- **Command**: `rch exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_r3" cargo test --test atp_deterministic_replay`
-- **Guarantee**: All ATP operations can be deterministically replayed for debugging and verification
-- **Artifacts**: Replay test scenarios, deterministic execution validation, state consistency verification
-- **Validation**: Replay execution, state consistency checks, deterministic behavior verification
-- **Dependencies**: Deterministic replay infrastructure, lab runtime integration
-- **Expected Result**: PASS with 100% successful replay across test scenarios
+### R3: Replay Tools
+- **Command**: `cargo test --test atp_e2e_proof_suite`
+- **Guarantee**: The tools that record, replay and shorten a failed transfer work on recorded events of the test.
+- **Does not show**: The replay of a real transfer.
 
 ## Documentation & Governance Proof Lanes
 
-### D1: Architecture Documentation Sync
-- **Command**: `scripts/validate_dod.sh --check-architecture-sync`
-- **Guarantee**: Architecture documentation accurately reflects implemented functionality
-- **Artifacts**: Documentation sync validation, implementation coverage analysis, accuracy verification
-- **Validation**: Implementation-documentation consistency checking, coverage gap analysis
-- **Dependencies**: Documentation validation tooling, implementation analysis
-- **Expected Result**: PASS with documented architecture matching implementation reality
+### D1: Architecture Documentation
+- **Command**: missing: nothing compares the architecture documents with the code
+- **Guarantee**: None. The gate D1 blocks the approval until such a check exists.
 
-### D2: Proof Lane Coverage  
-- **Command**: `scripts/validate_proof_lane_coverage.sh`
-- **Guarantee**: All implemented ATP components have corresponding proof lane validation
-- **Artifacts**: Proof lane coverage report, component validation mapping, gap analysis
-- **Validation**: Component-to-proof-lane mapping verification, coverage completeness analysis
-- **Dependencies**: Proof lane coverage analysis tooling, component enumeration
-- **Expected Result**: PASS with 100% component coverage by proof lanes
+### D2: Proof Lane Coverage
+- **Command**: missing: `scripts/validate_proof_lane_coverage.sh` was never written
+- **Guarantee**: None. The gate D2 blocks the approval until a check exists that finds ATP code without a lane.
 
-### D3: DOD Checklist Compliance
-- **Command**: `scripts/validate_dod.sh --atp-components`
-- **Guarantee**: All ATP implementation beads comply with Definition of Done requirements
-- **Artifacts**: DOD compliance report, checklist validation, compliance gap analysis
-- **Validation**: DOD checklist verification, compliance requirement checking
-- **Dependencies**: DOD validation tooling, checklist framework
-- **Expected Result**: PASS with full DOD compliance across all ATP components
+### D3: Definition of Done
+- **Command**: `scripts/validate_dod.sh`
+- **Guarantee**: Each part of ATP has a source folder with unit tests, this list names existing tests, and S1 passes.
+- **Does not show**: That the tests of a part are sufficient, or that they passed.
 
-## Proof Lane Execution Matrix
+## Lanes of `scripts/atp_release_gates.sh`
 
-| Lane ID | Execution Frequency | Timeout | Criticality | Automation |
-|---------|-------------------|---------|-------------|------------|
-| P1-P10  | Every commit      | 10 min  | CRITICAL    | Automated  |
-| A1-A4   | Daily build       | 30 min  | HIGH        | Automated  |
-| S1-S3   | Every commit      | 5 min   | CRITICAL    | Automated  |
-| R1-R3   | Weekly           | 60 min  | MEDIUM      | Automated  |
-| D1-D3   | On doc changes    | 15 min  | HIGH        | Automated  |
+The lanes `atp_protocol_codec`, `manifest_merkle`, `relay_forwarding` and `raptorq_repair` run
+the same tests as P2, P3, P7 and P8. `cli_ux` runs the first target of A1, `daemon_shutdown` the
+second target of A3.
 
-## Release Gate Integration
+### LANE-quic_conformance
+- **Command**: `cargo test --test quic_frame_codec_wire_conformance --test quic_datagram_frame_rfc9221_wire_conformance --test quic_native_handshake_udp_loopback --test quic_h3_wire_e2e`
+- **Guarantee**: Frames have the bytes that RFC 9000 and RFC 9221 give, the TLS 1.3 handshake completes over real UDP sockets, and a relay on the path sees what it should. Two tests are declared as ignored: others start them as processes of their own.
+- **Does not show**: Interoperability with a foreign implementation.
 
-These proof lanes integrate with ATP release gates:
+### LANE-crash_safety
+- **Command**: `cargo test --test atp_checkpoint_recovery --test atp_receiver_journal`
+- **Guarantee**: Killed processes continue after a restart: a sender from its checkpoint over UDP with TLS, a receiver from its journal over TCP with mutual TLS. Damaged journals are refused.
+- **Does not show**: Loss of power, or a disk that lies about a flush.
 
-### Pre-Commit Gates (Must Pass)
-- P1: QUIC Conformance  
-- P2: ATP Protocol Codec
-- S1: Dependency Audit
-- S3: Capability Security
+### LANE-resume_transfer
+- **Command**: `cargo test --test atp_live_resume --test atp_resume_service`
+- **Guarantee**: A transfer continues after an interrupted connection with mutual TLS, and no byte is written or committed twice. Another certificate cannot take it over.
+- **Does not show**: A restart of the process. `LANE-crash_safety` does that.
 
-### Daily Build Gates (Must Pass)
-- All P-series (Core Protocol)  
-- All S-series (Security & Compliance)
-- A1-A2: CLI and Workflow Integration
+### LANE-path_graph
+- **Command**: `cargo test --lib -- atp::path`
+- **Guarantee**: The model of path candidates and NAT classes chooses and refuses paths as documented.
+- **Does not show**: A connection through a real NAT.
 
-### Release Candidate Gates (Must Pass)
-- ALL proof lanes must pass
-- Performance benchmarks within thresholds
-- Cross-platform compatibility verified
-- Documentation sync validated
+### LANE-lab_scenarios
+- **Command**: `cargo test --lib -- lab::scenario`
+- **Guarantee**: Scenario files load, run in the lab runtime and give the same result for the same seed.
+- **Does not show**: Anything about ATP by itself. The scenarios are general.
 
-### Emergency Release Override
-Only P1, P2, S1, S3 required for emergency security releases.
+### LANE-deterministic_replay
+- **Command**: `cargo test --lib -- lab::replay`
+- **Guarantee**: The lab runtime gives the same trace for the same seed, and the comparison of two traces finds the first difference.
+- **Does not show**: The replay of a real transfer.
 
-## Failure Handling
+### LANE-security_validation
+- **Command**: `cargo test --test atpd_live_cli`
+- **Guarantee**: Sender and receiver of the live profile, as independent processes, commit files with mutual TLS. A peer that is not listed, has expired or has another server name is refused.
+- **Does not show**: A penetration test.
 
-### Proof Lane Failure Protocol
-1. **Immediate**: Block commit/merge for CRITICAL lanes
-2. **Investigation**: Automated bead creation with failure context
-3. **Escalation**: Alert on-call for repeated failures
-4. **Documentation**: Update proof lane if implementation legitimately changes
+### LANE-benchmarks
+- **Command**: `cargo bench --bench atp_lab_benchmarks -- --test`
+- **Guarantee**: Each benchmark of the lab tools runs once without an error.
+- **Does not show**: Any time. The gate `PERFORMANCE` runs the benchmark of R1.
 
-### False Positive Handling
-1. **Verification**: Manual review of failure context
-2. **Documentation**: Update test expectations if needed
-3. **Tooling**: Improve proof lane precision
-4. **Tracking**: Monitor false positive rates
+## Changing a Lane
 
-## Evolution and Maintenance
-
-### Proof Lane Updates
-- **Implementation-Driven**: New lanes added when new components ship
-- **Quarterly Review**: Comprehensive review of lane coverage and accuracy
-- **Continuous Improvement**: False positive reduction, execution time optimization
-- **Retirement**: Remove lanes for deprecated functionality
-
-### Coverage Analysis
-Monthly analysis of:
-- Component coverage by proof lanes
-- Proof lane execution success rates  
-- Performance trends and regression detection
-- Gap identification for new implementation areas
-
----
-
-*Last updated: 2026-05-26 from commit 5a1df9e81*  
-*Next review: 2026-06-26*
-- **Command**: `cargo test --test raptorq_repair`
-- **Guarantee**: Forward error correction repairs damaged transfers
-- **Artifacts**: Repair test results, error injection scenarios
-- **Dependencies**: RaptorQ implementation, error simulation
-
-## Laboratory Proof Lanes
-
-### P9: Lab Scenarios
-- **Command**: `cargo test --test lab_scenarios`
-- **Guarantee**: Lab scenarios exercise all ATP features under controlled conditions
-- **Artifacts**: Scenario execution logs, coverage reports
-- **Dependencies**: Lab infrastructure, test scenarios
-
-### P10: Deterministic Replay
-- **Command**: `cargo test --test deterministic_replay`
-- **Guarantee**: Lab scenarios can be replayed deterministically
-- **Artifacts**: Replay artifacts, trace minimization results
-- **Dependencies**: Evidence ledger, trace minimizer
-
-## User Experience Proof Lanes
-
-### P11: CLI UX
-- **Command**: `cargo test --test cli_ux`
-- **Guarantee**: CLI provides intuitive and consistent user experience
-- **Artifacts**: CLI test results, usage validation
-- **Dependencies**: CLI implementation
-
-### P12: Daemon Shutdown
-- **Command**: `cargo test --test daemon_shutdown`
-- **Guarantee**: ATP daemon shuts down gracefully without data loss
-- **Artifacts**: Shutdown test results, cleanup validation
-- **Dependencies**: Daemon lifecycle management
-
-## Performance Proof Lanes
-
-### P13: Benchmarks
-- **Command**: `cargo test --test benchmarks`
-- **Guarantee**: ATP meets performance requirements across platforms
-- **Artifacts**: Benchmark results, performance regression detection
-- **Dependencies**: Benchmarking infrastructure
-
-### P14: Cross-Platform Capability
-- **Command**: `scripts/cross_platform_test.sh`
-- **Guarantee**: ATP behaves consistently across supported platforms
-- **Artifacts**: Cross-platform test matrix, capability validation
-- **Dependencies**: Multi-platform test infrastructure
-
-## Security Proof Lanes
-
-### P15: Dependency Audit
-- **Command**: `scripts/dependency_audit.sh`
-- **Guarantee**: No unauthorized external dependencies in ATP core
-- **Artifacts**: Dependency audit report, whitelist validation
-- **Dependencies**: Dependency scanning tools
-
-### P16: Security Validation
-- **Command**: `cargo test --test security_validation`
-- **Guarantee**: ATP implements required security controls
-- **Artifacts**: Security test results, vulnerability assessment
-- **Dependencies**: Security testing framework
-
-## Governance Proof Lanes
-
-### P17: Documentation Completeness
-- **Command**: `scripts/doc_validation.sh`
-- **Guarantee**: All ATP features have complete documentation
-- **Artifacts**: Documentation coverage report, link validation
-- **Dependencies**: Documentation tooling
-
-### P18: Test Coverage
-- **Command**: `cargo tarpaulin --out Html`
-- **Guarantee**: ATP achieves required test coverage thresholds
-- **Artifacts**: Coverage reports, gap analysis
-- **Dependencies**: Coverage analysis tools
-
-## Release Signoff Requirements
-
-For ATP release qualification, ALL proof lanes must pass. Any failure in a proof lane blocks release until:
-
-1. **Root Cause Analysis**: Deterministic replay artifacts are produced for nontrivial failures
-2. **Fix Verification**: Failed proof lane is re-executed and passes
-3. **Regression Prevention**: Additional tests are added to prevent recurrence
-
-## Proof Lane Execution Order
-
-1. **Foundation**: P1-P3 (Protocol basics)
-2. **Safety**: P4-P5 (Data integrity)
-3. **Features**: P6-P8 (Advanced functionality)
-4. **Validation**: P9-P10 (Lab verification)
-5. **Experience**: P11-P12 (User interface)
-6. **Performance**: P13-P14 (Efficiency)
-7. **Security**: P15-P16 (Protection)
-8. **Governance**: P17-P18 (Quality)
-
-## Artifacts Repository
-
-All proof lane artifacts are stored in `/artifacts/proof_lanes/` with the following structure:
-
-```
-artifacts/proof_lanes/
-├── P01_quic_conformance/
-│   ├── test_results.json
-│   ├── rfc_gap_matrix.md
-│   └── conformance_report.html
-├── P02_atp_protocol_codec/
-│   ├── test_results.json
-│   ├── codec_vectors.dat
-│   └── protocol_report.html
-...
-└── P18_test_coverage/
-    ├── coverage.html
-    ├── gap_analysis.md
-    └── threshold_validation.json
-```
+1. Change the gate in the script and the entry here in one commit.
+2. Name a test, a benchmark or a script that exists. When there is none, write
+   `missing:` and the reason, and keep the gate in the script: it then blocks the approval.
+3. Run `scripts/validate_dod.sh` and `scripts/test_gate_controls_e2e.sh`. The second one plants
+   faults into both release gate scripts and expects each to be found.

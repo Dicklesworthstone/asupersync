@@ -298,6 +298,10 @@ fn proof_runner_fails_a_lane_whose_target_ran_no_test() {
                 planted_test_log(lane, tests, if lane.contains("::") { 900 } else { 0 });
             if lane.contains("::") || *lane == "obligation" {
                 log = log.replace(&format!("tests/{lane}.rs"), "unittests src/lib.rs");
+                // The name of a unit test is its path, and the filter selected it by that.
+                for name in ["one", "two"] {
+                    log = log.replace(&format!("test {name} "), &format!("test {lane}::{name} "));
+                }
             }
             plant(lane, (log, exit));
         }

@@ -39,6 +39,10 @@ export TEST_LOG_LEVEL="${TEST_LOG_LEVEL:-info}"
 export RUST_LOG="${RUST_LOG:-asupersync=info}"
 export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
 export TEST_SEED="${TEST_SEED:-0xDEADBEEF}"
+# For the suites that do not load scripts/e2e_suite_lib.sh, which says why.
+if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] > 500)); then
+    export BASH_COMPAT=5.0
+fi
 E2E_TIMEOUT="${E2E_TIMEOUT:-}"
 LOG_QUALITY_MIN_SCORE="${LOG_QUALITY_MIN_SCORE:-80}"
 ARTIFACT_RETENTION_DAYS_LOCAL="${ARTIFACT_RETENTION_DAYS_LOCAL:-14}"

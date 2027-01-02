@@ -17,6 +17,7 @@ EXIT_AUDIT_FAILURE=2
 
 AUDIT_ONLY=false
 VERBOSE=false
+AUDIT_COMPLETE=true # false once the tree of a profile could not be read
 
 # Forbidden external QUIC stack crates
 FORBIDDEN_QUIC_CRATES=(
@@ -24,6 +25,8 @@ FORBIDDEN_QUIC_CRATES=(
     "quinn-proto"
     "quinn-udp"
     "quiche"
+    "h3"
+    "neqo"
     "s2n-quic"
     "s2n-quic-core"
     "s2n-quic-transport"
@@ -62,11 +65,18 @@ check_dependency_tree() {
     echo "Checking dependency tree for profile: $profile"
     echo "Feature args: $feature_args"
 
-    # Get the dependency tree
-    local tree_output
-    if ! tree_output=$(rch exec -- env CARGO_TARGET_DIR="$temp_dir" cargo tree -e normal -p asupersync $feature_args 2>&1); then
+    # Get the dependency tree, one `name vVERSION` per line. `cargo tree` compiles nothing: RCH
+    # runs it on this host, and with RCH_REQUIRE_REMOTE it would refuse (RCH-E301).
+    # Its text is compared here and goes through no pipe: `grep -q` in a pipe can fail on a match,
+    # and a here-string of this size can block on macOS.
+    local tree_output crate
+    if ! tree_output=$(env -u RCH_REQUIRE_REMOTE rch exec -- env CARGO_TARGET_DIR="$temp_dir" \
+        cargo tree --locked --prefix none -e normal -p asupersync $feature_args 2>&1) ||
+        [[ $'\n'"$tree_output" != *$'\n'"asupersync v"* ]]; then
         echo -e "${RED}ERROR: Failed to generate cargo tree for $profile${NC}" >&2
-        return $EXIT_AUDIT_FAILURE
+        printf '%s\n' "$tree_output" | tail -n 5 >&2
+        AUDIT_COMPLETE=false
+        return 0
     fi
 
     local violations=0
@@ -74,7 +84,7 @@ check_dependency_tree() {
     # Check for forbidden QUIC crates
     echo "  Checking for forbidden QUIC stacks..."
     for crate in "${FORBIDDEN_QUIC_CRATES[@]}"; do
-        if echo "$tree_output" | grep -q "^[├└│ ]*$crate "; then
+        if [[ $'\n'"$tree_output" == *$'\n'"$crate v"* ]]; then
             echo -e "${RED}VIOLATION: Forbidden QUIC crate detected: $crate${NC}" >&2
             echo "  Profile: $profile" >&2
             echo "  Feature args: $feature_args" >&2
@@ -86,7 +96,7 @@ check_dependency_tree() {
     if [[ "$profile" == "default-production" || "$profile" == "metrics-production" ]]; then
         echo "  Checking for forbidden Tokio runtime paths..."
         for crate in "${FORBIDDEN_TOKIO_CRATES[@]}"; do
-            if echo "$tree_output" | grep -q "^[├└│ ]*$crate "; then
+            if [[ $'\n'"$tree_output" == *$'\n'"$crate v"* ]]; then
                 echo -e "${RED}VIOLATION: Forbidden Tokio crate in production profile: $crate${NC}" >&2
                 echo "  Profile: $profile" >&2
                 echo "  Feature args: $feature_args" >&2
@@ -165,6 +175,10 @@ main() {
     # Run ATP native core audit
     local total_violations=0
     audit_atp_native_core || total_violations=$?
+    if [[ "$AUDIT_COMPLETE" != true && $total_violations -eq 0 ]]; then
+        echo -e "${RED}✗ ATP Dependency Audit could not be completed${NC}"
+        exit $EXIT_AUDIT_FAILURE
+    fi
 
     if [[ "$AUDIT_ONLY" == "true" ]]; then
         echo "Audit-only mode: skipping report generation"

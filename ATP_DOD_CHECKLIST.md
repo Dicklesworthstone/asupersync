@@ -119,7 +119,7 @@ This checklist must be completed before closing any ATP implementation bead. Eac
 - [ ] **New proof lane required** *(if applicable)*
   - New proof lane: `_______`
   - Guarantee: `_______`
-  - Integration with `ATP_PROOF_LANE_MANIFEST.md`: Yes
+  - Integration with `docs/ATP_PROOF_LANE_MANIFEST.md`: Yes
 - [ ] **No proof impact**
   - Justification: `_______`
 
@@ -141,8 +141,9 @@ This checklist must be completed before closing any ATP implementation bead. Eac
 
 - [ ] **DoD validation executed**
   - Command: `./scripts/validate_dod.sh`
-  - Result: COMPLIANT/NON_COMPLIANT
+  - Result: NO_VIOLATION_FOUND/NON_COMPLIANT
   - Violations: `_____ violations, _____ warnings`
+  - This script looks for evidence. It runs no test and cannot say that a bead is done.
 - [ ] **All violations addressed**
   - Resolution summary: `_______`
 
@@ -205,4 +206,7 @@ Conditions (if any): `_______`
 
 ---
 
-*This checklist is enforced by `./scripts/validate_dod.sh` and integrated into ATP release gates.*
+*`./scripts/validate_dod.sh` checks that each ATP surface has unit tests, that the proof lanes in
+`docs/ATP_PROOF_LANE_MANIFEST.md` name existing tests, and that the dependency audit passes. It
+is gate D3 of `./scripts/atp_enhanced_release_gates.sh`. No script reads a completed checklist:
+the reviewer does.*
