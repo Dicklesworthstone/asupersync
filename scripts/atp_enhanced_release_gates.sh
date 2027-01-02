@@ -106,6 +106,8 @@ high_priority_gates() {
     gate A1 HIGH "CLI commands" test atp_cli_journey atp_files_e2e
     gate A2 HIGH "Workflow coordinator" unit cli::atp_workflows
     gate S2 HIGH "Cryptography" unit atp::crypto
+    # The transports, the SDK and all else that no gate above names.
+    gate P11 HIGH "All unit tests of ATP" unit atp::
 }
 
 medium_priority_gates() {
@@ -124,7 +126,7 @@ performance_gates() {
 
 documentation_gates() {
     gate D1 HIGH "Architecture documentation" missing "an architecture check in scripts/validate_dod.sh"
-    gate D2 HIGH "Proof lane coverage" script scripts/validate_proof_lane_coverage.sh
+    gate D2 HIGH "Proof lane coverage" modules src/atp/mod.rs src/net/atp/mod.rs
     gate D3 HIGH "Definition of Done" script scripts/validate_dod.sh
 }
 

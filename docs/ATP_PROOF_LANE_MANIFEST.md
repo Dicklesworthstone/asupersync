@@ -86,6 +86,11 @@ reach, about throughput, or about other implementations of a protocol unless the
 - **Guarantee**: The cache keeps scopes apart, refuses access without authority, keeps its size limit and checks digests.
 - **Does not show**: Behaviour on a full disk.
 
+### P11: All Unit Tests of ATP
+- **Command**: `cargo test --lib -- atp::`
+- **Guarantee**: Every unit test below `src/atp` and `src/net/atp` passes, those of the transports, the SDK and all other parts without a lane of their own included. None is ignored.
+- **Does not show**: Tests behind the feature `legacy-internal-test-harnesses`, which no lane turns on.
+
 ## Application & Integration Proof Lanes
 
 ### A1: CLI
@@ -148,8 +153,9 @@ reach, about throughput, or about other implementations of a protocol unless the
 - **Guarantee**: None. The gate D1 blocks the approval until such a check exists.
 
 ### D2: Proof Lane Coverage
-- **Command**: missing: `scripts/validate_proof_lane_coverage.sh` was never written
-- **Guarantee**: None. The gate D2 blocks the approval until a check exists that finds ATP code without a lane.
+- **Command**: `cargo test --lib -- atp:: net::atp::`
+- **Guarantee**: Every public module that `src/atp/mod.rs` and `src/net/atp/mod.rs` declare has a unit test of its own that passed in this run. The gate names those without one.
+- **Does not show**: That the tests of a module are sufficient. One test is enough for this gate.
 
 ### D3: Definition of Done
 - **Command**: `scripts/validate_dod.sh`
@@ -158,9 +164,9 @@ reach, about throughput, or about other implementations of a protocol unless the
 
 ## Lanes of `scripts/atp_release_gates.sh`
 
-The lanes `atp_protocol_codec`, `manifest_merkle`, `relay_forwarding` and `raptorq_repair` run
-the same tests as P2, P3, P7 and P8. `cli_ux` runs the first target of A1, `daemon_shutdown` the
-second target of A3.
+The lanes `atp_protocol_codec`, `manifest_merkle`, `relay_forwarding`, `raptorq_repair` and
+`atp_library` run the same tests as P2, P3, P7, P8 and P11. `cli_ux` runs the first target of
+A1, `daemon_shutdown` the second target of A3.
 
 ### LANE-quic_conformance
 - **Command**: `cargo test --test quic_frame_codec_wire_conformance --test quic_datagram_frame_rfc9221_wire_conformance --test quic_native_handshake_udp_loopback --test quic_h3_wire_e2e`

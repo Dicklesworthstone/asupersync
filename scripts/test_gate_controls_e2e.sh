@@ -382,7 +382,7 @@ release_git() {
 make_release() {
     local folder="${ARTIFACT_DIR}/$1" script
     RELEASE="$folder" CALLS="${folder}/bin/calls.txt"
-    mkdir -p "${folder}/bin" "${folder}/scripts/ci" "${folder}/tests" "${folder}/benches" "${folder}/docs"
+    mkdir -p "${folder}/bin" "${folder}/scripts/ci" "${folder}/tests" "${folder}/benches" "${folder}/docs" "${folder}/src/net/atp" "${folder}/src/atp"
     from_commit "$folder" "$FULL" "$ENHANCED" scripts/release_gate_lib.sh scripts/e2e_suite_lib.sh scripts/main_watchdog.py
     # The targets are those of the commit: a gate that names one which does not exist shows here.
     git -C "$PROJECT_ROOT" ls-tree --name-only "$SUITE_COMMIT" tests/ benches/ | grep '\.rs$' |
@@ -390,11 +390,22 @@ make_release() {
     mv "${folder}/tests/atpd_live_cli.rs" "${folder}/bin/"
     touch "${folder}/README.md" "${folder}/docs/ATP_PROOF_LANE_MANIFEST.md" "${folder}/docs/ATP_GOVERNANCE_V2.md"
     printf 'bin/\nartifacts/\n' > "${folder}/.gitignore"
+    # Three public modules, two of them with the same name. The other two need no test.
+    cat > "${folder}/src/atp/mod.rs" << 'END'
+pub mod alpha;
+/// pub mod in_a_comment;
+#[cfg(feature = "beta")]
+pub mod beta;
+mod internal;
+#[cfg(all(test, feature = "beta"))]
+pub mod only_tests;
+END
+    echo 'pub mod alpha;' > "${folder}/src/net/atp/mod.rs"
 
     cat > "${folder}/bin/rch" << 'END'
 #!/usr/bin/env bash
-# As `rch`: a green run of all that the Cargo command names. STAND_IN_EMPTY names a filter or
-# target without tests, STAND_IN_RED one with a failed test, STAND_IN_IGNORED one with another
+# As `rch`: a green run of all that the Cargo command names. STAND_IN_EMPTY names a filter, module
+# or target without tests, STAND_IN_RED one with a failed test, STAND_IN_IGNORED one with another
 # ignored test. STAND_IN_REFUSED: no worker. STAND_IN_SLOW: it takes this many seconds.
 set -u
 printf '%s\n' "$*" >> "$(dirname "$0")/calls.txt"
@@ -415,6 +426,9 @@ end_of_run() {
         $((passed + failed + ignored)) "$lines" "$([ "$failed" = 0 ] && echo ok || echo FAILED)" "$passed" "$failed" "$ignored" "$1"
     lines="" passed=0 failed=0 ignored=0
 }
+if [ "$kind" = lib ]; then
+    case " ${targets[*]} " in *" atp:: "*) targets+=(atp::alpha atp::beta net::atp::alpha) ;; esac
+fi
 for target in "${targets[@]}"; do
     name="${target}::"
     case "$kind" in
@@ -497,7 +511,7 @@ gate_02_release() {
 
     complete_release
     release_step "all gates pass" good 0 "Release APPROVED: " "$FULL"
-    check "each gate counts its checks" "$(jq -r '[(.gates | length), ([.gates[] | select(.count > 0 and .verdict == "pass")] | length)] | join(" ")' "$REPORT" 2>/dev/null)" "20 20"
+    check "each gate counts its checks" "$(jq -r '[(.gates | length), ([.gates[] | select(.count > 0 and .verdict == "pass")] | length)] | join(" ")' "$REPORT" 2>/dev/null)" "21 21"
     check "all unit gates share one command, all test targets another" "$(grep -c '^exec ' "$CALLS")" 5
     check "each command names the commit" "$(grep -c "^exec --base $(release_git rev-parse HEAD) --clean-overlay --no-overlay -- env" "$CALLS")" 5
     release_step "all commands at once" good 0 "Release APPROVED: " "$FULL" --parallel
@@ -517,7 +531,11 @@ gate_02_release_red() {
     complete_release
     STEP_ENV=(STAND_IN_RED=atp::relay)
     release_step "a unit test fails" planted 1 "LANE-relay_forwarding: fail, atp::relay: 1 failed: atp::relay::case_red" "$FULL"
-    check "the other gates of its command pass" "$(not_passed)" "LANE-relay_forwarding"
+    check "only its own gate and the one for all of ATP are blamed" "$(not_passed)" "LANE-relay_forwarding LANE-atp_library"
+    BEAD=asupersync-29z8su STEP_ENV=(STAND_IN_RED=net::atp::alpha)
+    release_step "a test that no other lane names fails" planted 1 "LANE-atp_library: fail, atp::: 1 failed: net::atp::alpha::case_red" "$FULL"
+    check "and it alone is blamed" "$(not_passed)" "LANE-atp_library"
+    BEAD=asupersync-bi2462.235
     STEP_ENV=(STAND_IN_RED=atp_live_resume)
     release_step "an integration test fails" planted 1 "LANE-resume_transfer: fail, atp_live_resume:" "$FULL"
     STEP_ENV=(STAND_IN_IGNORED=quic_h3_wire_e2e)
@@ -548,15 +566,24 @@ gate_02_release_enhanced() {
     STEP_ENV=(STAND_IN_RED=atp::journal)
     release_step "one HIGH gate fails" planted 1 "P4: fail, atp::journal: 1 failed: atp::journal::case_red" "$ENHANCED" --high-priority
     check "a bead names the gates" "$(grep -o '^br create --title .* --type' "$CALLS")" \
-        "br create --title ATP release gates do not pass: P4 D1 D2 --type"
+        "br create --title ATP release gates do not pass: P4 P11 D1 --type"
     STEP_ENV=(STAND_IN_RED=atp::journal STAND_IN_BEAD=1)
     release_step "the same failure again" planted 1 "No new bead" "$ENHANCED" --high-priority
     check "one bead is enough" "$(grep -c '^br create' "$CALLS")" 0
     STEP_ENV=()
     release_step "--full with gates that do not exist" planted 1 "R2: missing, does not exist: scripts/atp_stress_test.sh" "$ENHANCED" --full --no-bead
-    check "exactly these gates are open" "$(not_passed)" "R2 D1 D2"
+    check "exactly these gates are open" "$(not_passed)" "R2 D1"
     STEP_ENV=(STAND_IN_SLOW=30)
     release_step "a command exceeds --timeout" planted 1 "P1: fail" "$ENHANCED" --critical-only --no-bead --timeout 1
+
+    BEAD=asupersync-29z8su STEP_ENV=()
+    release_step "every public module has a unit test" good 1 "D1: missing" "$ENHANCED" --documentation-only --no-bead
+    check "the gate counts the modules" "$(of_gate D2 verdict) $(of_gate D2 count)" "pass 3"
+    STEP_ENV=(STAND_IN_EMPTY=atp::alpha)
+    release_step "a module without a test, and one with the same name has some" planted 1 \
+        "D2: fail, no unit test passed in 1 of 3 modules: atp::alpha" "$ENHANCED" --documentation-only --no-bead
+    STEP_ENV=(STAND_IN_REFUSED=1)
+    release_step "no worker ran the tests of the modules" planted 1 "D2: fail, atp:::" "$ENHANCED" --documentation-only --no-bead
 }
 
 # script_step NAME INPUT EXIT TEXT SCRIPT [ARGUMENT...]: runs a script in FOLDER, whose bin/ holds

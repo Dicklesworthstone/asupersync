@@ -53,6 +53,7 @@ gates_begin() {
 #
 # Declares a gate. KIND says what has to pass:
 #   unit FILTER [N]          the library's unit tests with FILTER in their name; N are ignored
+#   modules FILE...          a unit test in every public module that these module files declare
 #   test TARGET[=N]...       every test of these integration targets; N are ignored
 #   doc                      the documentation tests
 #   bench TARGET [ARG...]    at least one benchmark of the target
@@ -76,6 +77,10 @@ gate() {
             GATE_SUBJECT[$id]="$1"
             GATE_IGNORED[$id]="${2:-0}"
             GATE_JOB[$id]=unit-tests
+            ;;
+        modules)
+            GATE_JOB[$id]=unit-tests
+            for path in "$@"; do in_commit "$path" || absent+=("$path"); done
             ;;
         test)
             GATE_SUBJECT[$id]="${*%%=*}"
@@ -107,6 +112,26 @@ gate() {
 # Does the commit, or an overlay on top of it, hold this path?
 in_commit() {
     git -C "$GATE_ROOT" cat-file -e "${SUITE_COMMIT}:$1" 2>/dev/null || [[ " ${SUITE_OVERLAYS[*]} " == *" $1 "* ]]
+}
+
+# tests_below FILE: how the names of the unit tests below a module file begin.
+tests_below() {
+    local path="${1#src/}"
+    path="${path%/mod.rs}"
+    echo "${path//\//::}::"
+}
+
+# public_modules FILE: the modules that the file declares as public. One that is compiled for
+# tests only is no part of the product.
+public_modules() {
+    if [[ " ${SUITE_OVERLAYS[*]} " == *" $1 "* ]]; then
+        cat "${GATE_ROOT}/$1"
+    else
+        git -C "$GATE_ROOT" show "${SUITE_COMMIT}:$1"
+    fi | awk '
+        /^[[:space:]]*(#\[|\/\/)/ { attributes = attributes $0; next }
+        $1 == "pub" && $2 == "mod" && attributes !~ /cfg\((all\()?test[,)]/ { sub(/[;{].*/, "", $3); print $3 }
+        { attributes = "" }'
 }
 
 # settle ID VERDICT COUNT REASON
@@ -147,10 +172,12 @@ gates_run() {
         read -r -a subject <<< "${GATE_SUBJECT[$id]}"
         case "${GATE_KIND[$id]}" in
             unit) filters+=("${subject[0]}") ;;
+            modules) for name in "${subject[@]}"; do filters+=("$(tests_below "$name")"); done ;;
             test) for name in "${subject[@]}"; do targets+=(--test "$name"); done ;;
         esac
     done
     if [[ "${#filters[@]}" -gt 0 ]]; then
+        mapfile -t filters < <(printf '%s\n' "${filters[@]}" | awk '!seen[$0]++')
         start_job unit-tests "${GATE_CARGO[@]}" test --locked --no-fail-fast -p asupersync \
             --features "$GATE_FEATURES" --lib -- "${filters[@]}"
     fi
@@ -186,6 +213,7 @@ gates_run() {
         fi
         case "${GATE_KIND[$id]}" in
             unit | test | doc) judge_tests "$id" "$name" ;;
+            modules) judge_modules "$id" "$name" ;;
             bench) judge_bench "$id" "$name" ;;
             script) judge_script "$id" "$name" ;;
         esac
@@ -196,35 +224,79 @@ gates_run() {
     done
 }
 
-# judge_tests ID JOB: the gate passes when each of its filters or targets passed all its
-# tests, at least one, on a worker (scripts/main_watchdog.py tests-ran).
-judge_tests() {
-    local id="$1" name="$2" log="${GATE_FOLDER}/${2}.log" counts="${GATE_FOLDER}/${2}.json" other word
-    local -a declared=() row=()
-    if [[ ! -e "$counts" ]]; then
-        for other in "${GATE_IDS[@]}"; do
-            [[ "${GATE_JOB[$other]}" == "$name" && "${GATE_VERDICT[$other]:-}" != missing ]] || continue
-            case "${GATE_KIND[$other]}" in
-                unit)
-                    declared+=(--filter "${GATE_SUBJECT[$other]}" --ignored "${GATE_SUBJECT[$other]}=${GATE_IGNORED[$other]}")
-                    ;;
-                test)
-                    for word in ${GATE_SUBJECT[$other]}; do declared+=(--target "$word"); done
-                    for word in ${GATE_IGNORED[$other]:-}; do declared+=(--ignored "$word"); done
-                    ;;
-                # Code blocks marked `ignore` are part of the documentation. The report shows them.
-                doc) declared+=(--target doc --ignored "doc=$(ignored_in "$log")") ;;
-            esac
-        done
-        [[ "${GATE_KIND[$id]}" != unit ]] || declared+=(--target lib)
-        python3 "${GATE_ROOT}/scripts/main_watchdog.py" tests-ran --log "$log" \
-            --exit-code "${JOB_EXIT[$name]}" "${declared[@]}" > "$counts" || true
+# count_tests JOB: what `scripts/main_watchdog.py tests-ran` says about each filter and target
+# of the command, once for all its gates.
+count_tests() {
+    local name="$1" log="${GATE_FOLDER}/${1}.log" counts="${GATE_FOLDER}/${1}.json" other word
+    local -a declared=()
+    [[ ! -e "$counts" ]] || return 0
+    for other in "${GATE_IDS[@]}"; do
+        [[ "${GATE_JOB[$other]}" == "$name" && "${GATE_VERDICT[$other]:-}" != missing ]] || continue
+        case "${GATE_KIND[$other]}" in
+            unit)
+                declared+=(--filter "${GATE_SUBJECT[$other]}" --ignored "${GATE_SUBJECT[$other]}=${GATE_IGNORED[$other]}")
+                ;;
+            modules)
+                for word in ${GATE_SUBJECT[$other]}; do declared+=(--filter "$(tests_below "$word")"); done
+                ;;
+            test)
+                for word in ${GATE_SUBJECT[$other]}; do declared+=(--target "$word"); done
+                for word in ${GATE_IGNORED[$other]:-}; do declared+=(--ignored "$word"); done
+                ;;
+            # Code blocks marked `ignore` are part of the documentation. The report shows them.
+            doc) declared+=(--target doc --ignored "doc=$(ignored_in "$log")") ;;
+        esac
+    done
+    [[ "$name" != unit-tests ]] || declared+=(--target lib)
+    python3 "${GATE_ROOT}/scripts/main_watchdog.py" tests-ran --log "$log" \
+        --exit-code "${JOB_EXIT[$name]}" "${declared[@]}" > "$counts" || true
+}
+
+# judge_modules ID JOB: the gate passes when every public module of its files has a unit test
+# of its own that passed. A failed test is the business of the gate that runs it; a log that
+# is no evidence fails this one too. Its count is the number of modules.
+judge_modules() {
+    local id="$1" name="$2" path below module tested trouble count=0
+    local -a without=()
+    count_tests "$name"
+    for path in ${GATE_SUBJECT[$id]}; do
+        below="$(tests_below "$path")"
+        trouble="$(jq -r --arg below "$below" '
+            [.filters[] | select(.filter == $below)][0]
+            | if .verdict == "pass" or (.reason | test("^[0-9]+ failed: ")) then "" else "\(.filter): \(.reason)" end
+        ' "${GATE_FOLDER}/${name}.json" 2>/dev/null)" || trouble="scripts/main_watchdog.py tests-ran could not judge the log"
+        if [[ -n "$trouble" ]]; then
+            settle "$id" fail 0 "$trouble"
+            return 0
+        fi
+        tested=" $(sed $'s/\x1b\\[[0-9;]*m//g' "${GATE_FOLDER}/${name}.log" |
+            sed -nE "s/^test ${below}([A-Za-z0-9_]+)::.* \.\.\. ok.*/\1/p" | sort -u | tr '\n' ' ')"
+        while read -r module; do
+            count=$((count + 1))
+            [[ "$tested" == *" ${module} "* ]] || without+=("${below}${module}")
+        done < <(public_modules "$path")
+    done
+    if [[ "$count" -eq 0 ]]; then
+        settle "$id" fail 0 "no public module in ${GATE_SUBJECT[$id]}"
+    elif [[ "${#without[@]}" -gt 0 ]]; then
+        settle "$id" fail "$count" "no unit test passed in ${#without[@]} of ${count} modules: ${without[*]}"
+    else
+        settle "$id" pass "$count" ""
     fi
+}
+
+# judge_tests ID JOB: the gate passes when each of its filters or targets passed all its
+# tests, at least one, on a worker.
+judge_tests() {
+    local id="$1" counts="${GATE_FOLDER}/${2}.json"
+    local -a row=()
+    count_tests "$2"
     [[ "${GATE_KIND[$id]}" != doc ]] || GATE_SUBJECT[$id]=doc
     mapfile -t row < <(jq -r --arg names "${GATE_SUBJECT[$id]}" '
         ($names | split(" ")) as $names
         | . as $report
-        | [(.filters // [])[], .targets[]] as $all
+        # Two gates may use the same filter.
+        | ([(.filters // [])[], .targets[]] | unique_by(.filter // .target)) as $all
         | [$all[] | select((.filter // .target) as $name | $names | index($name))] as $mine
         | [$mine[] | select(.verdict != "pass") | "\(.filter // .target): \(.reason)"] as $why
         | if ($mine | length) != ($names | length) then "fail", 0, "the report does not name every test of this gate"

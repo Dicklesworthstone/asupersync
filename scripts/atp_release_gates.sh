@@ -94,6 +94,8 @@ proof_lanes() {
     gate LANE-cli_ux required "" test atp_cli_journey
     gate LANE-daemon_shutdown required "" test atp_daemon_signal_shutdown
     gate LANE-security_validation required "" test atpd_live_cli
+    # The transports, the SDK and all else that no lane above names.
+    gate LANE-atp_library required "" unit atp::
 }
 
 benchmark_lane() {
