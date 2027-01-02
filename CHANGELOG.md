@@ -18,6 +18,14 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **`atp`: refuse everything unsigned over RQ (`asupersync-e880xo`)**: with
+    `--rq-authenticated-control` on both sides, `send`, `recv` and `serve` accept only what is
+    signed with the shared key for this one transfer: the handshake, the list of files, each UDP
+    symbol, the requests for repair and the receipt. A key without the option signs each UDP symbol,
+    but the rest can arrive unsigned, and the symbols of an earlier transfer of the same file are
+    accepted again. The option is off by default and encrypts nothing. In the library it is
+    `with_authenticated_control` of `RqSendOptions` and `RqReceiveOptions`. The help of `atp recv`
+    now also shows `--rq-auth-key-stdin`, which it already recommended.
   - **Web: a response with the session cookie stays out of shared caches (`asupersync-a1q12q`)**:
     `SessionLayer` sends its cookie with every response to a visitor who has a session, also with
     files from `StaticFiles`, which say `Cache-Control: public`. A CDN or proxy in front of the
@@ -374,10 +382,9 @@ artifacts.
     (`asupersync-bi2462.284`).
   - A receiver that resumes a transfer waits up to 30 seconds for another one that still has
     the saved state, where it used to fail at once (`asupersync-bi2462.284`).
-  - The seven flags of single strategies (`--rq-authenticated-control`, `--rq-delta-chunks`,
-    `--rq-cdc-delta`, `--quic-delta-chunks`, `--quic-cdc-delta`, `--quic-tree-delta`,
-    `--quic-resume`) work as before and no longer appear in the help
-    (`asupersync-bi2462.284`).
+  - The six flags of single strategies (`--rq-delta-chunks`, `--rq-cdc-delta`,
+    `--quic-delta-chunks`, `--quic-cdc-delta`, `--quic-tree-delta`, `--quic-resume`) work as
+    before and no longer appear in the help (`asupersync-bi2462.284`).
   - Two effects of the new default over RQ: a directory that is sent with a key to a receiver
     with another key is refused, as a file already was, and the sender reads a directory of
     regular files once more before it sends it (`asupersync-bi2462.284`).

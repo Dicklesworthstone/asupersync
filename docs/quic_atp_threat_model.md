@@ -114,6 +114,13 @@ native QUIC/TLS 1-RTT channel in the current ATP-over-QUIC `send_path` /
 that bypasses that verified native QUIC path must provide an equivalent
 authenticated channel before claiming the same MITM boundary.
 
+For `transport_rq`, whose control channel is plain TCP, that is
+`with_authenticated_control(true)` in the options of both peers. It signs the
+handshake, the manifest and every later control frame with the shared key, and
+binds them and the symbols to the session. It proves possession of the key and
+not which of its holders is speaking, and it encrypts nothing. It is off by
+default.
+
 ### 5.4 transport_tcp has no per-symbol authentication
 The sibling `transport_tcp` transport provides integrity-vs-manifest only (no
 per-symbol HMAC). It is not part of the QUIC path but shares the RaptorQ coding;

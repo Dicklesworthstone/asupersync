@@ -68,20 +68,40 @@ fn fixture(label: &str) -> (TestDir, PathBuf, PathBuf, Vec<u8>, Vec<u8>) {
 }
 
 #[derive(Clone)]
-enum RelayAction {    Pass,
+enum RelayAction {
+    Pass,
     OmitDirectoryReuse,
+    /// Changes the first sequenced frame of a type.
     Tamper(FrameType),
+    /// Changes one character after a field name, in the first frame of a type.
+    Alter(FrameType, &'static str),
     Capture(FrameType, Arc<Mutex<Option<Frame>>>),
     Replay(FrameType, Frame),
+    /// Binds the UDP port that the receiver names, at the address of the relay.
+    TakeSymbols(mpsc::Sender<std::net::UdpSocket>),
 }
 
 impl RelayAction {
     fn target(&self) -> Option<FrameType> {
         match self {
             Self::Pass | Self::OmitDirectoryReuse => None,
-            Self::Tamper(kind) | Self::Capture(kind, _) | Self::Replay(kind, _) => Some(*kind),
+            Self::Tamper(kind)
+            | Self::Alter(kind, _)
+            | Self::Capture(kind, _)
+            | Self::Replay(kind, _) => Some(*kind),
+            Self::TakeSymbols(_) => Some(FrameType::ObjectRequest),
         }
     }
+}
+
+/// Every other byte stays as it was, so that only the signature can notice.
+fn alter_value(payload: &mut [u8], field: &str) {
+    let start = payload
+        .windows(field.len())
+        .position(|window| window == field.as_bytes())
+        .expect("the frame has the field");
+    let value = &mut payload[start + field.len()];
+    *value = if *value == b'1' { b'2' } else { b'1' };
 }
 
 /// A real on-path relay changes a frame after its peer signed it. It retains
@@ -107,18 +127,30 @@ fn relay_direction(
                     handled.store(true, Ordering::SeqCst);
                 }
                 if action.target() == Some(frame.frame_type())
-                    && frame
-                        .header
-                        .extensions
-                        .contains_key(&CONTROL_AUTH_EXTENSION)
+                    && (!matches!(action, RelayAction::Tamper(_))
+                        || frame
+                            .header
+                            .extensions
+                            .contains_key(&CONTROL_AUTH_EXTENSION))
                     && !handled.swap(true, Ordering::SeqCst)
                 {
                     match &action {
                         RelayAction::Pass | RelayAction::OmitDirectoryReuse => {}
+                        RelayAction::Alter(_, field) => alter_value(&mut frame.payload, field),
                         RelayAction::Capture(_, slot) => {
                             *slot.lock().unwrap() = Some(frame.clone());
                         }
                         RelayAction::Replay(_, captured) => frame = captured.clone(),
+                        RelayAction::TakeSymbols(sockets) => {
+                            let body: serde_json::Value =
+                                serde_json::from_slice(frame.payload()).unwrap();
+                            let port = body["udp_port"].as_u64().expect("a UDP port");
+                            let port = u16::try_from(port).unwrap();
+                            // The sender sends its symbols to the host that it connected to.
+                            let ip = to.local_addr().unwrap().ip();
+                            let socket = std::net::UdpSocket::bind((ip, port)).unwrap();
+                            sockets.send(socket).unwrap();
+                        }
                         RelayAction::Tamper(kind) => {
                             let mut body: serde_json::Value =
                                 serde_json::from_slice(frame.payload()).unwrap();
@@ -162,7 +194,15 @@ fn proxy(
     receiver: SocketAddr,
     action: RelayAction,
 ) -> (SocketAddr, thread::JoinHandle<()>, Arc<AtomicBool>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy_at("127.0.0.1", receiver, action)
+}
+
+fn proxy_at(
+    host: &str,
+    receiver: SocketAddr,
+    action: RelayAction,
+) -> (SocketAddr, thread::JoinHandle<()>, Arc<AtomicBool>) {
+    let listener = std::net::TcpListener::bind((host, 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let handled = Arc::new(AtomicBool::new(false));
     let observed = Arc::clone(&handled);
@@ -189,6 +229,82 @@ fn proxy(
         outbound.join().unwrap();
     });
     (addr, handle, handled)
+}
+
+/// Relays UDP symbols to the receiver until the relay of the control stream ends, and returns how
+/// many there were. `change` gives what goes on in place of each.
+fn relay_symbols(
+    sockets: mpsc::Receiver<std::net::UdpSocket>,
+    receiver: std::net::IpAddr,
+    mut change: impl FnMut(Vec<u8>) -> Vec<u8> + Send + 'static,
+) -> thread::JoinHandle<usize> {
+    use std::io::ErrorKind;
+
+    thread::spawn(move || {
+        let socket = sockets.recv().expect("the receiver names a UDP port");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let receiver = SocketAddr::new(receiver, socket.local_addr().unwrap().port());
+        let mut buffer = [0u8; 2048];
+        let mut relayed = 0;
+        loop {
+            match socket.recv(&mut buffer) {
+                Ok(length) => {
+                    let symbol = change(buffer[..length].to_vec());
+                    socket.send_to(&symbol, receiver).unwrap();
+                    relayed += 1;
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    if matches!(sockets.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+                        return relayed;
+                    }
+                }
+                Err(error) => panic!("receive a symbol: {error}"),
+            }
+        }
+    })
+}
+
+/// One transfer through a relay that sits in the path of the control stream and of the symbols.
+fn transfer_through_symbol_relay(
+    source: &Path,
+    destination: &Path,
+    strict: bool,
+    change: impl FnMut(Vec<u8>) -> Vec<u8> + Send + 'static,
+) -> (Result<SendReport, RqError>, Result<ReceiveReport, RqError>) {
+    let config = RqConfig {
+        // Without the option, a link without loss would carry the file in the control stream.
+        round0_loss_target: 0.02,
+        max_feedback_rounds: 4,
+        // The symbols take a detour through the thread of the relay.
+        round_tail_drain: Duration::from_millis(200),
+        ..strict_config(0)
+    };
+    let (receiver_addr, receiver) = spawn_receiver_with_options(
+        destination.to_path_buf(),
+        config.clone(),
+        RqReceiveOptions::new().with_authenticated_control(strict),
+    );
+    let (socket_tx, sockets) = mpsc::channel();
+    let symbols = relay_symbols(sockets, receiver_addr.ip(), change);
+    let (addr, relay, _) = proxy_at(
+        "127.0.0.2",
+        receiver_addr,
+        RelayAction::TakeSymbols(socket_tx),
+    );
+    let sent = run_sender_with_options(
+        addr,
+        source.to_path_buf(),
+        config,
+        RqSendOptions::new().with_authenticated_control(strict),
+    );
+    let received = receiver.join().unwrap();
+    relay.join().unwrap();
+    assert!(symbols.join().unwrap() > 0, "the relay had the symbols");
+    (sent, received)
 }
 
 fn strict_receiver(
@@ -405,14 +521,61 @@ fn strict_control_rejects_real_mitm_round_feedback_and_proof_tampering() {
     }
 }
 
+/// The frames before the first symbol say who speaks, what is sent and to which UDP port. Each has
+/// a signature of its own, and no sequence number yet.
 #[test]
-fn strict_control_rejects_a_genuine_completion_replayed_into_a_fresh_session() {
+fn strict_control_rejects_a_changed_handshake_manifest_or_request() {
+    for directory in [false, true] {
+        for (target, field) in [
+            (FrameType::Handshake, r#""peer_id":""#),
+            (FrameType::HandshakeAck, r#""peer_id":""#),
+            (FrameType::ObjectManifest, r#""sha256_hex":""#),
+            (FrameType::ObjectRequest, r#""udp_port":"#),
+        ] {
+            let (_root, mut source, destination, _, original) = fixture("strict_first_frames");
+            if directory {
+                assert!(source.pop());
+            }
+            let (receiver_addr, receiver) = strict_receiver(destination.clone(), strict_config(0));
+            let (addr, relay, altered) = proxy(receiver_addr, RelayAction::Alter(target, field));
+            let sent = strict_sender(addr, source, strict_config(0));
+            let received = receiver.join().unwrap();
+            relay.join().unwrap();
+            assert!(altered.load(Ordering::SeqCst), "{target:?} was reached");
+            let context = format!("{target:?}, directory {directory}: {sent:?}, {received:?}");
+            // The reader of the frame refuses it, and the other side fails with it.
+            let (refusal, other_failed) = match target {
+                FrameType::Handshake | FrameType::ObjectManifest => (received.err(), sent.is_err()),
+                _ => (sent.err(), received.is_err()),
+            };
+            assert!(
+                matches!(
+                    refusal,
+                    Some(RqError::Authentication(_) | RqError::HandshakeRejected(_))
+                ),
+                "{context}"
+            );
+            assert!(other_failed, "{context}");
+            assert!(!destination.join("source").exists(), "{context}");
+            assert_eq!(
+                std::fs::read(destination.join("payload.bin")).unwrap(),
+                original,
+                "{context}"
+            );
+        }
+    }
+}
+
+/// Sends a file twice and puts a frame of the first session in the place of the one in the second.
+fn replay_into_a_fresh_session(
+    target: FrameType,
+) -> (Result<SendReport, RqError>, Result<ReceiveReport, RqError>) {
     let (_root, source, destination, payload, original) = fixture("strict_session_replay");
     let captured = Arc::new(Mutex::new(None));
     let (receiver_addr, receiver) = strict_receiver(destination.clone(), strict_config(0));
     let (addr, relay, observed) = proxy(
         receiver_addr,
-        RelayAction::Capture(FrameType::ObjectComplete, Arc::clone(&captured)),
+        RelayAction::Capture(target, Arc::clone(&captured)),
     );
     strict_sender(addr, source.clone(), strict_config(0)).unwrap();
     assert!(receiver.join().unwrap().unwrap().committed);
@@ -422,7 +585,7 @@ fn strict_control_rejects_a_genuine_completion_replayed_into_a_fresh_session() {
         std::fs::read(destination.join("payload.bin")).unwrap(),
         payload
     );
-    let old_completion = captured
+    let old_frame = captured
         .lock()
         .unwrap()
         .clone()
@@ -432,17 +595,128 @@ fn strict_control_rejects_a_genuine_completion_replayed_into_a_fresh_session() {
     // challenges must still make the first transfer's valid tag unusable.
     std::fs::write(destination.join("payload.bin"), &original).unwrap();
     let (receiver_addr, receiver) = strict_receiver(destination.clone(), strict_config(0));
-    let (addr, relay, replayed) = proxy(
-        receiver_addr,
-        RelayAction::Replay(FrameType::ObjectComplete, old_completion),
-    );
-    assert!(strict_sender(addr, source, strict_config(0)).is_err());
+    let (addr, relay, replayed) = proxy(receiver_addr, RelayAction::Replay(target, old_frame));
+    let sent = strict_sender(addr, source, strict_config(0));
     let received = receiver.join().unwrap();
     relay.join().unwrap();
     assert!(replayed.load(Ordering::SeqCst));
-    assert!(matches!(received, Err(RqError::Authentication(_))));
     assert_eq!(
         std::fs::read(destination.join("payload.bin")).unwrap(),
         original
     );
+    (sent, received)
+}
+
+#[test]
+fn strict_control_rejects_a_genuine_completion_replayed_into_a_fresh_session() {
+    let (sent, received) = replay_into_a_fresh_session(FrameType::ObjectComplete);
+    assert!(sent.is_err());
+    assert!(matches!(received, Err(RqError::Authentication(_))));
+}
+
+#[test]
+fn strict_control_rejects_genuine_first_frames_replayed_into_a_fresh_session() {
+    for target in [
+        FrameType::Handshake,
+        FrameType::HandshakeAck,
+        FrameType::ObjectManifest,
+        FrameType::ObjectRequest,
+    ] {
+        let (sent, received) = replay_into_a_fresh_session(target);
+        let context = format!("{target:?}: {sent:?}, {received:?}");
+        // A receiver cannot know that an offer is old. The sender sees it in the answer.
+        let (refusal, other_failed) = match target {
+            FrameType::ObjectManifest => (received.err(), sent.is_err()),
+            _ => (sent.err(), received.is_err()),
+        };
+        assert!(
+            matches!(
+                (target, refusal),
+                (
+                    FrameType::Handshake | FrameType::HandshakeAck,
+                    Some(RqError::Authentication(_))
+                ) | (
+                    FrameType::ObjectManifest,
+                    Some(RqError::HandshakeRejected(_))
+                ) | (FrameType::ObjectRequest, Some(RqError::Control(_)))
+            ),
+            "{context}"
+        );
+        assert!(other_failed, "{context}");
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the relay needs 127.0.0.2, which only Linux has without setup"
+)]
+fn strict_symbols_changed_on_the_way_are_dropped_and_sent_again() {
+    const CHANGED: usize = 20;
+
+    let (_root, source, destination, payload, _) = fixture("strict_changed_symbols");
+    let mut seen = 0;
+    let (sent, received) =
+        transfer_through_symbol_relay(&source, &destination, true, move |mut symbol| {
+            seen += 1;
+            if seen <= CHANGED {
+                *symbol.last_mut().expect("a symbol has bytes") ^= 1;
+            }
+            symbol
+        });
+    let sent = sent.expect("the sender repairs what the receiver dropped");
+    assert!(sent.receipt.committed && received.unwrap().committed);
+    assert!(sent.symbols_sent > CHANGED as u64);
+    assert!(sent.feedback_rounds > 0, "the receiver asked again");
+    assert_eq!(
+        std::fs::read(destination.join("payload.bin")).unwrap(),
+        payload
+    );
+}
+
+/// Symbols of an earlier transfer of the same file are complete and correct. Without the option
+/// they carry the same signature every time, so the relay can finish a later transfer with them.
+/// That run also shows that the relay replaces every symbol.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the relay needs 127.0.0.2, which only Linux has without setup"
+)]
+fn strict_symbols_of_an_earlier_session_do_not_finish_a_later_one() {
+    for strict in [false, true] {
+        let (_root, source, destination, payload, original) = fixture("strict_old_symbols");
+        let target = destination.join("payload.bin");
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let keep = Arc::clone(&kept);
+        let (sent, received) =
+            transfer_through_symbol_relay(&source, &destination, strict, move |symbol| {
+                keep.lock().unwrap().push(symbol.clone());
+                symbol
+            });
+        assert!(sent.unwrap().receipt.committed && received.unwrap().committed);
+        assert_eq!(std::fs::read(&target).unwrap(), payload);
+
+        std::fs::write(&target, &original).unwrap();
+        let old = kept.lock().unwrap().clone();
+        let mut old = old.into_iter().cycle();
+        let (sent, received) =
+            transfer_through_symbol_relay(&source, &destination, strict, move |_| {
+                old.next().expect("the first transfer had symbols")
+            });
+        let context = format!("strict {strict}: {sent:?}, {received:?}");
+        if strict {
+            assert!(
+                matches!(received, Err(RqError::NoConvergence { .. })),
+                "{context}"
+            );
+            assert!(
+                !sent.is_ok_and(|report| report.receipt.committed),
+                "{context}"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), original);
+        } else {
+            assert!(received.is_ok_and(|report| report.committed), "{context}");
+            assert_eq!(std::fs::read(&target).unwrap(), payload);
+        }
+    }
 }

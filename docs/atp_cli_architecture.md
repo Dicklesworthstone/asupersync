@@ -502,7 +502,9 @@ Direct `host:port` RQ transfers do not have an SSH bootstrap channel, so they
 fail closed unless both sides receive the same 32-byte key via
 `--rq-auth-key-hex` or `ATP_RQ_AUTH_KEY_HEX`. `--rq-allow-unauthenticated-lab`
 is reserved for loopback/lab-only runs and must not be used for open-internet
-benchmarks.
+benchmarks. The key signs the UDP symbols. `--rq-authenticated-control` on both
+sides also signs the handshake, the manifest, the repair requests and the
+receipt, and refuses a peer that does not.
 
 ### Configuration Examples
 

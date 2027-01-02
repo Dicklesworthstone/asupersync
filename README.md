@@ -2444,7 +2444,7 @@ The core combinators publish cancel-safety contracts, and race/select-style winn
 | `pipeline.rs` | Full sender/receiver pipelines with symbol authentication (`verify_auth`; fail-closed). The production `transport_rq` transport now forces a *deliberate* posture choice — see `asupersync-e880xo` |
 | `proof.rs` | Decode proof system for verifiable recovery |
 
-The implementation is deterministic (no randomness in lab mode) and can integrate with the security layer (`src/security/`) for per-symbol authentication tags (fail-closed when `verify_auth` is enabled — forged/contextless symbols are rejected). **REALITY (`asupersync-e880xo`): the production ATP RaptorQ transport (`src/net/atp/transport_rq`) is now fail-closed on symbol-auth posture: a default `RqConfig` is `MissingAuthenticationContext`, so callers must deliberately choose `with_symbol_auth(ctx)` (every UDP symbol is signed and verified) or the explicit `allow_unauthenticated_for_trusted_transport()` opt-out (integrity-vs-manifest only). `send_path` refuses before any network I/O; `receive_once` rejects an accepted connection before any handshake, UDP exchange, or data transfer. The handshake additionally rejects any posture mismatch between peers in both directions. NO-CLAIM BOUNDARY: authenticated mode protects the UDP symbol plane only; the TCP control channel + manifest are still unauthenticated, and the sibling `transport_tcp` transport has no per-symbol authentication at all (integrity-vs-manifest only). Full Byzantine-injection prevention against an active MITM therefore requires `with_symbol_auth` AND an authenticated control channel/manifest (e.g. TLS) — otherwise a MITM can substitute a matching forged manifest + symbols. Pinned end-to-end by `tests/atp_rq_symbol_auth_e2e_contract.rs` (transport truth) and `tests/decoding_secure_default.rs` (config posture).**
+The implementation is deterministic (no randomness in lab mode) and can integrate with the security layer (`src/security/`) for per-symbol authentication tags (fail-closed when `verify_auth` is enabled — forged/contextless symbols are rejected). **REALITY (`asupersync-e880xo`): the production ATP RaptorQ transport (`src/net/atp/transport_rq`) is now fail-closed on symbol-auth posture: a default `RqConfig` is `MissingAuthenticationContext`, so callers must deliberately choose `with_symbol_auth(ctx)` (every UDP symbol is signed and verified) or the explicit `allow_unauthenticated_for_trusted_transport()` opt-out (integrity-vs-manifest only). `send_path` refuses before any network I/O; `receive_once` rejects an accepted connection before any handshake, UDP exchange, or data transfer. The handshake additionally rejects any posture mismatch between peers in both directions. NO-CLAIM BOUNDARY: `with_symbol_auth` alone protects the UDP symbol plane only. Its tags do not depend on the session, and the TCP control channel + manifest can still arrive unauthenticated, so a MITM can substitute a matching forged manifest. `with_authenticated_control(true)` in the `RqSendOptions` and `RqReceiveOptions` of both peers (`--rq-authenticated-control` of `atp`) also authenticates the handshake, the manifest, every repair request, the completion and the receipt, and derives the symbol key from fresh challenges of both peers. It is off by default and encrypts nothing. The sibling `transport_tcp` transport has no per-symbol authentication at all (integrity-vs-manifest only). Against an active MITM use authenticated control or TLS (`transport_quic`). Pinned end-to-end by `tests/atp_rq_symbol_auth_e2e_contract.rs` (transport truth), `tests/atp_rq_loopback_e2e/authenticated_control.rs` (a relay that changes and replays control frames and symbols) and `tests/decoding_secure_default.rs` (config posture).**
 
 On the decode side, the runtime uses a policy-driven deterministic planner instead of a single fixed elimination strategy:
 
@@ -2617,7 +2617,7 @@ that out depends on the transport:
 
 | | `--transport tcp` (default) | `--transport rq` | `--transport quic` |
 |---|---|---|---|
-| Payload on the wire | plaintext, or inside SSH with `--ssh-stdio` or `--ssh-tunnel` | plaintext, authenticated with a shared key | TLS 1.3 |
+| Payload on the wire | plaintext, or inside SSH with `--ssh-stdio` or `--ssh-tunnel` | plaintext, symbols signed with a shared key | TLS 1.3 |
 | Unchanged file or directory | not sent again | not sent again | not sent again |
 | Changed file | sends the changed blocks of 256 KiB, and everything after an insertion | sends the changed parts, also after an insertion | sends the changed parts, also after an insertion |
 | Changed directory | sends the changed blocks | sent whole | sends the changed files |
@@ -2632,6 +2632,13 @@ Over RQ and QUIC the receiver tells what it has only to a sender with the same s
 from the sender. If more than half of a file or directory is missing, these two send all of it. An
 `atp` 0.7.0 on the other side takes everything but an unchanged file. `--delta off` on either side
 sends everything again.
+
+Over RQ the shared key signs each UDP symbol, in the same way every time. The list of files of a
+directory, the requests for repair and the receipt can arrive unsigned.
+`--rq-authenticated-control` on both sides refuses everything that is not signed for this one
+transfer. An SSH target gets it from the sender. A changed file is then sent whole. `atp` 0.7.0 does
+not know the option. The contents are readable on the way with and without it, so use
+`--transport quic` for what has to stay secret.
 
 A directory can have about 60,000 files, fewer if their paths are long: the list of them takes at
 most 16 MiB. An `atp` 0.7.0 or older on the other side takes 1 MiB, about 4,000 files. A directory

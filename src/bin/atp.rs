@@ -617,14 +617,15 @@ struct SendArgs {
         ]
     )]
     resume: bool,
-    /// Authenticate RQ control, receipts and UDP symbols for a file or directory.
-    /// Use --transport rq and a shared key on both peers (forwarded over SSH).
-    /// Trees and files outside the delta limits use full transfer. A matching
-    /// bounded regular file can finish with a signed zero-byte receipt.
-    /// Payloads are plaintext. Requires delta negotiation; conflicts with --no-delta.
+    /// Refuse everything that is not signed with the shared key for this transfer.
+    ///
+    /// Requires --transport rq, a shared key, and the same option on the receiver,
+    /// which an SSH target gets from this command. Without it, the key signs the UDP
+    /// symbols, but the list of files of a directory, the requests for repair and the
+    /// receipt can arrive unsigned. A changed file is sent whole. The contents are
+    /// readable on the way; --transport quic encrypts them. Excludes --delta off.
     #[arg(
         long,
-        hide = true,
         conflicts_with_all = [
             "no_delta",
             "rq_allow_unauthenticated_lab",
@@ -800,7 +801,7 @@ struct RecvArgs {
     #[arg(long, value_name = "HEX")]
     rq_auth_key_hex: Option<String>,
     /// Read one 64-hex ATP authentication key line from stdin.
-    #[arg(long, hide = true)]
+    #[arg(long)]
     rq_auth_key_stdin: bool,
     /// Explicitly disable RQ symbol authentication for loopback/lab-only runs.
     #[arg(long)]
@@ -856,12 +857,13 @@ struct RecvArgs {
         ]
     )]
     resume: bool,
-    /// Require authenticated RQ control, receipts and session-bound UDP symbols
-    /// for files and directories. Use --transport rq and a shared key. Requires
-    /// delta negotiation and conflicts with --no-delta. Payloads are plaintext.
+    /// Refuse everything that is not signed with the shared key for this transfer.
+    ///
+    /// Requires --transport rq, a shared key, and the same option on the sender. It
+    /// covers the list of files, each UDP symbol, the requests for repair and the
+    /// receipt. Excludes --delta off.
     #[arg(
         long,
-        hide = true,
         conflicts_with_all = [
             "no_delta",
             "rq_allow_unauthenticated_lab",
@@ -12220,8 +12222,7 @@ mod tests {
         }
     }
 
-    const EXPERT_DELTA_FLAGS: [(&str, &str); 7] = [
-        ("rq", "--rq-authenticated-control"),
+    const EXPERT_DELTA_FLAGS: [(&str, &str); 6] = [
         ("rq", "--rq-delta-chunks"),
         ("rq", "--rq-cdc-delta"),
         ("quic", "--quic-delta-chunks"),
@@ -12279,7 +12280,10 @@ mod tests {
 
     #[test]
     fn delta_off_refuses_every_expert_flag_before_anything_is_read() {
-        for (transport, flag) in EXPERT_DELTA_FLAGS.into_iter().chain([("quic", "--resume")]) {
+        for (transport, flag) in EXPERT_DELTA_FLAGS
+            .into_iter()
+            .chain([("rq", "--rq-authenticated-control"), ("quic", "--resume")])
+        {
             let options = ["--transport", transport, "--delta", "off", flag];
             let expected = format!("{flag} conflicts with --delta off");
             let send = parse_send("source-must-not-be-read", &options).expect("sender options");
@@ -12294,7 +12298,14 @@ mod tests {
         use clap::CommandFactory as _;
         for mut command in [SendArgs::command(), RecvArgs::command()] {
             let help = command.render_long_help().to_string();
-            for shown in ["--delta <MODE>", "--no-delta", "--resume"] {
+            for shown in [
+                "--delta <MODE>",
+                "--no-delta",
+                "--resume",
+                // What protects a transfer has to be found.
+                "--rq-authenticated-control",
+                "--rq-auth-key-stdin\n",
+            ] {
                 assert!(help.contains(shown), "{shown} is missing in {help}");
             }
             for (_, flag) in EXPERT_DELTA_FLAGS {
@@ -12357,11 +12368,11 @@ mod tests {
             run_send(send).unwrap_err(),
             "--resume currently requires --compress off"
         );
-        for other in EXPERT_DELTA_FLAGS
-            .map(|(_, flag)| flag)
-            .into_iter()
-            .chain(["--no-delta", "--rq-allow-unauthenticated-lab"])
-        {
+        for other in EXPERT_DELTA_FLAGS.map(|(_, flag)| flag).into_iter().chain([
+            "--rq-authenticated-control",
+            "--no-delta",
+            "--rq-allow-unauthenticated-lab",
+        ]) {
             let options = [&quic[..], &[other]].concat();
             for error in [
                 parse_send("payload.bin", &options).err(),
