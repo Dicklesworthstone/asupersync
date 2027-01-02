@@ -1178,7 +1178,7 @@ const fn snapshot_arena_id_is_admissible(index: u32, _generation: u32) -> bool {
 #[path = "snapshot_arena_id_validation_tests_inline_tests.rs"]
 mod arena_id_validation_tests;
 
-#[cfg(all(test, feature = "legacy-internal-test-harnesses"))]
+#[cfg(test)]
 mod tests {
     #![allow(
         clippy::pedantic,
@@ -1333,6 +1333,15 @@ mod tests {
         cursor += 8;
         let sequence = &bytes[cursor..cursor + 8];
         cursor += 8;
+        let vector_clock_len = &bytes[cursor..cursor + 4];
+        cursor += 4;
+        // The clock of this snapshot names no node, so it is only a count.
+        let vector_clock = &bytes[cursor..cursor + 8];
+        cursor += 8;
+        let origin_id = &bytes[cursor..cursor + 8];
+        cursor += 8;
+        let epoch = &bytes[cursor..cursor + 8];
+        cursor += 8;
         let task_count_bytes = &bytes[cursor..cursor + 4];
         cursor += 4;
 
@@ -1342,6 +1351,10 @@ mod tests {
         let _ = writeln!(out, "state: {state:02x}");
         let _ = writeln!(out, "timestamp_nanos: [{} bytes]", timestamp.len());
         let _ = writeln!(out, "sequence: {}", format_hex(sequence));
+        let _ = writeln!(out, "vector_clock.len: {}", format_hex(vector_clock_len));
+        let _ = writeln!(out, "vector_clock.bytes: {}", format_hex(vector_clock));
+        let _ = writeln!(out, "origin_id: {}", format_hex(origin_id));
+        let _ = writeln!(out, "epoch: {}", format_hex(epoch));
         let _ = writeln!(out, "task_count: {}", format_hex(task_count_bytes));
 
         for task_index in 0..task_count {
@@ -1397,6 +1410,8 @@ mod tests {
         cursor += 4;
         let metadata = &bytes[cursor..cursor + 5];
         cursor += 5;
+        let auth_tag = &bytes[cursor..cursor + 32];
+        cursor += 32;
 
         let _ = writeln!(out, "finalizer_count: {}", format_hex(finalizer_count));
         let _ = writeln!(out, "budget.deadline_presence: {deadline_presence:02x}");
@@ -1416,6 +1431,7 @@ mod tests {
         let _ = writeln!(out, "parent.region_id: [{} bytes]", parent.len());
         let _ = writeln!(out, "metadata.len: {}", format_hex(metadata_len));
         let _ = writeln!(out, "metadata.bytes: {}", format_hex(metadata));
+        let _ = writeln!(out, "auth_tag: [{} bytes]", auth_tag.len());
 
         assert_eq!(cursor, bytes.len(), "wire-layout scrubber missed bytes");
         out
@@ -2130,26 +2146,36 @@ mod tests {
         );
     }
 
+    /// `start`, then the authentication tag that every snapshot ends with.
+    /// Whatever is shorter than the tag is refused before its magic is read.
+    fn with_empty_tag(start: &[u8]) -> Vec<u8> {
+        [start, AuthenticationTag::zero().as_bytes().as_slice()].concat()
+    }
+
     #[test]
     fn snapshot_invalid_magic() {
-        let result = RegionSnapshot::from_bytes(b"BADM\x01");
+        let result = RegionSnapshot::from_bytes(&with_empty_tag(b"BADM\x02"));
         assert_eq!(result.unwrap_err(), SnapshotError::InvalidMagic);
     }
 
     #[test]
     fn snapshot_unsupported_version() {
-        let result = RegionSnapshot::from_bytes(b"SNAP\xFF");
+        let result = RegionSnapshot::from_bytes(&with_empty_tag(b"SNAP\xFF"));
         assert_eq!(result.unwrap_err(), SnapshotError::UnsupportedVersion(0xFF));
     }
 
     #[test]
     fn snapshot_truncated_data() {
-        let result = RegionSnapshot::from_bytes(b"SNAP\x01");
-        assert_eq!(result.unwrap_err(), SnapshotError::UnexpectedEof);
+        for data in [b"SNAP\x02".to_vec(), with_empty_tag(b"SNAP\x02")] {
+            let result = RegionSnapshot::from_bytes(&data);
+            assert_eq!(result.unwrap_err(), SnapshotError::UnexpectedEof);
+        }
     }
 
     fn empty_snapshot_optional_presence_offsets() -> [(&'static str, usize); 5] {
-        let fixed_prefix = 4 + 1 + 8 + 1 + 8 + 8 + 8 + 8 + 4 + 4 + 4;
+        // The vector clock is a length and, without a node, a count.
+        let vector_clock = 4 + 8;
+        let fixed_prefix = 4 + 1 + 8 + 1 + 8 + 8 + vector_clock + 8 + 8 + 4 + 4 + 4;
         [
             ("budget.deadline_nanos", fixed_prefix),
             ("budget.polls_remaining", fixed_prefix + 1),

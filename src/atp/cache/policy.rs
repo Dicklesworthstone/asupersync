@@ -316,7 +316,7 @@ pub struct MaintenanceMetrics {
     pub duration: Duration,
 }
 
-#[cfg(all(test, feature = "legacy-internal-test-harnesses"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
@@ -384,6 +384,8 @@ mod tests {
     #[test]
     fn eviction_policy_lru_ordering() {
         let manager = CachePolicyManager::new(EvictionPolicy::LeastRecentlyUsed);
+        // What was verified in the last five minutes stays, whatever its rank.
+        let verified_at = Some(SystemTime::now() - Duration::from_secs(600));
 
         let mut entries = BTreeMap::new();
 
@@ -400,7 +402,7 @@ mod tests {
                 content_verified: true,
                 manifest_verified: true,
                 proof_location: None,
-                verified_at: Some(SystemTime::now()),
+                verified_at,
             },
         };
 
@@ -417,18 +419,16 @@ mod tests {
                 content_verified: true,
                 manifest_verified: true,
                 proof_location: None,
-                verified_at: Some(SystemTime::now()),
+                verified_at,
             },
         };
 
         entries.insert("old".to_string(), old_entry);
         entries.insert("new".to_string(), new_entry);
 
-        let to_evict = manager.select_for_eviction(&entries, 150);
-
-        // Should select the old entry first (LRU)
-        assert!(!to_evict.is_empty());
-        assert_eq!(to_evict[0], "old");
+        // The old entry goes first (LRU), and the new one only when that is not enough.
+        assert_eq!(manager.select_for_eviction(&entries, 100), ["old"]);
+        assert_eq!(manager.select_for_eviction(&entries, 150), ["old", "new"]);
     }
 
     #[test]

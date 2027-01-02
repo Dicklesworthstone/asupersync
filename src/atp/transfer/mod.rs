@@ -1354,6 +1354,6 @@ fn validate_source_trace(
 mod tests;
 
 // Include integration tests with real ATP transfer workflows
-#[cfg(all(test, feature = "legacy-internal-test-harnesses"))]
+#[cfg(test)]
 #[path = "../transfer_integration_tests.rs"]
 mod transfer_integration_tests;

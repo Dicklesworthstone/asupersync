@@ -1351,7 +1351,7 @@ impl Default for ProofAggregationMetrics {
     }
 }
 
-#[cfg(all(test, feature = "legacy-internal-test-harnesses"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

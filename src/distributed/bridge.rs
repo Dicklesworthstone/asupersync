@@ -2136,7 +2136,7 @@ mod replication_tests {
     }
 }
 
-#[cfg(all(test, feature = "legacy-internal-test-harnesses"))]
+#[cfg(test)]
 #[allow(clippy::similar_names)]
 mod tests {
     use super::*;
@@ -2441,11 +2441,7 @@ mod tests {
 
     #[test]
     fn bridge_begin_close_distributed() {
-        let mut bridge = create_distributed_bridge();
-        // Activate the distributed region first.
-        if let Some(ref mut dist) = bridge.distributed {
-            let _ = dist.activate(Time::from_secs(0));
-        }
+        let mut bridge = create_active_bridge();
 
         let result = bridge.begin_close(None, Time::from_secs(1)).unwrap();
 
@@ -2745,6 +2741,17 @@ mod tests {
         )
     }
 
+    /// A distributed bridge with the two replicas that an active region needs.
+    fn create_active_bridge() -> RegionBridge {
+        let mut bridge = create_distributed_bridge();
+        let dist = bridge.distributed.as_mut().unwrap();
+        for replica in create_test_replicas(2) {
+            dist.add_replica(replica).unwrap();
+        }
+        dist.activate(Time::from_secs(0)).unwrap();
+        bridge
+    }
+
     fn create_test_replicas(count: usize) -> Vec<ReplicaInfo> {
         (0..count)
             .map(|i| ReplicaInfo::new(&format!("r{i}"), &format!("addr{i}")))
@@ -2984,10 +2991,7 @@ mod tests {
         // fails on dist (Active→Closed not allowed) — this is the only
         // scenario in which complete_close's `?` actually fires under the
         // current state machine.
-        let mut bridge = create_distributed_bridge();
-        if let Some(ref mut dist) = bridge.distributed {
-            let _ = dist.activate(Time::from_secs(0));
-        }
+        let mut bridge = create_active_bridge();
         // Drive both into Closing via the public API.
         bridge.begin_close(None, Time::from_secs(1)).unwrap();
         // Forcibly revert dist to Active to simulate a desync where
@@ -3080,10 +3084,7 @@ mod tests {
 
     #[test]
     fn close_transitions_mark_sync_pending() {
-        let mut bridge = create_distributed_bridge();
-        if let Some(ref mut dist) = bridge.distributed {
-            let _ = dist.activate(Time::from_secs(0));
-        }
+        let mut bridge = create_active_bridge();
         assert!(!bridge.sync_state.sync_pending);
         assert_eq!(bridge.sync_state.pending_ops, 0);
 
@@ -3219,7 +3220,7 @@ mod tests {
         assert_eq!(config.sync_mode, SyncMode::Synchronous);
         assert_eq!(
             config.conflict_resolution,
-            ConflictResolution::DistributedWins
+            ConflictResolution::VectorClockBased
         );
     }
 
@@ -3285,6 +3286,7 @@ mod tests {
         source
             .begin_close(Some(CancelReason::timeout()), Time::from_secs(12))
             .unwrap();
+        // The target keeps this task: a snapshot only adds tasks.
         source.remove_task(TaskId::new_for_test(11, 0));
         let snap3 = source.create_snapshot(Time::from_secs(13));
 
@@ -3397,11 +3399,7 @@ mod tests {
 
     #[test]
     fn distributed_close_full_lifecycle() {
-        let mut bridge = create_distributed_bridge();
-        // Activate distributed record.
-        if let Some(ref mut dist) = bridge.distributed {
-            let _ = dist.activate(Time::from_secs(0));
-        }
+        let mut bridge = create_active_bridge();
 
         // Begin close — both local and distributed should transition.
         let result = bridge.begin_close(None, Time::from_secs(1)).unwrap();
@@ -3482,6 +3480,7 @@ mod tests {
             Budget::default(),
             RegionMode::hybrid(3),
         );
+        bridge.distributed = None;
         assert!(bridge.mode().is_replicated());
         let sync = bridge.sync(Time::from_secs(70)).unwrap();
         assert!(
@@ -3492,7 +3491,8 @@ mod tests {
 
     /// Regression: Hybrid mode sync stays NotNeeded when sync_pending is
     /// set but there is no distributed record to sync to. Without the
-    /// distributed record, creating a snapshot is wasteful.
+    /// distributed record, creating a snapshot is wasteful. With the one
+    /// that a hybrid bridge starts with, the same pending ops are synced.
     #[test]
     fn hybrid_mode_sync_not_needed_with_pending_ops() {
         let mut bridge = RegionBridge::with_mode(
@@ -3506,10 +3506,20 @@ mod tests {
         bridge.sync_state.pending_ops = 3;
 
         let sync = bridge.sync(Time::from_secs(71)).unwrap();
+        assert!(matches!(sync, SyncResult::Synced { sequence: 1 }));
+        assert!(!bridge.sync_state.sync_pending);
+        assert_eq!(bridge.sync_state.pending_ops, 0);
+
+        bridge.distributed = None;
+        bridge.sync_state.sync_pending = true;
+        bridge.sync_state.pending_ops = 3;
+
+        let sync = bridge.sync(Time::from_secs(72)).unwrap();
         assert!(
             matches!(sync, SyncResult::NotNeeded),
             "hybrid mode without distributed record must report NotNeeded even with pending ops"
         );
+        assert_eq!(bridge.sequence, 1, "no snapshot was made");
     }
 
     // =====================================================================
@@ -3684,10 +3694,7 @@ mod tests {
         // self.local was updated, leaving distributed=Active and
         // effective_state()=Inconsistent. Post-fix self.distributed
         // is realigned and effective_state() returns Closing.
-        let mut bridge = create_distributed_bridge();
-        if let Some(ref mut dist) = bridge.distributed {
-            let _ = dist.activate(Time::from_secs(0));
-        }
+        let mut bridge = create_active_bridge();
         assert_eq!(
             bridge.distributed_state(),
             Some(DistributedRegionState::Active)
@@ -3716,11 +3723,8 @@ mod tests {
         // If the inbound snapshot's translated distributed state
         // already matches self.distributed, we must not redundantly
         // poke last_replicated or rebuild state.
-        let mut bridge = create_distributed_bridge();
-        if let Some(ref mut dist) = bridge.distributed {
-            let _ = dist.activate(Time::from_secs(0));
-            dist.last_replicated = None;
-        }
+        let mut bridge = create_active_bridge();
+        bridge.distributed.as_mut().unwrap().last_replicated = None;
 
         // Snapshot with state=Open → translates to
         // DistributedRegionState::Active, which matches the bridge.

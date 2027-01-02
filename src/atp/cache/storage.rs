@@ -617,7 +617,7 @@ impl CacheStorage for HybridStorage {
 #[path = "storage_file_storage_unit_tests_inline_tests.rs"]
 mod file_storage_unit_tests;
 
-#[cfg(all(test, feature = "legacy-internal-test-harnesses"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::atp::cache::trust::{TrustBoundaryChecker, TrustPolicy};

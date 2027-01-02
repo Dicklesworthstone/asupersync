@@ -833,7 +833,7 @@ pub struct SchedulingState {
     pub uptime: Duration,
 }
 
-#[cfg(all(test, feature = "legacy-internal-test-harnesses"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::atp::object::ContentId;

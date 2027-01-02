@@ -83,19 +83,19 @@ fn test_atp_subsystem_completeness() {
         .collect();
 
     let required_subsystems = vec![
-        "Path",
-        "Quic",
-        "Transfer",
-        "Scheduler",
-        "Repair",
-        "Disk",
-        "Journal",
-        "Verifier",
-        "Daemon",
-        "Cli",
-        "UnitTest",
-        "LabTest",
-        "E2eTest",
+        "path",
+        "quic",
+        "transfer",
+        "scheduler",
+        "repair",
+        "disk",
+        "journal",
+        "verifier",
+        "daemon",
+        "cli",
+        "unit_test",
+        "lab_test",
+        "e2e_test",
     ];
 
     for required in required_subsystems {
@@ -170,44 +170,21 @@ fn test_trace_redaction_sensitive_field_detection() {
     // Apply redaction
     let redacted_event = apply_redaction_policy(&event);
 
+    let is_redacted = |name: &str| {
+        let mut fields = redacted_event.redacted_fields.iter();
+        fields.any(|field| field == name)
+    };
+
     // Sensitive fields should be redacted
-    assert!(
-        redacted_event
-            .redacted_fields
-            .contains(&"peer_id".to_string())
-    );
-    assert!(
-        redacted_event
-            .redacted_fields
-            .contains(&"auth_token".to_string())
-    );
-    assert!(
-        redacted_event
-            .redacted_fields
-            .contains(&"api_key".to_string())
-    );
-    assert!(
-        redacted_event
-            .redacted_fields
-            .contains(&"password".to_string())
-    );
-    assert!(
-        redacted_event
-            .redacted_fields
-            .contains(&"private_key".to_string())
-    );
+    assert!(is_redacted("peer_id"));
+    assert!(is_redacted("auth_token"));
+    assert!(is_redacted("api_key"));
+    assert!(is_redacted("password"));
+    assert!(is_redacted("private_key"));
 
     // Non-sensitive fields should not be redacted
-    assert!(
-        !redacted_event
-            .redacted_fields
-            .contains(&"transfer_id".to_string())
-    );
-    assert!(
-        !redacted_event
-            .redacted_fields
-            .contains(&"file_size".to_string())
-    );
+    assert!(!is_redacted("transfer_id"));
+    assert!(!is_redacted("file_size"));
 
     // Redacted data should not contain original sensitive values
     let data_str = redacted_event.data.to_string();
@@ -649,9 +626,9 @@ fn test_cross_subsystem_correlation() {
         .collect();
 
     assert_eq!(subsystems.len(), 3); // All different subsystems
-    assert!(subsystems.contains("Path"));
-    assert!(subsystems.contains("Quic"));
-    assert!(subsystems.contains("Transfer"));
+    assert!(subsystems.contains("path"));
+    assert!(subsystems.contains("quic"));
+    assert!(subsystems.contains("transfer"));
 }
 
 // Helper functions for the test module

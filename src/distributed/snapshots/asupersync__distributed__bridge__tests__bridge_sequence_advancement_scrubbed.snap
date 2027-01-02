@@ -62,7 +62,7 @@ expression: "json!({ \"normal\": normal, \"reordered\": reordered, \"duplicate\"
       "local_state": "Closing",
       "pending_ops": 0,
       "sync_pending": false,
-      "task_count": 1
+      "task_count": 2
     }
   ],
   "normal": [
@@ -100,7 +100,7 @@ expression: "json!({ \"normal\": normal, \"reordered\": reordered, \"duplicate\"
       "local_state": "Closing",
       "pending_ops": 0,
       "sync_pending": false,
-      "task_count": 1
+      "task_count": 2
     }
   ],
   "reordered": [
@@ -138,7 +138,7 @@ expression: "json!({ \"normal\": normal, \"reordered\": reordered, \"duplicate\"
       "local_state": "Closing",
       "pending_ops": 0,
       "sync_pending": false,
-      "task_count": 1
+      "task_count": 2
     }
   ]
 }

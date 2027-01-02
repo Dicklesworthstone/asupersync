@@ -309,7 +309,7 @@ fn test_concurrent_logging_thread_safety() {
                         timestamp: format_system_time_rfc3339(std::time::SystemTime::now()),
                         level: Level::Info,
                         subsystem: AtpSubsystem::UnitTest,
-                        event_type: "concurrent_test".to_string(),
+                        event_type: "test_started".to_string(),
                         data: json!({
                             "thread_id": thread_id,
                             "event_id": event_id,
@@ -322,8 +322,8 @@ fn test_concurrent_logging_thread_safety() {
                         redacted_fields: Vec::new(),
                     };
 
-                    // Should not panic under concurrent access
-                    let _ = logger.render_event(&event);
+                    let rendered = render_event_or_fail(&logger, &event);
+                    assert!(rendered.contains(&format!("trace-{thread_id}-{event_id}")));
                 }
             })
         })
@@ -338,14 +338,15 @@ fn test_concurrent_logging_thread_safety() {
 fn test_large_payload_handling_and_memory_bounds() {
     let logger = AtpLogger::new();
 
-    // Test with large string payload
-    let large_string = "x".repeat(10_000);
+    // Test with large string payload. A long run of letters alone would be taken
+    // for a private key and redacted.
+    let large_string = "x ".repeat(5_000);
     let large_event = AtpEvent {
         schema_version: ATP_LOG_EVENT_SCHEMA_VERSION.to_string(),
         timestamp: "2026-05-25T00:00:00Z".to_string(),
         level: Level::Info,
         subsystem: AtpSubsystem::Transfer,
-        event_type: "large_object_transfer".to_string(),
+        event_type: "transfer_started".to_string(),
         data: json!({
             "large_content": large_string,
             "metadata": {
@@ -361,8 +362,8 @@ fn test_large_payload_handling_and_memory_bounds() {
     let rendered = logger
         .render_event(&large_event)
         .expect("Large event should render");
-    assert!(rendered.len() > 5000);
-    assert!(rendered.contains("large_object_transfer"));
+    assert!(rendered.contains(&large_string));
+    assert!(rendered.contains("transfer_started"));
 
     // Test with deeply nested structures
     let deeply_nested = json!({
@@ -385,7 +386,7 @@ fn test_large_payload_handling_and_memory_bounds() {
         timestamp: "2026-05-25T00:00:00Z".to_string(),
         level: Level::Info,
         subsystem: AtpSubsystem::Security,
-        event_type: "nested_analysis".to_string(),
+        event_type: "security_policy_applied".to_string(),
         data: deeply_nested,
         context: context(),
         redacted_fields: Vec::new(),
@@ -407,7 +408,7 @@ fn test_invalid_data_error_resilience() {
         timestamp: "2026-05-25T00:00:00Z".to_string(),
         level: Level::Error,
         subsystem: AtpSubsystem::Quic,
-        event_type: "connection_error".to_string(),
+        event_type: "connection_closed".to_string(),
         data: json!(null),
         context: context(),
         redacted_fields: Vec::new(),
@@ -425,7 +426,7 @@ fn test_invalid_data_error_resilience() {
         timestamp: "2026-05-25T00:00:00Z".to_string(),
         level: Level::Warn,
         subsystem: AtpSubsystem::Disk,
-        event_type: "encoding_issue".to_string(),
+        event_type: "disk_io_error".to_string(),
         data: json!({
             "invalid_chars": "Hello\u{FFFD}World\u{FFFD}",
             "binary_data": "data with \u{0000} null bytes"
@@ -437,7 +438,7 @@ fn test_invalid_data_error_resilience() {
     let utf8_rendered = logger
         .render_event(&invalid_utf8_event)
         .expect("Invalid UTF-8 should render");
-    assert!(utf8_rendered.contains("encoding_issue"));
+    assert!(utf8_rendered.contains("disk_io_error"));
 
     // Test with circular reference prevention (JSON serialization should handle this)
     let circular_data = json!({
@@ -452,7 +453,7 @@ fn test_invalid_data_error_resilience() {
         timestamp: "2026-05-25T00:00:00Z".to_string(),
         level: Level::Debug,
         subsystem: AtpSubsystem::Scheduler,
-        event_type: "circular_detection".to_string(),
+        event_type: "scheduling_decision".to_string(),
         data: circular_data,
         context: context(),
         redacted_fields: Vec::new(),
@@ -461,7 +462,7 @@ fn test_invalid_data_error_resilience() {
     let circular_rendered = logger
         .render_event(&circular_event)
         .expect("Circular data should render");
-    assert!(circular_rendered.contains("circular_detection"));
+    assert!(circular_rendered.contains("scheduling_decision"));
 }
 
 #[test]
@@ -504,7 +505,7 @@ fn test_advanced_redaction_scenarios() {
         timestamp: "2026-05-25T00:00:00Z".to_string(),
         level: Level::Info,
         subsystem: AtpSubsystem::Security,
-        event_type: "complex_auth_event".to_string(),
+        event_type: "authentication_succeeded".to_string(),
         data: complex_data,
         context: context(),
         redacted_fields: Vec::new(),
@@ -547,11 +548,11 @@ fn test_cross_subsystem_event_correlation() {
 
     // Create correlated events across multiple subsystems
     let subsystems = [
-        (AtpSubsystem::Path, "path_discovered"),
+        (AtpSubsystem::Path, "candidate_found"),
         (AtpSubsystem::Quic, "connection_established"),
-        (AtpSubsystem::Transfer, "transfer_initiated"),
+        (AtpSubsystem::Transfer, "transfer_started"),
         (AtpSubsystem::Verifier, "verification_started"),
-        (AtpSubsystem::Repair, "repair_triggered"),
+        (AtpSubsystem::Repair, "repair_started"),
     ];
 
     for (i, (subsystem, event_type)) in subsystems.iter().enumerate() {
@@ -627,7 +628,7 @@ fn test_format_compatibility_edge_cases() {
             timestamp: "2026-05-25T00:00:00Z".to_string(),
             level: Level::Debug,
             subsystem: AtpSubsystem::UnitTest,
-            event_type: "format_edge_case".to_string(),
+            event_type: "snapshot_compared".to_string(),
             data: test_data,
             context: EventContext::deterministic("session-edge", "trace-edge"),
             redacted_fields: Vec::new(),
@@ -641,8 +642,8 @@ fn test_format_compatibility_edge_cases() {
             .render_event(&event)
             .unwrap_or_else(|error| panic!("Human format should handle {test_name}: {error:?}"));
 
-        assert!(json_rendered.contains("format_edge_case"));
-        assert!(human_rendered.contains("format_edge_case"));
+        assert!(json_rendered.contains("snapshot_compared"));
+        assert!(human_rendered.contains("snapshot_compared"));
 
         // JSON should be valid JSON
         let _: Value = serde_json::from_str(&json_rendered).unwrap_or_else(|error| {
@@ -712,6 +713,16 @@ fn test_performance_under_load() {
 
     // Generate many events rapidly
     for i in 0..num_events {
+        let subsystem = match i % 6 {
+            0 => AtpSubsystem::Path,
+            1 => AtpSubsystem::Quic,
+            2 => AtpSubsystem::Transfer,
+            3 => AtpSubsystem::Security,
+            4 => AtpSubsystem::Verifier,
+            _ => AtpSubsystem::UnitTest,
+        };
+        let event_types = logger.schema_event_types(&subsystem).unwrap();
+        let event_type = event_types[i as usize % event_types.len()].clone();
         let event = AtpEvent {
             schema_version: ATP_LOG_EVENT_SCHEMA_VERSION.to_string(),
             timestamp: format_system_time_rfc3339(std::time::SystemTime::now()),
@@ -720,15 +731,8 @@ fn test_performance_under_load() {
             } else {
                 Level::Info
             },
-            subsystem: match i % 6 {
-                0 => AtpSubsystem::Path,
-                1 => AtpSubsystem::Quic,
-                2 => AtpSubsystem::Transfer,
-                3 => AtpSubsystem::Security,
-                4 => AtpSubsystem::Verifier,
-                _ => AtpSubsystem::UnitTest,
-            },
-            event_type: format!("perf_test_{}", i % 10),
+            subsystem,
+            event_type,
             data: json!({
                 "iteration": i,
                 "batch": i / 100,
@@ -805,7 +809,7 @@ fn test_error_recovery_scenarios() {
         timestamp: "2026-05-25T00:00:00Z".to_string(),
         level: Level::Error,
         subsystem: AtpSubsystem::UnitTest,
-        event_type: "schema_error_test".to_string(),
+        event_type: "test_failed".to_string(),
         data: json!({"error": "intentional"}),
         context: context(),
         redacted_fields: Vec::new(),
@@ -815,7 +819,7 @@ fn test_error_recovery_scenarios() {
     match logger.render_event(&invalid_schema_event) {
         Ok(rendered) => {
             // If it succeeds, should still contain the data
-            assert!(rendered.contains("schema_error_test"));
+            assert!(rendered.contains("intentional"));
         }
         Err(err) => {
             // If it fails, should be a specific error type
@@ -831,7 +835,7 @@ fn test_error_recovery_scenarios() {
         timestamp: "not-a-valid-timestamp".to_string(),
         level: Level::Error,
         subsystem: AtpSubsystem::UnitTest,
-        event_type: "timestamp_error_test".to_string(),
+        event_type: "test_failed".to_string(),
         data: json!({"error": "malformed_timestamp"}),
         context: context(),
         redacted_fields: Vec::new(),
@@ -840,7 +844,7 @@ fn test_error_recovery_scenarios() {
     // Should handle gracefully
     let result = logger.render_event(&malformed_time_event);
     match result {
-        Ok(rendered) => assert!(rendered.contains("timestamp_error_test")),
+        Ok(rendered) => assert!(rendered.contains("malformed_timestamp")),
         Err(_) => {} // Error is acceptable for malformed input
     }
 }
@@ -855,13 +859,13 @@ fn test_memory_cleanup_and_resource_management() {
         let mut large_events = Vec::new();
 
         for i in 0..100 {
-            let large_data = "x".repeat(1000);
+            let large_data = "x ".repeat(500);
             let event = AtpEvent {
                 schema_version: ATP_LOG_EVENT_SCHEMA_VERSION.to_string(),
                 timestamp: format_system_time_rfc3339(std::time::SystemTime::now()),
                 level: Level::Info,
                 subsystem: AtpSubsystem::UnitTest,
-                event_type: "memory_test".to_string(),
+                event_type: "fixture_loaded".to_string(),
                 data: json!({
                     "cycle": cycle,
                     "iteration": i,
@@ -893,12 +897,12 @@ fn test_memory_cleanup_and_resource_management() {
         timestamp: "2026-05-25T00:00:00Z".to_string(),
         level: Level::Info,
         subsystem: AtpSubsystem::UnitTest,
-        event_type: "memory_cleanup_final".to_string(),
+        event_type: "test_completed".to_string(),
         data: json!({"status": "cleanup_complete"}),
         context: context(),
         redacted_fields: Vec::new(),
     };
 
     let final_rendered = render_event_or_fail(&logger, &final_event);
-    assert!(final_rendered.contains("memory_cleanup_final"));
+    assert!(final_rendered.contains("test_completed"));
 }

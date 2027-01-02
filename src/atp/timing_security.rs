@@ -535,7 +535,7 @@ impl Default for TimingSideChannelDetector {
     }
 }
 
-#[cfg(all(test, feature = "legacy-internal-test-harnesses"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::thread;
@@ -664,6 +664,8 @@ mod tests {
         );
     }
 
+    // This test and the next one measure the host. On a shared one their result is chance.
+    #[cfg(feature = "legacy-internal-test-harnesses")]
     #[test]
     fn test_constant_time_detection() {
         let detector = TimingSideChannelDetector::default();
@@ -694,6 +696,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "legacy-internal-test-harnesses")]
     #[test]
     fn test_intentional_timing_difference() {
         let detector = TimingSideChannelDetector::default();

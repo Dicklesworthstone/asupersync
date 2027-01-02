@@ -9,7 +9,7 @@ expression: canonical_snapshot_serialization_snapshot_test_output()
     "deadline_nanos": 5000000000,
     "polls_remaining": 50
   },
-  "byte_len": 147,
+  "byte_len": 191,
   "cancel_reason": "timeout",
   "children": [
     {
@@ -21,7 +21,7 @@ expression: canonical_snapshot_serialization_snapshot_test_output()
       "index": 11
     }
   ],
-  "content_hash_hex": "70b614c1f13a79ff",
+  "content_hash_hex": "d257f8f4f113d8c41ea55f253d8a0312d08cf7021f3ef20a1010069890612c1f",
   "epoch": 9,
   "finalizer_count": 7,
   "format_version": 2,
@@ -36,7 +36,7 @@ expression: canonical_snapshot_serialization_snapshot_test_output()
     "index": 5
   },
   "sequence": 42,
-  "serialized_hex": "53 4e 41 50 02 05 00 00 00 02 00 00 00 01 00 46 0a 99 e8 00 00 00 2a 00 00 00 00 00 00 00 4d 00 00 00 00 00 00 00 09 00 00 00 00 00 00 00 02 00 00 00 01 00 00 00 00 00 00 00 01 05 02 00 00 00 01 00 00 00 02 03 02 00 00 00 0a 00 00 00 00 00 00 00 0b 00 00 00 00 00 00 00 07 00 00 00 01 00 f2 05 2a 01 00 00 00 01 32 00 00 00 01 e8 03 00 00 00 00 00 00 01 07 00 00 00 74 69 6d 65 6f 75 74 01 00 00 00 00 00 00 00 00 05 00 00 00 01 02 03 04 05",
+  "serialized_hex": "53 4e 41 50 02 05 00 00 00 02 00 00 00 01 00 46 0a 99 e8 00 00 00 2a 00 00 00 00 00 00 00 08 00 00 00 00 00 00 00 00 00 00 00 4d 00 00 00 00 00 00 00 09 00 00 00 00 00 00 00 02 00 00 00 01 00 00 00 00 00 00 00 01 05 02 00 00 00 01 00 00 00 02 03 02 00 00 00 0a 00 00 00 00 00 00 00 0b 00 00 00 00 00 00 00 07 00 00 00 01 00 f2 05 2a 01 00 00 00 01 32 00 00 00 01 e8 03 00 00 00 00 00 00 01 07 00 00 00 74 69 6d 65 6f 75 74 01 00 00 00 00 00 00 00 00 05 00 00 00 01 02 03 04 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
   "state": "Closing",
   "tasks": [
     {

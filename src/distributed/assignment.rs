@@ -353,7 +353,7 @@ impl ReplicaAssignment {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(all(test, feature = "legacy-internal-test-harnesses"))]
+#[cfg(test)]
 mod tests {
     #![allow(
         clippy::pedantic,
@@ -420,9 +420,8 @@ mod tests {
         let assigner = SymbolAssigner::new(AssignmentStrategy::Full);
         let symbols = create_test_symbols(10);
         let replicas = create_test_replicas(3);
-        let security_context = SecurityContext::for_testing(42);
 
-        let assignments = assigner.assign(&symbols, &replicas, &security_context, None, 5);
+        let assignments = assigner.assign_authorized(&symbols, &replicas, 5);
 
         assert_eq!(assignments.len(), 3);
         for assignment in &assignments {
@@ -930,14 +929,20 @@ mod tests {
         let symbols = create_test_symbols(5);
         let security_context = SecurityContext::for_testing(42);
 
+        for replica_id in ["replica-auth-1", "node-auth-2", "r3"] {
+            security_context
+                .authorize_replica(replica_id, None)
+                .unwrap();
+        }
+
         // Mix of authorized and unauthorized replica IDs
         let replicas = vec![
             ReplicaInfo::new("replica-auth-1", "addr1"), // authorized
             ReplicaInfo::new("node-auth-2", "addr2"),    // authorized
             ReplicaInfo::new("r3", "addr3"),             // authorized
-            ReplicaInfo::new("invalid-test", "addr4"),   // unauthorized (contains "test")
-            ReplicaInfo::new("rogue-replica", "addr5"),  // unauthorized (not authorized)
-            ReplicaInfo::new("", "addr6"),               // unauthorized (empty ID)
+            ReplicaInfo::new("invalid-test", "addr4"),   // never authorized
+            ReplicaInfo::new("rogue-replica", "addr5"),  // never authorized
+            ReplicaInfo::new("", "addr6"),               // cannot be authorized (empty ID)
         ];
 
         let assignments = assigner.assign(&symbols, &replicas, &security_context, None, 3);
@@ -964,9 +969,9 @@ mod tests {
 
         // All unauthorized replicas
         let replicas = vec![
-            ReplicaInfo::new("test-replica", "addr1"), // contains "test"
-            ReplicaInfo::new("rogue-node", "addr2"),   // not authorized
-            ReplicaInfo::new("", "addr3"),             // empty ID
+            ReplicaInfo::new("test-replica", "addr1"), // never authorized
+            ReplicaInfo::new("rogue-node", "addr2"),   // never authorized
+            ReplicaInfo::new("", "addr3"),             // cannot be authorized (empty ID)
         ];
 
         let assignments = assigner.assign(&symbols, &replicas, &security_context, None, 3);
@@ -978,9 +983,7 @@ mod tests {
     #[test]
     fn replica_authorization_preserves_assignment_strategy_semantics() {
         let symbols = create_test_symbols(12);
-        let security_context = SecurityContext::for_testing(42);
 
-        // All authorized replicas
         let replicas = vec![
             ReplicaInfo::new("replica-1", "addr1"),
             ReplicaInfo::new("replica-2", "addr2"),
@@ -989,7 +992,7 @@ mod tests {
 
         // Test that striped assignment still works correctly with authorization
         let striped = SymbolAssigner::new(AssignmentStrategy::Striped);
-        let assignments = striped.assign(&symbols, &replicas, &security_context, None, 4);
+        let assignments = striped.assign_authorized(&symbols, &replicas, 4);
 
         // Collect all assigned indices to verify complete assignment
         let mut all: Vec<usize> = Vec::new();

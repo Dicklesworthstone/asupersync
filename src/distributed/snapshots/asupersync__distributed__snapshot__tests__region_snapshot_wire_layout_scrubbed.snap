@@ -3,11 +3,15 @@ source: src/distributed/snapshot.rs
 expression: scrub_snapshot_wire_layout_for_snapshot_test(&bytes, snapshot.tasks.len())
 ---
 magic: 53 4e 41 50
-version: 01
+version: 02
 region_id: [8 bytes]
 state: 01
 timestamp_nanos: [8 bytes]
 sequence: 2a 00 00 00 00 00 00 00
+vector_clock.len: 08 00 00 00
+vector_clock.bytes: 00 00 00 00 00 00 00 00
+origin_id: 4d 00 00 00 00 00 00 00
+epoch: 09 00 00 00 00 00 00 00
 task_count: 02 00 00 00
 task[0].task_id: [8 bytes]
 task[0].state: 01
@@ -32,3 +36,4 @@ parent.presence: 01
 parent.region_id: [8 bytes]
 metadata.len: 05 00 00 00
 metadata.bytes: 01 02 03 04 05
+auth_tag: [32 bytes]

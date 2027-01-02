@@ -8,10 +8,10 @@ pub mod redaction;
 pub mod replay_artifacts;
 pub mod schema;
 
-#[cfg(all(test, feature = "legacy-internal-test-harnesses"))]
+#[cfg(test)]
 mod tests;
 
-#[cfg(all(test, feature = "legacy-internal-test-harnesses"))]
+#[cfg(test)]
 mod contract_validation_tests;
 
 pub use failure_bundle::ATP_FAILURE_BUNDLE_SCHEMA_VERSION;

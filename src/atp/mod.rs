@@ -22,7 +22,7 @@ pub mod delta_subchunk;
 pub mod diagnostics;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod doctor;
-#[cfg(all(test, feature = "legacy-internal-test-harnesses"))]
+#[cfg(test)]
 pub mod early_usability_tests;
 pub mod governance;
 pub mod grant;

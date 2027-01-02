@@ -283,7 +283,7 @@ pub struct TrustAccessEvent {
     pub timestamp: std::time::SystemTime,
 }
 
-#[cfg(all(test, feature = "legacy-internal-test-harnesses"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -556,10 +556,15 @@ mod tests {
                 .is_err()
         );
 
-        // Local cache should allow any content (no shared cache restrictions)
-        let local_policy = TrustPolicy::local();
-        assert!(local_policy.check_storage(&private_key, false).is_ok());
+        // A local cache asks for no encryption. A scope needs its grant there too.
+        let mut local_policy = TrustPolicy::local();
         assert!(local_policy.check_storage(&no_scope_key, false).is_ok());
+        assert!(matches!(
+            local_policy.check_storage(&private_key, false),
+            Err(CacheError::TrustViolation(_))
+        ));
+        local_policy.add_authorized_scope("private".to_string());
+        assert!(local_policy.check_storage(&private_key, false).is_ok());
     }
 
     #[test]

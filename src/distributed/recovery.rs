@@ -905,7 +905,7 @@ impl std::fmt::Debug for RecoveryOrchestrator {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(all(test, feature = "legacy-internal-test-harnesses"))]
+#[cfg(test)]
 #[allow(clippy::similar_names)]
 mod tests {
     use super::*;
