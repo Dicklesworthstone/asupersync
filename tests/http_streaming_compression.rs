@@ -1083,6 +1083,127 @@ mod native {
         drained(runtime);
     }
 
+    /// curl asks for zstd with `--compressed` and reads both kinds of
+    /// response: buffered by `CompressionMiddleware`, and compressed while it is
+    /// sent (br-asupersync-t1fblr.32). The page takes three frames of 1 MiB.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn curl_reads_zstd_responses() {
+        use asupersync::web::compress::{CompressionMiddleware, CompressionPolicy};
+        use std::process::Command;
+
+        let version = Command::new("curl").arg("--version").output();
+        let version = version.map_or_else(
+            |_| String::new(),
+            |output| String::from_utf8_lossy(&output.stdout).into_owned(),
+        );
+        if !version.split_whitespace().any(|word| word == "zstd") {
+            eprintln!("NOT CHECKED: there is no curl with zstd here");
+            return;
+        }
+        eprintln!("{}", version.lines().next().unwrap_or_default());
+
+        let page: String = (0..80_000)
+            .map(|line| format!("line {line} of a page that compresses\n"))
+            .collect();
+        assert!(((2 << 20) + 1..3 << 20).contains(&page.len()));
+        let buffered = page.clone();
+        let live = Bytes::from(page.clone().into_bytes());
+        let router = Router::new()
+            .without_default_trace()
+            .route(
+                "/buffered",
+                get(CompressionMiddleware::new(
+                    FnHandler::new(move || buffered.clone()),
+                    CompressionPolicy::default(),
+                )
+                .with_zstd()),
+            )
+            .route(
+                "/live",
+                get(AsyncCxFnHandler2::new(
+                    move |_cx: Cx,
+                          responder: Http1StreamResponder,
+                          compression: StreamingCompression| {
+                        let page = live.clone();
+                        async move {
+                            let config = StreamingCompressionConfig::new(limits(
+                                page.len(),
+                                page.len(),
+                                4096,
+                            ))
+                            .with_codings(vec![ContentCoding::Zstd, ContentCoding::Identity]);
+                            let (head, body) = compression
+                                .encode_response(Response::empty(StatusCode::OK), page, config)
+                                .unwrap();
+                            responder.body(
+                                head,
+                                NonZeroUsize::MIN,
+                                NonZeroUsize::new(4096).unwrap(),
+                                body,
+                            )
+                        }
+                    },
+                )),
+            );
+        let runtime = runtime(2);
+        let listener = runtime
+            .block_on(Http1Listener::bind_produced_with_config(
+                "127.0.0.1:0",
+                router.into_http1_produced_handler(),
+                Http1ListenerConfig::default().http_config(
+                    Http1Config::default()
+                        .host_policy(HostPolicy::allow_list(vec!["127.0.0.1".to_owned()])),
+                ),
+            ))
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let manager = listener.connection_manager().clone();
+        let run = runtime.handle().spawn(async move {
+            let root = Cx::current().unwrap();
+            let mut owner = root
+                .spawn(move |cx| async move { listener.run_produced_owned_in(&cx).await })
+                .unwrap();
+            owner.join(&root).await.unwrap()
+        });
+        for path in ["/buffered", "/live"] {
+            let output = Command::new("curl")
+                .args(["--disable", "--silent", "--show-error", "--include"])
+                .args(["--compressed", "--http1.1", "--max-time", "30"])
+                .args(["--noproxy", "*"])
+                .arg(format!("http://{address}{path}"))
+                .output()
+                .unwrap();
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{path}: {errors}");
+            let end = output
+                .stdout
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .expect("a complete response head")
+                + 4;
+            let (head, body) = output.stdout.split_at(end);
+            let head = String::from_utf8_lossy(head).to_ascii_lowercase();
+            assert!(head.starts_with("http/1.1 200"), "{path}: {head}");
+            assert!(
+                head.contains("content-encoding: zstd\r\n"),
+                "{path}: {head}"
+            );
+            assert!(body == page.as_bytes(), "{path}: curl read other bytes");
+        }
+        assert!(manager.begin_drain(Duration::from_secs(2)));
+        assert!(
+            runtime
+                .block_on(run)
+                .unwrap()
+                .drain_report
+                .unwrap()
+                .reached_quiescence
+        );
+        assert_eq!(manager.active_count(), 0);
+        drained(runtime);
+    }
+
     struct H2Peer {
         socket: TcpStream,
         codec: FrameCodec,
