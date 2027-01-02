@@ -48,7 +48,8 @@ compiler error: a test that fails for another reason, or a second lint, is new.
 
 Changed `src/` files are mapped through the module tree (`mod` declarations,
 `#[path]`, `include!`) to their lib module path and the `cfg` features on their
-chain. Touched feature-gated modules add a `check-features` all-targets check and
+chain and on the modules written out inside them. Touched feature-gated modules add a
+`check-features` all-targets check and
 run the lib lane with those features, as one union: a break that shows only under
 a subset of them is not detected (`--with-all-features` checks the full set). A
 `clippy-features` lane lints every target under that union plus the required
@@ -139,6 +140,7 @@ INNER_CFG_RE = re.compile(r"#!\[cfg\(")
 CFG_TOKEN_RE = re.compile(r'\s*(?:([A-Za-z_][A-Za-z0-9_]*)|("[^"]*")|([(),=]))')
 # A `mod x;` at column 0 (the tree has no indented or macro-wrapped file modules).
 MOD_DECL_RE = re.compile(r"^(?:pub(?:\([^)\n]*\))?[ \t]+)?mod[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*;", re.MULTILINE)
+INLINE_MOD_RE = re.compile(MOD_DECL_RE.pattern.removesuffix(";") + r"\{", re.MULTILINE)
 INCLUDE_RE = re.compile(r'\binclude!\(\s*"([^"]+)"\s*\)')
 ENV_GATE_RE = re.compile(r'"REAL_[A-Z0-9_]+"')
 # `env!` alone: a test that looks the variable up at run time reports a missing binary itself.
@@ -759,6 +761,22 @@ def module_tree(
     for root, req in sorted(roots.items()):
         walk(root, "" if root == "src/lib.rs" else None, req, True)
     return tree
+
+
+def inline_module_features(source: str, req: Requirement, defaults: frozenset[str] = frozenset()) -> frozenset[str]:
+    """The features of the gated `mod x { .. }` inside a source file that itself needs `req`.
+
+    The tree has only the modules with a file of their own. src/runtime/reactor/io_uring.rs holds
+    the reactor in such a block and a stub in its twin, and a batch that touched the reactor built
+    and tested the stub alone (46kfli)."""
+    found: set[str] = set()
+    for match in INLINE_MOD_RE.finditer(source):
+        attrs = _attrs_before(source, match.start())
+        cfgs = [cfg_requirement(a[len("cfg(") : -1], defaults) for a in attrs if a.startswith("cfg(") and a.endswith(")")]
+        features = chosen_features(combine_requirements([req, *cfgs])) or frozenset()
+        if not features & LIB_FEATURE_EXCEPTIONS.keys():
+            found |= features
+    return frozenset(found)
 
 
 def _without_tests(source: str) -> str:
@@ -2470,6 +2488,7 @@ def targeted_tests(head: str, paths: list[str]) -> dict[str, Any]:
                 unmapped.append(f"{path} (its cfg never holds on a Linux worker)")
             else:
                 src_features |= chosen_features(entry[1]) or frozenset()
+                src_features |= inline_module_features(sources[path], entry[1], defaults)
                 if entry[0]:
                     lib_filters.append(entry[0])
             continue

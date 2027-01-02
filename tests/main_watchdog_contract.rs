@@ -915,6 +915,90 @@ fn feature_gated_modules_map_to_their_features_and_real_module_paths() {
     );
 }
 
+/// A gated module that is written out inside a file counts like one with a file of its
+/// own. Without that, a change of the io_uring reactor was tested against the stub that
+/// stands next to it, and read green (br-asupersync-46kfli).
+#[test]
+fn a_touched_file_brings_the_features_of_the_gated_modules_inside_it() {
+    let probe = r#"
+import importlib.util
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location("main_watchdog", "scripts/main_watchdog.py")
+w = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(w)
+
+sources = {
+    "src/lib.rs": "pub mod reactor;\npub mod plain;\n#[cfg(any(feature = \"mysql\", feature = \"sqlite\"))]\npub mod database;\n",
+    "src/reactor.rs": '''#[cfg(all(target_os = "linux", feature = "io-uring"))]
+mod imp {
+    #[test]
+    fn real() {}
+}
+#[cfg(not(all(target_os = "linux", feature = "io-uring")))]
+mod imp {
+    #[cfg(feature = "nested")]
+    mod indented {}
+}
+''',
+    "src/plain.rs": '''#[cfg(test)]
+mod tests {
+    #[test]
+    fn plain() {}
+}
+#[cfg(feature = "proc-macros")]
+mod a_default_feature {}
+#[cfg(all(feature = "metrics", windows))]
+mod elsewhere {}
+#[cfg(feature = "loom-tests")]
+mod never_in_a_batch {}
+// #[cfg(feature = "only-a-comment")]
+mod ungated {}
+''',
+    "src/database.rs": '''#[cfg(feature = "sqlite")]
+mod sqlite {
+    #[test]
+    fn stored() {}
+}
+''',
+}
+defaults = frozenset({"proc-macros"})
+tree = w.module_tree(sources, {"src/lib.rs": w.TRUE}, defaults)
+wanted = {
+    "src/reactor.rs": ["io-uring"],
+    "src/plain.rs": [],
+    "src/database.rs": ["mysql", "sqlite"],
+}
+with patch.object(w, "test_layout_at", return_value=(defaults, {}, {}, frozenset())), \
+     patch.object(w, "sources_at", return_value=(sources, tree)), \
+     patch.object(w, "git", side_effect=AssertionError("unexpected Git access")):
+    for path, features in wanted.items():
+        mapped = w.targeted_tests("0" * 40, [path])
+        assert mapped["src_features"] == features, (path, mapped)
+    lanes = {lane["id"]: lane for lane in w.build_lanes("0" * 40, ["src/reactor.rs"], 1, False)[0]}
+for name in ("check-features", "clippy-features", "targeted-lib"):
+    argv = lanes[name]["argv"]
+    assert argv[argv.index("--features") + 1] == "io-uring", lanes[name]
+assert lanes["targeted-lib"]["lib_filters"] == ["reactor"], lanes["targeted-lib"]
+print("inline gated modules: 3 files and 3 lanes passed")
+"#;
+    let output = Command::new("python3")
+        .arg("-c")
+        .arg(probe)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("python3 must run the planner probe");
+    assert!(
+        output.status.success(),
+        "planner probe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "inline gated modules: 3 files and 3 lanes passed"
+    );
+}
+
 #[test]
 fn parallel_head_lanes_change_nothing_but_wall_clock() {
     let serial = evaluate(&planted_red_scenario(
