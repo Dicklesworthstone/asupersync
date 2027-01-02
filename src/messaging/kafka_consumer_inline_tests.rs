@@ -1929,22 +1929,132 @@ fn check_native_partial_rebalance_publication(
     assert!(runtime.shutdown_timeout(Duration::from_secs(10)));
 }
 
+/// Runs `journey` in a thread of its own, because a consumer that cannot be
+/// closed blocks its thread forever: the test then fails instead of hanging.
+#[cfg(feature = "kafka")]
+fn within_a_minute(journey: impl FnOnce() + Send + 'static) {
+    let (running, ended) = std::sync::mpsc::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        // Dropped at the end of the journey, also by a panic.
+        let _running = running;
+        journey();
+    });
+    assert_eq!(
+        ended.recv_timeout(Duration::from_secs(60)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+        "the consumer was never closed"
+    );
+    if let Err(panic) = thread.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 #[cfg(feature = "kafka")]
 #[test]
 fn native_partial_rebalance_reconciles_before_returning_original_error() {
-    check_native_partial_rebalance_publication(false, false);
+    within_a_minute(|| check_native_partial_rebalance_publication(false, false));
 }
 
 #[cfg(feature = "kafka")]
 #[test]
 fn native_partial_rebalance_publishes_after_waiter_is_dropped() {
-    check_native_partial_rebalance_publication(true, false);
+    within_a_minute(|| check_native_partial_rebalance_publication(true, false));
 }
 
 #[cfg(feature = "kafka")]
 #[test]
 fn native_rebalance_and_buffered_poll_publish_in_one_order() {
-    check_native_partial_rebalance_publication(false, true);
+    within_a_minute(|| check_native_partial_rebalance_publication(false, true));
+}
+
+/// A cooperative consumer of a topic with two partitions, and the partitions
+/// `kept` by an explicit `rebalance`. With `joined`, the group has assigned
+/// both before that; else it does so afterwards.
+#[cfg(feature = "kafka")]
+fn cooperative_consumer_after_a_rebalance(
+    joined: bool,
+    kept: &'static [i32],
+    check: impl FnOnce(&KafkaConsumer) + Send + 'static,
+) {
+    within_a_minute(move || {
+        let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+        let topic = "cooperative-leftovers";
+        cluster.create_topic(topic, 2, 1).unwrap();
+        let config = ConsumerConfig::new(
+            vec![cluster.bootstrap_servers()],
+            "cooperative-leftovers-group",
+        )
+        .force_real_kafka(true)
+        .enable_auto_commit(false)
+        .with_property("group.protocol", "classic")
+        .with_property("partition.assignment.strategy", "cooperative-sticky");
+        let partitions = |numbers: &[i32]| -> Vec<(String, i32)> {
+            numbers
+                .iter()
+                .map(|number| (topic.to_string(), *number))
+                .collect()
+        };
+        run_test_with_cx(|cx| async move {
+            let consumer = KafkaConsumer::new(config).unwrap();
+            consumer.subscribe(&cx, &[topic]).await.unwrap();
+            let both_assigned = async || {
+                let started = std::time::Instant::now();
+                while consumer.rebalance_stats().incremental_assigns == 0
+                    && started.elapsed() < Duration::from_secs(30)
+                {
+                    consumer
+                        .poll(&cx, Duration::from_millis(100))
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(consumer.rebalance_stats().incremental_assigns, 1);
+                assert_eq!(consumer.assigned_partitions(), partitions(&[0, 1]));
+            };
+            if joined {
+                both_assigned().await;
+            }
+            let assignments: Vec<_> = kept
+                .iter()
+                .map(|number| TopicPartitionOffset::new(topic, *number, 0))
+                .collect();
+            consumer.rebalance(&cx, &assignments).await.unwrap();
+            assert_eq!(consumer.assigned_partitions(), partitions(kept));
+            if !joined {
+                both_assigned().await;
+            }
+            check(&consumer);
+            // Without `close()`: the drop leaves the group and closes.
+            drop(consumer);
+        });
+    });
+}
+
+/// br-asupersync-bi2462.359: the group revokes both partitions when the
+/// consumer leaves, but only one of them, or none, was still assigned. That
+/// drop never returned.
+#[cfg(feature = "kafka")]
+#[test]
+fn native_cooperative_consumer_can_be_dropped_after_it_gave_up_partitions() {
+    const KEPT: [&[i32]; 2] = [&[0], &[]];
+    for kept in KEPT {
+        cooperative_consumer_after_a_rebalance(true, kept, |_| {});
+    }
+}
+
+/// br-asupersync-bi2462.359: the group assigns both partitions, but one of
+/// them, or both, were already assigned by `rebalance`. The consumer then
+/// never got the other one.
+#[cfg(feature = "kafka")]
+#[test]
+fn native_cooperative_consumer_accepts_a_partition_that_it_already_has() {
+    const KEPT: [&[i32]; 2] = [&[0], &[0, 1]];
+    for kept in KEPT {
+        cooperative_consumer_after_a_rebalance(false, kept, |consumer| {
+            let (native, operations) = consumer.broker_backend().unwrap();
+            let _guard = operations.lock();
+            assert_eq!(native.assignment().unwrap().count(), 2);
+        });
+    }
 }
 
 #[cfg(feature = "kafka")]

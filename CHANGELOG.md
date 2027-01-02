@@ -18,6 +18,13 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Kafka: a cooperative consumer can be closed after it gave up a partition
+    (`asupersync-bi2462.359`)**: with `partition.assignment.strategy = cooperative-sticky`, a
+    consumer that had given up a partition of its group through `KafkaConsumer::rebalance` could not
+    be dropped: the thread that dropped it waited for ever, also after `close`. If `rebalance` took
+    a partition before the group assigned it, the consumer got nothing from its other partitions.
+    v0.6.0 to v0.7.0 have both. There, call `rebalance` with all partitions of the group once more
+    before you drop the consumer.
   - **ATP SDK: a cancelled call gives its reason (`asupersync-bi2462.358`)**: `open_session`,
     `close`, `create_writer`, `create_reader`, `start_path_monitoring` and the `tick` of its monitor
     answered a cancelled context with `AtpError::Platform(OperatingSystemError)`. They now answer

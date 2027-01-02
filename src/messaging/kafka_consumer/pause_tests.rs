@@ -638,14 +638,16 @@ mod native {
     async fn partial_errors(cx: &Cx, consumer: &KafkaConsumer) {
         // Public validation rejects unassigned inputs. This native seam
         // independently verifies the SDK's overall-success/per-entry-error
-        // protocol, which the publication code must still account for.
+        // protocol, which the publication code must still account for. An
+        // unknown topic is such an error. An unknown partition of a known
+        // topic is none: librdkafka creates it and pauses it.
         let (native, operations) = consumer.broker_backend().unwrap();
         let state = Arc::clone(&consumer.state);
         let report = crate::runtime::spawn_blocking::spawn_blocking_on_thread(move || {
             let _lease = operations.lock();
             let requested = BTreeSet::from([
                 (TOPIC.to_string(), 0),
-                (TOPIC.to_string(), 99),
+                ("unknown-topic".to_string(), 0),
             ]);
             let report = native_control(&native, &requested, true).unwrap();
             publish_report(&mut state.lock(), &report);

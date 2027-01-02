@@ -960,11 +960,19 @@ impl ConsumerContext for BrokerConsumerContext {
         tpl: &mut TopicPartitionList,
     ) {
         let counters = &self.counters;
-        let result = match (err, self.cooperative) {
+        // The part of an incremental change that was left to do, if an explicit
+        // `KafkaConsumer::rebalance` had already done the rest.
+        let mut remaining = None;
+        let result: rdkafka::error::KafkaResult<()> = match (err, self.cooperative) {
             (RDKafkaRespErr::RD_KAFKA_RESP_ERR__ASSIGN_PARTITIONS, true) => {
                 counters.incremental_assigns.fetch_add(1, Ordering::Relaxed);
                 counters.group_assigned(tpl.count(), false);
-                base_consumer.incremental_assign(tpl)
+                base_consumer.incremental_assign(tpl).or_else(|_| {
+                    let missing = remaining_partitions(base_consumer, tpl, false)?;
+                    base_consumer.incremental_assign(&missing)?;
+                    remaining = Some(missing);
+                    Ok(())
+                })
             }
             (RDKafkaRespErr::RD_KAFKA_RESP_ERR__ASSIGN_PARTITIONS, false) => {
                 counters.eager_assigns.fetch_add(1, Ordering::Relaxed);
@@ -976,7 +984,12 @@ impl ConsumerContext for BrokerConsumerContext {
                     .incremental_unassigns
                     .fetch_add(1, Ordering::Relaxed);
                 counters.group_revoked(tpl.count());
-                base_consumer.incremental_unassign(tpl)
+                base_consumer.incremental_unassign(tpl).or_else(|_| {
+                    let held = remaining_partitions(base_consumer, tpl, true)?;
+                    base_consumer.incremental_unassign(&held)?;
+                    remaining = Some(held);
+                    Ok(())
+                })
             }
             // Eager revoke and every other outcome: drop the whole assignment,
             // exactly what the stock handler does.
@@ -991,7 +1004,7 @@ impl ConsumerContext for BrokerConsumerContext {
                 &mut state.lock(),
                 self.cooperative,
                 err,
-                tpl,
+                remaining.as_ref().unwrap_or(tpl),
                 result.is_ok(),
             );
         }
@@ -999,6 +1012,34 @@ impl ConsumerContext for BrokerConsumerContext {
         // (librdkafka queues them); there is no channel back from a callback.
         let _ = result;
     }
+}
+
+/// The partitions of `group` that are in the local assignment (`held`), or the
+/// ones that are not.
+///
+/// The group does not know what an explicit `KafkaConsumer::rebalance` has done
+/// with its partitions. librdkafka refuses an incremental change as a whole if
+/// one of its partitions is already gone, or already there. The group then
+/// waits for a call that never comes: the consumer receives nothing more, and
+/// closing it blocks forever (br-asupersync-bi2462.359). An empty list is
+/// accepted and ends that wait.
+#[cfg(feature = "kafka")]
+fn remaining_partitions(
+    consumer: &BaseConsumer<BrokerConsumerContext>,
+    group: &TopicPartitionList,
+    held: bool,
+) -> rdkafka::error::KafkaResult<TopicPartitionList> {
+    let assignment = consumer.assignment()?;
+    let mut remaining = TopicPartitionList::new();
+    for entry in group.elements() {
+        let assigned = assignment
+            .find_partition(entry.topic(), entry.partition())
+            .is_some();
+        if assigned == held {
+            remaining.add_partition_offset(entry.topic(), entry.partition(), entry.offset())?;
+        }
+    }
+    Ok(remaining)
 }
 
 /// Upper bound on the 50 ms polls spent draining the revoke that
@@ -1015,8 +1056,8 @@ const LEAVE_GROUP_DRAIN_POLLS: usize = 100;
 /// call is routed back to the very queue the dropping thread is polling and
 /// blocks forever. Leaving the group here, before the handle is closed, keeps
 /// that path from ever being taken. Records surfaced while draining belong to
-/// a consumer that is closing without commit and are discarded. An eager member
-/// also drains when only the group holds its partitions: an explicit empty
+/// a consumer that is closing without commit and are discarded. A member also
+/// drains when only the group holds its partitions: an explicit empty
 /// rebalance clears the local assignment alone (see `holds_partitions`).
 #[cfg(feature = "kafka")]
 fn leave_group_bounded(consumer: &BaseConsumer<BrokerConsumerContext>) {
@@ -3369,22 +3410,23 @@ impl RebalanceCounters {
     }
 }
 
-/// Whether this member still holds partitions: in its local assignment, or, for
-/// an eager member, assigned by the group through the rebalance callback and not
-/// yet revoked there (an explicit empty rebalance clears only the local
-/// assignment). The eager callback answers a revoke with `unassign()`, which
-/// succeeds whatever is assigned locally. A cooperative member answers with
-/// `incremental_unassign(revoked)`, and draining that revoke after an explicit
-/// empty rebalance hung in `native_empty_rebalance_cooperative_releases_assignment`,
-/// so a cooperative member keeps the local-assignment test.
+/// Whether this member still holds partitions: in its local assignment, or
+/// assigned by the group through the rebalance callback and not yet revoked
+/// there (an explicit empty rebalance clears only the local assignment). The
+/// callback answers the revoke of a partition that is gone locally too: see
+/// `remaining_partitions`.
 #[cfg(feature = "kafka")]
 fn holds_partitions(consumer: &BaseConsumer<BrokerConsumerContext>) -> bool {
-    let context = consumer.context();
     consumer
         .assignment()
         .map(|assignment| assignment.count() > 0)
         .unwrap_or(false)
-        || (!context.cooperative && context.counters.group_partitions.load(Ordering::Acquire) > 0)
+        || consumer
+            .context()
+            .counters
+            .group_partitions
+            .load(Ordering::Acquire)
+            > 0
 }
 
 #[cfg(test)]
