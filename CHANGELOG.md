@@ -18,6 +18,15 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Web: a response with the session cookie stays out of shared caches (`asupersync-a1q12q`)**:
+    `SessionLayer` sends its cookie with every response to a visitor who has a session, also with
+    files from `StaticFiles`, which say `Cache-Control: public`. A CDN or proxy in front of the
+    server may store such a response with the cookie in it and give both to the next visitor, who is
+    then signed in as the first. The layer now takes `public` and `s-maxage` out of these responses
+    and adds `private`, unless the handler said `private` or `no-store`. The browser still caches
+    them. Visitors without a session get the same headers as before. v0.4.3 to v0.7.0 have the old
+    code: there, serve public files outside the `SessionLayer`, or let the proxy refuse to store
+    responses with `Set-Cookie`.
   - **`asupersync atp sync`, `mirror` and `watch` work between two local folders (GitHub #108,
     `asupersync-r5lt5v`, `asupersync-orhgxy`)**: up to v0.7.0 they refused to run, except for the
     plan of a `--dry-run`. `sync` brings new files to the target, and replaces a file that differs

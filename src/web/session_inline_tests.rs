@@ -1656,3 +1656,127 @@ fn middleware_preserves_inner_handler_set_cookie() {
         resp.set_cookies
     );
 }
+
+/// br-asupersync-a1q12q: a shared cache may store a `Set-Cookie`, so a
+/// response with the session cookie must not be open to one.
+#[test]
+fn a_response_with_the_session_cookie_is_private() {
+    struct CacheControlHandler(Option<&'static str>);
+    impl Handler for CacheControlHandler {
+        fn call(
+            &self,
+            _cx: &crate::Cx,
+            req: Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send + '_>> {
+            let cache_control = self.0;
+            Box::pin(async move {
+                let session = req
+                    .extensions
+                    .get_typed::<Session>()
+                    .expect("middleware injects Session");
+                session.insert("cart", "1");
+                let resp = Response::new(StatusCode::OK, b"ok".to_vec());
+                match cache_control {
+                    Some(value) => resp.header("cache-control", value),
+                    None => resp,
+                }
+            })
+        }
+    }
+
+    for (from_handler, sent) in [
+        (None, "private"),
+        (Some("public, max-age=3600"), "private, max-age=3600"),
+        (
+            Some("S-MaxAge=600, max-age=60, must-revalidate"),
+            "private, max-age=60, must-revalidate",
+        ),
+        (Some("no-store"), "no-store"),
+        (Some("Private, max-age=5"), "Private, max-age=5"),
+        // The words count as directives, not inside a quoted argument.
+        (
+            Some(r#"no-cache="x-a, private, x-b", public"#),
+            r#"private, no-cache="x-a, private, x-b""#,
+        ),
+        (
+            Some(r#"ext="a\", private, b", public"#),
+            r#"private, ext="a\", private, b""#,
+        ),
+        // This form withholds one field and lets a cache store the rest.
+        (
+            Some(r#"private="x-user", max-age=9"#),
+            r#"private, private="x-user", max-age=9"#,
+        ),
+    ] {
+        let handler = SessionLayer::new(MemoryStore::new()).wrap(CacheControlHandler(from_handler));
+        let resp = handler.call(Request::new("GET", "/"));
+        assert_eq!(resp.set_cookies.len(), 1, "{from_handler:?}");
+        assert_eq!(
+            resp.header_value("cache-control"),
+            Some(sent),
+            "{from_handler:?}"
+        );
+    }
+}
+
+/// The same with real files: they say `public`, and a signed-in visitor's
+/// copy carries the session cookie. Other visitors' copies stay `public`.
+#[test]
+fn static_files_with_a_session_cookie_are_private() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    std::fs::write(dir.path().join("app.js"), "let a = 1;").expect("write the file");
+    let store = MemoryStore::new();
+    let id = seeded_logged_in_session(&store);
+    let files = crate::web::static_files::StaticFiles::new(dir.path());
+    let handler = SessionLayer::new(store).wrap(files.handler());
+    let get = |headers: &[(&str, &str)]| {
+        let mut req = make_request_with_headers("GET", headers);
+        req.path = "/app.js".to_string();
+        handler.call(req)
+    };
+
+    let anonymous = get(&[]);
+    assert_eq!(anonymous.status, StatusCode::OK);
+    assert!(anonymous.set_cookies.is_empty());
+    assert_eq!(
+        anonymous.header_value("cache-control"),
+        Some("public, max-age=3600")
+    );
+    let etag = anonymous.header_value("etag").expect("ETag").to_string();
+
+    let cookie = format!("session_id={id}");
+    for (extra, status) in [
+        (("accept", "*/*"), StatusCode::OK),
+        (("range", "bytes=0-2"), StatusCode::PARTIAL_CONTENT),
+        // A cache merges the headers of a 304 into its stored copy.
+        (("if-none-match", etag.as_str()), StatusCode::NOT_MODIFIED),
+    ] {
+        let signed_in = get(&[("cookie", cookie.as_str()), extra]);
+        assert_eq!(signed_in.status, status, "{extra:?}");
+        assert_eq!(signed_in.set_cookies.len(), 1, "{extra:?}");
+        assert_eq!(
+            signed_in.header_value("cache-control"),
+            Some("private, max-age=3600"),
+            "{extra:?}"
+        );
+    }
+}
+
+/// A logout expires the cookie, and a stored copy would sign others out.
+#[test]
+fn the_response_that_expires_the_session_cookie_is_private() {
+    let store = MemoryStore::new();
+    let id = seeded_logged_in_session(&store);
+    let handler = SessionLayer::new(store)
+        .csrf_protection(false)
+        .wrap(LogoutHandler {
+            panic_after: false,
+            note_after: false,
+        });
+    let mut req = Request::new("GET", "/logout");
+    req.headers
+        .insert("cookie".to_string(), format!("session_id={id}"));
+    let resp = handler.call(req);
+    assert!(resp.set_cookies[0].contains("Max-Age=0"), "{resp:?}");
+    assert_eq!(resp.header_value("cache-control"), Some("private"));
+}

@@ -721,6 +721,44 @@ fn set_cookie_header(name: &str, value: &str, config: &SessionConfig) -> String 
     cookie
 }
 
+/// Adds the session cookie to `resp` and keeps the response out of shared
+/// caches.
+///
+/// `Set-Cookie` alone does not stop a cache (RFC 9111 section 7.3): it may
+/// store a `public` response together with this visitor's cookie, and the next
+/// visitor who gets the stored copy then holds the session
+/// (br-asupersync-a1q12q).
+fn append_session_cookie(resp: &mut Response, cookie: String) {
+    resp.append_set_cookie(cookie);
+
+    let current = resp.header_value("cache-control").unwrap_or_default();
+    // A comma inside a quoted argument does not end a directive.
+    let (mut quoted, mut escaped) = (false, false);
+    let directives = current.split(|c: char| {
+        quoted ^= c == '"' && !escaped;
+        escaped = quoted && c == '\\' && !escaped;
+        c == ',' && !quoted
+    });
+
+    let mut kept = Vec::new();
+    let mut unshared = false;
+    for directive in directives.map(str::trim).filter(|d| !d.is_empty()) {
+        let name = directive.split('=').next().unwrap_or_default().trim();
+        if name.eq_ignore_ascii_case("public") || name.eq_ignore_ascii_case("s-maxage") {
+            continue;
+        }
+        // `private="field"` only withholds that field, so it does not count.
+        unshared |=
+            directive.eq_ignore_ascii_case("private") || directive.eq_ignore_ascii_case("no-store");
+        kept.push(directive);
+    }
+    if !unshared {
+        kept.insert(0, "private");
+    }
+    let value = kept.join(", ");
+    resp.set_header("cache-control", value);
+}
+
 // ─── SessionConfig ──────────────────────────────────────────────────────────
 
 /// SameSite cookie attribute.
@@ -853,6 +891,12 @@ impl SessionConfig {
 ///
 /// Wraps a handler, loading/saving session data from the configured store
 /// on each request. The session ID is managed via a cookie.
+///
+/// A response that sets or expires this cookie, which is every response to a
+/// visitor with a stored session, is for that visitor alone. The layer
+/// therefore takes `public` and `s-maxage` out of its `Cache-Control` and adds
+/// `private`, unless the handler already said `private` or `no-store`. A
+/// visitor without a session gets the handler's `Cache-Control` unchanged.
 pub struct SessionLayer<S: SessionStore> {
     store: Arc<S>,
     config: SessionConfig,
@@ -1453,12 +1497,12 @@ impl<S: SessionStore, H: Handler> Handler for SessionMiddleware<S, H> {
                     expire_config.max_age = Some(0);
                     let cookie_val =
                         set_cookie_header(&self.config.cookie_name, "", &expire_config);
-                    resp.append_set_cookie(cookie_val);
+                    append_session_cookie(&mut resp, cookie_val);
                 }
             } else if should_save_session {
                 let cookie_val =
                     set_cookie_header(&self.config.cookie_name, &session_id, &self.config);
-                resp.append_set_cookie(cookie_val);
+                append_session_cookie(&mut resp, cookie_val);
             }
 
             resp
