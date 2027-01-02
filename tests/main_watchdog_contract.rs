@@ -2022,8 +2022,10 @@ fn node_suites_are_keyed_by_suite_and_test_and_a_missing_reference_proves_nothin
 /// `extra`, which turns on `implied`), so a target that needs only those belongs to the
 /// default rotation. Any other target is a row keyed by the features its code needs:
 /// its required-features plus every manifest feature a cfg names (not a comment or a
-/// string; an undefined name would make `--features` fail the run). An exempt feature
-/// drops the target, and one pick never spans two feature sets.
+/// string; an undefined name would make `--features` fail the run), in its own file or in
+/// one below it: five journeys through `atp local-*` stood in files that only a `mod`
+/// named, and no run ever had their feature. An exempt feature drops the target, and one
+/// pick never spans two feature sets.
 #[test]
 fn feature_rotation_runs_what_the_test_build_compiles_out_one_feature_set_at_a_time() {
     let probed = evaluate(&json!({
@@ -2063,9 +2065,12 @@ fn feature_rotation_runs_what_the_test_build_compiles_out_one_feature_set_at_a_t
                 "tests/mentions.rs": "// cfg(feature = \"tls\") in a comment\nconst S: &str = \"#[cfg(feature = \\\"cli\\\")]\";\nconst Q: char = '\"';\n",
                 "tests/tls_c.rs": "#[cfg_attr(feature = \"tls\", ignore)]\n#[test]\nfn t() {}\n",
                 "tests/common/mod.rs": "#[cfg(feature = \"tls\")]\npub fn helper() {}\n",
+                "tests/journey.rs": "#[cfg(unix)]\n#[path = \"steps/first.rs\"]\nmod first;\n",
+                "tests/steps/first.rs": "mod second;\n",
+                "tests/steps/second.rs": "#[cfg(feature = \"tower\")]\n#[test]\nfn t() {}\n",
             },
             "count": 2,
-            "picks": 4,
+            "picks": 5,
         }]},
     }));
     let result = &probed["probe_results"]["feature_rotation"][0];
@@ -2081,7 +2086,8 @@ fn feature_rotation_runs_what_the_test_build_compiles_out_one_feature_set_at_a_t
             ["tls", "tls_b"],
             ["tls", "tls_c"],
             ["tls", "tls_d"],
-            ["tls,tower", "inner"]
+            ["tls,tower", "inner"],
+            ["tower", "journey"]
         ]),
         "{probed:#}"
     );
@@ -2093,7 +2099,8 @@ fn feature_rotation_runs_what_the_test_build_compiles_out_one_feature_set_at_a_t
             {"features": "cli", "picked": ["cli_a"], "cursor": 1},
             {"features": "tls", "picked": ["tls_b", "tls_c"], "cursor": 3},
             {"features": "implied,tls", "picked": ["tls_d"], "cursor": 4},
-            {"features": "tls,tower", "picked": ["inner"], "cursor": 0},
+            {"features": "tls,tower", "picked": ["inner"], "cursor": 5},
+            {"features": "tower", "picked": ["journey"], "cursor": 0},
         ]),
         "{probed:#}"
     );

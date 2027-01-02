@@ -3128,17 +3128,18 @@ PERIODIC_LANES = (
     ),
     # What a user of the `asupersync` program meets: a daemon and its clients, local trees, stored traces, and the
     # programs behind the README's links and in the map of the API (bi2462.233, .282, .283). No other lane runs these
-    # suites, and they build the crate once for each feature set that an entry point needs.
+    # suites, and they build the crate once for each feature set that an entry point needs. `atp-local` adds the
+    # journeys through the `local-*` commands of the standalone `atp`.
     Periodic(
         "cli-journeys",
         (
-            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "-p", "asupersync", "--no-fail-fast", "--features", "cli",
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "-p", "asupersync", "--no-fail-fast", "--features", "cli,atp-local",
             *(part for suite in CLI_JOURNEY_SUITES for part in ("--test", suite)), "--", "--nocapture",
         ),
         dt.timedelta(days=7),
         "test",
         expected_targets=CLI_JOURNEY_SUITES,
-        min_passed=49,
+        min_passed=54,
     ),
     # The ATP services between processes, against somebody who sees and alters every byte, callers who want more than
     # they may have, and connections that only take up room (bi2462.231). The relay's own suite runs in atp-proof.
@@ -3889,15 +3890,17 @@ def feature_rotation_rows(
     feature set's targets are adjacent.
 
     The set is what the target needs beyond the test build: its required-features plus
-    every feature of the manifest (`known`) its code names in a cfg; `--features` with an
-    undefined name would fail the whole run. Targets whose sets match build the same
-    library. A target whose set holds an exempt feature is left out.
+    every feature of the manifest (`known`) its code names in a cfg, in its own file or in
+    one that a `mod` or an `include!` brings in; `--features` with an undefined name would
+    fail the whole run. Targets whose sets match build the same library. A target whose set
+    holds an exempt feature is left out.
     """
+    named = functools.cache(lambda path: cfg_feature_mentions(sources[path]) & known)
     rows = set()
     for path in set(registry) | {p for p in sources if re.fullmatch(r"tests/[^/]+\.rs", p)}:
         entry = registry.get(path, {"name": path[len("tests/") : -len(".rs")], "features": []})
         required = set(entry["features"])
-        extra = (required | (cfg_feature_mentions(sources.get(path, "")) & known)) - test_build
+        extra = required.union(*map(named, module_tree(sources, {path: TRUE}))) - test_build
         if not extra or extra & FEATURE_ROTATION_EXEMPT.keys():
             continue
         rows.add((",".join(sorted(extra)), entry["name"], ",".join(sorted(required))))
