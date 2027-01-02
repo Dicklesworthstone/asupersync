@@ -5390,6 +5390,17 @@ impl RuntimeState {
         pending
     }
 
+    /// The tasks of the batches that [`Self::take_deferred_cancel_dispatches`]
+    /// would take, with their cancel-lane priorities, in the same order.
+    pub(crate) fn deferred_cancel_tasks(&self) -> Vec<(TaskId, u8)> {
+        self.pending_cancel_dispatches
+            .iter()
+            .filter_map(|batch| batch.effects.value())
+            .flatten()
+            .copied()
+            .collect()
+    }
+
     /// Completes a task with the given outcome.
     ///
     /// O(1) — maintained incrementally for O(1) Lyapunov snapshots.

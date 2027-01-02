@@ -734,6 +734,12 @@ impl<T> CancellationEffects<T> {
         self.wakes.stamp_drains_at(now);
     }
 
+    /// Reads the callback-free value and leaves the callbacks where they are.
+    #[inline]
+    pub(crate) fn value(&self) -> Option<&T> {
+        self.value.as_ref()
+    }
+
     /// Splits the callback-free value from the token that must be dispatched
     /// after the caller releases its outermost state lock.
     #[inline]

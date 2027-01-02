@@ -11,7 +11,7 @@
 use crate::types::{TaskId, Time};
 use crate::util::{ArenaIndex, DetBuildHasher, DetHashSet, DetHasher};
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::hash::{Hash, Hasher};
 
 /// A task entry in a scheduler lane ordered by priority.
@@ -1465,6 +1465,10 @@ impl Scheduler {
     /// so lane discovery deliberately resolves `Cancel > Timed > Ready` before
     /// mutating any queue. A lane mismatch or future timed deadline leaves the
     /// scheduler byte-for-byte unchanged.
+    ///
+    /// A tombstone counts again once its task is scheduled anew. The normal
+    /// selector then draws the task from the ready lane while its deadline is
+    /// still ahead, so that choice is accepted here too.
     pub(crate) fn take_exact(
         &mut self,
         task: TaskId,
@@ -1481,11 +1485,15 @@ impl Scheduler {
             .filter(|entry| entry.task == task)
             .map(|entry| entry.deadline)
             .min();
+        let is_ready = self.ready_lane.iter().any(|entry| entry.task == task);
+        let ready_before_deadline = expected_lane == DispatchLane::Ready
+            && is_ready
+            && timed_deadline.is_some_and(|deadline| deadline > now);
         let actual_lane = if self.cancel_lane.iter().any(|entry| entry.task == task) {
             DispatchLane::Cancel
-        } else if timed_deadline.is_some() {
+        } else if timed_deadline.is_some() && !ready_before_deadline {
             DispatchLane::Timed
-        } else if self.ready_lane.iter().any(|entry| entry.task == task) {
+        } else if is_ready {
             DispatchLane::Ready
         } else {
             return Err(ExactDispatchError::QueueInvariant);
@@ -1510,6 +1518,43 @@ impl Scheduler {
         self.timed_lane.retain(|entry| entry.task != task);
         self.ready_lane.retain(|entry| entry.task != task);
         Ok(())
+    }
+
+    /// Every scheduled task with the lane that [`Self::take_exact`] finds it in
+    /// and its rank there (br-asupersync-8a41ym).
+    ///
+    /// Copies that a lazy cancel promotion left in a later lane do not count,
+    /// and a deadline after `now` does not hide a ready entry of the same task.
+    /// Changes nothing. `None` if a scheduled task is in no lane: the queues
+    /// contradict each other, and no complete answer exists.
+    pub(crate) fn exact_lanes(
+        &self,
+        now: Time,
+    ) -> Option<BTreeMap<TaskId, (DispatchLane, DispatchRank)>> {
+        let cancel = self.cancel_lane.iter().map(|entry| {
+            let rank = DispatchRank::Priority(entry.priority);
+            (entry.task, DispatchLane::Cancel, rank)
+        });
+        let timed = self.timed_lane.iter().map(|entry| {
+            let rank = DispatchRank::Deadline(entry.deadline);
+            (entry.task, DispatchLane::Timed, rank)
+        });
+        let ready = self.ready_lane.iter().map(|entry| {
+            let rank = DispatchRank::Priority(entry.priority);
+            (entry.task, DispatchLane::Ready, rank)
+        });
+        let mut lanes: BTreeMap<TaskId, (DispatchLane, DispatchRank)> = BTreeMap::new();
+        for (task, lane, rank) in cancel.chain(timed).chain(ready) {
+            if !self.scheduled.contains(task) {
+                continue;
+            }
+            let place = lanes.entry(task).or_insert((lane, rank));
+            let ready_before_deadline = lane == DispatchLane::Ready && !place.1.is_due(now);
+            if ready_before_deadline || (place.0 == lane && rank.is_ahead_of(place.1)) {
+                *place = (lane, rank);
+            }
+        }
+        (lanes.len() == self.scheduled.len()).then_some(lanes)
     }
 }
 
@@ -1576,6 +1621,34 @@ pub enum DispatchLane {
     Ready,
     /// Task was stolen from another worker.
     Stolen,
+}
+
+/// What decides the order within a [`DispatchLane`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DispatchRank {
+    /// In the cancel lane and the ready lane the highest priority goes first.
+    Priority(u8),
+    /// In the timed lane the earliest deadline goes first.
+    Deadline(Time),
+}
+
+impl DispatchRank {
+    pub(crate) fn is_ahead_of(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Priority(this), Self::Priority(other)) => this > other,
+            (Self::Deadline(this), Self::Deadline(other)) => this < other,
+            (Self::Priority(_), Self::Deadline(_)) | (Self::Deadline(_), Self::Priority(_)) => {
+                false
+            }
+        }
+    }
+
+    pub(crate) fn is_due(self, now: Time) -> bool {
+        match self {
+            Self::Priority(_) => true,
+            Self::Deadline(deadline) => deadline <= now,
+        }
+    }
 }
 
 /// Why an exact lab-only dispatch could not be taken from this scheduler.

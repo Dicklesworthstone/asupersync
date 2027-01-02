@@ -55,6 +55,13 @@ pub mod production_strict;
 pub(super) mod poll_cancellation;
 use poll_cancellation::PollCancellationControl;
 
+pub use crate::runtime::scheduler::priority::DispatchRank;
+mod host_steps;
+use host_steps::{Announcements, OpenStep};
+pub use host_steps::{
+    HostStepError, PendingCancellations, ReadyChoice, ScheduleEntry, StepOpening,
+};
+
 use production_strict::{
     ProductionReplayMode, StrictProductionReplayError, StrictProductionReplayTermination,
 };
@@ -2554,6 +2561,9 @@ pub struct LabRuntime {
     pub oracles: OracleSuite,
     /// Schedule certificate for determinism verification.
     certificate: ScheduleCertificate,
+    /// The step that a host has begun and not finished yet
+    /// ([`LabRuntime::open_step`], br-asupersync-8a41ym).
+    open_step: Option<OpenStep>,
 }
 
 impl LabRuntime {
@@ -2668,6 +2678,7 @@ impl LabRuntime {
             deadline_monitor: None,
             oracles: OracleSuite::new(),
             certificate: ScheduleCertificate::new(),
+            open_step: None,
         }
     }
 
@@ -4934,12 +4945,15 @@ impl LabRuntime {
         self.step_inner(LabDispatchMode::Candidate { expected })
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn step_inner(
-        &mut self,
-        dispatch_mode: LabDispatchMode<'_>,
-    ) -> Result<bool, ForcedScheduleError> {
-        self.steps += 1;
+    /// The part of a step that comes before the choice of a task. Returns the
+    /// random number for that choice, or `None` if cancellations took the step.
+    ///
+    /// `opened` is a step that a host has begun and not finished: it is counted
+    /// and has its number already.
+    fn begin_step(&mut self, opened: Option<OpenStep>) -> Option<u64> {
+        if opened.is_none() {
+            self.steps += 1;
+        }
         self.drain_deferred_cancel_dispatches();
         self.drain_spawn_admissions();
         self.drain_handle_cancel_requests();
@@ -4952,23 +4966,44 @@ impl LabRuntime {
         {
             // Bound each deterministic step: reentrant cancellation gets the
             // next step, and ordinary ready work cannot overtake it.
-            return Ok(false);
+            self.announce_entries();
+            return None;
         }
-        let rng_value = self.rng.next_u64();
-        if self.steps < 50 {
-            crate::tracing_compat::trace!(
-                "lab runtime rng sample: rng_value={}, worker_hint={}",
-                rng_value,
-                (rng_value >> 32) as usize % self.config.worker_count.max(1)
-            );
-        }
-        self.replay_recorder.record_rng_value(rng_value);
-        self.check_futurelocks();
+        let rng_value = if let Some(opened) = opened {
+            opened.rng_value
+        } else {
+            let rng_value = self.rng.next_u64();
+            if self.steps < 50 {
+                crate::tracing_compat::trace!(
+                    "lab runtime rng sample: rng_value={}, worker_hint={}",
+                    rng_value,
+                    (rng_value >> 32) as usize % self.config.worker_count.max(1)
+                );
+            }
+            self.replay_recorder.record_rng_value(rng_value);
+            self.check_futurelocks();
+            rng_value
+        };
         if let Some(timer) = self.state.timer_driver_handle() {
             let _ = timer.process_timers();
         }
         self.poll_io();
         self.schedule_async_finalizers();
+        self.announce_entries();
+        Some(rng_value)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn step_inner(
+        &mut self,
+        dispatch_mode: LabDispatchMode<'_>,
+    ) -> Result<bool, ForcedScheduleError> {
+        // A host that opened this step and calls for an ordinary one leaves
+        // the choice to the runtime.
+        let opened = self.open_step.take().map(|opened| opened.rng_value);
+        let Some(rng_value) = opened.or_else(|| self.begin_step(None)) else {
+            return Ok(false);
+        };
 
         // 1. Choose a worker and pop a task (deterministic multi-worker model)
         let worker_count = self.config.worker_count.max(1);
@@ -5157,6 +5192,31 @@ impl LabRuntime {
             }
         };
 
+        self.run_chosen(task_id, dispatch_lane, dispatch_worker, now);
+        Ok(true)
+    }
+
+    /// The part of a step that comes after the choice: polls `task_id`, which
+    /// the caller has taken out of the scheduler, and handles the result.
+    fn run_chosen(
+        &mut self,
+        task_id: TaskId,
+        dispatch_lane: DispatchLane,
+        dispatch_worker: usize,
+        now: Time,
+    ) {
+        self.poll_chosen(task_id, dispatch_lane, dispatch_worker, now);
+        self.announce_entries();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn poll_chosen(
+        &mut self,
+        task_id: TaskId,
+        dispatch_lane: DispatchLane,
+        dispatch_worker: usize,
+        now: Time,
+    ) {
         self.dispatches = self.dispatches.saturating_add(1);
         self.observe_cancel_correctness(task_id);
 
@@ -5193,14 +5253,14 @@ impl LabRuntime {
             })
         {
             self.observe_cancel_correctness(task_id);
-            return Ok(true);
+            return;
         }
 
         // 2. Pre-poll chaos injection
         if self.inject_pre_poll_chaos(task_id) {
             // Chaos caused the task to be skipped (e.g., cancelled, budget exhausted)
             self.observe_cancel_correctness(task_id);
-            return Ok(true);
+            return;
         }
 
         // 3. Prepare context, enforce budget, and take any cached wakers.
@@ -5414,7 +5474,7 @@ impl LabRuntime {
                 );
             }
             // A stale wake may name a retired future. It is not a matched poll.
-            return Ok(true);
+            return;
         };
 
         // Obligation posts made during this poll are applied while the task
@@ -5734,7 +5794,6 @@ impl LabRuntime {
         // Future retirement and wake callbacks can run more context operations.
         // Keep the observer installed through them, then restore the outer poll.
         self.replay_cancel_observations(task_id, cancel_observer.as_ref());
-        Ok(true)
     }
 
     /// Sample actual record witnesses in the lab only. Terminal snapshots must
@@ -6876,6 +6935,8 @@ pub struct LabScheduler {
     /// (br-asupersync-bi2462.7).
     first_entry_order: Vec<TaskId>,
     first_entry_seen: DetHashSet<TaskId>,
+    /// Entries for the callback of [`LabRuntime::on_schedule`], if there is one.
+    announcements: Announcements,
 }
 
 /// Why [`LabScheduler::take_preferred`] could not dispatch the requested task.
@@ -6909,6 +6970,7 @@ impl LabScheduler {
             next_worker: 0,
             cancel_streak: vec![0; count],
             cancel_streak_limit,
+            announcements: Announcements::default(),
         }
     }
 
@@ -6977,6 +7039,7 @@ impl LabScheduler {
 
         let worker = self.assign_worker(task);
         self.workers[worker].schedule(task, priority);
+        self.announcements.note(task, DispatchLane::Ready);
     }
 
     /// Injects ready-lane wakeups that should survive normal deduplication.
@@ -6993,6 +7056,7 @@ impl LabScheduler {
         if self.scheduled.insert(task) {
             let worker = self.assign_worker(task);
             self.workers[worker].schedule(task, priority);
+            self.announcements.note(task, DispatchLane::Ready);
             remaining = remaining.saturating_sub(1);
         }
 
@@ -7014,6 +7078,7 @@ impl LabScheduler {
 
     /// Schedules or promotes a task into the cancel lane.
     pub fn schedule_cancel(&mut self, task: TaskId, priority: u8) {
+        self.announcements.note(task, DispatchLane::Cancel);
         if self.scheduled.insert(task) {
             self.note_first_entry(task);
             let worker = self.assign_worker(task);
@@ -7043,6 +7108,7 @@ impl LabScheduler {
 
         let worker = self.assign_worker(task);
         self.workers[worker].schedule_timed(task, deadline);
+        self.announcements.note(task, DispatchLane::Timed);
     }
 
     /// Record the first time `task` enters the scheduler (any lane).
@@ -7410,7 +7476,9 @@ impl Wake for TaskWaker {
         if let Some(causality) = &self.causality {
             causality.observe_wake();
         }
-        self.scheduler.lock().schedule(self.task_id, self.priority);
+        host_steps::enter_from_wake(&self.scheduler, |scheduler| {
+            scheduler.schedule(self.task_id, self.priority);
+        });
     }
 }
 
@@ -7430,9 +7498,9 @@ impl Wake for CancelTaskWaker {
         if let Some(causality) = &self.causality {
             causality.observe_wake();
         }
-        self.scheduler
-            .lock()
-            .schedule_cancel(self.task_id, self.priority);
+        host_steps::enter_from_wake(&self.scheduler, |scheduler| {
+            scheduler.schedule_cancel(self.task_id, self.priority);
+        });
     }
 }
 

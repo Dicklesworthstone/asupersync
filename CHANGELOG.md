@@ -18,6 +18,14 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Lab: a host can choose the next task (`asupersync-8a41ym`)**: a program with a scheduler of its
+    own can now run a `LabRuntime` under it, step by step. `open_step` takes in what waits,
+    `ready_choices` lists the tasks that may run, and `step_choice` runs one of them. A choice from an
+    earlier step, or for a task that has ended, is an error, and nothing is polled.
+    `pending_cancellations` shows requested cancellations before they are handed out. `on_schedule`
+    calls the host for each task that enters the scheduler, for a wake on the thread that wakes. A
+    recorded run of a host replays with `run_forced_schedule`. This needs one virtual worker and no
+    chaos. Without these functions, every seed runs as before.
   - **A failed scenario file names the command that repeats it (`asupersync-bi2462.357`)**: the
     report of `asupersync lab run` and `frankenlab run` had a `cargo test` command that ran no test
     and still ended well. It now has the call of the program itself, with the file and the seed of

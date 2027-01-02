@@ -2638,6 +2638,16 @@ impl SpawnMailbox {
         self.handle_cancels.is_empty()
     }
 
+    #[must_use]
+    pub(crate) fn handle_cancel_count(&self) -> usize {
+        self.handle_cancels.len()
+    }
+
+    #[must_use]
+    pub(crate) fn region_command_count(&self) -> usize {
+        self.region_commands.len()
+    }
+
     /// Pop one at a time: completion can unwind under the configured leak
     /// policy, and later retirements must remain queued for another turn.
     pub(crate) fn dequeue_local_task_retirement(&self) -> Option<LocalTaskRetirement> {
