@@ -8,8 +8,8 @@ use super::{
 };
 use crate::cx::Cx;
 use crate::messaging::nats::{
-    NatsClient, NatsError, NatsRequestCollectionGuard, Subscription, SubscriptionEvent, nats_io,
-    status_reply,
+    NatsClient, NatsError, NatsRequestCollectionGuard, Subscription, SubscriptionEvent,
+    nats_checkpoint, nats_io, status_reply,
 };
 use crate::tracing_compat::warn;
 use crate::types::Time;
@@ -34,7 +34,8 @@ use std::fmt;
 /// leaves the batch and queued messages available for a later read. The
 /// context used to create the batch continues to own its cancellation and
 /// deadlines. If that owner is cancelled, close or drop the batch instead of
-/// retrying with a different context. Request timeouts do not restart between
+/// retrying with a different context. [`Self::close`] keeps a direct
+/// connection then, too. Request timeouts do not restart between
 /// messages, including time spent processing or acknowledging them.
 /// Reads and cleanup check those deadlines; they do not interrupt caller code
 /// between reads.
@@ -190,14 +191,21 @@ impl<'a> PullBatch<'a> {
                 )
                 .await?
         } else {
-            let subscription = request
+            let subscribed = request
                 .client()
                 .subscribe_with_capacity(
                     cx,
                     &format!("_INBOX.{}", random_id(cx)),
                     pull_inbox_capacity(effective_batch),
                 )
-                .await?;
+                .await;
+            let subscription = match subscribed {
+                Ok(subscription) => subscription,
+                Err(error) => {
+                    request.disarm_unless_cut_off();
+                    return Err(error.into());
+                }
+            };
             if let Err(error) = request
                 .client()
                 .publish_request(cx, &subject, subscription.subject(), payload.as_bytes())
@@ -207,6 +215,7 @@ impl<'a> PullBatch<'a> {
                     .client()
                     .retire_subscription_or_defer(cx, subscription.sid())
                     .await;
+                request.disarm_unless_cut_off();
                 return Err(error.into());
             }
             subscription
@@ -349,7 +358,7 @@ impl<'a> PullBatch<'a> {
                 Err(error) => self.pull_state.observe_error(error.into()),
             }
         }
-        let retirement = self.retire(cx).await;
+        let retirement = self.retire(cx, false).await;
         if let Some(error) = self.pull_state.error.take() {
             return Err(error);
         }
@@ -365,9 +374,14 @@ impl<'a> PullBatch<'a> {
     /// own acknowledgment credit. An explicit total deadline also bounds
     /// cleanup; at that bound, NATS retires locally and closes a direct
     /// transport or delegates retirement to its existing supervisor.
+    ///
+    /// If `cx` or the context of the batch has ended, `close` returns the
+    /// cancellation. Without a total deadline the connection stays usable: the
+    /// next command of the client retires the subscription first. Only a write
+    /// that was cut off still closes a direct transport.
     pub async fn close(mut self, cx: &Cx) -> Result<(), JsError> {
         self.pull_state.observe_request_end();
-        let retirement = self.retire(cx).await;
+        let retirement = self.retire(cx, true).await;
         match self.pull_state.error.take() {
             Some(error) => Err(error),
             None => retirement,
@@ -382,7 +396,7 @@ impl<'a> PullBatch<'a> {
         finish_pull(messages, self.pull_state)
     }
 
-    async fn retire(&mut self, cx: &Cx) -> Result<(), JsError> {
+    async fn retire(&mut self, cx: &Cx, closing: bool) -> Result<(), JsError> {
         let Some(subscription) = self.subscription.as_ref() else {
             // A dropped total-deadline retirement already owns transport
             // cleanup. Do not disarm an incompletely finished direct guard.
@@ -423,7 +437,14 @@ impl<'a> PullBatch<'a> {
                     .retire_subscription_or_defer(&self.owner, sid)
                     .await
             };
-            if result.is_ok() || !self.incremental {
+            // After an error `next` can be called again. Nobody can do that after
+            // `close`, and an owner that has ended would be refused again. The
+            // next command of the client sends the UNSUB then.
+            let retired = result.is_ok()
+                || !self.incremental
+                || ((closing || nats_checkpoint(&self.owner).is_err())
+                    && self.request.client().defer_unsubscribe(sid));
+            if retired {
                 #[allow(unused_variables)]
                 if let Err(error) = &result {
                     warn!(sid, error = ?error, "JetStream pull unsubscribe failed");

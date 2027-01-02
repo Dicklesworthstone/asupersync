@@ -2460,6 +2460,128 @@ fn direct_subscription_receive_finishes_backpressured_pongs_before_returning_dat
     server.join().expect("PONG pressure peer joined");
 }
 
+/// The other side of a kept connection: an `UNSUB` whose write has begun and cannot end closes it,
+/// because the next command would be read as the rest of that frame. The caller is alive here. Its
+/// request has timed out, and the socket takes nothing more.
+#[cfg(unix)]
+#[test]
+fn a_timed_out_request_with_a_stuck_unsub_closes_its_connection() {
+    use crate::time::{TimerDriverHandle, VirtualClock};
+    use crate::types::{Budget, RegionId, TaskId};
+
+    const FILL_LIMIT: usize = 4 * 1024 * 1024;
+    /// The socket counts as full when it has refused this often in a row, 2 ms apart.
+    const REFUSALS: u32 = 25;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the peer");
+    SockRef::from(&listener)
+        .set_recv_buffer_size(4096)
+        .expect("bound the peer's receive window before the connect");
+    let addr = listener.local_addr().expect("address of the peer");
+    let (requested_tx, requested_rx) = std_mpsc::channel();
+    let (release_tx, release_rx) = std_mpsc::channel::<usize>();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept the client");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("bound the peer's reads");
+        stream
+            .write_all(b"INFO {\"server_id\":\"stuck\",\"max_payload\":1048576}\r\n")
+            .expect("send INFO");
+        let mut reader = BufReader::new(stream);
+        assert!(read_protocol_line(&mut reader).starts_with("CONNECT "));
+        assert!(read_protocol_line(&mut reader).starts_with("SUB "));
+        assert!(read_protocol_line(&mut reader).starts_with("PUB svc.silent "));
+        assert_eq!(read_protocol_line(&mut reader), "ping\r\n");
+        requested_tx.send(()).expect("report the request");
+        // Nothing is read until the client has given its connection up.
+        let filled = release_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("wait for the client");
+        let mut rest = Vec::new();
+        reader
+            .read_to_end(&mut rest)
+            .expect("read up to the end of the connection");
+        assert_eq!(rest.len(), filled, "no byte of a later command");
+        assert!(rest.iter().all(|byte| *byte == b'x'));
+    });
+
+    run_test_with_cx(|cx| async move {
+        let mut client = NatsClient::connect_with_config(
+            &cx,
+            NatsConfig {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                request_timeout: Duration::from_millis(100),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("connect the direct client");
+        let NatsClientMode::Direct(connection) = &client.mode else {
+            panic!("the client must have no supervisor");
+        };
+        let NatsStream::Plain(socket) = &connection.stream else {
+            panic!("the client must use a plain TCP stream");
+        };
+        // A second handle of the same socket fills it while the request holds the client.
+        let mut same_socket = SockRef::from(socket).try_clone().expect("clone the socket");
+        same_socket
+            .set_send_buffer_size(4096)
+            .expect("bound the client's send buffer");
+
+        let clock = Arc::new(VirtualClock::starting_at(Time::ZERO));
+        let timer = TimerDriverHandle::with_virtual_clock(clock.clone());
+        let caller = Cx::new_with_drivers(
+            RegionId::new_for_test(0, 1),
+            TaskId::new_for_test(1, 0),
+            Budget::new(),
+            None,
+            None,
+            None,
+            Some(timer.clone()),
+            None,
+        );
+        let mut request = Box::pin(client.request(&caller, "svc.silent", b"ping"));
+        std::future::poll_fn(|task_cx| {
+            assert!(request.as_mut().poll(task_cx).is_pending());
+            if requested_rx.try_recv().is_ok() {
+                return Poll::Ready(());
+            }
+            task_cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await;
+
+        let pressure = [b'x'; 4096];
+        let (mut filled, mut refusals) = (0_usize, 0);
+        while refusals < REFUSALS {
+            match same_socket.write(&pressure) {
+                Ok(count) => {
+                    filled += count;
+                    refusals = 0;
+                    assert!(filled < FILL_LIMIT, "the socket never fills up");
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    refusals += 1;
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("filling the socket failed: {error}"),
+            }
+        }
+
+        clock.advance(100_000_000);
+        assert!(timer.process_timers() > 0, "the request has a deadline");
+        let error = request.await.expect_err("nobody has answered");
+        assert!(error.is_timeout(), "{error:?}");
+        assert!(!caller.is_cancel_requested());
+        let next = client.request(&cx, "svc.next", b"ping").await;
+        assert!(matches!(next, Err(NatsError::NotConnected)), "{next:?}");
+        release_tx.send(filled).expect("let the peer read");
+    });
+    server.join().expect("the peer has seen the end");
+}
+
 fn subscription_event_fixture(capacity: usize) -> (NatsConnection, Subscription) {
     let state = Arc::new(SharedState::new());
     let loss = Arc::new(SubscriptionLoss::default());

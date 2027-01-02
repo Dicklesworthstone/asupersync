@@ -108,7 +108,7 @@ fn nats_deadline_timer(cx: &Cx, deadline: Time) -> crate::time::Sleep {
     }
 }
 
-fn nats_checkpoint(cx: &Cx) -> Result<(), NatsError> {
+pub(super) fn nats_checkpoint(cx: &Cx) -> Result<(), NatsError> {
     // Cx's driverless checkpoint reads wall_now(), which consults the ambient
     // frame. Install the actual owner only for this check, restoring the
     // polling task before any transport I/O or its capability checks run.
@@ -1888,6 +1888,16 @@ impl<'a> NatsRequestCollectionGuard<'a> {
 
     pub(super) fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    /// Disarm after a setup that has reported an error. It has settled its subscription, so an
+    /// armed guard still closes the transport only if the last write was cut off.
+    pub(super) fn disarm_unless_cut_off(&mut self) {
+        if let NatsClientMode::Direct(connection) = &self.client.mode
+            && connection.connected
+        {
+            self.armed = false;
+        }
     }
 }
 
@@ -4985,6 +4995,20 @@ impl NatsClient {
             // pushing here as well would duplicate `UNSUB` when a queued
             // Unsubscribe command outlives a cancelled driver wait.
             NatsClientMode::Supervised(_) => self.unsubscribe(cx, sid).await,
+        }
+    }
+
+    /// Retire a local subscription whose `UNSUB` was refused, and leave the `UNSUB` to the next
+    /// command. Returns `false` if the connection is lost, because a write was cut off.
+    pub(super) fn defer_unsubscribe(&mut self, sid: u64) -> bool {
+        match &mut self.mode {
+            NatsClientMode::Direct(connection) => {
+                connection.remove_local_subscription(sid);
+                connection.defer_dropped_sid_or_close(sid);
+                connection.connected
+            }
+            // Subscription::drop queues it, see `retire_subscription_or_defer`.
+            NatsClientMode::Supervised(_) => true,
         }
     }
 

@@ -4872,6 +4872,175 @@ mod bounded_pull_tests {
             );
         }
 
+        /// Who gives a pull up, and who closes it then.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum GivenUp {
+            /// A collecting pull ends by itself, together with its owner.
+            Collected,
+            ClosedByALiveCaller,
+            ClosedByItsOwner,
+            /// The owner lives. Only the caller of one read ends, and closes the batch.
+            ClosedByItsReader,
+        }
+
+        /// Ends `caller` while `call` waits for a delivery under it, by cancellation or by the
+        /// deadline of its budget on `clock`, and checks that `call` reports it.
+        async fn give_up<T>(
+            call: impl Future<Output = Result<T, JsError>>,
+            caller: &Cx,
+            clock: Option<(&VirtualClock, &TimerDriverHandle)>,
+        ) {
+            let mut call = std::pin::pin!(call);
+            std::future::poll_fn(|task| {
+                assert!(call.as_mut().poll(task).is_pending(), "nobody has answered");
+                Poll::Ready(())
+            })
+            .await;
+            assert!(!caller.inner.read().cancel_waker_registrations.is_empty());
+            if let Some((clock, timer)) = clock {
+                clock.advance_to(Time::from_secs(10));
+                assert!(timer.process_timers() > 0, "the deadline wakes the call");
+            } else {
+                caller.cancel_with(crate::types::CancelKind::User, Some("give the pull up"));
+            }
+            assert!(matches!(
+                call.await,
+                Err(JsError::Nats(NatsError::Cancelled))
+            ));
+        }
+
+        /// A pull that is given up costs no healthy connection: the next command of the client
+        /// ends the subscription first. The peer accepts a single connection.
+        #[test]
+        fn a_given_up_pull_leaves_its_connection_usable() {
+            for supervised in [false, true] {
+                for given_up in [
+                    GivenUp::Collected,
+                    GivenUp::ClosedByALiveCaller,
+                    GivenUp::ClosedByItsOwner,
+                    GivenUp::ClosedByItsReader,
+                ] {
+                    for by_deadline in [false, true] {
+                        run_push_wire_test(
+                            supervised,
+                            |stream| {
+                                let request = push_read_request(stream);
+                                push_expect_unsubscribe(stream, &request.sid);
+                                push_expect_publish(stream, "pull.given.up", b"go on");
+                                assert_eq!(read_crlf_line(stream), b"PING\r\n");
+                                // The server had sent this before it read the UNSUB.
+                                push_send_data(stream, &request.sid, PUSH_ACK_V1, b"too late");
+                                stream.write_all(b"PONG\r\n").expect("answer the PING");
+                            },
+                            move |cx, addr| async move {
+                                let case = format!(
+                                    "{given_up:?}, supervised {supervised}, by deadline {by_deadline}"
+                                );
+                                let mut context = push_test_context(&cx, addr).await;
+                                let consumer = pull_test_consumer(4);
+                                let tracker = Mutex::new(GlobalPullRateTracker::new());
+                                let budget = if by_deadline {
+                                    Budget::new().with_deadline(Time::from_secs(10))
+                                } else {
+                                    Budget::INFINITE
+                                };
+                                let (ending, clock, timer) = virtual_owner(budget);
+                                let clock = by_deadline.then_some((&*clock, &timer));
+                                let owner = if given_up == GivenUp::ClosedByItsReader {
+                                    &cx
+                                } else {
+                                    &ending
+                                };
+                                let mut batch = PullBatch::start(
+                                    &consumer,
+                                    context.client(),
+                                    owner,
+                                    PullRequestOptions::new(4)
+                                        .timeout(Duration::ZERO)
+                                        .max_bytes(1024),
+                                    reservation(&tracker, 4, 1024),
+                                    None,
+                                    given_up != GivenUp::Collected,
+                                )
+                                .await
+                                .expect("start the pull");
+                                if given_up == GivenUp::Collected {
+                                    give_up(batch.collect(owner), &ending, clock).await;
+                                } else {
+                                    give_up(batch.next(&ending), &ending, clock).await;
+                                    let closer = if given_up == GivenUp::ClosedByALiveCaller {
+                                        &cx
+                                    } else {
+                                        &ending
+                                    };
+                                    let closed = batch.close(closer).await;
+                                    assert!(
+                                        matches!(closed, Err(JsError::Nats(NatsError::Cancelled))),
+                                        "{case}: {closed:?}"
+                                    );
+                                }
+                                assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 0);
+                                assert_eq!(*consumer.pull_delivery_reserved.lock().unwrap(), 0);
+                                assert!(ending.inner.read().cancel_waker_registrations.is_empty());
+                                assert!(timer.is_empty(), "{case}: a timer is left");
+
+                                let client = context.client();
+                                let published =
+                                    client.publish(&cx, "pull.given.up", b"go on").await;
+                                assert!(published.is_ok(), "{case}: {published:?}");
+                                let answered = client.ping(&cx).await;
+                                assert!(answered.is_ok(), "{case}: {answered:?}");
+                                assert_eq!(client.unmatched_messages(), 1, "{case}");
+                                client.close(&cx).await.expect("close the client");
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        /// The owner of a pull may end after the admission and before the first command. Nothing
+        /// has been sent then, so the connection stays.
+        #[test]
+        fn a_pull_refused_before_its_first_command_costs_no_connection() {
+            for incremental in [false, true] {
+                run_push_wire_test(
+                    false,
+                    |stream| push_expect_publish(stream, "pull.never.sent", b"go on"),
+                    move |cx, addr| async move {
+                        let mut context = push_test_context(&cx, addr).await;
+                        let consumer = pull_test_consumer(4);
+                        let tracker = Mutex::new(GlobalPullRateTracker::new());
+                        let owner = owner_context(Budget::INFINITE, None);
+                        owner.cancel_with(crate::types::CancelKind::User, Some("too early"));
+                        let refused = PullBatch::start(
+                            &consumer,
+                            context.client(),
+                            &owner,
+                            PullRequestOptions::new(4)
+                                .timeout(Duration::ZERO)
+                                .max_bytes(1024),
+                            reservation(&tracker, 4, 1024),
+                            None,
+                            incremental,
+                        )
+                        .await
+                        .err();
+                        assert!(matches!(refused, Some(JsError::Nats(NatsError::Cancelled))));
+                        assert_eq!(tracker.lock().unwrap().estimated_memory_usage, 0);
+                        assert_eq!(*consumer.pull_delivery_reserved.lock().unwrap(), 0);
+
+                        let client = context.client();
+                        let published = client.publish(&cx, "pull.never.sent", b"go on").await;
+                        assert!(
+                            published.is_ok(),
+                            "incremental {incremental}: {published:?}"
+                        );
+                        client.close(&cx).await.expect("close the client");
+                    },
+                );
+            }
+        }
 
         #[test]
         fn native_total_pull_timeout_preserves_partial_delivery_on_the_owner_clock() {
