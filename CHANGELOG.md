@@ -18,6 +18,13 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **SQLite: a failed COMMIT gives up its locks at once
+    (`asupersync-sqlite-pool-audit-r10-dj4uhx`)**: when COMMIT fails, because another connection
+    still reads or a deferred foreign key has no parent, SQLite keeps the transaction open. `commit`,
+    `commit_diagnosed` and the transaction helpers returned the error while the rollback was only
+    queued on the blocking pool. Until it ran, other connections could not write, and without WAL
+    could not even begin to read after a busy COMMIT. The transaction is now rolled back before the
+    error is returned. The errors are the same as before. v0.4.3 to v0.7.0 have the old behaviour.
   - **`PressureGovernor`: a cached sample gives the same decision as a fresh one
     (`asupersync-observability-export-audit-qh584c`)**: between two samples `check_admission` used
     pressures rounded down to ten-thousandths. A pressure just above a threshold, for example

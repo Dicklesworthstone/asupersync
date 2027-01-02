@@ -392,10 +392,33 @@ impl TransactionFinishEffect {
                     }
                 }
             }
-        } else if let Some(token) = self.obligation.take() {
-            let _ = token.abort();
+        } else {
+            self.end_failed_finish(conn);
         }
         result
+    }
+
+    /// Ends what a failed COMMIT leaves behind. SQLite keeps the transaction
+    /// open, with its locks, when COMMIT fails because of another connection's
+    /// lock or a deferred constraint. The handle is consumed either way, so
+    /// nobody can repeat that COMMIT, and this worker still owns the
+    /// connection: it rolls back before the error is reported.
+    ///
+    /// Dropping the handle schedules the same rollback, but behind whatever
+    /// waits in the blocking pool, and that can be connections that wait for
+    /// this very lock. It stays the fallback for a ROLLBACK that fails here.
+    fn end_failed_finish(&mut self, conn: &rusqlite::Connection) {
+        if let Some(token) = self.obligation.take() {
+            let _ = token.abort();
+        }
+        if matches!(self.kind, TransactionFinishKind::Commit) {
+            *self.transaction_state.lock() = TransactionState::NeedsRollback;
+            let _ = rollback_orphaned_transaction_generation_guarded::<SqliteError>(
+                conn,
+                self.transaction_state.as_ref(),
+                self.transaction_generation.as_ref(),
+            );
+        }
     }
 
     fn execute_worker_diagnosed(
@@ -442,8 +465,8 @@ impl TransactionFinishEffect {
                     }
                 }
             }
-        } else if let Some(token) = self.obligation.take() {
-            let _ = token.abort();
+        } else {
+            self.end_failed_finish(conn);
         }
         result
     }
@@ -5337,6 +5360,9 @@ impl SqliteTransaction<'_> {
 
     /// Commits the transaction.
     ///
+    /// This consumes the handle even if COMMIT fails. The transaction is then
+    /// rolled back before the error is returned, so its locks are free.
+    ///
     /// # Cancellation
     ///
     /// This operation checks for cancellation before starting.
@@ -5381,9 +5407,10 @@ impl SqliteTransaction<'_> {
 
     /// Commits the transaction with structured engine diagnostics.
     ///
-    /// This consumes the handle even if COMMIT fails. A busy result therefore
-    /// reports [`SqliteRetryDisposition::RestartTransaction`]: callers must
-    /// begin a new transaction and replay its work, not retry this handle.
+    /// This consumes the handle even if COMMIT fails, and rolls the transaction
+    /// back before it returns the error. A busy result therefore reports
+    /// [`SqliteRetryDisposition::RestartTransaction`]: callers must begin a new
+    /// transaction and replay its work, not retry this handle.
     pub async fn commit_diagnosed(mut self, cx: &Cx) -> Outcome<(), SqliteOperationError> {
         if self.finished {
             trace_database_transaction(cx, "sqlite", "commit_diagnosed", "already_finished");

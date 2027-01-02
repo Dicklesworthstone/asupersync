@@ -3877,6 +3877,120 @@ mod tests {
         assert_eq!(*conn.transaction_state.lock(), TransactionState::Autocommit);
     }
 
+    /// SQLite keeps a transaction open, with its write lock, when its COMMIT
+    /// fails. The rollback that dropping the handle schedules waits behind
+    /// whatever is in the pool. Here the only worker is taken by a job that
+    /// does not end before the test has looked at the lock.
+    #[test]
+    fn a_failed_commit_gives_up_its_write_lock_before_it_reports_the_error() {
+        let cx = create_test_cx();
+        let directory = tempdir().expect("create test directory");
+        for diagnosed in [false, true] {
+            let path = directory.path().join(format!("commit-{diagnosed}.db"));
+            let pool = BlockingPool::new(1, 1);
+            let raw = rusqlite::Connection::open(&path).expect("open test connection");
+            configure_connection_defaults(&raw, true).expect("configure test connection");
+            raw.execute_batch(
+                "CREATE TABLE parent (id INTEGER PRIMARY KEY); \
+                 CREATE TABLE child (parent_id INTEGER NOT NULL \
+                 REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
+            )
+            .expect("create test tables");
+            let interrupt = Arc::new(raw.get_interrupt_handle());
+            let conn = SqliteConnection {
+                inner: Arc::new(Mutex::new(SqliteConnectionInner::new(raw))),
+                pool: pool.handle(),
+                stream_pool: Some(pool.handle()),
+                stream_pool_owner: None,
+                transaction_state: Arc::new(Mutex::new(TransactionState::Autocommit)),
+                transaction_generation: Arc::new(AtomicU64::new(0)),
+                interrupt,
+                statement_timeout_override: None,
+            };
+            let neighbour = rusqlite::Connection::open(&path).expect("open a second connection");
+            neighbour
+                .busy_timeout(Duration::ZERO)
+                .expect("the second connection does not wait");
+
+            let transaction = match block_on(conn.begin(&cx)) {
+                Outcome::Ok(transaction) => transaction,
+                other => panic!("BEGIN failed with {:?}", other.severity()),
+            };
+            match block_on(transaction.execute(&cx, "INSERT INTO child VALUES (1)", &[])) {
+                Outcome::Ok(1) => {}
+                other => panic!("INSERT of a child without a parent failed: {other:?}"),
+            }
+            let refused = neighbour
+                .execute("INSERT INTO parent VALUES (2)", [])
+                .expect_err("the open transaction holds the write lock");
+            assert_eq!(
+                refused.sqlite_error_code(),
+                Some(rusqlite::ffi::ErrorCode::DatabaseBusy)
+            );
+
+            // The worker gets three jobs in this order: a gate, the COMMIT, and
+            // one that ends only when `release` is sent or dropped.
+            let (open_gate, gate) = std::sync::mpsc::channel::<()>();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            conn.pool.spawn(move || {
+                let _ = gate.recv();
+            });
+            let mut commit = Box::pin(async {
+                if diagnosed {
+                    match transaction.commit_diagnosed(&cx).await {
+                        Outcome::Err(error) => error.diagnostic().category(),
+                        other => panic!("the child has no parent: {other:?}"),
+                    }
+                } else {
+                    match transaction.commit(&cx).await {
+                        Outcome::Err(error) if error.is_constraint_violation() => {
+                            SqliteErrorCategory::Constraint
+                        }
+                        other => panic!("the child has no parent: {other:?}"),
+                    }
+                }
+            });
+            let waker = std::task::Waker::noop();
+            let mut task_cx = std::task::Context::from_waker(waker);
+            assert!(
+                std::future::Future::poll(commit.as_mut(), &mut task_cx).is_pending(),
+                "COMMIT waits behind the gate"
+            );
+            conn.pool.spawn(move || {
+                let _ = released.recv();
+            });
+            open_gate.send(()).expect("open the gate");
+
+            assert_eq!(block_on(commit), SqliteErrorCategory::Constraint);
+            neighbour
+                .execute("INSERT INTO parent VALUES (2)", [])
+                .expect("the failed transaction no longer holds the write lock");
+            assert_eq!(*conn.transaction_state.lock(), TransactionState::Autocommit);
+
+            // The rollback that the dropped handle scheduled finds nothing to
+            // do, and the connection takes the next transaction.
+            release.send(()).expect("free the worker");
+            let transaction = match block_on(conn.begin(&cx)) {
+                Outcome::Ok(transaction) => transaction,
+                other => panic!("the next BEGIN failed with {:?}", other.severity()),
+            };
+            match block_on(transaction.execute(&cx, "INSERT INTO child VALUES (2)", &[])) {
+                Outcome::Ok(1) => {}
+                other => panic!("INSERT of a child with a parent failed: {other:?}"),
+            }
+            assert!(matches!(block_on(transaction.commit(&cx)), Outcome::Ok(())));
+            let children: Vec<i64> = neighbour
+                .prepare("SELECT parent_id FROM child")
+                .and_then(|mut statement| {
+                    statement
+                        .query_map([], |row| row.get(0))
+                        .and_then(Iterator::collect)
+                })
+                .expect("read the committed rows");
+            assert_eq!(children, [2], "only the second transaction was committed");
+        }
+    }
+
     #[test]
     fn stale_finish_worker_skips_newer_transaction_after_cleanup_overtakes() {
         struct BarrierReleaseGuard(Option<Arc<std::sync::Barrier>>);
