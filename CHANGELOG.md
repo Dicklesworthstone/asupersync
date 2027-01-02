@@ -18,6 +18,13 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **zstd: smaller frames for logs, JSON and other records (`asupersync-t1fblr.21`,
+    `asupersync-t1fblr.22`)**: `Level::Fast` of `asupersync-zstd` missed short repeats between
+    similar lines. HTTP responses and ATP transfers use it. Generated JSON lines and log lines were
+    9.3 % larger than with libzstd's level 1, and are now 1.4 % larger. In frames of 64 KiB they
+    were 17.1 % and 12.2 % larger, and are now 3.1 % and 2.2 % smaller. `Level::DoubleFast` was up
+    to 5.1 % larger than level 3 on the same data and is now within 0.1 %. Source code gets up to
+    1 % larger. Old receivers read the new frames: the format is the same.
   - **Kafka: a cooperative consumer can be closed after it gave up a partition
     (`asupersync-bi2462.359`)**: with `partition.assignment.strategy = cooperative-sticky`, a
     consumer that had given up a partition of its group through `KafkaConsumer::rebalance` could not

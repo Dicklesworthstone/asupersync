@@ -575,12 +575,12 @@ mod tests {
         decode_all(&hex(fields[3]), &DecodeLimits::new(length)).unwrap()
     }
 
-    /// `fast_frames.txt` holds the frame length and XXH64 of the frame the
-    /// scratch Python model of this encoder wrote for each input, and each of
-    /// those frames was decoded to its input by reference zstd 1.5.7. Equal
-    /// digests mean this encoder writes those same reference-checked bytes.
+    /// `fast_frames.txt` holds the length and the XXH64 of the frame for each
+    /// input: a change of the encoder's output is noticed here. libzstd decodes
+    /// every one of these frames to its input.
     #[test]
-    fn fast_frames_match_the_reference_checked_model() {
+    fn fast_frames_keep_their_bytes_and_libzstd_decodes_them() {
+        let mut changed = Vec::new();
         let mut seen = 0;
         for line in FAST.lines().filter(|line| !line.starts_with('#')) {
             let fields: Vec<&str> = line.split_whitespace().collect();
@@ -592,21 +592,26 @@ mod tests {
             assert_eq!(data.len(), fields[1].parse::<usize>().unwrap(), "{line}");
             let frame = encode_all(&data, &EncodeParams::new(Level::Fast));
             assert_eq!(
-                (frame.len(), xxh64(&frame, 0)),
-                (
-                    fields[2].parse().unwrap(),
-                    u64::from_str_radix(fields[3], 16).unwrap()
-                ),
-                "{line}"
-            );
-            assert_eq!(
                 decode_all(&frame, &DecodeLimits::new(data.len())).as_deref(),
                 Ok(&data[..]),
                 "{line}"
             );
+            let reference = zstd::bulk::decompress(&frame, data.len().max(1));
+            assert!(
+                reference.is_ok_and(|decoded| decoded == data),
+                "libzstd: {line}"
+            );
+            let (length, digest) = (frame.len(), xxh64(&frame, 0));
+            if fields[2..] != [length.to_string(), format!("{digest:016x}")] {
+                changed.push(format!(
+                    "{} {} {length} {digest:016x}",
+                    fields[0], fields[1]
+                ));
+            }
             seen += 1;
         }
-        assert_eq!(seen, 39, "the model file must keep all 39 inputs");
+        assert_eq!(seen, 39, "the file must keep all 39 inputs");
+        assert!(changed.is_empty(), "other bytes:\n{}", changed.join("\n"));
     }
 
     /// Text-like data: words drawn from a small vocabulary, so there are

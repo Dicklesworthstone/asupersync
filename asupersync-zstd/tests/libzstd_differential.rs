@@ -281,3 +281,90 @@ fn libzstd_decodes_shifted_long_distance_copies() {
     zstd::stream::copy_decode(&frame[..], &mut decoded).unwrap();
     assert_eq!(decoded, plain);
 }
+
+/// Compressed sizes stay within 5 % of libzstd at the same level, on the kinds
+/// of data that compression is for (br-asupersync-t1fblr.21 and .22): source
+/// code, JSON lines, a log and a program, as one frame and as the 64 KiB frames
+/// of a streamed response.
+#[test]
+fn compressed_sizes_stay_near_libzstd() {
+    use std::fmt::Write as _;
+
+    const LEN: usize = 1 << 20;
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files: Vec<_> = std::fs::read_dir(manifest.join("src"))
+        .expect("the sources of this crate")
+        .map(|entry| entry.expect("a folder entry").path())
+        .filter(|path| path.is_file())
+        .collect();
+    files.sort();
+    let mut sources = Vec::new();
+    for file in files {
+        sources.extend(std::fs::read(file).expect("a source file"));
+    }
+    let program = std::env::current_exe().expect("this program");
+    let mut program = std::fs::read(program).expect("the bytes of this program");
+    program.truncate(LEN);
+
+    let mut rng = Lcg(401);
+    let (mut json, mut log) = (String::new(), String::new());
+    let mut id = 0;
+    while json.len() < LEN || log.len() < LEN {
+        id += 1 + rng.below(3);
+        let status = ["ok", "ok", "ok", "retried", "failed"][rng.below(5)];
+        let region = ["us-east-1", "eu-west-1", "ap-south-1"][rng.below(3)];
+        let (user, micros) = (rng.below(5_000), rng.below(900_000));
+        writeln!(
+            json,
+            r#"{{"id":{id},"user":"user-{user:05}","region":"{region}","status":"{status}","duration_us":{micros}}}"#
+        )
+        .expect("a line");
+        writeln!(
+            log,
+            "2026-12-30T{:02}:{:02}:{:02}.{:03}Z INFO worker-{} request {:08x} for user-{user:05} {status} in {} ms",
+            id / 90_000 % 24,
+            id / 1_500 % 60,
+            id / 25 % 60,
+            rng.below(1_000),
+            rng.below(16),
+            rng.next(),
+            micros / 1_000,
+        )
+        .expect("a line");
+    }
+
+    let mut wrong = Vec::new();
+    for (name, data) in [
+        ("source code", sources.as_slice()),
+        ("JSON lines", &json.as_bytes()[..LEN]),
+        ("log", &log.as_bytes()[..LEN]),
+        ("program", program.as_slice()),
+    ] {
+        for (level, reference) in [(Level::Fast, 1), (Level::DoubleFast, 3)] {
+            for frame_size in [LEN, 64 * 1024] {
+                let (mut ours, mut theirs) = (0, 0);
+                for content in data.chunks(frame_size) {
+                    let frame = encode_all(content, &EncodeParams::new(level).with_checksum(false));
+                    assert!(
+                        decode_all(&frame, &DecodeLimits::new(content.len())).as_deref()
+                            == Ok(content),
+                        "{name} at {level:?}: other bytes"
+                    );
+                    ours += frame.len();
+                    theirs += zstd::bulk::compress(content, reference)
+                        .expect("libzstd compress")
+                        .len();
+                }
+                let row = format!(
+                    "{name}, {} bytes in frames of {frame_size}: {level:?} {ours}, libzstd level {reference} {theirs}",
+                    data.len()
+                );
+                eprintln!("{row}");
+                if ours * 100 > theirs * 105 {
+                    wrong.push(row);
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "more than 5 % larger: {wrong:#?}");
+}

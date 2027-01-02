@@ -1,9 +1,18 @@
 //! The match finder of [`Level::Fast`](crate::Level::Fast): one hash table
-//! of recent positions, greedy matching, and a check of the last offset
-//! before each hash lookup.
+//! of recent positions, greedy matching, and a check of the last two
+//! offsets, which cost almost nothing to name again.
 
 /// Log2 of the hash table size.
 const HASH_LOG: u32 = 16;
+
+/// The shortest match at one of the last two offsets. It names no new
+/// distance, so it pays off earlier than a match from the hash table.
+const SHORT_REPEAT: usize = 4;
+
+/// How far ahead of the position the last offset is tried, as in libzstd's
+/// fast strategy. The text after a match differs from its source in the next
+/// byte, so a repeat can only begin later.
+const REPEAT_AHEAD: usize = 2;
 
 /// Multiplier of the position hash (the XXH64 prime 1).
 const PRIME: u64 = 0x9E37_79B1_85EB_CA87;
@@ -23,7 +32,7 @@ pub struct Match {
     pub literals_length: usize,
     /// Distance back to the source of the match, at least 1.
     pub offset: usize,
-    /// Matched bytes, at least 5.
+    /// Matched bytes, at least 4.
     pub length: usize,
 }
 
@@ -94,7 +103,7 @@ fn hash(src: &[u8], position: usize, width: usize) -> usize {
 /// fall out of the window are skipped.
 pub struct MatchFinder {
     table: Vec<usize>,
-    /// Bytes hashed and the shortest match.
+    /// Bytes hashed, and the shortest match that the table finds.
     width: usize,
 }
 
@@ -123,24 +132,29 @@ impl MatchFinder {
         let width = self.width;
         let mut anchor = start;
         let mut ip = start;
-        let mut last_offset = 0_usize;
+        // The offsets of the last match and of the last one that differed. Both
+        // come from this block: a match further on reaches less far back than
+        // the one that they come from, so it stays inside the window.
+        let (mut last_offset, mut older_offset) = (0_usize, 0_usize);
+        // Whether `SHORT_REPEAT` bytes at a position repeat those an offset back.
+        let repeats = |at: usize, offset: usize| {
+            offset > 0 && at + SHORT_REPEAT <= end && same(src, at, at - offset, SHORT_REPEAT)
+        };
         while ip + width <= end {
-            // The last offset first (only after some literals, where it is
-            // repeat offset 1), then the hash table.
-            let repeat = last_offset > 0
-                && ip > anchor
-                && ip >= window_start + last_offset
-                && same(src, ip, ip - last_offset, width);
-            let candidate = if repeat {
-                Some(ip - last_offset)
+            let slot = hash(src, ip, width);
+            let previous = self.table[slot];
+            self.table[slot] = ip;
+            let ahead = ip + REPEAT_AHEAD;
+            // The last offset first, then the hash table.
+            let (mut source, compared) = if repeats(ahead, last_offset) {
+                ip = ahead;
+                (ahead - last_offset, SHORT_REPEAT)
+            } else if previous != EMPTY
+                && previous >= window_start
+                && same(src, previous, ip, width)
+            {
+                (previous, width)
             } else {
-                let slot = hash(src, ip, width);
-                let previous = self.table[slot];
-                self.table[slot] = ip;
-                (previous != EMPTY && previous >= window_start && same(src, previous, ip, width))
-                    .then_some(previous)
-            };
-            let Some(mut source) = candidate else {
                 // Step faster through data that keeps missing: one more byte
                 // every 128 since the last match, as libzstd's fast strategy
                 // does (kStepIncr). Incompressible input costs a few
@@ -149,24 +163,45 @@ impl MatchFinder {
                 continue;
             };
             let mut length =
-                width + common_prefix(&src[source + width..end], &src[ip + width..end]);
+                compared + common_prefix(&src[source + compared..end], &src[ip + compared..end]);
             while ip > anchor && source > window_start && src[ip - 1] == src[source - 1] {
                 ip -= 1;
                 source -= 1;
                 length += 1;
             }
+            let offset = ip - source;
             matches.push(Match {
                 literals_length: ip - anchor,
-                offset: ip - source,
+                offset,
                 length,
             });
-            last_offset = ip - source;
+            if offset != last_offset {
+                older_offset = last_offset;
+                last_offset = offset;
+            }
             for position in [ip + 2, ip + length - 2] {
                 if position + width <= end {
                     self.table[hash(src, position, width)] = position;
                 }
             }
             ip += length;
+            // Records whose fields come from two earlier places in turn: the
+            // older offset often fits right where the match ended.
+            while repeats(ip, older_offset) {
+                std::mem::swap(&mut last_offset, &mut older_offset);
+                let from = ip - last_offset + SHORT_REPEAT;
+                let length =
+                    SHORT_REPEAT + common_prefix(&src[from..end], &src[ip + SHORT_REPEAT..end]);
+                matches.push(Match {
+                    literals_length: 0,
+                    offset: last_offset,
+                    length,
+                });
+                if ip + width <= end {
+                    self.table[hash(src, ip, width)] = ip;
+                }
+                ip += length;
+            }
             anchor = ip;
         }
     }
@@ -214,28 +249,41 @@ impl DoubleFastFinder {
         matches.clear();
         let mut anchor = start;
         let mut pos = start;
-        let mut last_offset = 0;
+        // Both offsets come from this block, as in `MatchFinder::find`.
+        let (mut last_offset, mut older_offset) = (0_usize, 0_usize);
+        let repeats = |at: usize, offset: usize| {
+            offset > 0 && at + SHORT_REPEAT <= end && same(src, at, at - offset, SHORT_REPEAT)
+        };
         while end - pos >= Self::SHORT {
             let long_slot = Self::long_slot(src, pos, end);
             let short_slot = hash(src, pos, Self::SHORT);
             let short = std::mem::replace(&mut self.short[short_slot], pos);
             let long = long_slot.map(|slot| std::mem::replace(&mut self.long[slot], pos));
-            let repeat = (pos > anchor && last_offset != 0).then(|| pos - last_offset);
-            let candidate = repeat
-                .into_iter()
-                .chain(long)
-                .chain([short])
-                .find(|&at| at < pos && at >= window_start && same(src, at, pos, Self::SHORT));
-            let Some(mut at) = candidate else {
-                // Thin out probes only after a sustained run of misses.
-                pos = (pos + 1 + ((pos - anchor) >> 9)).min(end);
-                continue;
+            // The last offset at the next byte first, as in libzstd's dfast
+            // strategy, then the long and the short table.
+            let ahead = pos + 1;
+            let repeated = repeats(ahead, last_offset);
+            let (mut at, compared) = if repeated {
+                pos = ahead;
+                (ahead - last_offset, SHORT_REPEAT)
+            } else {
+                let candidate = long
+                    .into_iter()
+                    .chain([short])
+                    .find(|&at| at < pos && at >= window_start && same(src, at, pos, Self::SHORT));
+                let Some(at) = candidate else {
+                    // Thin out probes only after a sustained run of misses.
+                    pos = (pos + 1 + ((pos - anchor) >> 9)).min(end);
+                    continue;
+                };
+                (at, Self::SHORT)
             };
-            let mut len = Self::SHORT
-                + common_prefix(&src[at + Self::SHORT..end], &src[pos + Self::SHORT..end]);
+            let mut len =
+                compared + common_prefix(&src[at + compared..end], &src[pos + compared..end]);
             // One literal can buy a much longer sequence on the next byte.
             // Only probe after a short match, which bounds repeated scanning.
-            if len < 8
+            if !repeated
+                && len < 8
                 && let Some(slot) = Self::long_slot(src, pos + 1, end)
             {
                 let next = self.long[slot];
@@ -253,12 +301,16 @@ impl DoubleFastFinder {
                 at -= 1;
                 len += 1;
             }
-            last_offset = pos - at;
+            let offset = pos - at;
             matches.push(Match {
                 literals_length: pos - anchor,
-                offset: last_offset,
+                offset,
                 length: len,
             });
+            if offset != last_offset {
+                older_offset = last_offset;
+                last_offset = offset;
+            }
             // Keep both ends of a long sequence searchable without rehashing
             // an entire block of already matched bytes.
             for inside in (pos + 1..pos + len.min(64)).step_by(3) {
@@ -266,6 +318,20 @@ impl DoubleFastFinder {
             }
             self.remember(src, pos + len - 2, end);
             pos += len;
+            // The older offset often fits right where the match ended.
+            while repeats(pos, older_offset) {
+                std::mem::swap(&mut last_offset, &mut older_offset);
+                let from = pos - last_offset + SHORT_REPEAT;
+                let length =
+                    SHORT_REPEAT + common_prefix(&src[from..end], &src[pos + SHORT_REPEAT..end]);
+                matches.push(Match {
+                    literals_length: 0,
+                    offset: last_offset,
+                    length,
+                });
+                self.remember(src, pos, end);
+                pos += length;
+            }
             anchor = pos;
         }
     }
@@ -330,7 +396,7 @@ mod tests {
         let mut pos = start;
         for found in matches {
             pos += found.literals_length;
-            assert!(found.length >= 5);
+            assert!(found.length >= 4);
             assert!(found.offset >= 1 && pos - found.offset >= window_start);
             for k in 0..found.length {
                 assert_eq!(src[pos + k], src[pos + k - found.offset], "match at {pos}");
@@ -361,6 +427,95 @@ mod tests {
             );
             replay(&text, start, end, window_start, &matches);
         }
+    }
+
+    /// The matches that the fast and the double-fast finder make of `src`, as
+    /// one block.
+    fn both_finders(src: &[u8]) -> [Vec<(usize, usize, usize)>; 2] {
+        let (mut fast, mut double_fast) = (Vec::new(), Vec::new());
+        MatchFinder::new(src.len()).find(src, 0, src.len(), 0, &mut fast);
+        DoubleFastFinder::new().find(src, 0, src.len(), 0, &mut double_fast);
+        [fast, double_fast].map(|matches| {
+            replay(src, 0, src.len(), 0, &matches);
+            matches
+                .iter()
+                .map(|found| (found.literals_length, found.offset, found.length))
+                .collect()
+        })
+    }
+
+    /// Two records with another number in the middle: ";wxy" is too short for
+    /// the hash tables, and the last offset names it for free.
+    #[test]
+    fn four_bytes_at_the_last_offset_are_a_match() {
+        let expected = [(17, 17, 10), (2, 17, 4)];
+        let [fast, double_fast] = both_finders(b"field-one:AA;wxy!field-one:BB;wxy?");
+        assert_eq!(fast, expected, "fast");
+        assert_eq!(double_fast, expected, "double fast");
+    }
+
+    /// "abcdef" comes from 21 bytes back, "234567" from 17, and right behind it
+    /// "4567" from 21 bytes back again.
+    #[test]
+    fn the_offset_before_the_last_one_is_tried_right_after_a_match() {
+        let expected = [(21, 21, 6), (0, 17, 6), (0, 21, 4)];
+        let [fast, double_fast] = both_finders(b"abcdefgh01234567WXYZ#abcdef2345674567!");
+        assert_eq!(fast, expected, "fast");
+        assert_eq!(double_fast, expected, "double fast");
+    }
+
+    /// Repeats everywhere, and windows that begin anywhere before the block: a
+    /// match never reaches behind the window, whichever check found it.
+    #[test]
+    fn no_match_reaches_behind_any_window() {
+        let mut state = 21_u64;
+        let mut below = move |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(state >> 33).unwrap() % bound
+        };
+        let mut matches = Vec::new();
+        let mut at_the_edge = [0; 2];
+        for _ in 0..4_000 {
+            let mut src: Vec<u8> = (0..40)
+                .map(|_| b'a' + u8::try_from(below(26)).unwrap())
+                .collect();
+            while src.len() < 300 {
+                let from = below(src.len() - 4);
+                let length = (4 + below(12)).min(src.len() - from);
+                src.extend_from_within(from..from + length);
+                if below(2) == 0 {
+                    src.push(b'0' + u8::try_from(below(10)).unwrap());
+                }
+            }
+            let mut fast = MatchFinder::new(src.len());
+            let mut double_fast = DoubleFastFinder::new();
+            let (mut start, mut floor) = (0, 0);
+            while start < src.len() {
+                let end = (start + 1 + below(150)).min(src.len());
+                floor += below(start - floor + 1);
+                for (finder, edges) in at_the_edge.iter_mut().enumerate() {
+                    if finder == 0 {
+                        fast.find(&src, start, end, floor, &mut matches);
+                    } else {
+                        double_fast.find(&src, start, end, floor, &mut matches);
+                    }
+                    replay(&src, start, end, floor, &matches);
+                    let mut pos = start;
+                    for found in &matches {
+                        pos += found.literals_length;
+                        *edges += usize::from(floor > 0 && pos - found.offset == floor);
+                        pos += found.length;
+                    }
+                }
+                start = end;
+            }
+        }
+        assert!(
+            at_the_edge.iter().all(|&edges| edges > 100),
+            "too few matches at the edge (fast, double fast): {at_the_edge:?}"
+        );
     }
 
     #[test]
