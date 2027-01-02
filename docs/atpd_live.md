@@ -13,8 +13,9 @@ automatically discovered at `src/bin/atpd-live.rs`. Enable `atp-cli` on a native
 Unix target; that feature already enables TLS and Clap. Use the
 repository-authorized RCH build/test route. Unsupported targets do not expose
 `atp live`; the separate wrapper fails explicitly when its features are absent.
-The implementation and tests were added without an available Rust/RCH runner;
-this document is an interface description, **not release-validation evidence**.
+This profile is experimental: its commands, its configuration and its protocol
+can still change. `tests/atpd_live_cli.rs` runs the built program on Linux. This
+document describes the interface and is **not release-validation evidence**.
 
 ## Commands
 

@@ -455,6 +455,22 @@ nobody. The transfer and stream methods of the session that it returns (`send_ob
 [`ASUP-E701`](error_codes/ASUP-E701.md), and so does a transfer through a daemon.
 `TransferDestination::Object` has no counterpart: there is no store for objects.
 
+## Daemons
+
+`atp serve` takes one transfer after another until you stop it, over the transport that you name.
+Two more programs are meant to run as a service. They have different protocols, so neither can talk
+to the other.
+
+| | `atpd` | `atp live serve`, also built as `atpd-live` |
+|---|---|---|
+| Protocol | The TCP transport of `atp send`, without encryption. QUIC beside it if the configuration turns it on | `atp-live/1`: TLS over TCP |
+| Who can send over TCP | Everybody who reaches the port. It listens on all addresses, port 8472, unless `network.bind_addr` says otherwise | Only the client certificates in its configuration |
+| What it takes | Files and directories, into the folder `inbox` of its data directory | One stream of bytes at a time per connection, saved as a file |
+| State | Stays for its existing users | Experimental: its commands, its configuration and its protocol can still change. Unix only |
+
+[Foreground authenticated live transfer](atpd_live.md) describes the second one. To share files
+between two people, neither is needed: see [Two machines](atp_two_machines.md).
+
 ## Proof Lanes
 
 Use `rch` for every Cargo command in this repository.

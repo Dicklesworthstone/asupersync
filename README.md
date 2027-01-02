@@ -2674,6 +2674,10 @@ files, directories, buffers and streams between two programs, with a certificate
 limits. The older `AtpSdk::open_session` moves no data: its transfer methods refuse with
 [`[ASUP-E701]`](./docs/error_codes/ASUP-E701.md).
 
+For a receiver that keeps running, [Daemons](./docs/atp_architecture.md#daemons) compares `atpd`,
+which takes files over TCP from everybody who reaches its port, with the experimental
+`atp live serve`, which asks for a certificate.
+
 ### Multi-Donor Bonded Transfers (`atp bond-pull`)
 
 RaptorQ's fountain property — any K-of-N symbols recover the K source symbols — makes it natural to pull a single object from **many donors at once**. In a *bonded* transfer, one receiver enrolls N donors; each donor is assigned a disjoint slice of the symbol stream (source + repair ESIs) and sprays it over UDP, and the receiver decodes from the *union*. The aggregate goodput is the sum of the donors' upload paths, and because symbols are order-independent, a donor that dies mid-transfer costs nothing but its remaining repair window, which is reallocated to the survivors (`src/net/atp/bonding/`, `src/net/atp/transport_rq/bonded.rs`).
