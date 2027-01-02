@@ -210,11 +210,23 @@ struct Probe {
     release_commit: AtomicBool,
     commit_waker: Mutex<Option<Waker>>,
 }
+/// The failure of a source or sink. With a reason, its own context is cancelled at that moment and
+/// the failure says `Interrupted`.
+fn failure(kind: io::ErrorKind, cancel: Option<&CancelReason>) -> io::Error {
+    cancel.map_or_else(
+        || kind.into(),
+        |reason| {
+            Cx::current().unwrap().cancel_with_reason(reason.clone());
+            io::ErrorKind::Interrupted.into()
+        },
+    )
+}
 struct Source {
     bytes: &'static [u8],
     offset: usize,
     probe: Arc<Probe>,
     fail: bool,
+    cancel: Option<CancelReason>,
 }
 impl AsyncRead for Source {
     fn poll_read(
@@ -224,7 +236,8 @@ impl AsyncRead for Source {
     ) -> Poll<io::Result<()>> {
         self.probe.reads.fetch_add(1, Ordering::SeqCst);
         if self.fail && self.offset != 0 {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::InvalidData)));
+            let error = failure(io::ErrorKind::InvalidData, self.cancel.as_ref());
+            return Poll::Ready(Err(error));
         }
         let count = out.remaining().min(self.bytes.len() - self.offset);
         out.put_slice(&self.bytes[self.offset..self.offset + count]);
@@ -238,6 +251,7 @@ struct Sink {
     park_commit: bool,
     fail_write: bool,
     fail_commit: bool,
+    cancel: Option<CancelReason>,
     wake_while_parked: bool,
 }
 impl AsyncWrite for Sink {
@@ -248,7 +262,8 @@ impl AsyncWrite for Sink {
     ) -> Poll<io::Result<usize>> {
         let mut retained = self.probe.bytes.lock().unwrap();
         if retained.len() >= 3 && self.fail_write {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::PermissionDenied)));
+            let error = failure(io::ErrorKind::PermissionDenied, self.cancel.as_ref());
+            return Poll::Ready(Err(error));
         }
         if retained.len() >= 3
             && self.park_write
@@ -314,6 +329,7 @@ fn source(probe: &Arc<Probe>, bytes: &'static [u8]) -> Source {
         offset: 0,
         probe: Arc::clone(probe),
         fail: false,
+        cancel: None,
     }
 }
 fn sink(probe: &Arc<Probe>) -> Sink {
@@ -323,6 +339,7 @@ fn sink(probe: &Arc<Probe>) -> Sink {
         park_commit: false,
         fail_write: false,
         fail_commit: false,
+        cancel: None,
         wake_while_parked: true,
     }
 }
@@ -819,6 +836,71 @@ fn terminal_local_errors_do_not_become_automatic_retries_or_successful_eof() {
                 assert_eq!(again.attempts, 1);
                 assert_eq!(*probe.bytes.lock().unwrap(), b"abc");
             }
+        });
+    }
+}
+
+/// `Cancelled` says that a session can go on with a fresh attempt. A source or sink that failed while
+/// its attempt was cancelled cannot, so that attempt must report the failure.
+#[test]
+fn a_source_or_sink_that_fails_during_a_cancellation_is_not_reported_as_cancelled() {
+    for fail_source in [true, false] {
+        run(1, async move {
+            let cx = Cx::current().unwrap();
+            let scope = cx.scope();
+            let reason = CancelReason::user("cancelled inside the source or sink");
+            let probe = Arc::new(Probe::default());
+            let mut output = sink(&probe);
+            output.fail_write = !fail_source;
+            output.cancel = Some(reason.clone());
+            let mut input = source(&probe, b"abcdefghIJKLMNOP");
+            input.fail = fail_source;
+            input.cancel = Some(reason);
+            let mut incoming = receiver()
+                .bind_resumable_committing(
+                    &cx,
+                    "127.0.0.1:0".parse().unwrap(),
+                    client_id(),
+                    output,
+                    3,
+                )
+                .await
+                .unwrap();
+            let mut outgoing = sender("allowed")
+                .resumable_reader(&cx, incoming.local_addr().unwrap(), input, 3)
+                .unwrap();
+            // Each side is a task of its own: only the failing one is cancelled. It acknowledges
+            // that at its end, or its handle would give the cancellation in place of the report.
+            let mut sending = cx
+                .spawn_in(&scope, move |child| async move {
+                    let report = outgoing.send(&child).await;
+                    let _ = child.checkpoint();
+                    (outgoing, report)
+                })
+                .unwrap();
+            let mut receiving = cx
+                .spawn_in(&scope, move |child| async move {
+                    let report = incoming.receive(&child).await;
+                    let _ = child.checkpoint();
+                    (incoming, report)
+                })
+                .unwrap();
+            let (mut outgoing, sent) = sending.join(&cx).await.unwrap();
+            let (mut incoming, received) = receiving.join(&cx).await.unwrap();
+            let (failed, again) = if fail_source {
+                (sent, outgoing.send(&cx).await)
+            } else {
+                (received, incoming.receive(&cx).await)
+            };
+            assert!(
+                matches!(&failed.outcome, Err(ResumeError::Transfer(LiveStreamError::Io(error))) if error.kind() == io::ErrorKind::Interrupted),
+                "{failed:?}"
+            );
+            assert!(
+                matches!(again.outcome, Err(ResumeError::LocalFailure)),
+                "{again:?}"
+            );
+            assert_eq!(probe.commits.load(Ordering::SeqCst), 0);
         });
     }
 }

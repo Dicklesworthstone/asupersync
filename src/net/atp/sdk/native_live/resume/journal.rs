@@ -12,8 +12,8 @@
 use super::{
     Budget, Credit, Hello, LiveStreamError, LiveStreamPrefix, LiveStreamReceipt, LiveStreamSender,
     OFFER_BYTES, PendingEpoch, RESUMABLE_LIVE_ALPN, ResumableSender, ResumeError, ResumeReport,
-    advance, authorize, bounded, decode_offer, digest, encode_epoch, encode_prefix, initial, offer,
-    validate_attempts,
+    advance, authorize, bounded, bounded_local, decode_offer, digest, encode_epoch, encode_prefix,
+    initial, offer, validate_attempts,
 };
 use crate::cx::Cx;
 use crate::io::{AsyncRead, ReadBuf};
@@ -440,7 +440,7 @@ pub(super) async fn persist<S: SenderCheckpointStore + Unpin + ?Sized>(
         failed,
         started: false,
     };
-    let observed = bounded(cx, timeout, "sender epoch checkpoint", &mut operation).await;
+    let observed = bounded_local(cx, timeout, "sender epoch checkpoint", &mut operation).await;
     let (result, interruption) = match observed {
         Ok(()) => return Ok(()),
         Err(LiveStreamError::Io(error)) => (Err(error), None),

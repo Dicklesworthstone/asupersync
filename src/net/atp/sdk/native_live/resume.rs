@@ -27,7 +27,7 @@ use super::super::super::NativeClientCertificateId;
 use super::super::{
     EPOCH_HEADER_BYTES, HELLO_BYTES, Hello, LiveStreamConfig, LiveStreamError, LiveStreamPrefix,
     LiveStreamReceipt, LiveStreamReceiver, LiveStreamSender, Permit, Wire, advance, authorize,
-    bounded, encode_epoch, encode_final, encode_prefix, expect,
+    bounded, bounded_local, encode_epoch, encode_final, encode_prefix, expect,
 };
 use super::{LiveStreamCommitError, LiveStreamCommitSink, proof_failed};
 use crate::cx::Cx;
@@ -390,7 +390,7 @@ impl<R: AsyncRead + Unpin> ResumableSender<R> {
                 let window = epoch_bytes
                     .min(usize::try_from(remaining.saturating_add(1)).unwrap_or(usize::MAX));
                 self.buffer.resize(window, 0);
-                let count = bounded(
+                let count = bounded_local(
                     cx,
                     timeout,
                     "resume source",
@@ -816,7 +816,7 @@ impl<W: LiveStreamCommitSink + Unpin> ResumableReceiver<W> {
             }
             // Retain the exact pending epoch before its first possible sink write.
             self.checkpoint_boundary(cx, &mut journal).await?;
-            bounded(
+            bounded_local(
                 cx,
                 timeout,
                 "resume sink epoch",
@@ -912,7 +912,7 @@ impl<W: LiveStreamCommitSink + Unpin> ResumableReceiver<W> {
         }
         let timeout = self.config.operation_timeout;
         if !self.commit_started {
-            bounded(
+            bounded_local(
                 cx,
                 timeout,
                 "resume final flush",
@@ -925,7 +925,7 @@ impl<W: LiveStreamCommitSink + Unpin> ResumableReceiver<W> {
             )
             .await?;
         }
-        let observed = bounded(
+        let observed = bounded_local(
             cx,
             timeout,
             "resume sink commit",

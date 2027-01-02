@@ -353,9 +353,36 @@ impl Drop for Cancellation<'_> {
     }
 }
 
+/// Whether a socket's `error` is its answer to the cancellation of `cx`. Sockets look for a
+/// cancellation themselves, so they can see one that arrived after our last checkpoint.
+fn is_cancellation(cx: &Cx, error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Interrupted && checkpoint(cx).is_err()
+}
+
 // Timeout/cancellation may interrupt a partial frame. Every caller abandons the
 // entire connection on error; no subsequent operation reuses that byte stream.
 async fn bounded<T, E: Into<LiveStreamError>>(
+    cx: &Cx,
+    timeout: Duration,
+    operation: &'static str,
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<T, LiveStreamError> {
+    bounded_local(cx, timeout, operation, future)
+        .await
+        .map_err(|error| match &error {
+            LiveStreamError::Io(source) | LiveStreamError::Tls(TlsError::Io(source))
+                if is_cancellation(cx, source) =>
+            {
+                LiveStreamError::Cancelled(cx.cancel_reason())
+            }
+            _ => error,
+        })
+}
+
+/// [`bounded`] for the source, sink or store that a commit or a resumable session retains. Here an
+/// I/O error, `Interrupted` during a cancellation included, always says that the operation has
+/// ended and that its owner has failed. Any other error says that it may still be under way.
+async fn bounded_local<T, E: Into<LiveStreamError>>(
     cx: &Cx,
     timeout: Duration,
     operation: &'static str,

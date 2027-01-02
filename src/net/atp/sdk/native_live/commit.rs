@@ -10,7 +10,7 @@
 
 use super::{
     LiveStreamError, LiveStreamListener, LiveStreamReceipt, LiveStreamReport, LiveStreamTask,
-    Progress, authorize, bounded,
+    Progress, authorize, bounded, bounded_local,
 };
 use crate::cx::{Cx, Scope};
 use crate::io::AsyncWrite;
@@ -108,7 +108,7 @@ pub(super) async fn finish<W: LiveStreamCommitSink + Unpin>(
         receipt,
         started: false
     });
-    let observed = bounded(cx, timeout, "sink commit", commit.as_mut()).await;
+    let observed = bounded_local(cx, timeout, "sink commit", commit.as_mut()).await;
     let (result, interruption) = match observed {
         Ok(()) => return Ok(()),
         Err(LiveStreamError::Io(source)) => (Err(source), None),
@@ -117,7 +117,7 @@ pub(super) async fn finish<W: LiveStreamCommitSink + Unpin>(
                 // Never start a transaction merely to drain a cancelled wait.
                 return Err(error);
             }
-            // Only bounded() supplies this interruption. Do not poll an already
+            // Only bounded_local() supplies this interruption. Do not poll an already
             // Ready sink again, restart its transaction, or detach its work.
             (commit.as_mut().await, Some(error))
         }

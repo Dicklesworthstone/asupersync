@@ -14,7 +14,7 @@
 use super::super::super::super::NativeClientCertificateId;
 use super::super::super::{
     Cancellation, LiveStreamError, LiveStreamPrefix, LiveStreamReceipt, LiveStreamReceiver, Permit,
-    Wire, authorize, bounded, expect,
+    Wire, authorize, bounded, expect, is_cancellation,
 };
 #[cfg(test)]
 use super::Credit;
@@ -986,6 +986,11 @@ impl<W: super::LiveStreamCommitSink + Unpin + Send + 'static> ResumableService<W
             };
             let (tcp, address) = match listener.poll_accept(ctx) {
                 Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) if is_cancellation(cx, &error) => {
+                    // The next turn begins with the cancellation and ends the workers too.
+                    ctx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 Poll::Ready(Err(error)) => {
                     self.stop_accepting();
                     return Poll::Ready(Err(error.into()));

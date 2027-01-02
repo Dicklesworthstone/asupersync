@@ -42,7 +42,7 @@ use rustls::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::future::{Future, Ready, ready};
+use std::future::{Future, Ready, poll_fn, ready};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -1209,6 +1209,68 @@ fn stopping_or_cancelling_drains_a_witnessed_commit_before_releasing_admission()
             assert_eq!((send.active_streams(), receive.active_streams()), (0, 0));
         });
     }
+}
+
+/// The listener looks for a cancellation itself. Polling without a pause, while another thread
+/// cancels a little later each round, makes it the first to see one in some of the rounds.
+#[test]
+fn a_cancellation_that_the_shared_listener_sees_first_keeps_its_reason() {
+    run(1, async {
+        let cx = Cx::current().unwrap();
+        let scope = cx.scope();
+        let receive = receiver(false);
+        let reason = CancelReason::user("cancel a busy shared accept loop");
+        for round in 0..400 {
+            let mut service = receive
+                .bind_resumable_service::<Sink>(&cx, "127.0.0.1:0".parse().unwrap(), limits())
+                .await
+                .unwrap();
+            let cancel = reason.clone();
+            let mut manager = cx
+                .spawn_in(&scope, move |child| async move {
+                    let polls = Arc::new(AtomicUsize::new(0));
+                    let canceller = std::thread::spawn({
+                        let (child, polls) = (child.clone(), Arc::clone(&polls));
+                        move || {
+                            while polls.load(Ordering::SeqCst) < 3 {
+                                std::thread::yield_now();
+                            }
+                            (0..round).for_each(|_| std::hint::spin_loop());
+                            child.cancel_with_reason(cancel);
+                        }
+                    });
+                    let started = Instant::now();
+                    let error = {
+                        let scope = child.scope();
+                        let store = Store::default();
+                        let mut next =
+                            std::pin::pin!(service.next(&child, &scope, store.factory()));
+                        poll_fn(|ctx| {
+                            while started.elapsed() < Duration::from_secs(5) {
+                                if let Poll::Ready(result) = next.as_mut().poll(ctx) {
+                                    return Poll::Ready(result);
+                                }
+                                polls.fetch_add(1, Ordering::SeqCst);
+                            }
+                            panic!("the service did not see its cancellation");
+                        })
+                        .await
+                        .unwrap_err()
+                    };
+                    canceller.join().unwrap();
+                    assert!(service.drain_next().await.is_none());
+                    assert!(service.is_drained());
+                    error
+                })
+                .unwrap();
+            let error = manager.join(&cx).await.unwrap();
+            assert!(
+                matches!(&error, LiveStreamError::Cancelled(Some(actual)) if *actual == reason),
+                "round {round}: {error:?}"
+            );
+            assert_eq!(receive.active_streams(), 0);
+        }
+    });
 }
 
 #[test]

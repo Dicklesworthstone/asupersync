@@ -1820,6 +1820,93 @@ fn live_cancel_wakes_a_parked_source_and_preserves_the_delivered_prefix() {
     }
 }
 
+/// A socket as the source. Once it has delivered something, its context is cancelled right before the
+/// socket is asked again. That is after the stream's own look for a cancellation, so the socket is
+/// the first to see it.
+struct CancelledSocket {
+    socket: asupersync::net::TcpStream,
+    delivered: bool,
+    reason: CancelReason,
+    answer: Arc<Mutex<Option<io::ErrorKind>>>,
+}
+impl AsyncRead for CancelledSocket {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        ctx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.delivered {
+            Cx::current()
+                .unwrap()
+                .cancel_with_reason(self.reason.clone());
+        }
+        let answer = Pin::new(&mut self.socket).poll_read(ctx, buffer);
+        match &answer {
+            Poll::Ready(Ok(())) => self.delivered = true,
+            Poll::Ready(Err(error)) => *self.answer.lock().unwrap() = Some(error.kind()),
+            Poll::Pending => {}
+        }
+        answer
+    }
+}
+
+#[test]
+fn live_cancellation_that_a_socket_sees_first_is_reported_with_its_reason() {
+    for workers in [1, 2] {
+        run(workers, async {
+            let cx = Cx::current().unwrap();
+            let scope = cx.scope();
+            let send = sender(config(8, 100));
+            let receive = receiver(config(8, 100));
+            let listener = receive
+                .bind(&cx, "127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let probe = Arc::new(Probe::default());
+            let mut receiving = listener
+                .spawn_receive_into(&cx, &scope, sink(&probe))
+                .unwrap();
+
+            let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let socket = asupersync::net::TcpStream::connect(origin.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut peer, _) = origin.accept().unwrap();
+            io::Write::write_all(&mut peer, b"first").unwrap();
+            let reason = CancelReason::user("cancel between the look and the socket");
+            let answer = Arc::new(Mutex::new(None));
+            let input = CancelledSocket {
+                socket,
+                delivered: false,
+                reason: reason.clone(),
+                answer: Arc::clone(&answer),
+            };
+            let sent = send
+                .spawn_send_reader(&cx, &scope, address, input)
+                .unwrap()
+                .join(&cx)
+                .await
+                .expect("the task saw its cancellation and keeps its report");
+            let received = receiving.join(&cx).await.unwrap();
+            assert_eq!(
+                *answer.lock().unwrap(),
+                Some(io::ErrorKind::Interrupted),
+                "the socket must have seen the cancellation"
+            );
+            assert!(
+                matches!(&sent.outcome, Err(LiveStreamError::Cancelled(Some(actual))) if *actual == reason),
+                "{sent:?}"
+            );
+            assert_eq!(sent.prefix.as_ref().unwrap().bytes, 5);
+            assert_eq!(sent.prefix, received.prefix);
+            assert!(received.outcome.is_err());
+            assert_eq!(*probe.bytes.lock().unwrap(), b"first");
+            assert_eq!((send.active_streams(), receive.active_streams()), (0, 0));
+        });
+    }
+}
+
 #[test]
 fn live_negotiated_limits_and_empty_finalization_never_publish_an_oversized_epoch() {
     for (length, limit, success, prefix) in [

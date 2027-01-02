@@ -18,6 +18,12 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **ATP live streams: a cancelled stream says so (`asupersync-1lux67`)**: if the task of a live
+    stream was cancelled while it waited for its socket, the socket could notice first. The stream
+    then ended with `LiveStreamError::Io` or `Tls` instead of `Cancelled` with the reason. A
+    resumable stream can go on after `Cancelled`, but not after `Io`, so `atpd` gave up the session
+    for good. Errors of your own source, sink or journal are still `Io`. v0.6.0 to v0.7.0 have the
+    old behaviour.
   - **A callback under a lock of the runtime is reported (`asupersync-bi2462.281`)**: wakers, clocks
     and notifiers are code of the caller. If one ran while the runtime held a lock of a channel, a
     `sync` primitive, a timer or the I/O driver, and used the same object again, its thread waited

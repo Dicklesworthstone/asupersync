@@ -21,7 +21,7 @@ use super::super::NativeClientCertificateId;
 use super::commit::{FlushOnly, LiveStreamCommitSink};
 use super::{
     Cancellation, LiveStreamError, LiveStreamReceiver, LiveStreamReport, Permit, Progress,
-    authorize, bounded, check_alpn, checkpoint,
+    authorize, bounded, check_alpn, checkpoint, is_cancellation,
 };
 use crate::cx::{Cx, Scope};
 use crate::io::AsyncWrite;
@@ -431,6 +431,11 @@ impl LiveStreamService {
                 .poll_accept(ctx);
             let (tcp, address) = match accepted {
                 Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) if is_cancellation(cx, &error) => {
+                    // The next turn begins with the cancellation and ends the workers too.
+                    ctx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 Poll::Ready(Err(error)) => {
                     self.stop_accepting();
                     return Poll::Ready(Err(error.into()));

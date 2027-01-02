@@ -14,8 +14,8 @@ use super::{
     Budget, Credit, EPOCH_HEADER_BYTES, Hello, LiveStreamCommitSink, LiveStreamError,
     LiveStreamPrefix, LiveStreamReceipt, LiveStreamReceiver, NativeClientCertificateId,
     OFFER_BYTES, PendingEpoch, RESUMABLE_LIVE_ALPN, ResumableReceiver, ResumeError, ResumeReport,
-    advance, authorize, bounded, decode_offer, digest, encode_prefix, initial, offer,
-    validate_attempts,
+    advance, authorize, bounded, bounded_local, decode_offer, digest, encode_prefix, initial,
+    offer, validate_attempts,
 };
 use crate::cx::Cx;
 use crate::io::{AsyncRead, ReadBuf};
@@ -495,7 +495,7 @@ impl<W: LiveStreamCommitSink + Unpin> ResumableReceiver<W> {
             failed: &mut self.failed,
             started: false,
         };
-        let observed = bounded(
+        let observed = bounded_local(
             cx,
             self.config.operation_timeout,
             "receiver checkpoint",
@@ -542,7 +542,7 @@ impl<W: LiveStreamCommitSink + Unpin> ResumableReceiver<W> {
             failed: &mut self.failed,
             started: false,
         };
-        let observed = bounded(
+        let observed = bounded_local(
             cx,
             self.config.operation_timeout,
             "receiver checkpoint",

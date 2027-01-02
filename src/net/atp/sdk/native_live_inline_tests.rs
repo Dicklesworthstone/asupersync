@@ -94,3 +94,122 @@ fn admission_is_shared_and_released_without_wrapping() {
     assert!(admission.reserve().is_ok());
     assert_eq!(admission.active.load(Ordering::Relaxed), 0);
 }
+
+fn interrupted() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "cancelled")
+}
+
+/// A cancellation can arrive after `bounded` has looked for one. Then the socket sees it first.
+#[test]
+fn a_cancellation_that_a_socket_sees_first_keeps_its_reason() {
+    let reason = CancelReason::user("the sender gives up");
+    let fails_with = |error: LiveStreamError, cancel: bool| {
+        let cx = Cx::for_testing();
+        let mut error = Some(error);
+        futures_lite::future::block_on(bounded::<(), _>(
+            &cx,
+            Duration::from_secs(5),
+            "read",
+            poll_fn(|_| {
+                if cancel {
+                    cx.cancel_with_reason(reason.clone());
+                }
+                Poll::Ready(Err(error.take().expect("polled once")))
+            }),
+        ))
+        .expect_err("the operation failed")
+    };
+    for error in [
+        LiveStreamError::Io(interrupted()),
+        LiveStreamError::Tls(TlsError::Io(interrupted())),
+    ] {
+        let ended = fails_with(error, true);
+        assert!(
+            matches!(&ended, LiveStreamError::Cancelled(Some(actual)) if *actual == reason),
+            "{ended:?}"
+        );
+    }
+    // Nothing else is taken for the cancellation.
+    for (kind, cancel) in [
+        (io::ErrorKind::Interrupted, false),
+        (io::ErrorKind::ConnectionReset, true),
+    ] {
+        let ended = fails_with(LiveStreamError::Io(kind.into()), cancel);
+        assert!(
+            matches!(&ended, LiveStreamError::Io(error) if error.kind() == kind),
+            "{ended:?}"
+        );
+    }
+}
+
+/// A commit that fails with `Interrupted` while its task is cancelled has ended all the same.
+#[test]
+fn a_commit_that_fails_during_a_cancellation_is_not_polled_again() {
+    struct Cancelling {
+        cx: Cx,
+        commits: usize,
+    }
+    impl AsyncWrite for Cancelling {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl commit::LiveStreamCommitSink for Cancelling {
+        fn poll_commit(
+            mut self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &LiveStreamReceipt,
+        ) -> Poll<io::Result<()>> {
+            self.commits += 1;
+            self.cx
+                .cancel_with_reason(CancelReason::user("during the commit"));
+            Poll::Ready(Err(interrupted()))
+        }
+    }
+
+    let cx = Cx::for_testing();
+    let mut sink = Cancelling {
+        cx: cx.clone(),
+        commits: 0,
+    };
+    let receipt = LiveStreamReceipt {
+        prefix: Hello {
+            nonce: [1; 32],
+            epoch_bytes: 8,
+            max_bytes: 50,
+        }
+        .prefix(),
+        source_sha256: [0; 32],
+    };
+    let ended = futures_lite::future::block_on(commit::finish(
+        &cx,
+        Duration::from_secs(5),
+        &mut sink,
+        &receipt,
+    ))
+    .expect_err("the commit failed");
+    let LiveStreamError::Commit(error) = &ended else {
+        panic!("{ended:?}");
+    };
+    assert!(
+        matches!(&**error, commit::LiveStreamCommitError::Unconfirmed { interruption: None, source, .. } if source.kind() == io::ErrorKind::Interrupted),
+        "{ended:?}"
+    );
+    assert_eq!(sink.commits, 1);
+}
