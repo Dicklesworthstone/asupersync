@@ -460,6 +460,7 @@ pub struct PressureGovernor {
     // Internal state
     started_at: Instant,
     last_sample: AtomicU64, // Nanoseconds elapsed since started_at
+    last_pressures: LastPressures,
     last_signal_availability_mask: AtomicU64,
     channel_backlog_sample_bits: AtomicU64,
     sample_count: AtomicU64,
@@ -475,6 +476,20 @@ pub struct PressureGovernor {
     // Swarm coordination
     swarm_state: std::sync::RwLock<SwarmCoordinationState>,
     swarm_metrics: SwarmMetrics,
+}
+
+/// The pressures of the last sample, each as the bits of its `f64`.
+///
+/// The gauges cannot serve as this cache: they hold ten-thousandths, rounded down. A pressure just
+/// above a threshold would come back as the threshold itself, which is still admitted.
+#[derive(Default)]
+struct LastPressures {
+    runnable_queue: AtomicU64,
+    blocking_pool: AtomicU64,
+    channel_backlog: AtomicU64,
+    cleanup_debt: AtomicU64,
+    memory_budget: AtomicU64,
+    overall: AtomicU64,
 }
 
 /// Metrics for resource envelope tracking.
@@ -564,6 +579,7 @@ impl PressureGovernor {
             no_win_fallback_total,
             started_at,
             last_sample: AtomicU64::new(0),
+            last_pressures: LastPressures::default(),
             last_signal_availability_mask: AtomicU64::new(PressureSignalAvailability::NONE.mask()),
             channel_backlog_sample_bits: AtomicU64::new(CHANNEL_BACKLOG_SAMPLE_UNAVAILABLE),
             sample_count: AtomicU64::new(0),
@@ -598,8 +614,8 @@ impl PressureGovernor {
             && now_nanos.saturating_sub(last_sample_nanos)
                 < duration_nanos_u64(self.config.sample_interval)
         {
-            // Too soon, return cached values from gauges
-            return Ok(self.snapshot_from_gauges(now));
+            // Too soon, return the values of the last sample
+            return Ok(self.last_snapshot(now));
         }
 
         // Sample fresh pressure signals
@@ -622,10 +638,21 @@ impl PressureGovernor {
         self.fallback_verdict_gauge
             .set(snapshot.fallback_verdict.as_metric_value());
 
-        // Update sampling state
-        self.last_sample.store(now_nanos, Ordering::Release);
+        // Update sampling state. `last_sample` comes last: it says that the others can be read.
+        let last = &self.last_pressures;
+        for (cell, pressure) in [
+            (&last.runnable_queue, snapshot.runnable_queue_pressure),
+            (&last.blocking_pool, snapshot.blocking_pool_pressure),
+            (&last.channel_backlog, snapshot.channel_backlog_pressure),
+            (&last.cleanup_debt, snapshot.cleanup_debt_pressure),
+            (&last.memory_budget, snapshot.memory_budget_pressure),
+            (&last.overall, snapshot.overall_pressure),
+        ] {
+            cell.store(pressure.to_bits(), Ordering::Release);
+        }
         self.last_signal_availability_mask
             .store(snapshot.signal_availability.mask(), Ordering::Release);
+        self.last_sample.store(now_nanos, Ordering::Release);
         self.sample_count.fetch_add(1, Ordering::Relaxed);
 
         Ok(snapshot)
@@ -633,10 +660,16 @@ impl PressureGovernor {
 
     /// Make an admission decision for a new region or task group.
     pub fn check_admission(&self, cx: &Cx) -> Result<AdmissionDecision, Error> {
+        let decision = self.decide_admission(cx)?;
+        self.count_decision(decision);
+        Ok(decision)
+    }
+
+    /// The decision of [`Self::check_admission`], not counted yet.
+    fn decide_admission(&self, cx: &Cx) -> Result<AdmissionDecision, Error> {
         let decision_started_at = Instant::now();
         if !self.config.enabled {
             // Governor disabled, always admit
-            self.admissions_total.increment();
             self.record_decision_latency(decision_started_at);
             return Ok(AdmissionDecision::Admit);
         }
@@ -652,14 +685,17 @@ impl PressureGovernor {
 
         if !self.config.admission_control {
             // Observe-only mode, always admit but record pressure
-            self.admissions_total.increment();
             self.record_decision_latency(decision_started_at);
             return Ok(AdmissionDecision::Admit);
         }
 
         // Check pressure against thresholds
         let decision = self.evaluate_admission(&snapshot);
+        self.record_decision_latency(decision_started_at);
+        Ok(decision)
+    }
 
+    fn count_decision(&self, decision: AdmissionDecision) {
         match decision {
             AdmissionDecision::Admit => {
                 self.admissions_total.increment();
@@ -672,9 +708,6 @@ impl PressureGovernor {
                 self.backpressure_total.increment();
             }
         }
-
-        self.record_decision_latency(decision_started_at);
-        Ok(decision)
     }
 
     /// Get the current configuration.
@@ -746,6 +779,13 @@ impl PressureGovernor {
     }
 
     /// Make an enhanced admission decision with resource envelope and swarm coordination.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if the pressure allows the admission, but the envelope does not
+    /// fit into what the registered envelopes leave of the memory, I/O and task limits. Nothing is
+    /// admitted then, and the call counts as a rejection. Under backpressure an envelope that does
+    /// not fit is no error: `suggested_envelope` is `None`.
     pub fn check_enhanced_admission(
         &self,
         cx: &Cx,
@@ -753,8 +793,8 @@ impl PressureGovernor {
     ) -> Result<EnhancedAdmissionDecision, Error> {
         let decision_started_at = Instant::now();
 
-        // Basic admission check first
-        let basic_decision = self.check_admission(cx)?;
+        // Basic admission check first. It is counted below, when it is clear what becomes of it.
+        let basic_decision = self.decide_admission(cx)?;
 
         // Update swarm coordination state
         self.update_swarm_coordination()?;
@@ -762,7 +802,14 @@ impl PressureGovernor {
         // Build enhanced decision with resource envelope and backpressure signals
         let enhanced_decision = match basic_decision {
             AdmissionDecision::Admit => {
-                let envelope = self.allocate_resource_envelope(requested_envelope)?;
+                let envelope = match self.allocate_resource_envelope(requested_envelope) {
+                    Ok(envelope) => envelope,
+                    Err(error) => {
+                        self.count_decision(AdmissionDecision::Reject);
+                        self.record_decision_latency(decision_started_at);
+                        return Err(error);
+                    }
+                };
                 EnhancedAdmissionDecision {
                     decision: AdmissionDecision::Admit,
                     suggested_envelope: Some(envelope),
@@ -791,6 +838,7 @@ impl PressureGovernor {
             }
         };
 
+        self.count_decision(enhanced_decision.decision);
         self.record_decision_latency(decision_started_at);
         Ok(enhanced_decision)
     }
@@ -948,15 +996,9 @@ impl PressureGovernor {
         })
     }
 
-    fn snapshot_from_gauges(&self, timestamp: Instant) -> PressureSnapshot {
-        // Convert scaled i64 values back to f64 pressure values
-        const PRESSURE_SCALE: f64 = 10000.0;
-        let runnable_queue_pressure = self.runnable_queue_gauge.get() as f64 / PRESSURE_SCALE;
-        let blocking_pool_pressure = self.blocking_pool_gauge.get() as f64 / PRESSURE_SCALE;
-        let channel_backlog_pressure = self.channel_backlog_gauge.get() as f64 / PRESSURE_SCALE;
-        let cleanup_debt_pressure = self.cleanup_debt_gauge.get() as f64 / PRESSURE_SCALE;
-        let memory_budget_pressure = self.memory_budget_gauge.get() as f64 / PRESSURE_SCALE;
-        let overall_pressure = self.overall_pressure_gauge.get() as f64 / PRESSURE_SCALE;
+    fn last_snapshot(&self, timestamp: Instant) -> PressureSnapshot {
+        let pressure = |cell: &AtomicU64| f64::from_bits(cell.load(Ordering::Acquire));
+        let last = &self.last_pressures;
         let signal_availability = PressureSignalAvailability::from_mask(
             self.last_signal_availability_mask.load(Ordering::Acquire),
         );
@@ -964,12 +1006,12 @@ impl PressureGovernor {
 
         PressureSnapshot {
             timestamp,
-            runnable_queue_pressure,
-            blocking_pool_pressure,
-            channel_backlog_pressure,
-            cleanup_debt_pressure,
-            memory_budget_pressure,
-            overall_pressure,
+            runnable_queue_pressure: pressure(&last.runnable_queue),
+            blocking_pool_pressure: pressure(&last.blocking_pool),
+            channel_backlog_pressure: pressure(&last.channel_backlog),
+            cleanup_debt_pressure: pressure(&last.cleanup_debt),
+            memory_budget_pressure: pressure(&last.memory_budget),
+            overall_pressure: pressure(&last.overall),
             signal_availability,
             fallback_verdict,
         }
@@ -1163,23 +1205,26 @@ impl PressureGovernor {
             .read()
             .map_err(|_| Error::internal("Failed to acquire envelope lock".to_string()))?;
 
-        // Calculate current resource usage across all envelopes
-        let total_memory: u64 = envelopes.values().map(|e| e.usage.memory_used).sum();
-        let total_io: u64 = envelopes.values().map(|e| e.usage.io_active).sum();
-        let total_tasks: usize = envelopes.values().map(|e| e.usage.task_count).sum();
+        // Calculate current resource usage across all envelopes. Every usage comes from a caller,
+        // so a sum stops at the largest number: one that wrapped to zero would admit anything.
+        let total_memory = saturating_sum(envelopes.values().map(|e| e.usage.memory_used));
+        let total_io = saturating_sum(envelopes.values().map(|e| e.usage.io_active));
+        let total_tasks = envelopes
+            .values()
+            .fold(0_usize, |sum, e| sum.saturating_add(e.usage.task_count));
 
         // Simple resource limits (in production, these would come from system discovery)
         const MAX_MEMORY: u64 = 4 * 1024 * 1024 * 1024; // 4GB
         const MAX_IO: u64 = 1000;
         const MAX_TASKS: usize = 10000;
 
-        if total_memory + envelope.memory_budget > MAX_MEMORY {
+        if total_memory.saturating_add(envelope.memory_budget) > MAX_MEMORY {
             return Err(Error::internal("Insufficient memory budget".to_string()));
         }
-        if total_io + envelope.io_budget > MAX_IO {
+        if total_io.saturating_add(envelope.io_budget) > MAX_IO {
             return Err(Error::internal("Insufficient I/O budget".to_string()));
         }
-        if total_tasks + envelope.task_limit > MAX_TASKS {
+        if total_tasks.saturating_add(envelope.task_limit) > MAX_TASKS {
             return Err(Error::internal("Insufficient task limit".to_string()));
         }
 
@@ -1197,7 +1242,8 @@ impl PressureGovernor {
         &self,
         envelopes: &std::collections::HashMap<u64, ResourceEnvelope>,
     ) -> Result<(), Error> {
-        let total_memory: u64 = envelopes.values().map(|e| e.usage.memory_used).sum();
+        // Callers hold the write lock: a sum that overflowed in a debug build would poison it.
+        let total_memory = saturating_sum(envelopes.values().map(|e| e.usage.memory_used));
         let avg_cpu: f64 = if envelopes.is_empty() {
             0.0
         } else {
@@ -1207,7 +1253,7 @@ impl PressureGovernor {
                 .sum::<f64>()
                 / envelopes.len() as f64
         };
-        let total_io: u64 = envelopes.values().map(|e| e.usage.io_active).sum();
+        let total_io = saturating_sum(envelopes.values().map(|e| e.usage.io_active));
 
         self.envelope_metrics
             .envelope_memory_used
@@ -1349,6 +1395,10 @@ fn f64_to_u64_saturating(value: f64) -> u64 {
     } else {
         value as u64
     }
+}
+
+fn saturating_sum(values: impl Iterator<Item = u64>) -> u64 {
+    values.fold(0, u64::saturating_add)
 }
 
 fn u64_to_i64_saturating(value: u64) -> i64 {

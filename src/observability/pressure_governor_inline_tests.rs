@@ -818,6 +818,47 @@ fn pressure_governor_cached_snapshot_preserves_signal_availability() {
     assert_eq!(cached.overall_pressure, fresh.overall_pressure);
 }
 
+/// Each pair of numbers lies above its limit by less than one ten-thousandth, the step of the gauges.
+/// The cached answer used to be the more permissive one.
+#[test]
+fn pressure_governor_decides_the_same_from_a_cached_sample() {
+    let limit = PressureThresholds::default().channel_backlog;
+    for (pending, above, expected) in [
+        (70_001, limit, AdmissionDecision::AdmitWithBackpressure),
+        (84_001, limit * 1.2, AdmissionDecision::Reject),
+    ] {
+        let runtime = std::sync::Arc::new(
+            RuntimeBuilder::new()
+                .worker_threads(1)
+                .build()
+                .expect("Failed to create cached-decision runtime"),
+        );
+        let config = PressureGovernorConfig {
+            enabled: true,
+            admission_control: true,
+            sample_interval: Duration::from_secs(3600),
+            ..Default::default()
+        };
+        let governor =
+            PressureGovernor::new(config, std::sync::Arc::clone(&runtime), Metrics::new())
+                .expect("pressure governor should initialize");
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+
+        governor.record_channel_backlog_sample(pending, 100_000);
+        let fresh = governor.check_admission(&cx).expect("fresh decision");
+        let cached = governor.check_admission(&cx).expect("cached decision");
+
+        assert_eq!(governor.sample_count(), 1, "the second one is cached");
+        assert_eq!(fresh, expected, "{pending} of 100000, limit {above}");
+        assert_eq!(cached, fresh, "{pending} of 100000, limit {above}");
+        let snapshot = governor.sample_pressure(&cx).expect("cached snapshot");
+        assert!(
+            snapshot.channel_backlog_pressure > above && snapshot.overall_pressure > above,
+            "the cached pressure is the sampled one: {snapshot:?}"
+        );
+    }
+}
+
 #[test]
 fn pressure_governor_samples_explicit_channel_backlog_telemetry() {
     let runtime = std::sync::Arc::new(
@@ -1142,6 +1183,125 @@ fn enhanced_admission_control_with_resource_envelope() {
     assert_eq!(envelope.cpu_weight, 1.0);
     assert_eq!(envelope.io_budget, 10);
     assert_eq!(envelope.task_limit, 100);
+}
+
+fn envelope_governor() -> (PressureGovernor, Cx) {
+    let runtime = std::sync::Arc::new(
+        RuntimeBuilder::new()
+            .worker_threads(1)
+            .build()
+            .expect("Failed to create envelope runtime"),
+    );
+    let config = PressureGovernorConfig {
+        enabled: true,
+        admission_control: true,
+        sample_interval: Duration::ZERO,
+        ..Default::default()
+    };
+    let governor = PressureGovernor::new(config, std::sync::Arc::clone(&runtime), Metrics::new())
+        .expect("pressure governor should initialize");
+    let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+    (governor, cx)
+}
+
+fn envelope_with(memory_budget: u64, usage: ResourceUsage) -> ResourceEnvelope {
+    ResourceEnvelope {
+        memory_budget,
+        cpu_weight: 1.0,
+        io_budget: 1,
+        task_limit: 1,
+        usage,
+    }
+}
+
+#[test]
+fn an_envelope_that_does_not_fit_counts_as_a_rejection() {
+    let (governor, cx) = envelope_governor();
+    let counted = || {
+        (
+            governor.admissions_total.get(),
+            governor.rejections_total.get(),
+            governor.backpressure_total.get(),
+        )
+    };
+    let too_large = || Some(envelope_with(64 << 30, ResourceUsage::default()));
+
+    let error = governor
+        .check_enhanced_admission(&cx, too_large())
+        .expect_err("64 GiB do not fit");
+    assert!(
+        error.to_string().contains("Insufficient memory budget"),
+        "{error}"
+    );
+    assert_eq!(counted(), (0, 1, 0), "nothing was admitted");
+
+    let admitted = governor
+        .check_enhanced_admission(&cx, None)
+        .expect("the default envelope fits");
+    assert_eq!(admitted.decision, AdmissionDecision::Admit);
+    assert_eq!(counted(), (1, 1, 0));
+
+    // Under backpressure the same envelope is no error, as before: the answer has no envelope.
+    governor.record_channel_backlog_sample(3, 4);
+    let pressed = governor
+        .check_enhanced_admission(&cx, too_large())
+        .expect("backpressure is an answer");
+    assert_eq!(pressed.decision, AdmissionDecision::AdmitWithBackpressure);
+    assert!(pressed.suggested_envelope.is_none());
+    assert_eq!(counted(), (2, 1, 1));
+}
+
+#[test]
+fn envelope_sums_do_not_start_again_at_zero() {
+    let (governor, cx) = envelope_governor();
+    let largest = || ResourceUsage {
+        memory_used: u64::MAX,
+        cpu_utilization: 0.5,
+        io_active: u64::MAX,
+        task_count: usize::MAX,
+    };
+    let refused = |requested: Option<ResourceEnvelope>| {
+        governor
+            .check_enhanced_admission(&cx, requested)
+            .expect_err("nothing is left")
+            .to_string()
+    };
+
+    // One request alone, then two registered usages whose sum does not fit into the type.
+    for requested in [
+        envelope_with(u64::MAX, largest()),
+        ResourceEnvelope {
+            io_budget: u64::MAX,
+            ..envelope_with(1, largest())
+        },
+        ResourceEnvelope {
+            task_limit: usize::MAX,
+            ..envelope_with(1, largest())
+        },
+    ] {
+        assert!(refused(Some(requested)).contains("Insufficient"));
+    }
+    for id in [1, 2] {
+        governor
+            .register_envelope(id, envelope_with(1, largest()))
+            .expect("registration only records");
+    }
+    assert!(refused(None).contains("Insufficient memory budget"));
+    assert_eq!(
+        (
+            governor.envelope_metrics.envelope_memory_used.get(),
+            governor.envelope_metrics.envelope_io_active.get(),
+        ),
+        (i64::MAX, i64::MAX)
+    );
+
+    // The registry still works: no lock was poisoned on the way.
+    for id in [1, 2] {
+        governor
+            .unregister_envelope(id)
+            .expect("the lock is not poisoned");
+    }
+    assert!(governor.check_enhanced_admission(&cx, None).is_ok());
 }
 
 #[test]

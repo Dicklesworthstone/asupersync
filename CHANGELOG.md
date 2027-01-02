@@ -18,6 +18,16 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **`PressureGovernor`: a cached sample gives the same decision as a fresh one
+    (`asupersync-observability-export-audit-qh584c`)**: between two samples `check_admission` used
+    pressures rounded down to ten-thousandths. A pressure just above a threshold, for example
+    0.70001 at 0.7, was answered with `AdmitWithBackpressure` once and with `Admit` until the next
+    sample. A `SwarmPressureGovernor` above such a governor always got the rounded values. The
+    usages that callers report for resource envelopes are added without wrapping around; in a debug
+    build the overflow panicked, and every later call about envelopes failed. An envelope that does
+    not fit is now counted in `pressure_governor_rejections_total`, not as an admission; the error
+    is the same as before. v0.4.3 to v0.7.0 have the old behaviour. The runtime itself does not use
+    this governor.
   - **QUIC: a server learns that a client refused its connection IDs (`asupersync-ncbhg3`)**: a
     client refuses a server whose transport parameters name other connection IDs than the handshake
     used, for example because somebody on the path answered the server's Retry himself. `connect`
