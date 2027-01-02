@@ -5396,4 +5396,535 @@ theorem no_ambient_effect_without_context {Value Error Panic : Type}
 
 end NoAmbientAuthority
 
+/-!
+## Kernel profile: budget rules K1 to K7
+
+The tree of accounts of section 12 of asupersync_v4_formal_semantics.md. Cost and
+cpu are amounts: a carve splits them, a close returns what is left. Deadline and
+priority ceiling are attributes: they are only narrowed.
+
+The phases of a region and the clock are left out. They only forbid steps, and the
+two laws below hold without them. A refused operation changes nothing, so it is no
+step at all (K2). The laws are about this model. That `cx::kernel_bridge` behaves
+like it is tested in tests/ucr04_unified_cx_budget.rs and not proved.
+-/
+namespace KernelProfile
+
+/-- The consumables. A kernel with more of them adds constructors, not rules. -/
+inductive Dim where
+  | cost
+  | cpu
+  deriving DecidableEq, Repr
+
+/-- `grace` is the part of the cpu that is set aside for cleanup, 0 if none is.
+    The deadline `none` is later than every other. -/
+structure Account where
+  parent : Option Nat
+  live : Bool
+  grant : Dim -> Nat
+  free : Dim -> Nat
+  escrow : Dim -> Nat
+  spent : Dim -> Nat
+  grace : Nat
+  ceiling : Nat
+  deadline : Option Nat
+
+/-- The accounts 0, 1, ... in the order in which they were made. -/
+structure Ledger where
+  count : Nat
+  account : Nat -> Account
+
+/-- What a carve asks for. -/
+structure Spec where
+  amount : Dim -> Nat
+  grace : Nat
+  ceiling : Nat
+  deadline : Option Nat
+
+def only (d : Dim) (n : Nat) : Dim -> Nat :=
+  fun e => if e = d then n else 0
+
+/-- Everything an account holds itself, without the grants of its children. -/
+def Account.held (a : Account) (d : Dim) : Nat :=
+  a.free d + a.escrow d + a.spent d + only Dim.cpu a.grace d
+
+def sumTo : Nat -> (Nat -> Nat) -> Nat
+  | 0, _ => 0
+  | n + 1, f => sumTo n f + f n
+
+/-- The grant of `c` if it is a live child of `r`. -/
+def childGrant (L : Ledger) (r : Nat) (d : Dim) (c : Nat) : Nat :=
+  if (L.account c).live = true ∧ (L.account c).parent = some r then (L.account c).grant d else 0
+
+/-- The sum over the live children in K6. -/
+def carvedOut (L : Ledger) (r : Nat) (d : Dim) : Nat :=
+  sumTo L.count (childGrant L r d)
+
+def notLater : Option Nat -> Option Nat -> Prop
+  | _, none => True
+  | none, some _ => False
+  | some a, some b => a ≤ b
+
+def Ledger.set (L : Ledger) (r : Nat) (a : Account) : Ledger :=
+  { L with account := fun i => if i = r then a else L.account i }
+
+/-- K1 with the attributes of K3. -/
+def carve (L : Ledger) (p : Nat) (s : Spec) : Ledger :=
+  { count := L.count + 1
+  , account := fun i =>
+      if i = L.count then
+        { parent := some p
+        , live := true
+        , grant := s.amount
+        , free := fun d => s.amount d - only Dim.cpu s.grace d
+        , escrow := fun _ => 0
+        , spent := fun _ => 0
+        , grace := s.grace
+        , ceiling := Nat.min s.ceiling (L.account p).ceiling
+        , deadline := minOpt s.deadline (L.account p).deadline }
+      else if i = p then
+        { L.account p with free := fun d => (L.account p).free d - s.amount d }
+      else L.account i }
+
+/-- K4. -/
+def spend (a : Account) (d : Dim) (n : Nat) : Account :=
+  { a with
+    free := fun e => a.free e - only d n e
+    spent := fun e => a.spent e + only d n e }
+
+/-- Sets capacity aside for an obligation. -/
+def reserve (a : Account) (d : Dim) (n : Nat) : Account :=
+  { a with
+    free := fun e => a.free e - only d n e
+    escrow := fun e => a.escrow e + only d n e }
+
+/-- Gives it back, also when the obligation has leaked (K10). -/
+def release (a : Account) (d : Dim) (n : Nat) : Account :=
+  { a with
+    free := fun e => a.free e + only d n e
+    escrow := fun e => a.escrow e - only d n e }
+
+/-- Cleanup work is paid from the grace (K8). -/
+def spendCleanup (a : Account) (n : Nat) : Account :=
+  { a with
+    grace := a.grace - n
+    spent := fun e => a.spent e + only Dim.cpu n e }
+
+/-- Moves the deadlines of a set of accounts to `t`, where they are later. -/
+def narrow (L : Ledger) (among : Nat -> Bool) (t : Nat) : Ledger :=
+  { L with account := fun i =>
+      if among i = true then
+        { L.account i with deadline := minOpt (L.account i).deadline (some t) }
+      else L.account i }
+
+/-- K5. -/
+def close (L : Ledger) (c p : Nat) : Ledger :=
+  { L with account := fun i =>
+      if i = c then
+        { L.account c with live := false, free := fun _ => 0, grace := 0 }
+      else if i = p then
+        { L.account p with
+          free := fun d =>
+            (L.account p).free d + (L.account c).free d + only Dim.cpu (L.account c).grace d
+          spent := fun d => (L.account p).spent d + (L.account c).spent d }
+      else L.account i }
+
+inductive Step : Ledger -> Ledger -> Prop where
+  | carve {L : Ledger} {p : Nat} {s : Spec}
+      (hParent : p < L.count) (hLive : (L.account p).live = true)
+      (hFits : ∀ d, s.amount d ≤ (L.account p).free d)
+      (hGrace : s.grace ≤ s.amount Dim.cpu) :
+      Step L (carve L p s)
+  | spend {L : Ledger} {r : Nat} {d : Dim} {n : Nat} (hFits : n ≤ (L.account r).free d) :
+      Step L (L.set r (spend (L.account r) d n))
+  | reserve {L : Ledger} {r : Nat} {d : Dim} {n : Nat} (hFits : n ≤ (L.account r).free d) :
+      Step L (L.set r (reserve (L.account r) d n))
+  | release {L : Ledger} {r : Nat} {d : Dim} {n : Nat} (hHeld : n ≤ (L.account r).escrow d) :
+      Step L (L.set r (release (L.account r) d n))
+  | spendCleanup {L : Ledger} {r n : Nat} (hFits : n ≤ (L.account r).grace) :
+      Step L (L.set r (spendCleanup (L.account r) n))
+  | narrow {L : Ledger} {among : Nat -> Bool} {t : Nat}
+      (hBelow : ∀ c p, c < L.count -> (L.account c).live = true ->
+        (L.account c).parent = some p -> among p = true -> among c = true) :
+      Step L (narrow L among t)
+  | close {L : Ledger} {c p : Nat}
+      (hChild : c < L.count) (hLive : (L.account c).live = true)
+      (hParent : (L.account c).parent = some p)
+      (hChildren : ∀ i, i < L.count -> (L.account i).live = true ->
+        (L.account i).parent ≠ some c)
+      (hEscrow : ∀ d, (L.account c).escrow d = 0) :
+      Step L (close L c p)
+
+/-- A tree starts with a root that holds its whole grant. -/
+def initial (s : Spec) : Ledger :=
+  { count := 1
+  , account := fun _ =>
+      { parent := none
+      , live := true
+      , grant := s.amount
+      , free := fun d => s.amount d - only Dim.cpu s.grace d
+      , escrow := fun _ => 0
+      , spent := fun _ => 0
+      , grace := s.grace
+      , ceiling := s.ceiling
+      , deadline := s.deadline } }
+
+inductive Reachable : Ledger -> Prop where
+  | initial {s : Spec} (hGrace : s.grace ≤ s.amount Dim.cpu) : Reachable (initial s)
+  | step {L L' : Ledger} : Reachable L -> Step L L' -> Reachable L'
+
+structure Invariant (L : Ledger) : Prop where
+  parentFirst : ∀ c p, c < L.count -> (L.account c).parent = some p -> p < c
+  conserved : ∀ r d, r < L.count -> (L.account r).live = true ->
+    (L.account r).grant d = (L.account r).held d + carvedOut L r d
+  narrowed : ∀ c p, c < L.count -> (L.account c).live = true ->
+    (L.account c).parent = some p ->
+    (L.account c).ceiling ≤ (L.account p).ceiling ∧
+      notLater (L.account c).deadline (L.account p).deadline
+
+theorem sumTo_congr {f g : Nat -> Nat} {n : Nat} (h : ∀ i, i < n -> f i = g i) :
+    sumTo n f = sumTo n g := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    simp only [sumTo]
+    rw [ih (fun i hi => h i (Nat.lt_succ_of_lt hi)), h n (Nat.lt_succ_self n)]
+
+theorem sumTo_zero {f : Nat -> Nat} {n : Nat} (h : ∀ i, i < n -> f i = 0) :
+    sumTo n f = 0 := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    simp only [sumTo]
+    rw [ih (fun i hi => h i (Nat.lt_succ_of_lt hi)), h n (Nat.lt_succ_self n)]
+
+/-- The sum loses exactly the term that becomes 0. -/
+theorem sumTo_without {f g : Nat -> Nat} {n k : Nat} (hk : k < n)
+    (hSame : ∀ i, i ≠ k -> g i = f i) (hGone : g k = 0) :
+    sumTo n f = sumTo n g + f k := by
+  induction n with
+  | zero => omega
+  | succ n ih =>
+    simp only [sumTo]
+    by_cases h : k = n
+    · subst h
+      rw [sumTo_congr (f := g) (g := f) (fun i hi => hSame i (by omega)), hGone]
+      omega
+    · rw [ih (by omega), hSame n (by omega)]
+      omega
+
+theorem notLater_minOpt_left (a b : Option Nat) : notLater (minOpt a b) a := by
+  cases a <;> cases b <;> simp [minOpt, notLater, Nat.min_le_left]
+
+theorem notLater_minOpt_right (a b : Option Nat) : notLater (minOpt a b) b := by
+  cases a <;> cases b <;> simp [minOpt, notLater, Nat.min_le_right]
+
+theorem notLater_trans {a b c : Option Nat} (hab : notLater a b) (hbc : notLater b c) :
+    notLater a c := by
+  cases a <;> cases b <;> cases c <;> simp_all [notLater] <;> omega
+
+theorem notLater_minOpt_mono {a b : Option Nat} (t : Nat) (h : notLater a b) :
+    notLater (minOpt a (some t)) (minOpt b (some t)) := by
+  cases a <;> cases b
+  · exact Nat.le_refl t
+  · exact h.elim
+  · exact Nat.min_le_right _ _
+  · exact Nat.le_min.mpr ⟨Nat.le_trans (Nat.min_le_left _ _) h, Nat.min_le_right _ _⟩
+
+/-- A step that keeps the shape of the tree, the grants and what every account
+    holds in total keeps K6. The attributes may only narrow together. -/
+theorem invariant_of_same_shares {L L' : Ledger} (hInv : Invariant L)
+    (hCount : L'.count = L.count)
+    (hParent : ∀ i, (L'.account i).parent = (L.account i).parent)
+    (hLive : ∀ i, (L'.account i).live = (L.account i).live)
+    (hGrant : ∀ i, (L'.account i).grant = (L.account i).grant)
+    (hHeld : ∀ i d, (L'.account i).held d = (L.account i).held d)
+    (hNarrowed : ∀ c p, c < L.count -> (L.account c).live = true ->
+      (L.account c).parent = some p ->
+      (L'.account c).ceiling ≤ (L'.account p).ceiling ∧
+        notLater (L'.account c).deadline (L'.account p).deadline) :
+    Invariant L' := by
+  constructor
+  · intro c p hc hp
+    rw [hCount] at hc
+    rw [hParent] at hp
+    exact hInv.parentFirst c p hc hp
+  · intro r d hr hl
+    rw [hCount] at hr
+    rw [hLive] at hl
+    have hSum : carvedOut L' r d = carvedOut L r d := by
+      unfold carvedOut
+      rw [hCount]
+      exact sumTo_congr (fun i _ => by simp only [childGrant, hParent, hLive, hGrant])
+    rw [hGrant, hHeld, hSum]
+    exact hInv.conserved r d hr hl
+  · intro c p hc hl hp
+    rw [hCount] at hc
+    rw [hLive] at hl
+    rw [hParent] at hp
+    exact hNarrowed c p hc hl hp
+
+/-- The same for a step that only moves units within one account. -/
+theorem invariant_set {L : Ledger} {r : Nat} {a : Account} (hInv : Invariant L)
+    (hParent : a.parent = (L.account r).parent) (hLive : a.live = (L.account r).live)
+    (hGrant : a.grant = (L.account r).grant)
+    (hHeld : ∀ d, a.held d = (L.account r).held d)
+    (hCeiling : a.ceiling = (L.account r).ceiling)
+    (hDeadline : a.deadline = (L.account r).deadline) :
+    Invariant (L.set r a) := by
+  have hAccount : ∀ i, (L.set r a).account i = if i = r then a else L.account i := fun _ => rfl
+  refine invariant_of_same_shares hInv rfl ?_ ?_ ?_ ?_ ?_
+  · intro i; rw [hAccount]; split <;> simp_all
+  · intro i; rw [hAccount]; split <;> simp_all
+  · intro i; rw [hAccount]; split <;> simp_all
+  · intro i d; rw [hAccount]; split <;> simp_all
+  · intro c p hc hl hp
+    have hKept := hInv.narrowed c p hc hl hp
+    rw [hAccount, hAccount]
+    split <;> split <;> simp_all
+
+theorem invariant_initial {s : Spec} (hGrace : s.grace ≤ s.amount Dim.cpu) :
+    Invariant (initial s) := by
+  constructor
+  · intro c p _ hp
+    simp [initial] at hp
+  · intro r d _ _
+    have hNone : carvedOut (initial s) r d = 0 :=
+      sumTo_zero (fun i _ => by simp [childGrant, initial])
+    rw [hNone]
+    cases d <;> simp [initial, Account.held, only] <;> omega
+  · intro c p _ _ hp
+    simp [initial] at hp
+
+theorem invariant_carve {L : Ledger} {p : Nat} {s : Spec} (hInv : Invariant L)
+    (hParent : p < L.count) (hFits : ∀ d, s.amount d ≤ (L.account p).free d)
+    (hGrace : s.grace ≤ s.amount Dim.cpu) : Invariant (carve L p s) := by
+  have hOld : ∀ i, i < L.count -> ∀ r d, childGrant (carve L p s) r d i = childGrant L r d i := by
+    intro i hi r d
+    have hi' : i ≠ L.count := by omega
+    by_cases hip : i = p <;> simp [childGrant, carve, hi', hip]
+    have : p ≠ L.count := by omega
+    simp [this]
+  have hSum : ∀ r d, carvedOut (carve L p s) r d
+      = carvedOut L r d + (if r = p then s.amount d else 0) := by
+    intro r d
+    show sumTo (L.count + 1) _ = _
+    simp only [sumTo]
+    rw [sumTo_congr (fun i hi => hOld i hi r d)]
+    have hNew : childGrant (carve L p s) r d L.count = if r = p then s.amount d else 0 := by
+      simp [childGrant, carve, eq_comm]
+    rw [hNew]
+    rfl
+  constructor
+  · intro c q hc hq
+    by_cases hNew : c = L.count
+    · subst hNew
+      simp [carve] at hq
+      omega
+    · have hc' : c < L.count := by
+        have : c < L.count + 1 := hc
+        omega
+      apply hInv.parentFirst c q hc'
+      by_cases hcp : c = p <;> simp_all [carve]
+  · intro r d hr hl
+    rw [hSum]
+    by_cases hNew : r = L.count
+    · subst hNew
+      have hNone : carvedOut L L.count d = 0 := by
+        refine sumTo_zero (fun i hi => ?_)
+        have : (L.account i).parent ≠ some L.count := by
+          intro h
+          have := hInv.parentFirst i L.count hi h
+          omega
+        simp [childGrant, this]
+      have : L.count ≠ p := by omega
+      rw [hNone]
+      cases d <;> simp [carve, Account.held, only, this] <;> omega
+    · have hr' : r < L.count := by
+        have : r < L.count + 1 := hr
+        omega
+      by_cases hrp : r = p
+      · subst hrp
+        have hLive : (L.account r).live = true := by simpa [carve, hNew] using hl
+        have hKept := hInv.conserved r d hr' hLive
+        have hFit := hFits d
+        simp [carve, hNew, Account.held] at hKept ⊢
+        omega
+      · have hLive : (L.account r).live = true := by simpa [carve, hNew, hrp] using hl
+        have hKept := hInv.conserved r d hr' hLive
+        simpa [carve, hNew, hrp] using hKept
+  · intro c q hc hl hq
+    have hAttributes : ∀ i, i < L.count ->
+        ((carve L p s).account i).ceiling = (L.account i).ceiling ∧
+          ((carve L p s).account i).deadline = (L.account i).deadline := by
+      intro i hi
+      have hi' : i ≠ L.count := by omega
+      by_cases hip : i = p <;> simp [carve, hi', hip]
+      have : p ≠ L.count := by omega
+      simp [this]
+    by_cases hNew : c = L.count
+    · subst hNew
+      have hqp : p = q := by simpa [carve] using hq
+      subst hqp
+      rw [(hAttributes p hParent).1, (hAttributes p hParent).2]
+      simp only [carve, ite_true]
+      exact ⟨Nat.min_le_right _ _, notLater_minOpt_right _ _⟩
+    · have hc' : c < L.count := by
+        have : c < L.count + 1 := hc
+        omega
+      have hLive : (L.account c).live = true := by
+        by_cases hcp : c = p <;> simp_all [carve]
+      have hq' : (L.account c).parent = some q := by
+        by_cases hcp : c = p <;> simp_all [carve]
+      have hqc := hInv.parentFirst c q hc' hq'
+      rw [(hAttributes c hc').1, (hAttributes c hc').2, (hAttributes q (by omega)).1,
+        (hAttributes q (by omega)).2]
+      exact hInv.narrowed c q hc' hLive hq'
+
+theorem invariant_narrow {L : Ledger} {among : Nat -> Bool} {t : Nat} (hInv : Invariant L)
+    (hBelow : ∀ c p, c < L.count -> (L.account c).live = true ->
+      (L.account c).parent = some p -> among p = true -> among c = true) :
+    Invariant (narrow L among t) := by
+  refine invariant_of_same_shares hInv rfl ?_ ?_ ?_ ?_ ?_
+  · intro i; simp only [narrow]; split <;> rfl
+  · intro i; simp only [narrow]; split <;> rfl
+  · intro i; simp only [narrow]; split <;> rfl
+  · intro i d; simp only [narrow]; split <;> rfl
+  · intro c p hc hl hp
+    obtain ⟨hCeiling, hDeadline⟩ := hInv.narrowed c p hc hl hp
+    have hDown := hBelow c p hc hl hp
+    by_cases hip : among p = true
+    · simp only [narrow, hip, hDown hip, ite_true]
+      exact ⟨hCeiling, notLater_minOpt_mono t hDeadline⟩
+    · by_cases hic : among c = true
+      · simp only [narrow, hip, hic, ite_true]
+        exact ⟨hCeiling, notLater_trans (notLater_minOpt_left _ _) hDeadline⟩
+      · simp only [narrow, hip, hic]
+        exact ⟨hCeiling, hDeadline⟩
+
+theorem invariant_close {L : Ledger} {c p : Nat} (hInv : Invariant L)
+    (hChild : c < L.count) (hLive : (L.account c).live = true)
+    (hParent : (L.account c).parent = some p)
+    (hChildren : ∀ i, i < L.count -> (L.account i).live = true ->
+      (L.account i).parent ≠ some c)
+    (hEscrow : ∀ d, (L.account c).escrow d = 0) : Invariant (close L c p) := by
+  have hpc := hInv.parentFirst c p hChild hParent
+  have hne : p ≠ c := by omega
+  have hOther : ∀ i, i ≠ c -> ∀ r d, childGrant (close L c p) r d i = childGrant L r d i := by
+    intro i hi r d
+    by_cases hip : i = p <;> simp [childGrant, close, hi, hip]
+    simp [hne]
+  have hGone : ∀ r d, childGrant (close L c p) r d c = 0 := by
+    intro r d
+    simp [childGrant, close]
+  constructor
+  · intro i q hi hq
+    apply hInv.parentFirst i q hi
+    by_cases hic : i = c
+    · simp_all [close]
+    · by_cases hip : i = p <;> simp_all [close]
+  · intro r d hr hl
+    have hrc : r ≠ c := by
+      intro h
+      subst h
+      simp [close] at hl
+    have hSum : carvedOut L r d = carvedOut (close L c p) r d + childGrant L r d c :=
+      sumTo_without hChild (fun i hi => hOther i hi r d) (hGone r d)
+    by_cases hrp : r = p
+    · subst hrp
+      have hLiveP : (L.account r).live = true := by simpa [close, hrc] using hl
+      have hKept := hInv.conserved r d hr hLiveP
+      have hOwn := hInv.conserved c d hChild hLive
+      have hNone : carvedOut L c d = 0 := by
+        refine sumTo_zero (fun i hi => ?_)
+        by_cases hli : (L.account i).live = true
+        · simp [childGrant, hChildren i hi hli]
+        · simp [childGrant, hli]
+      have hShare : childGrant L r d c = (L.account c).grant d := by
+        simp [childGrant, hLive, hParent]
+      have hNoEscrow := hEscrow d
+      rw [hSum, hShare, hOwn, hNone] at hKept
+      simp only [close, hrc, ite_false, ite_true, Account.held] at hKept ⊢
+      omega
+    · have hLiveR : (L.account r).live = true := by simpa [close, hrc, hrp] using hl
+      have hKept := hInv.conserved r d hr hLiveR
+      have hShare : childGrant L r d c = 0 := by
+        have : some p ≠ some r := by simpa [eq_comm] using hrp
+        simp [childGrant, hParent, this]
+      rw [hSum, hShare] at hKept
+      simpa [close, hrc, hrp] using hKept
+  · intro i q hi hl hq
+    have hic : i ≠ c := by
+      intro h
+      subst h
+      simp [close] at hl
+    have hLiveI : (L.account i).live = true := by
+      by_cases hip : i = p <;> simp_all [close]
+    have hq' : (L.account i).parent = some q := by
+      by_cases hip : i = p <;> simp_all [close]
+    have hAttributes : ∀ j, ((close L c p).account j).ceiling = (L.account j).ceiling ∧
+        ((close L c p).account j).deadline = (L.account j).deadline := by
+      intro j
+      by_cases hjc : j = c
+      · simp [close, hjc]
+      · by_cases hjp : j = p <;> simp [close, hjc, hjp]
+        simp [hne]
+    rw [(hAttributes i).1, (hAttributes i).2, (hAttributes q).1, (hAttributes q).2]
+    exact hInv.narrowed i q hi hLiveI hq'
+
+theorem invariant_of_reachable {L : Ledger} (h : Reachable L) : Invariant L := by
+  induction h with
+  | initial hGrace => exact invariant_initial hGrace
+  | step _ hStep ih =>
+    cases hStep with
+    | carve hParent _ hFits hGrace => exact invariant_carve ih hParent hFits hGrace
+    | @spend _ d n hFits =>
+      refine invariant_set ih rfl rfl rfl (fun e => ?_) rfl rfl
+      by_cases h : e = d <;> simp [spend, Account.held, only, h] <;> omega
+    | @reserve _ d n hFits =>
+      refine invariant_set ih rfl rfl rfl (fun e => ?_) rfl rfl
+      by_cases h : e = d <;> simp [reserve, Account.held, only, h] <;> omega
+    | @release _ d n hHeld =>
+      refine invariant_set ih rfl rfl rfl (fun e => ?_) rfl rfl
+      by_cases h : e = d <;> simp [release, Account.held, only, h] <;> omega
+    | spendCleanup hFits =>
+      refine invariant_set ih rfl rfl rfl (fun e => ?_) rfl rfl
+      cases e <;> simp [spendCleanup, Account.held, only] <;> omega
+    | narrow hBelow => exact invariant_narrow ih hBelow
+    | close hChild hLive hParent hChildren hEscrow =>
+      exact invariant_close ih hChild hLive hParent hChildren hEscrow
+
+/-- `kp.budget.conservation` (K6): at every time and in every dimension a live
+    account's grant is what it has free, in escrow, spent and left as grace, plus
+    the grants of its live children. Nothing is spent twice and nothing is lost. -/
+theorem kp_budget_conservation {L : Ledger} (h : Reachable L) {r : Nat} (d : Dim)
+    (hr : r < L.count) (hLive : (L.account r).live = true) :
+    (L.account r).grant d =
+      (L.account r).free d + (L.account r).escrow d + (L.account r).spent d
+        + (if d = Dim.cpu then (L.account r).grace else 0)
+        + carvedOut L r d :=
+  (invariant_of_reachable h).conserved r d hr hLive
+
+/-- `kp.budget.attributes_monotone` (K7): a live child never outranks or outlives
+    its parent. -/
+theorem kp_budget_attributes_monotone {L : Ledger} (h : Reachable L) {c p : Nat}
+    (hc : c < L.count) (hLive : (L.account c).live = true)
+    (hParent : (L.account c).parent = some p) :
+    (L.account c).ceiling ≤ (L.account p).ceiling ∧
+      notLater (L.account c).deadline (L.account p).deadline :=
+  (invariant_of_reachable h).narrowed c p hc hLive hParent
+
+/-- The first worked example of section 12.5: of 12 units 5 are carved and 2 of
+    them spent. At the end the parent has 10 free and 2 spent. -/
+example :
+    let units (n : Nat) : Spec :=
+      { amount := only Dim.cost n, grace := 0, ceiling := 9, deadline := none }
+    let L := carve (initial (units 12)) 0 (units 5)
+    let M := close (L.set 1 (spend (L.account 1) Dim.cost 2)) 1 0
+    (L.account 0).free Dim.cost = 7 ∧ (M.account 0).free Dim.cost = 10 ∧
+      (M.account 0).spent Dim.cost = 2 := by
+  decide
+
+end KernelProfile
+
 end Asupersync

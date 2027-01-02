@@ -3,7 +3,7 @@
   "inventory_id": "lean.theorem_surface.v1",
   "generated_by": "bd-3n3b2",
   "source_file": "formal/lean/Asupersync.lean",
-  "theorem_count": 191,
+  "theorem_count": 207,
   "theorems": [
     {
       "line": 188,
@@ -768,6 +768,70 @@
     {
       "line": 5173,
       "theorem": "no_ambient_effect_without_context"
+    },
+    {
+      "line": 5585,
+      "theorem": "sumTo_congr"
+    },
+    {
+      "line": 5593,
+      "theorem": "sumTo_zero"
+    },
+    {
+      "line": 5602,
+      "theorem": "sumTo_without"
+    },
+    {
+      "line": 5616,
+      "theorem": "notLater_minOpt_left"
+    },
+    {
+      "line": 5619,
+      "theorem": "notLater_minOpt_right"
+    },
+    {
+      "line": 5622,
+      "theorem": "notLater_trans"
+    },
+    {
+      "line": 5626,
+      "theorem": "notLater_minOpt_mono"
+    },
+    {
+      "line": 5636,
+      "theorem": "invariant_of_same_shares"
+    },
+    {
+      "line": 5668,
+      "theorem": "invariant_set"
+    },
+    {
+      "line": 5686,
+      "theorem": "invariant_initial"
+    },
+    {
+      "line": 5699,
+      "theorem": "invariant_carve"
+    },
+    {
+      "line": 5784,
+      "theorem": "invariant_narrow"
+    },
+    {
+      "line": 5805,
+      "theorem": "invariant_close"
+    },
+    {
+      "line": 5875,
+      "theorem": "invariant_of_reachable"
+    },
+    {
+      "line": 5900,
+      "theorem": "kp_budget_conservation"
+    },
+    {
+      "line": 5910,
+      "theorem": "kp_budget_attributes_monotone"
     }
   ],
   "lemma_canonicalization": {

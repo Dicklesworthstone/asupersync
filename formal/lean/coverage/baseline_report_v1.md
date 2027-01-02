@@ -5,7 +5,7 @@ Machine-readable source: `formal/lean/coverage/baseline_report_v1.json`.
 
 ## Snapshot
 
-- Theorem surface: `191` total theorems (`removeObligationId_not_mem` .. `no_ambient_effect_without_context`)
+- Theorem surface: `207` total theorems (`removeObligationId_not_mem` .. `kp_budget_attributes_monotone`)
 - Step constructor coverage: `23` total, `23` covered, `0` partial, `0` missing
 - Invariant status: `1` fully proven, `3` partially proven, `2` unproven
 - Invariant witness linkage: `6` invariants mapped, `5` with theorem witnesses, `6` with executable checks

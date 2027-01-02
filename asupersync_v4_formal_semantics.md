@@ -2209,3 +2209,9 @@ every step. It also runs six seeded defects, and each must be caught by at least
 The same test pins the runtime facts the annex depends on: `Budget::combine` composes priority
 by `max` and deadline by `min`, `Budget::consume_cost` refuses without changing the quota, and
 `CapabilityBudget::meet` keeps the tightest envelope per dimension.
+
+K6 and K7 are proved in `formal/lean/Asupersync.lean`, namespace `KernelProfile`, for every tree
+of accounts that the budget rules can reach: `kp_budget_conservation` and
+`kp_budget_attributes_monotone`. That model leaves out the phases and the clock, which only
+forbid steps. The proofs are about the rules. `tests/ucr04_unified_cx_budget.rs` replays the
+budget cases of the fixture on `cx::kernel_bridge`.
