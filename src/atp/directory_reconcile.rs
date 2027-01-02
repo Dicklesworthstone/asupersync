@@ -17,26 +17,33 @@
 //!   staging files, verifies source content digests both before and after
 //!   streaming, and records an explicit conflict rather than publishing torn
 //!   or mutated bytes.
+//! - **Nothing outside the destination changes.** The two roots must be apart,
+//!   and nothing is created, moved or removed below a symlink. An entry that is
+//!   no longer what the plan has seen is a conflict and stays.
+//! - **Permission bits** of a new file or directory come from the source, less
+//!   the umask, as with `cp`; a new directory is always open to its owner. An
+//!   update keeps the bits of the destination. Owners, times and extended
+//!   attributes are not carried over.
 //! - **Bounded `watch`** funnels filesystem observations through a finite event
-//!   queue; queue overflows, mid-transfer mutations, or restart recovery set a
-//!   bounded rescan flag and drive byte-for-byte convergence once inputs
-//!   stabilize.
+//!   queue; queue overflows, changes during a scan or a transfer, or restart
+//!   recovery set a bounded rescan flag and drive byte-for-byte convergence
+//!   once inputs stabilize.
 
 #![forbid(unsafe_code)]
 
 use crate::atp::sync::{
     ConflictPolicy, DeletePolicy, DestructiveAuthorization, DirectoryEntryKind,
     DirectoryEntryMetadata, DirectoryManifest, DirectoryManifestEntry, DirectoryPath,
-    DirectorySyncAction, DirectorySyncMode, DirectorySyncPlan,
-    DirectorySyncPolicy, PathNormalizationRules, PermissionPolicy, RenamePolicy, SymlinkPolicy,
-    plan_directory_sync,
+    DirectorySyncAction, DirectorySyncDecision, DirectorySyncMode, DirectorySyncPlan,
+    DirectorySyncPolicy, MetadataCaveat, PathNormalizationRules, PermissionPolicy, RenamePolicy,
+    SymlinkPolicy, plan_directory_sync,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -44,7 +51,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Schema identifier for bound directory reconciliation plans and execution reports.
 pub const DIRECTORY_RECONCILE_SCHEMA_VERSION: &str = "atp-dir-reconcile-v1";
 
+/// How the names of staged copies begin. A directory walk leaves such files out.
+const STAGING_PREFIX: &str = ".atp-reconcile-tmp-";
+
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// The conflict kind for an entry whose parent in the destination is a file, a
+/// symlink or missing.
+const PARENT_IS_NOT_A_DIRECTORY: &str = "parent_is_not_a_directory";
 
 /// Resource limits bounding directory snapshot walks and reconciliation plans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,7 +345,13 @@ impl DirectorySnapshot {
     /// never trigger false `stable_identity_conflict` errors, while unique
     /// content digests retain identity matching for rename detection.
     fn to_manifest(&self, ambiguous_digests: &BTreeSet<String>) -> Result<DirectoryManifest, ReconcileError> {
-        let rules = PathNormalizationRules::default();
+        // The walk has joined these paths from single names, so none is absolute,
+        // and a backslash or a colon is a part of the name, as Unix allows it.
+        let rules = PathNormalizationRules {
+            normalize_backslashes: false,
+            reject_absolute_paths: false,
+            ..PathNormalizationRules::default()
+        };
         let mut manifest = DirectoryManifest::new(rules);
         for (rel, entry) in &self.entries {
             let dir_path = DirectoryPath::normalize(rel, rules).map_err(|err| {
@@ -559,23 +579,23 @@ fn walk_directory_bounded(
         });
     }
 
-    let mut dir_entries: Vec<fs::DirEntry> = fs::read_dir(current)
-        .map_err(|err| ReconcileError::Io {
-            path: current.display().to_string(),
-            detail: err.to_string(),
-        })?
+    // What disappears during the walk is left out. Before anything is applied, a
+    // second walk has to find the same entries.
+    let listing = match fs::read_dir(current) {
+        Ok(listing) => listing,
+        Err(err) if depth > 0 && err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(io_error(current, &err)),
+    };
+    let mut dir_entries: Vec<fs::DirEntry> = listing
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| ReconcileError::Io {
-            path: current.display().to_string(),
-            detail: err.to_string(),
-        })?;
+        .map_err(|err| io_error(current, &err))?;
     dir_entries.sort_by_key(fs::DirEntry::file_name);
 
     for entry in dir_entries {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         // Skip internal atomic staging temp files created by reconcile itself.
-        if name_str.starts_with(".atp-reconcile-tmp-") {
+        if name_str.starts_with(STAGING_PREFIX) {
             continue;
         }
         let abs_path = entry.path();
@@ -595,16 +615,13 @@ fn walk_directory_bounded(
             });
         }
 
-        let meta = fs::symlink_metadata(&abs_path).map_err(|err| ReconcileError::Io {
-            path: abs_path.display().to_string(),
-            detail: err.to_string(),
-        })?;
+        let Some(meta) = metadata_if_present(&abs_path)? else {
+            continue;
+        };
         let ft = meta.file_type();
 
         if ft.is_symlink() {
-            let target = fs::read_link(&abs_path)
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
+            let target = link_text(&abs_path);
             entries.insert(
                 rel_posix.clone(),
                 SnapshotEntry {
@@ -628,7 +645,12 @@ fn walk_directory_bounded(
             );
             walk_directory_bounded(root, &abs_path, depth + 1, bounds, entries, total_bytes)?;
         } else if ft.is_file() {
-            let (size, digest) = hash_regular_file(&abs_path, bounds.max_file_bytes)?;
+            let file = match File::open(&abs_path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(io_error(&abs_path, &err)),
+            };
+            let (size, digest) = hash_open_file(file, &abs_path, bounds.max_file_bytes)?;
             let new_total = total_bytes.saturating_add(size);
             if new_total > bounds.max_total_bytes {
                 return Err(ReconcileError::LimitExceeded {
@@ -718,10 +740,15 @@ fn path_to_posix(path: &Path) -> Result<String, ReconcileError> {
 }
 
 fn hash_regular_file(path: &Path, max_file_bytes: u64) -> Result<(u64, String), ReconcileError> {
-    let mut file = File::open(path).map_err(|err| ReconcileError::Io {
-        path: path.display().to_string(),
-        detail: err.to_string(),
-    })?;
+    let file = File::open(path).map_err(|err| io_error(path, &err))?;
+    hash_open_file(file, path, max_file_bytes)
+}
+
+fn hash_open_file(
+    mut file: File,
+    path: &Path,
+    max_file_bytes: u64,
+) -> Result<(u64, String), ReconcileError> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
@@ -754,12 +781,88 @@ pub fn build_bound_plan(
     options: ReconcileOptions,
 ) -> Result<BoundDirectoryPlan, ReconcileError> {
     options.bounds.validate()?;
+    refuse_nested_roots(source_root, destination_root)?;
     let source_snapshot = capture_directory_snapshot(source_root, &options.bounds, false)?;
     let destination_snapshot = capture_directory_snapshot(destination_root, &options.bounds, true)?;
     plan_from_snapshots(source_snapshot, destination_snapshot, options)
 }
 
-/// Build a [`BoundDirectoryPlan`] purely from already-captured snapshots.
+/// Refuses two roots that are the same or of which one contains the other.
+///
+/// A mirror would delete its own source with the other destination-only
+/// entries, or each run would copy the copy of the run before.
+fn refuse_nested_roots(source: &Path, destination: &Path) -> Result<(), ReconcileError> {
+    let real_source = resolve_existing_part(source)?;
+    let real_destination = resolve_existing_part(destination)?;
+    if real_source.starts_with(&real_destination) || real_destination.starts_with(&real_source) {
+        return Err(ReconcileError::InvalidArgument {
+            detail: format!(
+                "source '{}' and destination '{}' must be separate directories, neither inside the other",
+                source.display(),
+                destination.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The canonical form of a path whose last components may not exist yet.
+fn resolve_existing_part(path: &Path) -> Result<PathBuf, ReconcileError> {
+    let absolute = std::path::absolute(path).map_err(|err| io_error(path, &err))?;
+    let mut existing = absolute.as_path();
+    let mut missing = Vec::new();
+    loop {
+        match fs::canonicalize(existing) {
+            Ok(mut resolved) => {
+                resolved.extend(missing.iter().rev());
+                return Ok(resolved);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+                    return Err(io_error(path, &err));
+                };
+                missing.push(name);
+                existing = parent;
+            }
+            Err(err) => return Err(io_error(path, &err)),
+        }
+    }
+}
+
+/// Whether names that differ only in case mean the same entry in this directory.
+///
+/// Its own name is the test, or that of the nearest parent that exists and has
+/// a letter in its name. So a mount point gets the answer of the filesystem
+/// around it. Without an answer the names count as the same.
+fn ignores_case(directory: &Path) -> bool {
+    let Ok(resolved) = resolve_existing_part(directory) else {
+        return true;
+    };
+    resolved
+        .ancestors()
+        .filter(|parent| parent.exists())
+        .find_map(|existing| {
+            let name = existing.file_name()?.to_str()?;
+            let swapped: String = name
+                .chars()
+                .map(|letter| {
+                    if letter.is_ascii_uppercase() {
+                        letter.to_ascii_lowercase()
+                    } else {
+                        letter.to_ascii_uppercase()
+                    }
+                })
+                .collect();
+            (swapped != name).then(|| {
+                fs::canonicalize(existing.with_file_name(swapped))
+                    .is_ok_and(|other| other == existing)
+            })
+        })
+        .unwrap_or(true)
+}
+
+/// Build a [`BoundDirectoryPlan`] from already-captured snapshots. Only for names
+/// that differ in nothing but case is the destination looked at once more.
 pub fn plan_from_snapshots(
     source_snapshot: DirectorySnapshot,
     destination_snapshot: DirectorySnapshot,
@@ -770,36 +873,49 @@ pub fn plan_from_snapshots(
     let destination_manifest = destination_snapshot.to_manifest(&ambiguous_digests)?;
     let policy = options.to_sync_policy();
 
-    let raw_plan: DirectorySyncPlan =
+    let mut raw_plan: DirectorySyncPlan =
         plan_directory_sync(&source_manifest, &destination_manifest, policy);
+
+    // The planner warns of names that differ only in case, in addition to what
+    // it decides for each of them. Where both can exist, nothing is wrong.
+    let warns_of_case =
+        |raw: &DirectorySyncDecision| raw.caveats.contains(&MetadataCaveat::CaseSensitivity);
+    if raw_plan.decisions.iter().any(warns_of_case) && !ignores_case(&destination_snapshot.root) {
+        raw_plan.decisions.retain(|raw| !warns_of_case(raw));
+    }
 
     let mut counts = PlanActionCounts::default();
     let mut planned_transfer_bytes = 0u64;
     let mut decisions = Vec::with_capacity(raw_plan.decisions.len());
+    // Source directories whose place in the destination stays taken by a file
+    // or a symlink. The decisions are in path order, so each of them is known
+    // before the entries below it.
+    let mut blocked_directories: BTreeSet<String> = BTreeSet::new();
 
     for raw in &raw_plan.decisions {
         let path_str = raw.path.as_str().to_string();
         let src_entry = source_snapshot.entries.get(&path_str);
         let dst_entry = destination_snapshot.entries.get(&path_str);
 
-        // Guard against silent file<->directory type-clash overwrite in non-mirror sync.
-        let (effective_action, effective_reason, effective_authorized) =
-            if options.mode == ReconcileMode::Sync
-                && matches!(raw.action, DirectorySyncAction::Update)
-                && matches!(
-                    (src_entry.map(|e| e.kind), dst_entry.map(|e| e.kind)),
-                    (Some(DirectoryEntryKind::File), Some(DirectoryEntryKind::Directory))
-                        | (Some(DirectoryEntryKind::Directory), Some(DirectoryEntryKind::File))
-                )
-            {
-                (
-                    DirectorySyncAction::Conflict,
-                    "type_mismatch_preserved_in_sync".to_string(),
-                    true,
-                )
-            } else {
-                (raw.action, raw.reason.clone(), raw.authorized)
-            };
+        // An update must not silently trade a directory for a file or a symlink,
+        // or the other way round, and nothing may go below a blocked directory.
+        let refusal = if parents(&path_str).any(|parent| blocked_directories.contains(parent)) {
+            Some(PARENT_IS_NOT_A_DIRECTORY)
+        } else if matches!(raw.action, DirectorySyncAction::Update) {
+            refused_replacement(options, src_entry, dst_entry)
+        } else {
+            None
+        };
+        let (effective_action, effective_reason, effective_authorized) = match refusal {
+            Some(reason) => (DirectorySyncAction::Conflict, reason.to_string(), true),
+            None => (raw.action, raw.reason.clone(), raw.authorized),
+        };
+        if effective_action == DirectorySyncAction::Conflict
+            && src_entry.is_some_and(|e| e.kind == DirectoryEntryKind::Directory)
+            && dst_entry.is_some_and(|e| e.kind != DirectoryEntryKind::Directory)
+        {
+            blocked_directories.insert(path_str.clone());
+        }
 
         let effective_would_apply = effective_authorized
             && !options.dry_run
@@ -922,6 +1038,34 @@ pub fn plan_from_snapshots(
         source_snapshot: Some(source_snapshot),
         destination_snapshot: Some(destination_snapshot),
     })
+}
+
+/// Why the entry of the source must not take the place of the one in the
+/// destination, if exactly one of them is a directory.
+fn refused_replacement(
+    options: ReconcileOptions,
+    source: Option<&SnapshotEntry>,
+    destination: Option<&SnapshotEntry>,
+) -> Option<&'static str> {
+    let source_is_directory = source?.kind == DirectoryEntryKind::Directory;
+    let destination_is_directory = destination?.kind == DirectoryEntryKind::Directory;
+    if source_is_directory == destination_is_directory {
+        return None;
+    }
+    match options.mode {
+        ReconcileMode::Sync => Some("type_mismatch_preserved_in_sync"),
+        ReconcileMode::Mirror if !options.allow_deletes => {
+            Some("type_mismatch_needs_allow_deletes")
+        }
+        ReconcileMode::Mirror => None,
+    }
+}
+
+/// The parents of a relative path, the outermost first.
+fn parents(relative: &str) -> impl Iterator<Item = &str> {
+    relative
+        .match_indices('/')
+        .filter_map(|(end, _)| relative.get(..end))
 }
 
 fn collect_ambiguous_digests(
@@ -1049,6 +1193,7 @@ pub fn apply_bound_plan(
 ) -> Result<DirectoryExecutionReport, ReconcileError> {
     let started = Instant::now();
     bounds.validate()?;
+    refuse_nested_roots(&bound_plan.source_root, &bound_plan.destination_root)?;
 
     // Re-snapshot both trees and verify the bound plan is NOT stale before
     // performing ANY destructive action (or any write at all).
@@ -1131,349 +1276,30 @@ pub fn apply_bound_plan(
         detail: err.to_string(),
     })?;
 
-    let mut effects = Vec::new();
-    let mut conflicts = Vec::new();
-    let mut bytes_transferred = 0u64;
-    let mut files_created = 0usize;
-    let mut files_updated = 0usize;
-    let mut files_renamed = 0usize;
-    let mut entries_deleted = 0usize;
+    // Directories come first, then renames inside the destination, then new and
+    // changed files. Deletions are last: what the source no longer has goes
+    // only after everything else has arrived.
+    let mut run = PlanRun::new(
+        &fresh_plan,
+        &fresh_dst,
+        bounds.max_file_bytes,
+        exec_opts.mid_transfer_hook,
+    );
+    run.create_directories()?;
+    run.rename_files()?;
+    run.write_files()?;
+    run.delete_destination_only()?;
+    let PlanRun {
+        mut effects,
+        mut conflicts,
+        bytes_transferred,
+        files_created,
+        files_updated,
+        files_renamed,
+        entries_deleted,
+        ..
+    } = run;
     let mut entries_preserved = 0usize;
-
-    // Phase 1: Create directories first (shallowest to deepest), and in Mirror
-    // mode with --allow-deletes also handle file -> directory replacements.
-    let mut dir_creates: Vec<&PlannedDecision> = fresh_plan
-        .decisions
-        .iter()
-        .filter(|d| matches!(d.action.as_str(), "create" | "update") && d.entry_kind == "directory")
-        .collect();
-    dir_creates.sort_by_key(|d| d.path.matches('/').count());
-    for dec in dir_creates {
-        let dst_path = join_relative(&fresh_plan.destination_root, &dec.path);
-        if let Ok(meta) = fs::symlink_metadata(&dst_path)
-            && !meta.file_type().is_dir()
-        {
-            if fresh_plan.mode == ReconcileMode::Mirror && fresh_plan.allow_deletes {
-                fs::remove_file(&dst_path).map_err(|err| ReconcileError::Io {
-                    path: dst_path.display().to_string(),
-                    detail: err.to_string(),
-                })?;
-            } else {
-                conflicts.push(ReconcileConflict {
-                    path: dec.path.clone(),
-                    kind: "type_mismatch".to_string(),
-                    detail: "destination is a non-directory; refusing replacement without mirror --allow-deletes".to_string(),
-                    expected_sha256: None,
-                    observed_sha256: dec.destination_sha256.clone(),
-                });
-                effects.push(AppliedEffect {
-                    path: dec.path.clone(),
-                    from_path: None,
-                    action: dec.action.clone(),
-                    status: "conflict".to_string(),
-                    bytes_written: 0,
-                    verified_sha256: None,
-                    detail: Some("destination file vs source directory conflict preserved".to_string()),
-                });
-                continue;
-            }
-        }
-        fs::create_dir_all(&dst_path).map_err(|err| ReconcileError::Io {
-            path: dst_path.display().to_string(),
-            detail: err.to_string(),
-        })?;
-        effects.push(AppliedEffect {
-            path: dec.path.clone(),
-            from_path: None,
-            action: dec.action.clone(),
-            status: "applied".to_string(),
-            bytes_written: 0,
-            verified_sha256: None,
-            detail: Some("created directory".to_string()),
-        });
-    }
-
-    // Phase 2: Apply renames (verified against snapshot digest before rename).
-    for dec in fresh_plan.decisions.iter().filter(|d| d.action == "rename") {
-        let Some(from_rel) = dec.from_path.as_deref() else {
-            continue;
-        };
-        let from_abs = join_relative(&fresh_plan.destination_root, from_rel);
-        let to_abs = join_relative(&fresh_plan.destination_root, &dec.path);
-        if let Some(parent) = to_abs.parent() {
-            fs::create_dir_all(parent).map_err(|err| ReconcileError::Io {
-                path: parent.display().to_string(),
-                detail: err.to_string(),
-            })?;
-        }
-        // Verify source and destination-old content still match snapshot before renaming.
-        let expected_sha = dec.source_sha256.as_deref();
-        let observed_dst = hash_regular_file(&from_abs, bounds.max_file_bytes)
-            .ok()
-            .map(|(_, h)| h);
-        if expected_sha.is_some() && observed_dst.as_deref() != expected_sha {
-            conflicts.push(ReconcileConflict {
-                path: dec.path.clone(),
-                kind: "stale_rename_source".to_string(),
-                detail: format!("destination entry '{from_rel}' changed before rename"),
-                expected_sha256: expected_sha.map(ToOwned::to_owned),
-                observed_sha256: observed_dst,
-            });
-            effects.push(AppliedEffect {
-                path: dec.path.clone(),
-                from_path: Some(from_rel.to_string()),
-                action: "rename".to_string(),
-                status: "conflict".to_string(),
-                bytes_written: 0,
-                verified_sha256: None,
-                detail: Some("aborted rename due to destination change".to_string()),
-            });
-            continue;
-        }
-        fs::rename(&from_abs, &to_abs).map_err(|err| ReconcileError::Io {
-            path: to_abs.display().to_string(),
-            detail: err.to_string(),
-        })?;
-        files_renamed += 1;
-        effects.push(AppliedEffect {
-            path: dec.path.clone(),
-            from_path: Some(from_rel.to_string()),
-            action: "rename".to_string(),
-            status: "applied".to_string(),
-            bytes_written: 0,
-            verified_sha256: expected_sha.map(ToOwned::to_owned),
-            detail: Some(format!("renamed from '{from_rel}'")),
-        });
-    }
-
-    // Phase 3: Apply file creates and updates via verified atomic staging.
-    for dec in fresh_plan
-        .decisions
-        .iter()
-        .filter(|d| matches!(d.action.as_str(), "create" | "update") && d.entry_kind != "directory")
-    {
-        let src_abs = join_relative(&fresh_plan.source_root, &dec.path);
-        let dst_abs = join_relative(&fresh_plan.destination_root, &dec.path);
-
-        // If Mirror mode replaces a directory with a file, remove the empty/stale
-        // directory subtree only when mirror + allow_deletes authorized it.
-        if let Ok(dst_meta) = fs::symlink_metadata(&dst_abs)
-            && dst_meta.file_type().is_dir()
-        {
-            if fresh_plan.mode == ReconcileMode::Mirror && fresh_plan.allow_deletes {
-                fs::remove_dir_all(&dst_abs).map_err(|err| ReconcileError::Io {
-                    path: dst_abs.display().to_string(),
-                    detail: err.to_string(),
-                })?;
-            } else {
-                conflicts.push(ReconcileConflict {
-                    path: dec.path.clone(),
-                    kind: "type_mismatch".to_string(),
-                    detail: "destination is a directory; refusing overwrite without mirror --allow-deletes".to_string(),
-                    expected_sha256: dec.source_sha256.clone(),
-                    observed_sha256: None,
-                });
-                effects.push(AppliedEffect {
-                    path: dec.path.clone(),
-                    from_path: None,
-                    action: dec.action.clone(),
-                    status: "conflict".to_string(),
-                    bytes_written: 0,
-                    verified_sha256: None,
-                    detail: Some("destination directory conflict preserved".to_string()),
-                });
-                continue;
-            }
-        }
-
-        // For updates, confirm destination file has not mutated since snapshot capture.
-        if dec.action == "update"
-            && let Some(expected_dst_sha) = dec.destination_sha256.as_deref()
-            && dst_abs.is_file()
-        {
-            let (_, current_dst_sha) = hash_regular_file(&dst_abs, bounds.max_file_bytes)?;
-            if current_dst_sha != expected_dst_sha {
-                conflicts.push(ReconcileConflict {
-                    path: dec.path.clone(),
-                    kind: "destination_changed_before_update".to_string(),
-                    detail: "destination file changed after plan capture; refusing overwrite"
-                        .to_string(),
-                    expected_sha256: Some(expected_dst_sha.to_string()),
-                    observed_sha256: Some(current_dst_sha),
-                });
-                effects.push(AppliedEffect {
-                    path: dec.path.clone(),
-                    from_path: None,
-                    action: dec.action.clone(),
-                    status: "conflict".to_string(),
-                    bytes_written: 0,
-                    verified_sha256: None,
-                    detail: Some("destination mutated since snapshot".to_string()),
-                });
-                continue;
-            }
-        }
-
-        match copy_verified_detecting_source_mutation(
-            &dec.path,
-            &src_abs,
-            &dst_abs,
-            dec.source_sha256.as_deref(),
-            bounds.max_file_bytes,
-            exec_opts.mid_transfer_hook,
-        )? {
-            CopyOutcome::Published { bytes, sha256 } => {
-                bytes_transferred = bytes_transferred.saturating_add(bytes);
-                if dec.action == "create" {
-                    files_created += 1;
-                } else {
-                    files_updated += 1;
-                }
-                effects.push(AppliedEffect {
-                    path: dec.path.clone(),
-                    from_path: None,
-                    action: dec.action.clone(),
-                    status: "applied".to_string(),
-                    bytes_written: bytes,
-                    verified_sha256: Some(sha256),
-                    detail: None,
-                });
-            }
-            CopyOutcome::MidTransferSourceMutation {
-                expected_sha256,
-                observed_sha256,
-            } => {
-                conflicts.push(ReconcileConflict {
-                    path: dec.path.clone(),
-                    kind: "mid_transfer_source_mutation".to_string(),
-                    detail: "source file changed while transferring; staged bytes discarded and rescan required".to_string(),
-                    expected_sha256: Some(expected_sha256),
-                    observed_sha256: Some(observed_sha256),
-                });
-                effects.push(AppliedEffect {
-                    path: dec.path.clone(),
-                    from_path: None,
-                    action: dec.action.clone(),
-                    status: "conflict".to_string(),
-                    bytes_written: 0,
-                    verified_sha256: None,
-                    detail: Some("aborted mid-transfer due to source mutation".to_string()),
-                });
-            }
-        }
-    }
-
-    // Phase 4: Apply explicit deletions ONLY in Mirror mode with allow_deletes.
-    // Remove files/symlinks first, then directories deepest-first.
-    if fresh_plan.mode == ReconcileMode::Mirror && fresh_plan.allow_deletes {
-        let mut deletes: Vec<&PlannedDecision> = fresh_plan
-            .decisions
-            .iter()
-            .filter(|d| d.action == "delete")
-            .collect();
-        deletes.sort_by(|a, b| {
-            let a_is_dir = u8::from(a.entry_kind == "directory");
-            let b_is_dir = u8::from(b.entry_kind == "directory");
-            a_is_dir
-                .cmp(&b_is_dir)
-                .then_with(|| b.path.matches('/').count().cmp(&a.path.matches('/').count()))
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        for dec in deletes {
-            let dst_abs = join_relative(&fresh_plan.destination_root, &dec.path);
-            let Ok(meta) = fs::symlink_metadata(&dst_abs) else {
-                continue;
-            };
-            if meta.file_type().is_file() {
-                // Re-verify exact digest before deleting so a concurrent write is never lost.
-                if let Some(expected_sha) = dec.destination_sha256.as_deref() {
-                    let (_, observed_sha) = hash_regular_file(&dst_abs, bounds.max_file_bytes)?;
-                    if observed_sha != expected_sha {
-                        conflicts.push(ReconcileConflict {
-                            path: dec.path.clone(),
-                            kind: "stale_delete_conflict".to_string(),
-                            detail: "destination file changed before deletion; refusing removal"
-                                .to_string(),
-                            expected_sha256: Some(expected_sha.to_string()),
-                            observed_sha256: Some(observed_sha),
-                        });
-                        effects.push(AppliedEffect {
-                            path: dec.path.clone(),
-                            from_path: None,
-                            action: "delete".to_string(),
-                            status: "conflict".to_string(),
-                            bytes_written: 0,
-                            verified_sha256: None,
-                            detail: Some("refused deletion of mutated file".to_string()),
-                        });
-                        continue;
-                    }
-                }
-                fs::remove_file(&dst_abs).map_err(|err| ReconcileError::Io {
-                    path: dst_abs.display().to_string(),
-                    detail: err.to_string(),
-                })?;
-                entries_deleted += 1;
-                effects.push(AppliedEffect {
-                    path: dec.path.clone(),
-                    from_path: None,
-                    action: "delete".to_string(),
-                    status: "applied".to_string(),
-                    bytes_written: 0,
-                    verified_sha256: dec.destination_sha256.clone(),
-                    detail: Some("deleted destination-only file".to_string()),
-                });
-            } else if meta.file_type().is_symlink() {
-                fs::remove_file(&dst_abs).map_err(|err| ReconcileError::Io {
-                    path: dst_abs.display().to_string(),
-                    detail: err.to_string(),
-                })?;
-                entries_deleted += 1;
-                effects.push(AppliedEffect {
-                    path: dec.path.clone(),
-                    from_path: None,
-                    action: "delete".to_string(),
-                    status: "applied".to_string(),
-                    bytes_written: 0,
-                    verified_sha256: None,
-                    detail: Some("deleted destination-only symlink".to_string()),
-                });
-            } else if meta.file_type().is_dir() {
-                match fs::remove_dir(&dst_abs) {
-                    Ok(()) => {
-                        entries_deleted += 1;
-                        effects.push(AppliedEffect {
-                            path: dec.path.clone(),
-                            from_path: None,
-                            action: "delete".to_string(),
-                            status: "applied".to_string(),
-                            bytes_written: 0,
-                            verified_sha256: None,
-                            detail: Some("deleted destination-only directory".to_string()),
-                        });
-                    }
-                    Err(err) => {
-                        conflicts.push(ReconcileConflict {
-                            path: dec.path.clone(),
-                            kind: "directory_not_empty".to_string(),
-                            detail: format!("refused removing non-empty directory: {err}"),
-                            expected_sha256: None,
-                            observed_sha256: None,
-                        });
-                        effects.push(AppliedEffect {
-                            path: dec.path.clone(),
-                            from_path: None,
-                            action: "delete".to_string(),
-                            status: "conflict".to_string(),
-                            bytes_written: 0,
-                            verified_sha256: None,
-                            detail: Some("directory not empty".to_string()),
-                        });
-                    }
-                }
-            }
-        }
-    }
 
     // Record preserved, planned-conflict, and skipped decisions for preview-to-effect auditability.
     for dec in &fresh_plan.decisions {
@@ -1569,127 +1395,674 @@ pub fn apply_bound_plan(
     })
 }
 
-enum CopyOutcome {
-    Published {
-        bytes: u64,
-        sha256: String,
-    },
-    MidTransferSourceMutation {
-        expected_sha256: String,
-        observed_sha256: String,
-    },
+/// The conflict kind for an entry that is no longer what an update replaces.
+const CHANGED_BEFORE_UPDATE: &str = "destination_changed_before_update";
+
+/// What a conflict reports in place of a digest when the source file is gone.
+const SOURCE_UNREADABLE: &str = "missing_or_unreadable_during_transfer";
+
+/// Why a step was not carried out. The destination keeps what it has there.
+struct Obstacle {
+    kind: &'static str,
+    detail: String,
+    expected_sha256: Option<String>,
+    observed_sha256: Option<String>,
 }
 
-fn copy_verified_detecting_source_mutation(
-    rel_path: &str,
-    src_abs: &Path,
-    dst_abs: &Path,
-    expected_sha: Option<&str>,
+impl Obstacle {
+    fn new(kind: &'static str, detail: String) -> Self {
+        Self {
+            kind,
+            detail,
+            expected_sha256: None,
+            observed_sha256: None,
+        }
+    }
+
+    fn source_changed(expected_sha256: Option<String>, observed_sha256: String) -> Self {
+        Self {
+            kind: "mid_transfer_source_mutation",
+            detail: "source file changed while transferring; rescan required".to_string(),
+            expected_sha256,
+            observed_sha256: Some(observed_sha256),
+        }
+    }
+}
+
+/// One run of a plan against the destination.
+///
+/// Each step looks at the destination again directly before it changes
+/// anything, and becomes a conflict if something else is there by then. The
+/// look and the change are two system calls: this does not stop a process that
+/// exchanges a directory for a symlink exactly between them.
+struct PlanRun<'a> {
+    plan: &'a BoundDirectoryPlan,
+    planned_destination: &'a DirectorySnapshot,
     max_file_bytes: u64,
-    mid_transfer_hook: Option<&dyn Fn(&str, &Path)>,
-) -> Result<CopyOutcome, ReconcileError> {
-    if let Some(parent) = dst_abs.parent() {
-        fs::create_dir_all(parent).map_err(|err| ReconcileError::Io {
-            path: parent.display().to_string(),
-            detail: err.to_string(),
-        })?;
+    mid_transfer_hook: Option<&'a dyn Fn(&str, &Path)>,
+    /// The planned deletions in the order in which they can happen.
+    deletes: Vec<&'a PlannedDecision>,
+    /// Deletions that were due earlier, to make room for a file.
+    handled_deletes: BTreeSet<&'a str>,
+    effects: Vec<AppliedEffect>,
+    conflicts: Vec<ReconcileConflict>,
+    bytes_transferred: u64,
+    files_created: usize,
+    files_updated: usize,
+    files_renamed: usize,
+    entries_deleted: usize,
+}
+
+impl<'a> PlanRun<'a> {
+    fn new(
+        plan: &'a BoundDirectoryPlan,
+        planned_destination: &'a DirectorySnapshot,
+        max_file_bytes: u64,
+        mid_transfer_hook: Option<&'a dyn Fn(&str, &Path)>,
+    ) -> Self {
+        Self {
+            plan,
+            planned_destination,
+            max_file_bytes,
+            mid_transfer_hook,
+            deletes: deletes_in_order(plan),
+            handled_deletes: BTreeSet::new(),
+            effects: Vec::new(),
+            conflicts: Vec::new(),
+            bytes_transferred: 0,
+            files_created: 0,
+            files_updated: 0,
+            files_renamed: 0,
+            entries_deleted: 0,
+        }
     }
 
-    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".atp-reconcile-tmp-{}-{seq}", std::process::id());
-    let tmp_path = dst_abs
-        .parent()
-        .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
-
-    let (copied_bytes, copied_sha) = {
-        let mut reader = File::open(src_abs).map_err(|err| ReconcileError::Io {
-            path: src_abs.display().to_string(),
-            detail: err.to_string(),
-        })?;
-        let mut writer = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)
-            .map_err(|err| ReconcileError::Io {
-                path: tmp_path.display().to_string(),
-                detail: err.to_string(),
-            })?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut total = 0u64;
-        loop {
-            let n = reader.read(&mut buf).map_err(|err| ReconcileError::Io {
-                path: src_abs.display().to_string(),
-                detail: err.to_string(),
-            })?;
-            if n == 0 {
-                break;
+    fn create_directories(&mut self) -> Result<(), ReconcileError> {
+        let plan = self.plan;
+        let mut directories: Vec<&PlannedDecision> = plan
+            .decisions
+            .iter()
+            .filter(|dec| is_write(dec) && dec.entry_kind == "directory")
+            .collect();
+        directories.sort_by_key(|dec| depth(&dec.path));
+        for dec in directories {
+            match self.create_directory(&dec.path)? {
+                Some(obstacle) => self.refuse(dec, obstacle),
+                None => self.applied(dec, 0, None, Some("created directory".to_string())),
             }
-            total = total.saturating_add(n as u64);
-            if total > max_file_bytes {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(ReconcileError::LimitExceeded {
-                    limit: "max_file_bytes".to_string(),
-                    path: rel_path.to_string(),
-                    detail: format!("file grew past max_file_bytes ({max_file_bytes})"),
-                });
-            }
-            hasher.update(&buf[..n]);
-            writer.write_all(&buf[..n]).map_err(|err| {
-                let _ = fs::remove_file(&tmp_path);
-                ReconcileError::Io {
-                    path: tmp_path.display().to_string(),
-                    detail: err.to_string(),
-                }
-            })?;
         }
-        writer.sync_all().map_err(|err| {
-            let _ = fs::remove_file(&tmp_path);
-            ReconcileError::Io {
-                path: tmp_path.display().to_string(),
-                detail: err.to_string(),
-            }
-        })?;
-        (total, hex::encode(hasher.finalize()))
-    };
-
-    // Invoke optional mid-transfer test hook right before final source verification & publish.
-    if let Some(hook) = mid_transfer_hook {
-        hook(rel_path, src_abs);
+        Ok(())
     }
 
-    // Re-hash source file after streaming to catch mid-transfer edits deterministically.
-    let (_, post_src_sha) = match hash_regular_file(src_abs, max_file_bytes) {
-        Ok(pair) => pair,
-        Err(_) => {
-            let _ = fs::remove_file(&tmp_path);
-            return Ok(CopyOutcome::MidTransferSourceMutation {
-                expected_sha256: expected_sha.unwrap_or(&copied_sha).to_string(),
-                observed_sha256: "missing_or_unreadable_during_transfer".to_string(),
-            });
+    fn create_directory(&self, relative: &str) -> Result<Option<Obstacle>, ReconcileError> {
+        if let Some(obstacle) = self.obstacle_above(relative)? {
+            return Ok(Some(obstacle));
         }
-    };
+        let target = self.destination(relative);
+        if metadata_if_present(&target)?.is_some_and(|metadata| metadata.is_dir()) {
+            return Ok(None);
+        }
+        let in_the_way = if self.planned_destination.entries.contains_key(relative) {
+            self.remove_as_planned(relative, CHANGED_BEFORE_UPDATE)?
+        } else {
+            self.obstacle_at(relative, CHANGED_BEFORE_UPDATE)?
+        };
+        if in_the_way.is_some() {
+            return Ok(in_the_way);
+        }
+        let mode = fs::metadata(join_relative(&self.plan.source_root, relative))
+            .map_or(0o700, |metadata| permission_bits(&metadata));
+        make_directory(&target, mode).map_err(|err| io_error(&target, &err))?;
+        Ok(None)
+    }
 
-    let baseline_sha = expected_sha.unwrap_or(&copied_sha);
-    if copied_sha != baseline_sha || post_src_sha != baseline_sha {
-        let _ = fs::remove_file(&tmp_path);
-        return Ok(CopyOutcome::MidTransferSourceMutation {
-            expected_sha256: baseline_sha.to_string(),
-            observed_sha256: post_src_sha,
+    fn rename_files(&mut self) -> Result<(), ReconcileError> {
+        let plan = self.plan;
+        for dec in plan.decisions.iter().filter(|dec| dec.action == "rename") {
+            let Some(from) = dec.from_path.as_deref() else {
+                continue;
+            };
+            if let Some(obstacle) = self.rename_obstacle(from, &dec.path)? {
+                self.refuse(dec, obstacle);
+                continue;
+            }
+            let target = self.destination(&dec.path);
+            fs::rename(self.destination(from), &target).map_err(|err| io_error(&target, &err))?;
+            self.files_renamed += 1;
+            self.applied(
+                dec,
+                0,
+                dec.source_sha256.clone(),
+                Some(format!("renamed from '{from}'")),
+            );
+        }
+        Ok(())
+    }
+
+    fn rename_obstacle(&self, from: &str, to: &str) -> Result<Option<Obstacle>, ReconcileError> {
+        const CHANGED: &str = "stale_rename_source";
+        for relative in [from, to] {
+            if let Some(obstacle) = self.obstacle_above(relative)? {
+                return Ok(Some(obstacle));
+            }
+        }
+        if let Some(obstacle) = self.obstacle_at(from, CHANGED)? {
+            return Ok(Some(obstacle));
+        }
+        let in_the_way = self.obstacle_at(to, CHANGED)?;
+        // Where the filesystem ignores case, both names can mean this one file.
+        if in_the_way.is_some() && is_same_file(&self.destination(from), &self.destination(to)) {
+            return Ok(None);
+        }
+        Ok(in_the_way)
+    }
+
+    fn write_files(&mut self) -> Result<(), ReconcileError> {
+        let plan = self.plan;
+        for dec in plan
+            .decisions
+            .iter()
+            .filter(|dec| is_write(dec) && dec.entry_kind != "directory")
+        {
+            if let Some(obstacle) = self.write_file(dec)? {
+                self.refuse(dec, obstacle);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_file(&mut self, dec: &PlannedDecision) -> Result<Option<Obstacle>, ReconcileError> {
+        if let Some(obstacle) = self.obstacle_above(&dec.path)? {
+            return Ok(Some(obstacle));
+        }
+        let target = self.destination(&dec.path);
+        let (staged, bytes, sha256) = match self.stage(dec, &target)? {
+            Staging::Ready {
+                copy,
+                bytes,
+                sha256,
+            } => (copy, bytes, sha256),
+            Staging::Refused(obstacle) => return Ok(Some(obstacle)),
+        };
+        // The copy may have taken minutes, so the destination is looked at now.
+        if let Some(obstacle) = self.make_room(&dec.path)? {
+            return Ok(Some(obstacle));
+        }
+        staged.publish(&target)?;
+        self.bytes_transferred = self.bytes_transferred.saturating_add(bytes);
+        if dec.action == "create" {
+            self.files_created += 1;
+        } else {
+            self.files_updated += 1;
+        }
+        self.applied(dec, bytes, Some(sha256), None);
+        Ok(None)
+    }
+
+    /// Copies a source file next to its destination and verifies the copy.
+    fn stage(&self, dec: &PlannedDecision, target: &Path) -> Result<Staging, ReconcileError> {
+        let source = join_relative(&self.plan.source_root, &dec.path);
+        let reader = match File::open(&source) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(Staging::Refused(Obstacle::source_changed(
+                    dec.source_sha256.clone(),
+                    SOURCE_UNREADABLE.to_string(),
+                )));
+            }
+            Err(err) => return Err(io_error(&source, &err)),
+        };
+        let source_metadata = reader.metadata().map_err(|err| io_error(&source, &err))?;
+        if !source_metadata.is_file() {
+            return Ok(Staging::Refused(Obstacle::source_changed(
+                dec.source_sha256.clone(),
+                SOURCE_UNREADABLE.to_string(),
+            )));
+        }
+        let replaced = if self.planned_kind(&dec.path) == Some(DirectoryEntryKind::File) {
+            metadata_if_present(target)?.filter(fs::Metadata::is_file)
+        } else {
+            None
+        };
+
+        let directory = target.parent().unwrap_or(&self.plan.destination_root);
+        let (copy, writer) = if let Some(metadata) = replaced {
+            let (copy, writer) = StagedFile::create(directory, 0o600)?;
+            set_permission_bits(&writer, permission_bits(&metadata))
+                .map_err(|err| io_error(&copy.path, &err))?;
+            (copy, writer)
+        } else {
+            StagedFile::create(directory, permission_bits(&source_metadata))?
+        };
+        let (bytes, copied) =
+            copy_and_hash(reader, writer, &source, &copy.path, self.max_file_bytes)?;
+
+        if let Some(hook) = self.mid_transfer_hook {
+            hook(&dec.path, &source);
+        }
+
+        // Reading the source once more catches a change during the copy.
+        let expected = dec.source_sha256.clone().unwrap_or_else(|| copied.clone());
+        let observed = hash_regular_file(&source, self.max_file_bytes)
+            .map_or_else(|_| SOURCE_UNREADABLE.to_string(), |(_, sha256)| sha256);
+        if copied != expected || observed != expected {
+            let differing = if observed == expected {
+                copied
+            } else {
+                observed
+            };
+            return Ok(Staging::Refused(Obstacle::source_changed(
+                Some(expected),
+                differing,
+            )));
+        }
+        Ok(Staging::Ready {
+            copy,
+            bytes,
+            sha256: copied,
+        })
+    }
+
+    /// Checks that a file can be published at this path.
+    ///
+    /// If it replaces a directory, what the plan has seen in there is deleted
+    /// first, entry by entry. Anything else in there keeps the directory.
+    fn make_room(&mut self, relative: &str) -> Result<Option<Obstacle>, ReconcileError> {
+        if let Some(obstacle) = self.obstacle_above(relative)? {
+            return Ok(Some(obstacle));
+        }
+        if self.planned_kind(relative) != Some(DirectoryEntryKind::Directory) {
+            return self.obstacle_at(relative, CHANGED_BEFORE_UPDATE);
+        }
+        let below = format!("{relative}/");
+        let children: Vec<&'a PlannedDecision> = self
+            .deletes
+            .iter()
+            .copied()
+            .filter(|dec| dec.path.starts_with(&below))
+            .collect();
+        for child in children {
+            self.handled_deletes.insert(&child.path);
+            self.delete(child)?;
+        }
+        self.remove_as_planned(relative, CHANGED_BEFORE_UPDATE)
+    }
+
+    fn delete_destination_only(&mut self) -> Result<(), ReconcileError> {
+        let remaining: Vec<&'a PlannedDecision> = self
+            .deletes
+            .iter()
+            .copied()
+            .filter(|dec| !self.handled_deletes.contains(dec.path.as_str()))
+            .collect();
+        for dec in remaining {
+            self.delete(dec)?;
+        }
+        Ok(())
+    }
+
+    fn delete(&mut self, dec: &PlannedDecision) -> Result<(), ReconcileError> {
+        if metadata_if_present(&self.destination(&dec.path))?.is_none() {
+            return Ok(());
+        }
+        let obstacle = match self.obstacle_above(&dec.path)? {
+            Some(obstacle) => Some(obstacle),
+            None => self.remove_as_planned(&dec.path, "stale_delete_conflict")?,
+        };
+        if let Some(obstacle) = obstacle {
+            self.refuse(dec, obstacle);
+        } else {
+            self.entries_deleted += 1;
+            self.applied(
+                dec,
+                0,
+                dec.destination_sha256.clone(),
+                Some(format!("deleted destination-only {}", dec.entry_kind)),
+            );
+        }
+        Ok(())
+    }
+
+    /// Removes one entry if it is still what the plan has seen.
+    fn remove_as_planned(
+        &self,
+        relative: &str,
+        changed: &'static str,
+    ) -> Result<Option<Obstacle>, ReconcileError> {
+        if let Some(obstacle) = self.obstacle_at(relative, changed)? {
+            return Ok(Some(obstacle));
+        }
+        let path = self.destination(relative);
+        if self.planned_kind(relative) == Some(DirectoryEntryKind::Directory) {
+            return Ok(fs::remove_dir(&path).err().map(|err| {
+                Obstacle::new(
+                    "directory_not_empty",
+                    format!("the directory could not be removed: {err}"),
+                )
+            }));
+        }
+        fs::remove_file(&path).map_err(|err| io_error(&path, &err))?;
+        Ok(None)
+    }
+
+    /// The first parent of this path that is not a directory. A symlink to a
+    /// directory is none: what is written below it lands somewhere else.
+    fn obstacle_above(&self, relative: &str) -> Result<Option<Obstacle>, ReconcileError> {
+        for parent in parents(relative) {
+            let metadata = metadata_if_present(&self.destination(parent))?;
+            if !metadata.is_some_and(|metadata| metadata.is_dir()) {
+                return Ok(Some(Obstacle::new(
+                    PARENT_IS_NOT_A_DIRECTORY,
+                    format!("'{parent}' is not a directory in the destination"),
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reports an entry of the destination that is not what the plan has seen.
+    fn obstacle_at(
+        &self,
+        relative: &str,
+        changed: &'static str,
+    ) -> Result<Option<Obstacle>, ReconcileError> {
+        let path = self.destination(relative);
+        let present = metadata_if_present(&path)?;
+        let Some(planned) = self.planned_destination.entries.get(relative) else {
+            return Ok(present.map(|_| {
+                Obstacle::new(
+                    "destination_appeared",
+                    "an entry appeared in the destination after the plan was made; it stays"
+                        .to_string(),
+                )
+            }));
+        };
+        let observed_sha256 = if present.as_ref().is_some_and(fs::Metadata::is_file) {
+            match hash_regular_file(&path, self.max_file_bytes) {
+                Ok((_, sha256)) => Some(sha256),
+                // The plan has seen a file within the limit, so this one has grown.
+                Err(ReconcileError::LimitExceeded { .. }) => None,
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
+        let unchanged = present.is_some_and(|metadata| match planned.kind {
+            DirectoryEntryKind::Directory => metadata.is_dir(),
+            DirectoryEntryKind::Symlink => {
+                metadata.is_symlink()
+                    && planned.symlink_target.as_deref() == Some(link_text(&path).as_str())
+            }
+            DirectoryEntryKind::File
+            | DirectoryEntryKind::HardLink
+            | DirectoryEntryKind::SparseFile => {
+                metadata.is_file() && observed_sha256 == planned.sha256
+            }
+        });
+        if unchanged {
+            return Ok(None);
+        }
+        Ok(Some(Obstacle {
+            kind: changed,
+            detail: format!("'{relative}' changed in the destination after the plan was made"),
+            expected_sha256: planned.sha256.clone(),
+            observed_sha256,
+        }))
+    }
+
+    fn planned_kind(&self, relative: &str) -> Option<DirectoryEntryKind> {
+        self.planned_destination
+            .entries
+            .get(relative)
+            .map(|entry| entry.kind)
+    }
+
+    fn destination(&self, relative: &str) -> PathBuf {
+        join_relative(&self.plan.destination_root, relative)
+    }
+
+    fn applied(
+        &mut self,
+        dec: &PlannedDecision,
+        bytes_written: u64,
+        verified_sha256: Option<String>,
+        detail: Option<String>,
+    ) {
+        self.effects.push(AppliedEffect {
+            path: dec.path.clone(),
+            from_path: dec.from_path.clone(),
+            action: dec.action.clone(),
+            status: "applied".to_string(),
+            bytes_written,
+            verified_sha256,
+            detail,
         });
     }
 
-    fs::rename(&tmp_path, dst_abs).map_err(|err| {
-        let _ = fs::remove_file(&tmp_path);
-        ReconcileError::Io {
-            path: dst_abs.display().to_string(),
-            detail: err.to_string(),
+    fn refuse(&mut self, dec: &PlannedDecision, obstacle: Obstacle) {
+        self.effects.push(AppliedEffect {
+            path: dec.path.clone(),
+            from_path: dec.from_path.clone(),
+            action: dec.action.clone(),
+            status: "conflict".to_string(),
+            bytes_written: 0,
+            verified_sha256: None,
+            detail: Some(obstacle.detail.clone()),
+        });
+        self.conflicts.push(ReconcileConflict {
+            path: dec.path.clone(),
+            kind: obstacle.kind.to_string(),
+            detail: obstacle.detail,
+            expected_sha256: obstacle.expected_sha256,
+            observed_sha256: obstacle.observed_sha256,
+        });
+    }
+}
+
+enum Staging {
+    Ready {
+        copy: StagedFile,
+        bytes: u64,
+        sha256: String,
+    },
+    Refused(Obstacle),
+}
+
+/// A file under a temporary name in the directory where it belongs. It is
+/// removed again unless it gets published.
+struct StagedFile {
+    path: PathBuf,
+    published: bool,
+}
+
+impl StagedFile {
+    fn create(directory: &Path, mode: u32) -> Result<(Self, File), ReconcileError> {
+        const ATTEMPTS: usize = 1024;
+        for _ in 0..ATTEMPTS {
+            let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = directory.join(format!("{STAGING_PREFIX}{}-{seq}", std::process::id()));
+            match open_new_file(&path, mode) {
+                Ok(file) => {
+                    let copy = Self {
+                        path,
+                        published: false,
+                    };
+                    return Ok((copy, file));
+                }
+                // An earlier process with the same id has left it behind.
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(io_error(&path, &err)),
+            }
         }
-    })?;
-    Ok(CopyOutcome::Published {
-        bytes: copied_bytes,
-        sha256: copied_sha,
-    })
+        Err(ReconcileError::Io {
+            path: directory.display().to_string(),
+            detail: format!(
+                "no free name for a temporary file after {ATTEMPTS} attempts; earlier runs have left {STAGING_PREFIX}* files behind"
+            ),
+        })
+    }
+
+    fn publish(mut self, target: &Path) -> Result<(), ReconcileError> {
+        fs::rename(&self.path, target).map_err(|err| io_error(target, &err))?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn copy_and_hash(
+    mut reader: File,
+    mut writer: File,
+    source: &Path,
+    target: &Path,
+    max_file_bytes: u64,
+) -> Result<(u64, String), ReconcileError> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| io_error(source, &err))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_file_bytes {
+            return Err(ReconcileError::LimitExceeded {
+                limit: "max_file_bytes".to_string(),
+                path: source.display().to_string(),
+                detail: format!("file grew past max_file_bytes ({max_file_bytes})"),
+            });
+        }
+        hasher.update(&buf[..n]);
+        writer
+            .write_all(&buf[..n])
+            .map_err(|err| io_error(target, &err))?;
+    }
+    writer.sync_all().map_err(|err| io_error(target, &err))?;
+    Ok((total, hex::encode(hasher.finalize())))
+}
+
+/// The planned deletions: files and symlinks first, then directories from the
+/// innermost outwards.
+fn deletes_in_order(plan: &BoundDirectoryPlan) -> Vec<&PlannedDecision> {
+    let mut deletes: Vec<&PlannedDecision> = if plan.allow_deletes {
+        plan.decisions
+            .iter()
+            .filter(|dec| dec.action == "delete")
+            .collect()
+    } else {
+        Vec::new()
+    };
+    deletes.sort_by_key(|dec| {
+        (
+            dec.entry_kind == "directory",
+            std::cmp::Reverse(depth(&dec.path)),
+        )
+    });
+    deletes
+}
+
+fn is_write(dec: &PlannedDecision) -> bool {
+    matches!(dec.action.as_str(), "create" | "update")
+}
+
+fn depth(relative: &str) -> usize {
+    relative.matches('/').count()
+}
+
+fn io_error(path: &Path, err: &io::Error) -> ReconcileError {
+    ReconcileError::Io {
+        path: path.display().to_string(),
+        detail: err.to_string(),
+    }
+}
+
+/// What is at this path itself, without following a symlink.
+fn metadata_if_present(path: &Path) -> Result<Option<fs::Metadata>, ReconcileError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(io_error(path, &err)),
+    }
+}
+
+fn link_text(path: &Path) -> String {
+    fs::read_link(path)
+        .map(|target| target.display().to_string())
+        .unwrap_or_default()
+}
+
+/// Whether two names lead to the same directory entry, not to two hard links.
+fn is_same_file(first: &Path, second: &Path) -> bool {
+    fs::symlink_metadata(second).is_ok_and(|metadata| metadata.is_file())
+        && matches!(
+            (fs::canonicalize(first), fs::canonicalize(second)),
+            (Ok(first), Ok(second)) if first == second
+        )
+}
+
+/// The permission bits of an entry, without setuid, setgid and sticky.
+#[cfg(unix)]
+fn permission_bits(metadata: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    metadata.permissions().mode() & 0o777
+}
+
+#[cfg(not(unix))]
+fn permission_bits(_metadata: &fs::Metadata) -> u32 {
+    0o777
+}
+
+#[cfg(unix)]
+fn set_permission_bits(file: &File, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    file.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_permission_bits(_file: &File, _mode: u32) -> io::Result<()> {
+    Ok(())
+}
+
+/// Creates a file that does not exist yet. The umask applies to `mode`.
+fn open_new_file(path: &Path, mode: u32) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    options.open(path)
+}
+
+/// Creates a directory in which this process can write. The umask applies.
+fn make_directory(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new().mode(mode | 0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        fs::create_dir(path)
+    }
 }
 
 fn join_relative(root: &Path, rel: &str) -> PathBuf {
@@ -1780,6 +2153,22 @@ impl BoundedDirectoryWatch {
             return Err(ReconcileError::InvalidArgument {
                 detail: "watch queue_capacity must be >= 1".to_string(),
             });
+        }
+        // Each cycle writes the state file. Inside one of the directories that
+        // is a change for the next cycle, so the watch would never converge.
+        if let Some(state) = &state_file {
+            let real_state = resolve_existing_part(state)?;
+            for root in [&source_root, &destination_root] {
+                if real_state.starts_with(resolve_existing_part(root)?) {
+                    return Err(ReconcileError::InvalidArgument {
+                        detail: format!(
+                            "state file '{}' must be outside '{}'",
+                            state.display(),
+                            root.display()
+                        ),
+                    });
+                }
+            }
         }
 
         let (checkpoint, rescan_required) = if let Some(ref sf) = state_file
@@ -1907,7 +2296,7 @@ impl BoundedDirectoryWatch {
             self.checkpoint.rescans_total = self.checkpoint.rescans_total.saturating_add(1);
         }
 
-        let exec_report = execute_directory_reconcile(
+        let outcome = execute_directory_reconcile(
             &self.source_root,
             &self.destination_root,
             self.options,
@@ -1915,32 +2304,68 @@ impl BoundedDirectoryWatch {
                 expected_plan_id: None,
                 mid_transfer_hook,
             },
-        )?;
-
-        self.checkpoint.cycles_completed = self.checkpoint.cycles_completed.saturating_add(1);
-        self.checkpoint.last_source_snapshot_hash = Some(exec_report.source_snapshot_hash.clone());
-        self.checkpoint.last_destination_snapshot_hash =
-            Some(exec_report.destination_snapshot_hash_after.clone());
-        // If any conflict (e.g. mid-transfer source mutation) occurred, keep rescan armed!
-        self.rescan_required = !exec_report.conflicts.is_empty() || !exec_report.converged;
-        self.checkpoint.rescan_pending = self.rescan_required;
-        self.checkpoint.updated_at_epoch_secs = now_epoch_secs();
-        self.persist_checkpoint()?;
-
-        Ok(WatchCycleReport {
-            cycle: self.checkpoint.cycles_completed,
+        );
+        let mut report = WatchCycleReport {
+            cycle: self.checkpoint.cycles_completed.saturating_add(1),
             trigger: trigger.to_string(),
             bounded_rescan_executed,
             queue_overflows: self.checkpoint.queue_overflows_total,
             dropped_events: dropped,
             events_drained: drained,
-            plan_id: exec_report.plan_id,
-            source_snapshot_hash: exec_report.source_snapshot_hash,
-            destination_snapshot_hash_after: exec_report.destination_snapshot_hash_after,
-            bytes_transferred: exec_report.bytes_transferred,
-            conflicts: exec_report.conflicts,
-            converged: exec_report.converged,
-        })
+            plan_id: String::new(),
+            source_snapshot_hash: String::new(),
+            destination_snapshot_hash_after: String::new(),
+            bytes_transferred: 0,
+            conflicts: Vec::new(),
+            converged: false,
+        };
+        match outcome {
+            Ok(done) => {
+                report.plan_id = done.plan_id;
+                report.source_snapshot_hash = done.source_snapshot_hash;
+                report.destination_snapshot_hash_after = done.destination_snapshot_hash_after;
+                report.bytes_transferred = done.bytes_transferred;
+                report.conflicts = done.conflicts;
+                report.converged = done.converged;
+            }
+            // Something changed between the two scans, so nothing was applied.
+            // That is what a watch is for: the next cycle scans again.
+            Err(ReconcileError::StalePlan {
+                observed_plan_id,
+                observed_source_snapshot,
+                observed_destination_snapshot,
+                conflicting_paths,
+                ..
+            }) => {
+                report.plan_id = observed_plan_id;
+                report.source_snapshot_hash = observed_source_snapshot;
+                report.destination_snapshot_hash_after = observed_destination_snapshot;
+                report.conflicts = conflicting_paths
+                    .into_iter()
+                    .map(|path| ReconcileConflict {
+                        path,
+                        kind: "changed_during_scan".to_string(),
+                        detail: "changed between the two scans of this cycle; rescan required"
+                            .to_string(),
+                        expected_sha256: None,
+                        observed_sha256: None,
+                    })
+                    .collect();
+            }
+            Err(err) => return Err(err),
+        }
+
+        self.checkpoint.cycles_completed = report.cycle;
+        self.checkpoint.last_source_snapshot_hash = Some(report.source_snapshot_hash.clone());
+        self.checkpoint.last_destination_snapshot_hash =
+            Some(report.destination_snapshot_hash_after.clone());
+        // If any conflict (e.g. mid-transfer source mutation) occurred, keep rescan armed!
+        self.rescan_required = !report.conflicts.is_empty() || !report.converged;
+        self.checkpoint.rescan_pending = self.rescan_required;
+        self.checkpoint.updated_at_epoch_secs = now_epoch_secs();
+        self.persist_checkpoint()?;
+
+        Ok(report)
     }
 
     /// Run a bounded number of watch polling cycles (for CLI `atp watch`).
@@ -1964,49 +2389,20 @@ impl BoundedDirectoryWatch {
         let Some(ref path) = self.state_file else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|err| ReconcileError::Io {
-                path: parent.display().to_string(),
-                detail: err.to_string(),
-            })?;
-        }
-        let bytes = serde_json::to_vec_pretty(&self.checkpoint).map_err(|err| {
-            ReconcileError::Io {
+        let directory = path.parent().unwrap_or_else(|| Path::new(""));
+        fs::create_dir_all(directory).map_err(|err| io_error(directory, &err))?;
+        let bytes =
+            serde_json::to_vec_pretty(&self.checkpoint).map_err(|err| ReconcileError::Io {
                 path: path.display().to_string(),
                 detail: format!("serialize watch checkpoint: {err}"),
-            }
-        })?;
-        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_file_name(format!(
-            ".atp-watch-state-tmp-{}-{seq}",
-            std::process::id()
-        ));
-        {
-            let mut f = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp)
-                .map_err(|err| ReconcileError::Io {
-                    path: tmp.display().to_string(),
-                    detail: err.to_string(),
-                })?;
-            f.write_all(&bytes).map_err(|err| ReconcileError::Io {
-                path: tmp.display().to_string(),
-                detail: err.to_string(),
             })?;
-            f.sync_all().map_err(|err| ReconcileError::Io {
-                path: tmp.display().to_string(),
-                detail: err.to_string(),
-            })?;
-        }
-        fs::rename(&tmp, path).map_err(|err| {
-            let _ = fs::remove_file(&tmp);
-            ReconcileError::Io {
-                path: path.display().to_string(),
-                detail: err.to_string(),
-            }
-        })?;
-        Ok(())
+        let (staged, mut writer) = StagedFile::create(directory, 0o666)?;
+        writer
+            .write_all(&bytes)
+            .and_then(|()| writer.sync_all())
+            .map_err(|err| io_error(&staged.path, &err))?;
+        drop(writer);
+        staged.publish(path)
     }
 }
 
@@ -2045,4 +2441,676 @@ pub fn resolve_local_directory_target(target: &str) -> Result<PathBuf, Reconcile
         });
     }
     Ok(candidate.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Folders {
+        root: tempfile::TempDir,
+        source: PathBuf,
+        destination: PathBuf,
+    }
+
+    impl Folders {
+        fn new() -> Self {
+            let root = tempfile::tempdir().expect("temporary directory");
+            let source = root.path().join("source");
+            let destination = root.path().join("destination");
+            fs::create_dir(&source).expect("create the source");
+            fs::create_dir(&destination).expect("create the destination");
+            Self {
+                root,
+                source,
+                destination,
+            }
+        }
+
+        fn run(&self, options: ReconcileOptions) -> DirectoryExecutionReport {
+            self.run_with(options, None)
+        }
+
+        /// Runs the plan and checks that the preview has announced every
+        /// conflict, unless a hook changes something during the run.
+        fn run_with(
+            &self,
+            options: ReconcileOptions,
+            hook: Option<&dyn Fn(&str, &Path)>,
+        ) -> DirectoryExecutionReport {
+            let preview = build_bound_plan(&self.source, &self.destination, options)
+                .expect("plan the reconciliation");
+            let report = execute_directory_reconcile(
+                &self.source,
+                &self.destination,
+                options,
+                ExecutePlanOptions {
+                    expected_plan_id: Some(&preview.plan_id),
+                    mid_transfer_hook: hook,
+                },
+            )
+            .expect("run the reconciliation");
+            if hook.is_none() {
+                let announced: Vec<(&str, &str)> = preview
+                    .decisions
+                    .iter()
+                    .filter(|dec| dec.action == "conflict")
+                    .map(|dec| (dec.path.as_str(), dec.reason.as_str()))
+                    .collect();
+                assert_eq!(conflicts(&report), announced);
+            }
+            report
+        }
+    }
+
+    fn put(root: &Path, relative: &str, content: &str) {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create the parents");
+        fs::write(path, content).expect("write a file");
+    }
+
+    fn content(root: &Path, relative: &str) -> Option<String> {
+        fs::read_to_string(root.join(relative)).ok()
+    }
+
+    fn names_in(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(directory)
+            .expect("list a directory")
+            .map(|entry| {
+                let name = entry.expect("directory entry").file_name();
+                name.to_string_lossy().into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn conflicts(report: &DirectoryExecutionReport) -> Vec<(&str, &str)> {
+        report
+            .conflicts
+            .iter()
+            .map(|conflict| (conflict.path.as_str(), conflict.kind.as_str()))
+            .collect()
+    }
+
+    fn conflict_paths(report: &DirectoryExecutionReport) -> Vec<&str> {
+        report
+            .conflicts
+            .iter()
+            .map(|conflict| conflict.path.as_str())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn mode(root: &Path, relative: &str) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        let metadata = fs::metadata(root.join(relative)).expect("metadata");
+        metadata.permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(root: &Path, relative: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(root.join(relative), fs::Permissions::from_mode(mode))
+            .expect("set the permissions");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_written_through_a_symlink_in_the_destination() {
+        for options in [
+            ReconcileOptions::sync(false, false),
+            ReconcileOptions::sync(true, false),
+            ReconcileOptions::mirror(false, false),
+        ] {
+            let folders = Folders::new();
+            let elsewhere = folders.root.path().join("elsewhere");
+            fs::create_dir(&elsewhere).expect("create the link target");
+            std::os::unix::fs::symlink(&elsewhere, folders.destination.join("sub"))
+                .expect("create a symlink");
+            put(&folders.source, "sub/one", "one");
+            put(&folders.source, "sub/inner/two", "two");
+            put(&folders.source, "three", "three");
+
+            let report = folders.run(options);
+
+            assert_eq!(names_in(&elsewhere), Vec::<String>::new());
+            assert_eq!(
+                conflict_paths(&report),
+                ["sub", "sub/inner", "sub/inner/two", "sub/one"]
+            );
+            assert_eq!(
+                fs::read_link(folders.destination.join("sub")).ok(),
+                Some(elsewhere)
+            );
+            assert_eq!(
+                content(&folders.destination, "three").as_deref(),
+                Some("three")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mirror_replaces_the_symlink_and_leaves_its_target_alone() {
+        let folders = Folders::new();
+        let elsewhere = folders.root.path().join("elsewhere");
+        put(&elsewhere, "kept", "kept");
+        std::os::unix::fs::symlink(&elsewhere, folders.destination.join("sub"))
+            .expect("create a symlink");
+        put(&folders.source, "sub/one", "one");
+
+        let report = folders.run(ReconcileOptions::mirror(true, false));
+
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        assert!(report.converged);
+        assert_eq!(names_in(&elsewhere), ["kept"]);
+        assert_eq!(names_in(&folders.destination.join("sub")), ["one"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_becomes_a_symlink_during_the_run_gets_nothing() {
+        let folders = Folders::new();
+        let elsewhere = folders.root.path().join("elsewhere");
+        fs::create_dir(&elsewhere).expect("create the link target");
+        put(&folders.source, "sub/one", "one");
+        put(&folders.source, "sub/two", "two");
+        let sub = folders.destination.join("sub");
+        let moved = folders.root.path().join("moved");
+
+        let report = folders.run_with(
+            ReconcileOptions::sync(false, false),
+            Some(&|relative, _| {
+                if relative == "sub/one" {
+                    fs::rename(&sub, &moved).expect("move the directory away");
+                    std::os::unix::fs::symlink(&elsewhere, &sub).expect("create a symlink");
+                }
+            }),
+        );
+
+        assert_eq!(names_in(&elsewhere), Vec::<String>::new());
+        assert_eq!(
+            conflicts(&report),
+            [
+                ("sub/one", "parent_is_not_a_directory"),
+                ("sub/two", "parent_is_not_a_directory"),
+            ]
+        );
+    }
+
+    #[test]
+    fn roots_inside_each_other_are_refused() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        put(root.path(), "outer/inner/precious", "precious");
+        put(root.path(), "outer-copy/other", "other");
+        let outer = root.path().join("outer");
+        let inner = outer.join("inner");
+        let missing = outer.join("not/there/yet");
+        let detour = outer.join("inner/..");
+
+        for (source, destination) in [
+            (&inner, &outer),
+            (&outer, &inner),
+            (&outer, &outer),
+            (&outer, &missing),
+            (&outer, &detour),
+        ] {
+            for options in [
+                ReconcileOptions::mirror(true, false),
+                ReconcileOptions::sync(true, false),
+            ] {
+                let result = execute_directory_reconcile(
+                    source,
+                    destination,
+                    options,
+                    ExecutePlanOptions::default(),
+                );
+                assert!(
+                    matches!(result, Err(ReconcileError::InvalidArgument { .. })),
+                    "{} -> {}: {result:?}",
+                    source.display(),
+                    destination.display()
+                );
+            }
+        }
+        assert_eq!(content(&inner, "precious").as_deref(), Some("precious"));
+        assert_eq!(names_in(&outer), ["inner"]);
+
+        // A common beginning of the names does not make one contain the other.
+        build_bound_plan(
+            &outer,
+            &root.path().join("outer-copy"),
+            ReconcileOptions::sync(false, true),
+        )
+        .expect("two separate directories");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_behind_a_symlink_is_recognized() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        put(root.path(), "outer/inner/precious", "precious");
+        let outer = root.path().join("outer");
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&outer, &alias).expect("create a symlink");
+
+        let result = build_bound_plan(
+            &outer.join("inner"),
+            &alias,
+            ReconcileOptions::mirror(true, false),
+        );
+
+        assert!(
+            matches!(result, Err(ReconcileError::InvalidArgument { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_entry_is_not_more_open_than_its_source() {
+        let folders = Folders::new();
+        put(&folders.source, "secrets/key", "key");
+        put(&folders.source, "tool", "tool");
+        set_mode(&folders.source, "secrets/key", 0o600);
+        set_mode(&folders.source, "secrets", 0o700);
+        set_mode(&folders.source, "tool", 0o755);
+
+        folders.run(ReconcileOptions::sync(false, false));
+
+        assert_eq!(mode(&folders.destination, "secrets/key"), 0o600);
+        assert_eq!(mode(&folders.destination, "secrets"), 0o700);
+        // The umask may take bits from the others, but not from the owner.
+        assert_eq!(mode(&folders.destination, "tool") & 0o700, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_keeps_the_permissions_of_the_destination() {
+        let folders = Folders::new();
+        for (relative, bits) in [("private", 0o600), ("tool", 0o755), ("read-only", 0o444)] {
+            put(&folders.source, relative, "new");
+            set_mode(&folders.source, relative, 0o644);
+            put(&folders.destination, relative, "old");
+            set_mode(&folders.destination, relative, bits);
+        }
+
+        let report = folders.run(ReconcileOptions::sync(true, false));
+
+        assert_eq!(report.files_updated, 3);
+        for (relative, bits) in [("private", 0o600), ("tool", 0o755), ("read-only", 0o444)] {
+            assert_eq!(
+                content(&folders.destination, relative).as_deref(),
+                Some("new")
+            );
+            assert_eq!(mode(&folders.destination, relative), bits, "{relative}");
+        }
+    }
+
+    #[test]
+    fn a_directory_gives_way_to_a_file_entry_by_entry() {
+        let folders = Folders::new();
+        put(&folders.source, "place", "file");
+        put(&folders.destination, "place/one", "one");
+        put(&folders.destination, "place/inner/two", "two");
+
+        let report = folders.run(ReconcileOptions::mirror(true, false));
+
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        assert!(report.converged);
+        assert_eq!(
+            content(&folders.destination, "place").as_deref(),
+            Some("file")
+        );
+        assert_eq!(report.entries_deleted, 3);
+    }
+
+    #[test]
+    fn a_directory_with_something_new_in_it_stays() {
+        let folders = Folders::new();
+        put(&folders.source, "first", "first");
+        put(&folders.source, "place", "file");
+        put(&folders.destination, "place/old", "old");
+        let destination = folders.destination.clone();
+
+        let report = folders.run_with(
+            ReconcileOptions::mirror(true, false),
+            Some(&|relative, _| {
+                if relative == "first" {
+                    put(&destination, "place/new", "new");
+                }
+            }),
+        );
+
+        assert_eq!(conflicts(&report), [("place", "directory_not_empty")]);
+        assert_eq!(names_in(&folders.destination.join("place")), ["new"]);
+        assert_eq!(
+            content(&folders.destination, "place/new").as_deref(),
+            Some("new")
+        );
+    }
+
+    #[test]
+    fn a_file_that_appears_or_changes_during_the_copy_stays() {
+        let folders = Folders::new();
+        put(&folders.source, "created", "source");
+        put(&folders.source, "updated", "source");
+        put(&folders.destination, "updated", "before");
+        let destination = folders.destination.clone();
+
+        let report = folders.run_with(
+            ReconcileOptions::sync(true, false),
+            Some(&|relative, _| put(&destination, relative, "someone else")),
+        );
+
+        assert_eq!(
+            conflicts(&report),
+            [
+                ("created", "destination_appeared"),
+                ("updated", "destination_changed_before_update"),
+            ]
+        );
+        assert_eq!(names_in(&folders.destination), ["created", "updated"]);
+        for relative in ["created", "updated"] {
+            assert_eq!(
+                content(&folders.destination, relative).as_deref(),
+                Some("someone else")
+            );
+        }
+    }
+
+    #[test]
+    fn a_mirror_keeps_what_changed_after_the_plan() {
+        let folders = Folders::new();
+        put(&folders.source, "first", "first");
+        put(&folders.destination, "changed", "before");
+        put(&folders.destination, "obsolete", "obsolete");
+        let destination = folders.destination.clone();
+
+        let report = folders.run_with(
+            ReconcileOptions::mirror(true, false),
+            Some(&|_, _| put(&destination, "changed", "after")),
+        );
+
+        assert_eq!(conflicts(&report), [("changed", "stale_delete_conflict")]);
+        assert_eq!(names_in(&folders.destination), ["changed", "first"]);
+        assert_eq!(
+            content(&folders.destination, "changed").as_deref(),
+            Some("after")
+        );
+    }
+
+    #[test]
+    fn a_file_in_place_of_a_directory_does_not_end_the_run() {
+        for options in [
+            ReconcileOptions::sync(true, false),
+            ReconcileOptions::mirror(false, false),
+        ] {
+            let folders = Folders::new();
+            put(&folders.source, "place/one", "one");
+            put(&folders.source, "place/inner/two", "two");
+            put(&folders.source, "zebra", "zebra");
+            put(&folders.destination, "place", "file");
+
+            let report = folders.run(options);
+
+            assert_eq!(
+                conflict_paths(&report),
+                ["place", "place/inner", "place/inner/two", "place/one"]
+            );
+            assert_eq!(
+                content(&folders.destination, "place").as_deref(),
+                Some("file")
+            );
+            assert_eq!(
+                content(&folders.destination, "zebra").as_deref(),
+                Some("zebra")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_or_a_colon_is_a_part_of_the_name() {
+        let folders = Folders::new();
+        for relative in ["back\\slash", "c:olon", "dir\\ectory/file"] {
+            put(&folders.source, relative, relative);
+        }
+
+        let report = folders.run(ReconcileOptions::sync(false, false));
+
+        assert!(report.converged);
+        assert_eq!(
+            names_in(&folders.destination),
+            ["back\\slash", "c:olon", "dir\\ectory"]
+        );
+        for relative in ["back\\slash", "c:olon", "dir\\ectory/file"] {
+            assert_eq!(
+                content(&folders.destination, relative).as_deref(),
+                Some(relative)
+            );
+        }
+    }
+
+    #[test]
+    fn leftovers_of_a_process_with_the_same_id_do_not_stop_a_run() {
+        let folders = Folders::new();
+        put(&folders.source, "file", "file");
+        let next = STAGING_SEQ.load(Ordering::Relaxed);
+        for seq in next..next + 512 {
+            let leftover = format!(".atp-reconcile-tmp-{}-{seq}", std::process::id());
+            put(&folders.destination, &leftover, "leftover");
+        }
+
+        folders.run(ReconcileOptions::sync(false, false));
+
+        assert_eq!(
+            content(&folders.destination, "file").as_deref(),
+            Some("file")
+        );
+        assert_eq!(names_in(&folders.destination).len(), 513);
+    }
+
+    #[test]
+    fn leftovers_do_not_stop_the_checkpoint_of_a_watch() {
+        let folders = Folders::new();
+        let state = folders.root.path().join("state");
+        let next = STAGING_SEQ.load(Ordering::Relaxed);
+        for seq in next..next + 512 {
+            for prefix in [".atp-reconcile-tmp-", ".atp-watch-state-tmp-"] {
+                let leftover = format!("{prefix}{}-{seq}", std::process::id());
+                put(&state, &leftover, "leftover");
+            }
+        }
+        let mut watch = BoundedDirectoryWatch::open(
+            folders.source.clone(),
+            folders.destination.clone(),
+            ReconcileOptions::sync(false, false),
+            4,
+            Some(state.join("watch.json")),
+        )
+        .expect("open the watch");
+
+        watch.run_cycle(None).expect("first cycle");
+
+        let saved = content(&state, "watch.json").expect("checkpoint");
+        let saved: WatchCheckpointState = serde_json::from_str(&saved).expect("valid checkpoint");
+        assert_eq!(&saved, watch.checkpoint());
+        assert_eq!(names_in(&state).len(), 1025);
+    }
+
+    #[test]
+    fn a_watch_outlives_changes_during_its_scans() {
+        let folders = Folders::new();
+        put(&folders.source, "steady", "steady");
+        let mut watch = BoundedDirectoryWatch::open(
+            folders.source.clone(),
+            folders.destination.clone(),
+            ReconcileOptions::sync(true, false),
+            4,
+            None,
+        )
+        .expect("open the watch");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+
+        let outcome = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut version = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    version += 1;
+                    put(&folders.source, "draft", &version.to_string());
+                    fs::rename(folders.source.join("draft"), folders.source.join("live"))
+                        .expect("publish a version");
+                }
+            });
+            let outcome = (0..20).try_for_each(|_| watch.run_cycle(None).map(drop));
+            stop.store(true, Ordering::Relaxed);
+            outcome
+        });
+
+        assert_eq!(outcome, Ok(()));
+        let last = watch.run_cycle(None).expect("cycle after the last change");
+        assert!(last.converged, "{:?}", last.conflicts);
+        assert_eq!(last.cycle, 21);
+        assert_eq!(
+            content(&folders.destination, "live"),
+            content(&folders.source, "live")
+        );
+        assert_eq!(
+            content(&folders.destination, "steady").as_deref(),
+            Some("steady")
+        );
+    }
+
+    #[test]
+    fn a_state_file_inside_a_watched_directory_is_refused() {
+        let folders = Folders::new();
+        for state in [
+            folders.source.join("watch.json"),
+            folders.destination.join("not/there/yet/watch.json"),
+        ] {
+            let result = BoundedDirectoryWatch::open(
+                folders.source.clone(),
+                folders.destination.clone(),
+                ReconcileOptions::sync(false, false),
+                4,
+                Some(state),
+            );
+            assert!(matches!(
+                result,
+                Err(ReconcileError::InvalidArgument { .. })
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_file_that_becomes_a_directory_leaves_no_temporary_file() {
+        let folders = Folders::new();
+        put(&folders.source, "first", "first");
+        put(&folders.source, "second", "second");
+        let second = folders.source.join("second");
+        let moved = folders.root.path().join("moved");
+
+        let report = folders.run_with(
+            ReconcileOptions::sync(false, false),
+            Some(&|relative, _| {
+                if relative == "first" {
+                    fs::rename(&second, &moved).expect("move the file away");
+                    fs::create_dir(&second).expect("create a directory");
+                }
+            }),
+        );
+
+        assert_eq!(
+            conflicts(&report),
+            [("second", "mid_transfer_source_mutation")]
+        );
+        assert_eq!(names_in(&folders.destination), ["first"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_that_differ_only_in_case_are_no_conflict() {
+        let files = [
+            ("Makefile", "one"),
+            ("makefile", "two"),
+            ("Src/file", "three"),
+            ("src/file", "four"),
+        ];
+        for options in [
+            ReconcileOptions::sync(false, false),
+            ReconcileOptions::mirror(true, false),
+        ] {
+            let folders = Folders::new();
+            for (relative, text) in files {
+                put(&folders.source, relative, text);
+            }
+
+            let first = folders.run(options);
+            let second = folders.run(options);
+
+            for report in [&first, &second] {
+                assert_eq!(conflicts(report), Vec::<(&str, &str)>::new());
+                assert!(report.converged);
+            }
+            assert_eq!(first.files_created, files.len());
+            assert_eq!(second.bytes_transferred, 0);
+            for (relative, text) in files {
+                assert_eq!(
+                    content(&folders.destination, relative).as_deref(),
+                    Some(text)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_directory_tells_whether_its_filesystem_ignores_case() {
+        let folders = Folders::new();
+        put(&folders.destination, "probe", "probe");
+        let expected = folders.destination.join("PROBE").exists();
+
+        assert_eq!(ignores_case(&folders.destination), expected);
+        assert_eq!(
+            ignores_case(&folders.destination.join("123/not-yet")),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_rename_does_not_overwrite_what_appeared_at_its_target() {
+        let folders = Folders::new();
+        put(&folders.source, "after", "moved");
+        put(&folders.destination, "before", "moved");
+        let bounds = ReconcileBounds::default();
+        let source = capture_directory_snapshot(&folders.source, &bounds, false)
+            .expect("snapshot of the source");
+        let destination = capture_directory_snapshot(&folders.destination, &bounds, true)
+            .expect("snapshot of the destination");
+        let plan = plan_from_snapshots(
+            source,
+            destination.clone(),
+            ReconcileOptions::sync(false, false),
+        )
+        .expect("plan the reconciliation");
+        assert_eq!(plan.counts.rename, 1);
+        put(&folders.destination, "after", "someone else");
+
+        let mut run = PlanRun::new(&plan, &destination, bounds.max_file_bytes, None);
+        run.rename_files().expect("rename phase");
+
+        assert_eq!(run.files_renamed, 0);
+        assert_eq!(run.conflicts.len(), 1);
+        assert_eq!(run.conflicts[0].kind, "destination_appeared");
+        assert_eq!(
+            content(&folders.destination, "after").as_deref(),
+            Some("someone else")
+        );
+        assert_eq!(
+            content(&folders.destination, "before").as_deref(),
+            Some("moved")
+        );
+    }
 }
