@@ -1,5 +1,7 @@
-// Run with Node 24+ and its native Web Storage implementation; no dependencies
-// or browser/backend substitutes are required:
+// Run with Node 24 or 25 and its native Web Storage implementation; no dependencies
+// or browser/backend substitutes are required. Node 26 removed the switch
+// --experimental-transform-types, and without it Node refuses the constructor
+// parameter properties in packages/browser/src/index.ts:
 // node --experimental-transform-types --experimental-webstorage \
 //   --localstorage-file=/tmp/asupersync-storage-recovery.sqlite \
 //   tests/fixtures/vite-vanilla-consumer/scripts/check-storage-recovery.mjs
