@@ -1086,7 +1086,7 @@ fn e2e_feature_confusion_is_rejected_on_client_finish() {
     assert_eq!(error.code(), "feature_confusion");
 }
 
-#[cfg(feature = "tls")]
+#[cfg(feature = "tls-ring")]
 mod extension_wire {
     use super::{grant, peer, policy};
     use asupersync::bytes::BytesMut;

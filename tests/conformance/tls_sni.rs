@@ -13,7 +13,7 @@
 //! RFC 6066 also forbids to resume a session under another name. That has no
 //! test here: the client of rustls keeps its sessions by name.
 
-#[cfg(feature = "tls")]
+#[cfg(feature = "tls-ring")]
 mod tls_sni_tests {
     use super::super::tls_key_share::tls_key_share_tests::{
         Answer, CERT_PEM, ILLEGAL_PARAMETER, KEY_PEM, acceptor, answer, answer_of_default_server,

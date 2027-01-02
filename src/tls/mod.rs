@@ -103,7 +103,7 @@ mod io_context;
 mod stream;
 mod types;
 
-#[cfg(all(test, feature = "tls"))]
+#[cfg(all(test, feature = "tls-ring"))]
 mod record_conformance_tests;
 
 #[cfg(any(test, feature = "tls"))]

@@ -84,7 +84,7 @@
         "pub struct QpackContext",
         "pub struct QpackDynamicTable",
         "qpack_dynamic_decode_resolves_relative_index_with_nonzero_ric",
-        "qpack_conformance_dynamic_table_lru_eviction"
+        "qpack_conformance_dynamic_table_fifo_eviction"
       ]
     },
     {

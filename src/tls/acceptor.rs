@@ -1796,6 +1796,7 @@ impl TlsAcceptorBuilder {
     }
 }
 
-#[cfg(test)]
+// The TLS tests need the ring provider. `tls-core` alone has the code without it.
+#[cfg(all(test, any(feature = "tls-ring", not(feature = "tls"))))]
 #[path = "acceptor_inline_tests.rs"]
 mod tests;

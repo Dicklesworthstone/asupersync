@@ -14,7 +14,7 @@
 #[macro_use]
 mod common;
 
-#[cfg(feature = "tls")]
+#[cfg(feature = "tls-ring")]
 mod tls_metamorphic_tests {
     use crate::common::init_test_logging;
     use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -707,7 +707,7 @@ It6qWiG3ZDpTxF0+VzavjqDm
     }
 }
 
-#[cfg(not(feature = "tls"))]
+#[cfg(not(feature = "tls-ring"))]
 mod tls_disabled_tests {
     // Feature marker test for when TLS is disabled
     #[test]

@@ -14,7 +14,7 @@
 //! Resumption behind a HelloRetryRequest is in `tls_0rtt_replay_rfc8446.rs`.
 //! A client that offers only `psk_ke` is not covered: rustls has no such client.
 
-#[cfg(feature = "tls")]
+#[cfg(feature = "tls-ring")]
 pub mod tls_key_share_tests {
     use asupersync::tls::{
         Certificate, CertificateChain, PrivateKey, TlsAcceptorBuilder, TlsConnectorBuilder,
