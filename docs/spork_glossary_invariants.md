@@ -561,9 +561,10 @@ SAFE_TEST_ID=$(printf '%s' "$TEST_ID" | sed 's/[^[:alnum:]]/_/g')
 jq '{scenario_id,seed,schema_version,config_hash,trace_fingerprint,trace_file,input_file}' \
   "$ART/$SAFE_TEST_ID/repro_manifest.json"
 
-# (2) Re-run exactly with same seed + artifact dir
+# (2) Re-run exactly with same seed + artifact dir. A test with #[lab_test] takes the seed
+# from the variable; any other has it in its source, and the variable changes nothing there.
 SEED=$(jq -r '.seed' "$ART/$SAFE_TEST_ID/repro_manifest.json")
-rch exec -- env ASUPERSYNC_SEED="$SEED" ASUPERSYNC_TEST_ARTIFACTS_DIR="$ART" CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_spork_glossary_docs cargo test "$TEST_ID" -- --nocapture
+rch exec -- env ASUPERSYNC_LAB_TEST_SEED="$SEED" ASUPERSYNC_TEST_ARTIFACTS_DIR="$ART" CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_spork_glossary_docs cargo test "$TEST_ID" -- --nocapture
 
 # (3) Verify trace + inspect divergence
 TRACE_FILE=$(jq -r '.trace_file // "trace.async"' "$ART/$SAFE_TEST_ID/repro_manifest.json")
@@ -672,7 +673,7 @@ br update <bd-id> --status in_progress --assignee <agent-name>
 # thread_id: <bd-id>
 
 # 3) Reproduce deterministically (see Section 7.2)
-rch exec -- env ASUPERSYNC_SEED=<seed> ASUPERSYNC_TEST_ARTIFACTS_DIR=target/test-artifacts CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_spork_glossary_docs cargo test <test_id> -- --nocapture
+rch exec -- env ASUPERSYNC_LAB_TEST_SEED=<seed> ASUPERSYNC_TEST_ARTIFACTS_DIR=target/test-artifacts CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_spork_glossary_docs cargo test <test_id> -- --nocapture
 ```
 
 Minimum start message fields:

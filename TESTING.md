@@ -682,7 +682,7 @@ Sample `repro_manifest.json`:
   "invariant_ids": ["losers_drained", "no_obligation_leaks"],
   "seed": 57005,
   "trace_fingerprint": "trace_fp_v1",
-  "replay_command": "RCH_REQUIRE_REMOTE=1 rch exec -- env ASUPERSYNC_SEED=0xDEAD CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_repro_manifest cargo test --test cancellation_conformance --features test-internals -- --nocapture",
+  "replay_command": "RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_repro_manifest cargo test --test cancellation_conformance --features test-internals -- --nocapture",
   "failure_class": "assertion_failure",
   "artifact_paths": [
     "target/test-artifacts/cancellation_conformance/event_log.txt",

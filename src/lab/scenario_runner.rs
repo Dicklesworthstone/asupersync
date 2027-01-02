@@ -181,7 +181,7 @@
 //! ```
 
 use super::config::LabConfig;
-use super::dual_run::{DualRunScenarioIdentity, ReplayMetadata, SeedLineageRecord};
+use super::dual_run::{DualRunScenarioIdentity, ReplayMetadata, SeedLineageRecord, repeat_command};
 use super::exact_explorer::{
     ExactScheduleCheckpoint, ExactScheduleCheckpointError, ExactScheduleCheckpointLimits,
     ExactScheduleConfigError, ExactScheduleExplorer, ExactScheduleLimits, ExactScheduleProgress,
@@ -5427,10 +5427,7 @@ impl ScenarioRunner {
                 lab_report.trace_certificate.schedule_hash,
                 lab_report.steps_total,
             )
-            .with_repro_command(format!(
-                "ASUPERSYNC_SEED=0x{:X} rch exec -- cargo test {} -- --nocapture",
-                lab_report.seed, identity.scenario_id
-            ))
+            .with_repro_command(repeat_command(lab_report.seed, &identity.scenario_id))
     }
 
     fn validation_error(scenario: &Scenario, errors: Vec<ValidationError>) -> ScenarioRunnerError {

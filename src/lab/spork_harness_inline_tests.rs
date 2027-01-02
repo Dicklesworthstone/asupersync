@@ -229,6 +229,14 @@ fn scenario_runner_preserves_configured_dual_run_surface_metadata() {
         "cancel.race.v1"
     );
     assert_eq!(result.seed_lineage.seed_lineage_id, "seed.cancel.race.v1");
+    let command = format!(
+        "cargo test <the test that runs cancel.race with seed 0x{:X}> -- --nocapture",
+        result.config.seed
+    );
+    assert_eq!(
+        result.replay_metadata.repro_command.as_deref(),
+        Some(command.as_str())
+    );
 
     crate::test_complete!("scenario_runner_preserves_configured_dual_run_surface_metadata");
 }

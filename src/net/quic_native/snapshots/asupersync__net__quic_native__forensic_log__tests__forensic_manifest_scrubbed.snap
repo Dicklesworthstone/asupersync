@@ -53,7 +53,7 @@ expression: |-
     }
   ],
   "passed": true,
-  "replay_command": "ASUPERSYNC_SEED=0x1234 cargo test forensic_manifest_snapshot_scrubbed -- --nocapture",
+  "replay_command": "cargo test forensic_manifest_snapshot_scrubbed -- --nocapture",
   "scenario_id": "QH3-SNAP-MANIFEST",
   "seed": "0x0000000000001234",
   "trace_fingerprint": "[TRACE_FINGERPRINT]"

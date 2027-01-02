@@ -275,7 +275,7 @@ fn assert_report_matches_fixture(path: &str, fixture: &Value) -> Value {
         report["repro_command"]
             .as_str()
             .expect("repro command")
-            .starts_with("rch exec -- env ASUPERSYNC_SEED=")
+            .starts_with("cargo test <the test that runs ")
     );
 
     report

@@ -187,7 +187,7 @@ expression: golden
         "run_index": 0,
         "runtime_kind": "lab"
       },
-      "repro_command": "ASUPERSYNC_SEED=0x2A rch exec -- cargo test scenario-runner-report-faulted -- --nocapture",
+      "repro_command": "cargo test <the test that runs scenario-runner-report-faulted with seed 0x2A> -- --nocapture",
       "schedule_hash": 0,
       "seed_plan": {
         "canonical_seed": 42,
@@ -388,7 +388,7 @@ expression: golden
         "run_index": 0,
         "runtime_kind": "lab"
       },
-      "repro_command": "ASUPERSYNC_SEED=0x2A rch exec -- cargo test scenario-runner-report-happy -- --nocapture",
+      "repro_command": "cargo test <the test that runs scenario-runner-report-happy with seed 0x2A> -- --nocapture",
       "schedule_hash": 0,
       "seed_plan": {
         "canonical_seed": 42,

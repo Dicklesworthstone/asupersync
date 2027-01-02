@@ -854,7 +854,7 @@ impl CrashPackBuilder {
 /// An environment variable required for deterministic replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayEnvVar {
-    /// Variable name (e.g., `ASUPERSYNC_SEED`).
+    /// Variable name (e.g., `ASUPERSYNC_LAB_TEST_SEED`).
     pub key: String,
     /// Variable value.
     pub value: String,

@@ -719,8 +719,8 @@ fn test_repro_manifest_from_context() {
     assert_eq!(manifest.failure_class, FAILURE_CLASS_ASSERTION_FAILURE);
     assert_eq!(
         manifest.replay_command,
-        "rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_test_logging_obligation_leak ASUPERSYNC_SEED=0x2A cargo test obligation_leak -- --nocapture",
-        "default replay command should be deterministic and target-dir qualified"
+        "cargo test <the test that runs obligation_leak with seed 0x2A> -- --nocapture",
+        "no test is called obligation_leak, so the name stays open"
     );
     assert!(
         !manifest.replay_command.contains("rch exec -- cargo test"),
@@ -729,6 +729,47 @@ fn test_repro_manifest_from_context() {
     assert!(!manifest.trace_fingerprint.is_empty());
     assert!(!manifest.passed);
     crate::test_complete!("test_repro_manifest_from_context");
+}
+
+/// A manifest that is made in the test after which it is called names a command that runs this test
+/// and no other one.
+#[test]
+fn a_manifest_names_the_test_that_made_it() {
+    init_test("a_manifest_names_the_test_that_made_it");
+    let id = "a_manifest_names_the_test_that_made_it";
+    let (_program, module) = module_path!().split_once("::").expect("a module");
+    let path = format!("{module}::{id}");
+    // With one test at a time the test harness runs a test on the main thread, so this one takes
+    // a thread with the name that it would have.
+    let command = |thread: &str| {
+        std::thread::Builder::new()
+            .name(thread.to_owned())
+            .spawn(move || ReproManifest::new(42, id, false).replay_command)
+            .expect("a thread")
+            .join()
+            .expect("a command")
+    };
+    assert_eq!(
+        command(&path),
+        format!("cargo test {path} -- --exact --nocapture")
+    );
+    assert_eq!(
+        command("main"),
+        format!("cargo test <the test that runs {id} with seed 0x2A> -- --nocapture")
+    );
+    let matched = std::process::Command::new(std::env::current_exe().expect("this program"))
+        .args([path.as_str(), "--exact", "--list"])
+        .output()
+        .expect("list the tests");
+    let matched = String::from_utf8_lossy(&matched.stdout);
+    assert_eq!(
+        matched
+            .lines()
+            .filter(|line| line.ends_with(": test"))
+            .collect::<Vec<_>>(),
+        [format!("{path}: test")]
+    );
+    crate::test_complete!("a_manifest_names_the_test_that_made_it");
 }
 
 #[test]
@@ -1052,21 +1093,9 @@ fn test_harness_repro_manifest_on_failure() {
         FAILURE_CLASS_ASSERTION_FAILURE,
         manifest.failure_class
     );
-    crate::assert_with_log!(
-            manifest.replay_command.contains(
-                "rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_test_logging_harness_failure_test ASUPERSYNC_SEED=0xF00D cargo test harness_failure_test -- --nocapture"
-            ),
-            "replay command populated",
-            true,
-            manifest.replay_command.contains(
-                "rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_test_logging_harness_failure_test ASUPERSYNC_SEED=0xF00D cargo test harness_failure_test -- --nocapture"
-            )
-        );
-    crate::assert_with_log!(
-        !manifest.replay_command.contains("rch exec -- cargo test"),
-        "replay command target-dir qualified",
-        true,
-        manifest.replay_command
+    assert_eq!(
+        manifest.replay_command,
+        "cargo test <the test that runs harness_failure_test with seed 0xF00D> -- --nocapture"
     );
     crate::test_complete!("test_harness_repro_manifest_on_failure");
 }

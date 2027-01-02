@@ -265,7 +265,7 @@ fn semantic_equivalence_pilot_emits_pass_transcript() {
         transcript["minimized_replay_handle"]["repro_command"]
             .as_str()
             .unwrap()
-            .starts_with("rch exec -- env ASUPERSYNC_SEED=")
+            .starts_with("cargo test <the test that runs ")
     );
 }
 

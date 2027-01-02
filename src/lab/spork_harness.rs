@@ -24,7 +24,9 @@
 use crate::app::{AppHandle, AppSpec, AppStartError, AppStopError};
 use crate::cx::Cx;
 use crate::lab::config::LabConfig;
-use crate::lab::dual_run::{DualRunScenarioIdentity, ReplayMetadata, SeedLineageRecord};
+use crate::lab::dual_run::{
+    DualRunScenarioIdentity, ReplayMetadata, SeedLineageRecord, repeat_command,
+};
 use crate::lab::runtime::{HarnessAttachmentRef, LabRuntime, SporkHarnessReport};
 use crate::types::{Budget, TaskId};
 use std::collections::BTreeMap;
@@ -534,10 +536,7 @@ impl SporkScenarioResult {
                 report.run.trace_certificate.schedule_hash,
                 report.run.steps_total,
             )
-            .with_repro_command(format!(
-                "ASUPERSYNC_SEED=0x{:X} rch exec -- cargo test {} -- --nocapture",
-                config.seed, scenario.id
-            ));
+            .with_repro_command(repeat_command(config.seed, &scenario.id));
         if let Some(crashpack_path) = report.crashpack_path() {
             replay_metadata = replay_metadata.with_artifact_path(crashpack_path.to_string());
         }

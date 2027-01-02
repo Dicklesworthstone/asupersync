@@ -285,11 +285,40 @@ fn replay_metadata_default_repro_command() {
     let family = ScenarioFamilyId::new("cancel.race", "surface", "v1");
     let plan = SeedPlan::inherit(0xDEAD, "lineage");
     let meta = ReplayMetadata::for_lab(family, &plan);
-    let cmd = meta.default_repro_command();
-    assert!(cmd.contains("rch exec -- env ASUPERSYNC_SEED=0xDEAD"));
-    assert!(cmd.contains("0xDEAD"));
-    assert!(cmd.contains("cancel.race"));
+    assert_eq!(
+        meta.default_repro_command(),
+        "cargo test <the test that runs cancel.race with seed 0xDEAD> -- --nocapture"
+    );
     crate::test_complete!("replay_metadata_default_repro_command");
+}
+
+/// Whoever pastes the text as it is must not get a green run of no test. Here `cargo` and `rch`
+/// only say that they were called.
+#[cfg(unix)]
+#[test]
+fn a_shell_refuses_a_repro_command_without_the_name_of_the_test() {
+    init_test("a_shell_refuses_a_repro_command_without_the_name_of_the_test");
+    let paste = |command: &str| {
+        let script = format!("cargo() {{ echo called; }}\nrch() {{ echo called; }}\n{command}\n");
+        let shell = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .current_dir(std::env::temp_dir())
+            .output()
+            .expect("run a shell");
+        let called = String::from_utf8_lossy(&shell.stdout).contains("called");
+        (called, shell.status.success())
+    };
+
+    let family = ScenarioFamilyId::new("cancel.race", "surface", "v1");
+    let meta = ReplayMetadata::for_lab(family, &SeedPlan::inherit(0xDEAD, "lineage"));
+    assert_eq!(paste(&meta.default_repro_command()), (false, false));
+
+    let finding = promote_fuzz_finding(&make_test_fuzz_finding(42), "drain", "v1");
+    assert_eq!(paste(&finding.repro_command()), (false, false));
+
+    // With a name filled in, it is an ordinary command.
+    assert_eq!(paste("cargo test some_test -- --nocapture"), (true, true));
+    crate::test_complete!("a_shell_refuses_a_repro_command_without_the_name_of_the_test");
 }
 
 #[test]
@@ -2708,10 +2737,13 @@ fn promote_fuzz_finding_repro_command() {
     init_test("promote_fuzz_finding_repro_command");
     let finding = make_test_fuzz_finding(42);
     let promoted = promote_fuzz_finding(&finding, "drain", "v1");
-    let cmd = promoted.repro_command();
-    assert!(cmd.contains("rch exec -- env ASUPERSYNC_SEED="));
-    assert!(cmd.contains("ASUPERSYNC_SEED"));
-    assert!(cmd.contains("cargo test"));
+    assert_eq!(
+        promoted.repro_command(),
+        format!(
+            "cargo test <the test that runs {} with seed 0x{:X}> -- --nocapture",
+            promoted.identity.scenario_id, promoted.replay_seed
+        )
+    );
     crate::test_complete!("promote_fuzz_finding_repro_command");
 }
 
@@ -3043,10 +3075,12 @@ fn promoted_exploration_scenario_replay_metadata_includes_artifact_and_repro() {
         metadata.artifact_path.as_deref(),
         Some("/tmp/dpor/report.json")
     );
-    assert_eq!(
-        metadata.repro_command.as_deref(),
-        Some(promoted.repro_command().as_str())
+    let command = format!(
+        "cargo test <the test that runs {} with seed 0x{:X}> -- --nocapture",
+        promoted.identity.scenario_id, promoted.replay_seed
     );
+    assert_eq!(metadata.repro_command.as_deref(), Some(command.as_str()));
+    assert_eq!(promoted.repro_command(), command);
     crate::test_complete!(
         "promoted_exploration_scenario_replay_metadata_includes_artifact_and_repro"
     );

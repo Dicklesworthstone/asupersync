@@ -457,8 +457,9 @@ delivery, registry races, or shutdown system messages.
 ### 7.2 Command Sequence
 
 ```bash
-# Reproduce the exact run
-rch exec -- env ASUPERSYNC_SEED=<seed> ASUPERSYNC_TEST_ARTIFACTS_DIR=target/test-artifacts \
+# Reproduce the exact run. A test with #[lab_test] takes the seed from the variable;
+# any other has it in its source, and the variable changes nothing there.
+rch exec -- env ASUPERSYNC_LAB_TEST_SEED=<seed> ASUPERSYNC_TEST_ARTIFACTS_DIR=target/test-artifacts \
   CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_spork_docs cargo test <test_id> -- --nocapture
 
 # Verify trace format + ordering-related integrity

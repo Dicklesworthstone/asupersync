@@ -480,8 +480,9 @@ Where `H` is a stable 64-bit hash (e.g., SplitMix64 or xxhash64) and
 1. **Explicit seed wins**: if a test specifies a seed, use it.
 2. **Environment override**: tests with `#[lab_test]` or `#[explore_seeds]` take
    `ASUPERSYNC_LAB_TEST_SEED`, and there it wins over the seed in the source. Other
-   tests take none. Some reports print a command that sets `ASUPERSYNC_SEED`. No
-   test reads that variable yet (asupersync-bi2462.357).
+   tests take none: for another seed, change it in the source. A report that does not
+   know its test leaves the name open:
+   `cargo test <the test that runs cancel.race with seed 0x2A> -- --nocapture`.
 3. **Fallback**: a constant seed (e.g., `0x_1234_5678_9abc_def0`) for local runs.
 
 **Logging requirement** (unit + integration + E2E):
@@ -561,7 +562,7 @@ In CI, the D4 matrix gate enforces the privacy policy contract:
   "invariant": "request_drain_finalize",
   "trace_file": "trace.async",
   "input_file": "inputs.bin",
-  "env_snapshot": [["ASUPERSYNC_SEED","42"]],
+  "env_snapshot": [["ASUPERSYNC_LAB_TEST_SEED","42"]],
   "phases_executed": ["setup","run","assertions"],
   "failure_reason": "cancelled completions count mismatch"
 }
@@ -655,9 +656,10 @@ failure without guesswork.
 - `inputs.bin` (if the failure depends on input bytes)
 
 **Fast local repro workflow:**
-1. Read `seed` + `test_id` from `repro_manifest.json` or the failure summary.
-2. Re-run through `rch`:
-   `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_replay_debugging_repro ASUPERSYNC_SEED=<seed> ASUPERSYNC_TEST_ARTIFACTS_DIR=target/test-artifacts cargo test <test_id> -- --nocapture`
+1. Read `seed`, `scenario_id` and `replay_command` from `repro_manifest.json`.
+2. Re-run the test through `rch`. One with `#[lab_test]` takes the seed from the
+   variable. Any other has it in its source, and the variable changes nothing there:
+   `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_replay_debugging_repro ASUPERSYNC_LAB_TEST_SEED=<seed> ASUPERSYNC_TEST_ARTIFACTS_DIR=target/test-artifacts cargo test <test_id> -- --nocapture`
 3. Inspect trace artifacts (if present):
    `rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_replay_debugging_repro cargo run --features cli --bin asupersync -- trace info <trace.async>`
 4. If two traces differ, use:

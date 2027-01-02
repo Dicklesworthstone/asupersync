@@ -212,7 +212,7 @@
       "seed": { "type": "u64", "description": "Root seed in hex." },
       "config_hash": { "type": "string", "description": "FNV-1a hash of NativeQuicConnectionConfig serialized." },
       "trace_fingerprint": { "type": "string", "description": "Deterministic hash of event timeline." },
-      "replay_command": { "type": "string", "description": "Shell command: ASUPERSYNC_SEED=0x{SEED:X} cargo test {test_function} -- --nocapture" },
+      "replay_command": { "type": "string", "description": "Shell command: cargo test {test_function} -- --nocapture. The seed is in its own field; the test takes none from outside." },
       "failure_class": { "type": "string", "enum": ["passed", "assertion_failure", "panic", "timeout"] },
       "invariant_ids": { "type": "array<string>", "description": "Sorted, deduped invariant IDs checked." },
       "invariant_verdicts": {

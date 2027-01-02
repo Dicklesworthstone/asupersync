@@ -522,10 +522,7 @@ impl QuicH3ForensicLogger {
     pub fn to_qlog_json(&self) -> serde_json::Value {
         let records = self.records.lock().clone();
         let seed_hex = format!("0x{:016X}", self.seed);
-        let replay_command = format!(
-            "ASUPERSYNC_SEED=0x{:X} cargo test {} -- --nocapture",
-            self.seed, self.test_function
-        );
+        let replay_command = replay_command(&self.test_function);
         let events = records
             .iter()
             .map(|r| {
@@ -572,6 +569,12 @@ impl QuicH3ForensicLogger {
     fn snapshot(&self) -> Vec<ForensicRecord> {
         self.records.lock().clone()
     }
+}
+
+/// The command that runs the test of a log again. The seed is not in it: the test chose the one
+/// that it gave to the logger, and takes none from outside. The log names it on its own.
+fn replay_command(test_function: &str) -> String {
+    format!("cargo test {test_function} -- --nocapture")
 }
 
 fn qlog_category(category: &str) -> &'static str {
@@ -758,11 +761,7 @@ impl QuicH3ScenarioManifest {
             "assertion_failure"
         }
         .to_string();
-        let replay_command = format!(
-            "ASUPERSYNC_SEED=0x{:X} cargo test {} -- --nocapture",
-            logger.seed(),
-            logger.test_function(),
-        );
+        let replay_command = replay_command(logger.test_function());
 
         Self {
             schema_id: FORENSIC_MANIFEST_SCHEMA_ID.to_string(),

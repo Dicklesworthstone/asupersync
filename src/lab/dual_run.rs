@@ -555,14 +555,23 @@ impl ReplayMetadata {
         self
     }
 
-    /// Generate a default repro command for this execution.
+    /// How to repeat this execution: its scenario and its seed, with the name of the test left open.
+    ///
+    /// The metadata does not know which test ran the scenario. See [`Self::with_repro_command`]
+    /// for a harness that knows it.
     #[must_use]
     pub fn default_repro_command(&self) -> String {
-        format!(
-            "rch exec -- env ASUPERSYNC_SEED=0x{:X} cargo test {} -- --nocapture",
-            self.effective_seed, self.family.id
-        )
+        repeat_command(self.effective_seed, &self.family.id)
     }
+}
+
+/// The command for a run whose harness knows the scenario and the seed, but not the test.
+///
+/// A scenario ID is no filter: `cargo test cancel.race` runs no test and ends green. So the name
+/// stays open for the reader to fill in, and a shell refuses the text as it is. The seed is only
+/// named, because a test without `#[lab_test]` takes none from outside.
+pub(crate) fn repeat_command(seed: u64, scenario_id: &str) -> String {
+    format!("cargo test <the test that runs {scenario_id} with seed 0x{seed:X}> -- --nocapture")
 }
 
 // ============================================================================
@@ -3603,13 +3612,11 @@ pub struct PromotedFuzzScenario {
 }
 
 impl PromotedFuzzScenario {
-    /// Default repro command for this scenario.
+    /// How to repeat this scenario, with the name of the test left open: the finding does not know
+    /// which test runs it.
     #[must_use]
     pub fn repro_command(&self) -> String {
-        format!(
-            "rch exec -- env ASUPERSYNC_SEED=0x{:X} cargo test {} -- --nocapture",
-            self.replay_seed, self.identity.scenario_id
-        )
+        repeat_command(self.replay_seed, &self.identity.scenario_id)
     }
 
     /// Annotate the promoted scenario with the source artifact bundle path.
@@ -3701,13 +3708,11 @@ pub struct PromotedExplorationScenario {
 }
 
 impl PromotedExplorationScenario {
-    /// Default repro command for this promoted schedule scenario.
+    /// How to repeat this schedule scenario, with the name of the test left open: the exploration
+    /// does not know which test runs it.
     #[must_use]
     pub fn repro_command(&self) -> String {
-        format!(
-            "rch exec -- env ASUPERSYNC_SEED=0x{:X} cargo test {} -- --nocapture",
-            self.replay_seed, self.identity.scenario_id
-        )
+        repeat_command(self.replay_seed, &self.identity.scenario_id)
     }
 
     /// Annotate the promoted scenario with the source artifact bundle path.

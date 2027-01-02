@@ -241,12 +241,23 @@ fn qlog_export_preserves_packet_path_cancel_and_replay_context() {
         qlog["traces"][0]["common_fields"]["seed"],
         "0x00000000CAFEBABE"
     );
-    assert!(
-        qlog["traces"][0]["common_fields"]["replay_command"]
-            .as_str()
-            .unwrap()
-            .contains("ASUPERSYNC_SEED=0xCAFEBABE")
-    );
+    let command = qlog["traces"][0]["common_fields"]["replay_command"]
+        .as_str()
+        .unwrap();
+    let test = "qlog_export_preserves_packet_path_cancel_and_replay_context";
+    assert_eq!(command, format!("cargo test {test} -- --nocapture"));
+    // The filter matches this test and no other one of this program.
+    let matched = std::process::Command::new(std::env::current_exe().expect("this program"))
+        .args([test, "--list"])
+        .output()
+        .expect("list the tests");
+    let matched = String::from_utf8_lossy(&matched.stdout);
+    let tests: Vec<_> = matched
+        .lines()
+        .filter_map(|line| line.strip_suffix(": test"))
+        .collect();
+    assert_eq!(tests.len(), 1, "{tests:?}");
+    assert!(tests[0].ends_with(&format!("::{test}")), "{tests:?}");
 
     let events = qlog["traces"][0]["events"].as_array().unwrap();
     assert_eq!(events.len(), 5);
@@ -350,11 +361,11 @@ fn qlog_export_preserves_ack_loss_pto_close_and_failure_context() {
         qlog["traces"][0]["common_fields"]["seed"],
         "0x00000000000000A9"
     );
-    assert!(
-        qlog["traces"][0]["common_fields"]["replay_command"]
-            .as_str()
-            .unwrap()
-            .contains("ASUPERSYNC_SEED=0xA9")
+    let command = "cargo test qlog_export_preserves_ack_loss_pto_close_and_failure_context -- \
+                   --nocapture";
+    assert_eq!(
+        qlog["traces"][0]["common_fields"]["replay_command"],
+        command
     );
 
     let events = qlog["traces"][0]["events"].as_array().unwrap();
@@ -396,7 +407,7 @@ fn qlog_export_preserves_ack_loss_pto_close_and_failure_context() {
 
     let manifest = QuicH3ScenarioManifest::from_logger(&logger, false, 50);
     assert_eq!(manifest.failure_class, "assertion_failure");
-    assert!(manifest.replay_command.contains("ASUPERSYNC_SEED=0xA9"));
+    assert_eq!(manifest.replay_command, command);
     let failure = manifest
         .failure_fingerprint
         .as_ref()
@@ -651,15 +662,9 @@ fn test_manifest_from_logger() {
     );
 
     // Verify replay command
-    assert!(
-        manifest
-            .replay_command
-            .contains("ASUPERSYNC_SEED=0xDEADBEEF")
-    );
-    assert!(
-        manifest
-            .replay_command
-            .contains("test_manifest_from_logger")
+    assert_eq!(
+        manifest.replay_command,
+        "cargo test test_manifest_from_logger -- --nocapture"
     );
 
     // Verify trace fingerprint is non-empty

@@ -25,6 +25,7 @@
 //! println!("{}", logger.report());
 //! ```
 
+use crate::lab::dual_run::repeat_command;
 use crate::lab::{DualRunScenarioIdentity, ReplayMetadata, SeedLineageRecord};
 use parking_lot::Mutex;
 use std::fmt::Write as _;
@@ -1386,29 +1387,17 @@ fn default_trace_fingerprint(seed: u64, scenario_id: &str) -> String {
     format!("pending:{scenario_id}:{seed:016x}")
 }
 
-fn replay_target_slug(scenario_id: &str) -> String {
-    let mut slug = String::with_capacity(scenario_id.len().max(1));
-    for ch in scenario_id.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-        } else if !slug.ends_with('_') {
-            slug.push('_');
-        }
-    }
-
-    let slug = slug.trim_matches('_');
-    if slug.is_empty() {
-        "scenario".to_string()
-    } else {
-        slug.to_string()
-    }
-}
-
+/// A scenario ID is often the name of the test, but need not be, and a filter that matches no test
+/// ends green. The test harness of Rust names the thread of a test after it: only if that is the
+/// one that is meant, the command names it.
 fn default_replay_command(seed: u64, scenario_id: &str) -> String {
-    let target_slug = replay_target_slug(scenario_id);
-    format!(
-        "rch exec -- env CARGO_TARGET_DIR=${{TMPDIR:-/tmp}}/rch_target_test_logging_{target_slug} ASUPERSYNC_SEED=0x{seed:X} cargo test {scenario_id} -- --nocapture"
-    )
+    std::thread::current()
+        .name()
+        .filter(|name| name.rsplit("::").next() == Some(scenario_id))
+        .map_or_else(
+            || repeat_command(seed, scenario_id),
+            |test| format!("cargo test {test} -- --exact --nocapture"),
+        )
 }
 
 fn normalize_string_ids(ids: impl IntoIterator<Item = String>) -> Vec<String> {

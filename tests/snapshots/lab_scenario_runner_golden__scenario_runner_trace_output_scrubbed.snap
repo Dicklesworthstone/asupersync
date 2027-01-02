@@ -60,7 +60,7 @@ expression: |-
         "run_index": 0,
         "runtime_kind": "lab"
       },
-      "repro_command": "ASUPERSYNC_SEED=0x2A rch exec -- cargo test scenario-runner-happy -- --nocapture",
+      "repro_command": "cargo test <the test that runs scenario-runner-happy with seed 0x2A> -- --nocapture",
       "schedule_hash": 0,
       "steps_total": 0,
       "trace_fingerprint": 2901958046912543859
@@ -161,7 +161,7 @@ expression: |-
         "run_index": 0,
         "runtime_kind": "lab"
       },
-      "repro_command": "ASUPERSYNC_SEED=0x2A rch exec -- cargo test scenario-runner-injected-failure -- --nocapture",
+      "repro_command": "cargo test <the test that runs scenario-runner-injected-failure with seed 0x2A> -- --nocapture",
       "schedule_hash": 0,
       "steps_total": 0,
       "trace_fingerprint": 2661968973328277092

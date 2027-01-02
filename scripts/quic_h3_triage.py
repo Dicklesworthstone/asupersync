@@ -356,7 +356,7 @@ def test_triage_output() -> None:
         "seed": "0x00000000DEADBEEF",
         "config_hash": "",
         "trace_fingerprint": "abcdef0123456789",
-        "replay_command": "ASUPERSYNC_SEED=0xDEADBEEF cargo test test_smoke -- --nocapture",
+        "replay_command": "cargo test test_smoke -- --nocapture",
         "failure_class": "passed",
         "invariant_ids": ["inv.quic.handshake_completes", "inv.quic.rtt_positive"],
         "invariant_verdicts": [

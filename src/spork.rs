@@ -63,13 +63,14 @@
 //!
 //! Standard incident workflow for humans and coding agents:
 //!
-//! 1. Read `repro_manifest.json` and capture `test_id` + `seed`.
-//! 2. Re-run with the same seed and artifact directory.
+//! 1. Read `scenario_id` and `seed` in `repro_manifest.json`.
+//! 2. Re-run the test with the same seed and artifact directory. A test with `#[lab_test]` takes
+//!    the seed from the variable below; any other has it in its source.
 //! 3. Inspect and verify the trace file.
 //! 4. If needed, diff against a known-good trace.
 //!
 //! ```bash
-//! ASUPERSYNC_SEED=<seed> ASUPERSYNC_TEST_ARTIFACTS_DIR=target/test-artifacts \
+//! ASUPERSYNC_LAB_TEST_SEED=<seed> ASUPERSYNC_TEST_ARTIFACTS_DIR=target/test-artifacts \
 //!   cargo test <test_id> -- --nocapture
 //!
 //! cargo run --features cli --bin asupersync -- trace info target/test-artifacts/trace.async
