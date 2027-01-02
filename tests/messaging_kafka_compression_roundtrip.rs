@@ -108,6 +108,7 @@ mod linked_librdkafka {
     /// A library that librdkafka may lack: its name for it, and the feature of
     /// the `rdkafka` crate that adds it.
     type Library = Option<(&'static str, &'static str)>;
+    const TLS: Library = Some(("ssl", "ssl"));
     /// The codec, its name, its number in a record batch, and what it needs.
     const CODECS: [(Compression, &str, u8, Library); 5] = [
         (Compression::None, "none", 0, None),
@@ -128,12 +129,11 @@ mod linked_librdkafka {
     }
 
     fn security_modes() -> [(&'static str, KafkaSecurityConfig, Library); 3] {
-        let ssl = Some(("ssl", "ssl"));
         let sasl = KafkaSaslConfig::scram_sha_512("service-user", MARKER);
         [
             ("plaintext", KafkaSecurityConfig::Plaintext, None),
-            ("ssl", KafkaSecurityConfig::Tls(KafkaTlsConfig::new()), ssl),
-            ("sasl_ssl", KafkaSecurityConfig::SaslSsl(sasl), ssl),
+            ("ssl", KafkaSecurityConfig::Tls(KafkaTlsConfig::new()), TLS),
+            ("sasl_ssl", KafkaSecurityConfig::SaslSsl(sasl), TLS),
         ]
     }
 
@@ -233,6 +233,105 @@ mod linked_librdkafka {
                 other => panic!("admin {protocol}: {other:?}"),
             };
             check(&format!("admin {protocol}"), &[tls], admin);
+        }
+    }
+
+    /// Creates every client with TLS and these raw properties.
+    fn create_with_raw(raw: &[(&str, &str)]) -> [(&'static str, Result<(), KafkaError>); 5] {
+        let brokers = vec![NOBODY.to_owned()];
+        let mut producer = ProducerConfig::new(brokers.clone()).tls(KafkaTlsConfig::new());
+        producer.request_timeout = Duration::from_millis(200);
+        let mut consumer =
+            KafkaConsumerConfig::new(brokers, "bi2462-211").tls(KafkaTlsConfig::new());
+        for (key, value) in raw {
+            producer = producer.with_property(*key, *value);
+            consumer = consumer.with_property(*key, *value);
+        }
+        let transactional = TransactionalConfig::new(producer.clone(), "bi2462-211".to_owned());
+        let runtime = RuntimeBuilder::current_thread()
+            .blocking_threads(1, 2)
+            .build()
+            .unwrap();
+        let (client, admin) = runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            let client = KafkaClient::new(producer.clone()).await.map(drop);
+            let admin = match KafkaAdmin::new(producer.clone()) {
+                Ok(admin) => {
+                    let topic = KafkaNewTopic::new("bi2462-211", 1, 1).unwrap();
+                    let mut operation = admin.create_topics(&cx, &[topic]).unwrap();
+                    operation.join().await.unwrap().map(drop)
+                }
+                Err(refused) => Err(refused),
+            };
+            (client, admin)
+        });
+        let admin = match admin {
+            Err(KafkaAdminError::Client(refused)) => Err(refused),
+            // The client exists; only the broker is missing.
+            Err(KafkaAdminError::OutcomeUnknown(_)) => Ok(()),
+            other => panic!("admin: {other:?}"),
+        };
+        [
+            ("producer", KafkaProducer::new(producer).map(drop)),
+            (
+                "transactional producer",
+                TransactionalProducer::new(transactional).map(drop),
+            ),
+            ("consumer", KafkaConsumer::new(consumer).map(drop)),
+            ("client", client),
+            ("admin", admin),
+        ]
+    }
+
+    /// asupersync-bi2462.211: no client is created with a raw property that
+    /// switches the check of the broker's certificate off. Without TLS in
+    /// librdkafka such a client fails anyway, so the project with TLS has to run
+    /// this too.
+    #[test]
+    fn no_client_is_created_without_verification_of_the_broker() {
+        for (key, value) in [
+            ("enable.ssl.certificate.verification", "false"),
+            ("ssl.endpoint.identification.algorithm", "none"),
+        ] {
+            for (client, created) in create_with_raw(&[(key, value)]) {
+                match created {
+                    Err(KafkaError::Config(text)) => {
+                        println!("{{\"client\":{client:?},\"raw\":{key:?},\"error\":{text:?}}}");
+                        assert!(text.contains(key), "{client}: {text}");
+                        assert!(!text.contains("rdkafka = {"), "{client}: {text}");
+                    }
+                    other => panic!("{client} with {key}={value}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// The other raw TLS properties reach librdkafka. A certificate given as
+    /// text is used: a real one is accepted, and a text that is none is refused
+    /// by librdkafka. Its words name the property; the admin client never passes
+    /// them on, because they can hold a value.
+    #[test]
+    fn a_raw_ca_certificate_is_used_by_every_client() {
+        let ca = include_str!("fixtures/tls/postgres_ca.crt");
+        let strict = [
+            ("enable.ssl.certificate.verification", "true"),
+            ("ssl.endpoint.identification.algorithm", "https"),
+            ("ssl.ca.pem", ca),
+        ];
+        for (client, created) in create_with_raw(&strict) {
+            check(&format!("{client} ssl.ca.pem"), &[TLS], created);
+        }
+        if TLS.is_some_and(|(library, _)| !is_built_in(library)) {
+            return; // Nobody reads the text then.
+        }
+        for (client, created) in create_with_raw(&[("ssl.ca.pem", "no certificate")]) {
+            let error = created.expect_err(client).to_string();
+            println!("{{\"client\":{client:?},\"raw\":\"ssl.ca.pem\",\"error\":{error:?}}}");
+            let words = match client {
+                "admin" => "native administrative operation failed",
+                _ => "ssl.ca.pem",
+            };
+            assert!(error.contains(words), "{client}: {error}");
         }
     }
 

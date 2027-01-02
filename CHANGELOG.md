@@ -18,6 +18,16 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Kafka: a raw property cannot switch off a security check (`asupersync-bi2462.211`)**:
+    `with_property` of a producer or consumer passed everything on to librdkafka. So
+    `metadata.broker.list` could name a remote broker without TLS, and
+    `enable.ssl.certificate.verification = false`, or an `ssl.endpoint.identification.algorithm`
+    other than `https`, switched off the check of the broker's certificate. An entry of
+    `bootstrap_servers` with a comma could hide a remote broker behind a local one. Creating a
+    client now fails with `KafkaError::Config` in each of these cases, and for a `security.protocol`
+    or `sasl.mechanism` that is weaker than the typed configuration. v0.5.0 to v0.7.0 accept all of
+    them. If your broker has a certificate of your own CA, name the CA in `KafkaTlsConfig`, or give
+    it as text in `ssl.ca.pem`.
   - **ATP live streams: a cancelled stream says so (`asupersync-1lux67`)**: if the task of a live
     stream was cancelled while it waited for its socket, the socket could notice first. The stream
     then ended with `LiveStreamError::Io` or `Tls` instead of `Cancelled` with the reason. A
