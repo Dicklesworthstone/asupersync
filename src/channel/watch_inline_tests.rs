@@ -8,6 +8,7 @@
 )]
 use super::*;
 use std::sync::atomic::AtomicUsize;
+use std::task::Waker;
 
 fn init_test(name: &str) {
     crate::test_utils::init_test_logging();
@@ -1083,7 +1084,7 @@ fn completed_future_drop_cleans_false_flag_waiter_entry() {
     // This state is reachable when poll_changed() registers a waiter and then
     // returns Ready from the post-register update/close fast path.
     tx.inner.register_waker(WatchWaiter {
-        waker: waiter_waker,
+        waker: waiter_waker.into(),
         queued: Arc::clone(&waiter),
     });
     rx.waiter = Some(Arc::clone(&waiter));
@@ -1211,13 +1212,13 @@ fn register_waker_replacement_retires_after_unlock() {
     let queued = Arc::new(AtomicBool::new(true));
     let (waker, drops, unlocked_drops) = reentrant_watch_waker_drop_probe(&tx.inner);
     tx.inner.register_waker(WatchWaiter {
-        waker,
+        waker: waker.into(),
         queued: Arc::clone(&queued),
     });
     assert_eq!(drops.load(Ordering::SeqCst), 0);
 
     tx.inner.register_waker(WatchWaiter {
-        waker: Waker::noop().clone(),
+        waker: StoredWaker::noop(),
         queued: Arc::clone(&queued),
     });
     assert_reentrant_waker_retired_after_unlock(&drops, &unlocked_drops);
@@ -1252,7 +1253,7 @@ fn receiver_drop_retires_waker_after_unlock() {
     let queued = Arc::new(AtomicBool::new(true));
     let (waker, drops, unlocked_drops) = reentrant_watch_waker_drop_probe(&tx.inner);
     tx.inner.register_waker(WatchWaiter {
-        waker,
+        waker: waker.into(),
         queued: Arc::clone(&queued),
     });
     rx.waiter = Some(queued);
@@ -1270,7 +1271,7 @@ fn stale_waiter_pruning_retires_waker_after_unlock() {
     let stale = Arc::new(AtomicBool::new(true));
     let (waker, drops, unlocked_drops) = reentrant_watch_waker_drop_probe(&tx.inner);
     tx.inner.register_waker(WatchWaiter {
-        waker,
+        waker: waker.into(),
         queued: Arc::clone(&stale),
     });
     drop(stale);
@@ -1278,7 +1279,7 @@ fn stale_waiter_pruning_retires_waker_after_unlock() {
 
     let live = Arc::new(AtomicBool::new(true));
     tx.inner.register_waker(WatchWaiter {
-        waker: Waker::noop().clone(),
+        waker: StoredWaker::noop(),
         queued: Arc::clone(&live),
     });
     assert_reentrant_waker_retired_after_unlock(&drops, &unlocked_drops);
@@ -1293,14 +1294,14 @@ fn stale_waiter_refresh_retires_waker_after_unlock() {
     let stale = Arc::new(AtomicBool::new(true));
     let (waker, drops, unlocked_drops) = reentrant_watch_waker_drop_probe(&tx.inner);
     tx.inner.register_waker(WatchWaiter {
-        waker,
+        waker: waker.into(),
         queued: Arc::clone(&stale),
     });
     drop(stale);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
 
     let missing = Arc::new(AtomicBool::new(true));
-    assert!(!tx.inner.refresh_waker(&missing, Waker::noop().clone()));
+    assert!(!tx.inner.refresh_waker(&missing, StoredWaker::noop()));
     assert_reentrant_waker_retired_after_unlock(&drops, &unlocked_drops);
     assert!(tx.inner.waiters.lock().is_empty());
     crate::test_complete!("stale_waiter_refresh_retires_waker_after_unlock");

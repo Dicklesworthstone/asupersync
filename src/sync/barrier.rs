@@ -14,7 +14,7 @@
 //! pre-arrival vector clock from the same runtime. Withdrawn arrivals do not
 //! contribute, and a later generation cannot overwrite an earlier receipt.
 
-use crate::sync::pl::Mutex;
+use crate::sync::counted::{Mutex, StoredWaker};
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -65,7 +65,7 @@ struct BarrierState {
     arrived: usize,
     generation: u64,
     next_waiter_id: u64,
-    waiters: SmallVec<[(u64, Waker); 7]>,
+    waiters: SmallVec<[(u64, StoredWaker); 7]>,
     cancellation_count: u64,
     // Allocated only when a task from an opt-in causal lab actually arrives.
     causality: Option<Box<BarrierCausality>>,
@@ -278,7 +278,7 @@ enum WaitState {
 /// Cancellation-Waker registration owned by one barrier future.
 #[derive(Debug)]
 struct RegisteredCancelWaker {
-    waker: Waker,
+    waker: StoredWaker,
     token: CancelWakerToken,
 }
 
@@ -309,7 +309,7 @@ impl<Caps> BarrierWaitFuture<'_, Caps> {
         let incoming_waker = if same_local_waker {
             None
         } else {
-            let incoming_waker = waker.clone();
+            let incoming_waker = StoredWaker::of(waker);
             #[cfg(test)]
             run_before_cancel_waker_registration_hook();
             Some(incoming_waker)
@@ -444,7 +444,7 @@ impl<Caps> Future for BarrierWaitFuture<'_, Caps> {
         // destruction outside the critical section below, this ensures an
         // allocation or custom RawWaker clone cannot unwind through a live
         // BarrierState guard.
-        let mut incoming_waker = Some(cx.waker().clone());
+        let mut incoming_waker = Some(StoredWaker::of(cx.waker()));
         let arrival = if matches!(self.state, WaitState::Init) {
             BarrierArrivalCausality::capture(self.cx)
         } else {
@@ -470,7 +470,8 @@ impl<Caps> Future for BarrierWaitFuture<'_, Caps> {
 
                     // Drain wakers and release lock before waking to
                     // avoid wake-under-lock contention.
-                    let wakers: SmallVec<[(u64, Waker); 7]> = state.waiters.drain(..).collect();
+                    let wakers: SmallVec<[(u64, StoredWaker); 7]> =
+                        state.waiters.drain(..).collect();
                     drop(state);
 
                     self.state = WaitState::Done;

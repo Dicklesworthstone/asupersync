@@ -51,7 +51,7 @@
 
 use super::MessageCausality;
 use crate::cx::{CancelWakerToken, Cx};
-use crate::sync::pl::Mutex;
+use crate::sync::counted::{Mutex, StoredWaker};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -202,7 +202,7 @@ struct OneShotInner<T> {
     permit_outstanding: bool,
     /// The waker to notify when a value is sent or the channel is closed.
     /// Used by receiver futures with coordinated waiter identity system.
-    waker: Option<Waker>,
+    waker: Option<StoredWaker>,
     /// Monotonic waiter identity for the registered waker.
     ///
     /// This lets us clear a waiter only if the same `RecvFuture` that
@@ -212,10 +212,10 @@ struct OneShotInner<T> {
     next_waiter_id: u64,
     /// The waker to notify sender when receiver is dropped.
     /// Used by Sender::poll_closed, separate from receiver waker system.
-    sender_waker: Option<Waker>,
+    sender_waker: Option<StoredWaker>,
     /// The waker to notify receiver when sender is dropped.
     /// Used by Receiver::poll_closed, separate from receiver waker system.
-    receiver_closed_waker: Option<Waker>,
+    receiver_closed_waker: Option<StoredWaker>,
     /// Number of cancellation/abort events observed by this channel.
     cancellation_count: u64,
     /// Redacted terminal reason once the channel has closed.
@@ -263,7 +263,7 @@ impl<T> OneShotInner<T> {
 
     /// Takes the registered waker and clears its waiter identity.
     #[inline]
-    fn take_waker(&mut self) -> Option<Waker> {
+    fn take_waker(&mut self) -> Option<StoredWaker> {
         self.waker_id = None;
         self.waker.take()
     }
@@ -335,8 +335,8 @@ fn install_receive_waker<T>(
     inner: &mut OneShotInner<T>,
     waiter_id: &mut Option<u64>,
     task_waker: &Waker,
-    incoming_waker: &mut Option<Waker>,
-) -> Option<Waker> {
+    incoming_waker: &mut Option<StoredWaker>,
+) -> Option<StoredWaker> {
     if receive_waker_is_current(inner, *waiter_id, task_waker) {
         return None;
     }
@@ -363,7 +363,7 @@ fn install_receive_waker<T>(
 /// stale registration cannot deadlock the channel or discard a value that has
 /// already committed to a terminal receive result.
 #[inline]
-fn retire_waker_after_unlock(waker: Option<Waker>) {
+fn retire_waker_after_unlock(waker: Option<StoredWaker>) {
     let Some(waker) = waker else {
         return;
     };
@@ -381,7 +381,7 @@ fn retire_waker_after_unlock(waker: Option<Waker>) {
 /// callback independent so one hostile waiter cannot prevent another waiter
 /// from observing an already-committed state transition.
 #[inline]
-fn wake_waker_after_unlock(waker: Option<Waker>) {
+fn wake_waker_after_unlock(waker: Option<StoredWaker>) {
     let Some(waker) = waker else {
         return;
     };
@@ -701,7 +701,7 @@ impl<T> Sender<T> {
                 drop(inner);
                 // RawWaker cloning may run arbitrary user code. Prepare the
                 // replacement without the channel mutex, then recheck state.
-                incoming_waker = Some(cx.waker().clone());
+                incoming_waker = Some(StoredWaker::of(cx.waker()));
                 continue;
             };
 
@@ -765,9 +765,9 @@ pub struct SendPermit<T> {
 
 /// Keep both closure notifications owned across obligation-settlement unwind.
 struct ReleasedOneshotWake {
-    receiver: Option<Waker>,
-    closed: Option<Waker>,
-    retired: Option<Waker>,
+    receiver: Option<StoredWaker>,
+    closed: Option<StoredWaker>,
+    retired: Option<StoredWaker>,
 }
 
 impl Drop for ReleasedOneshotWake {
@@ -935,7 +935,7 @@ fn poll_recv_uninterruptible_with_waiter<T>(
 
     // RawWaker cloning may re-enter or panic. Prepare it without the
     // channel mutex, then recheck terminal state and ownership.
-    let mut incoming_waker = Some(ctx.waker().clone());
+    let mut incoming_waker = Some(StoredWaker::of(ctx.waker()));
     let mut inner = channel.lock();
 
     if let Some((value, causality)) = inner.take_value() {
@@ -1032,7 +1032,7 @@ impl<T> Drop for RecvUninterruptibleFuture<'_, T> {
 /// Future returned by [`Receiver::recv`].
 #[derive(Debug)]
 struct RegisteredCancelWaker {
-    waker: Waker,
+    waker: StoredWaker,
     token: CancelWakerToken,
 }
 
@@ -1058,7 +1058,7 @@ impl<T, Caps> RecvFuture<'_, T, Caps> {
             .cancel_waker
             .as_ref()
             .is_some_and(|registered| registered.waker.will_wake(waker));
-        let incoming_waker = (!same_local_waker).then(|| waker.clone());
+        let incoming_waker = (!same_local_waker).then(|| StoredWaker::of(waker));
         let previous_token = self
             .cancel_waker
             .as_ref()
@@ -1091,7 +1091,10 @@ impl<T, Caps> RecvFuture<'_, T, Caps> {
     }
 
     /// Finish a cancelled poll after rechecking terminal channel state.
-    fn finish_cancelled(&mut self, incoming_waker: Option<Waker>) -> Poll<Result<T, RecvError>> {
+    fn finish_cancelled(
+        &mut self,
+        incoming_waker: Option<StoredWaker>,
+    ) -> Poll<Result<T, RecvError>> {
         let mut inner = self.receiver.inner.lock();
 
         if let Some((value, causality)) = inner.take_value() {
@@ -1205,7 +1208,7 @@ impl<T, Caps> Future for RecvFuture<'_, T, Caps> {
         // Prepare the channel registration outside its mutex, then establish
         // an owned Cx cancellation registration. A second checkpoint closes
         // the race across both clone callbacks and registration.
-        let mut incoming_waker = needs_waker.then(|| ctx.waker().clone());
+        let mut incoming_waker = needs_waker.then(|| StoredWaker::of(ctx.waker()));
         this.refresh_cancel_waker(ctx.waker());
         if this.cx.checkpoint().is_err() {
             return this.finish_cancelled(incoming_waker);
@@ -1479,7 +1482,7 @@ impl<T> Receiver<T> {
             }
             let Some(prepared) = incoming_waker.take() else {
                 drop(inner);
-                incoming_waker = Some(cx.waker().clone());
+                incoming_waker = Some(StoredWaker::of(cx.waker()));
                 continue;
             };
 

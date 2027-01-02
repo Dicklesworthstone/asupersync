@@ -14,6 +14,7 @@ mod tests {
     use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Weak};
+    use std::task::Waker;
     use std::thread;
     use std::time::{Duration, Instant};
 

@@ -47,6 +47,7 @@ An `asupersync::error::Error` starts with a token only if
 | ASUP-E203 | live | channels-sync | [Receive cancelled](./ASUP-E203.md) |
 | ASUP-E204 | live | channels-sync | [Semaphore permit exhausted](./ASUP-E204.md) |
 | ASUP-E205 | live | channels-sync | [Lock-order violation](./ASUP-E205.md) |
+| ASUP-E206 | live | channels-sync | [Callback under a lock](./ASUP-E206.md) |
 | ASUP-E301 | live | cancellation-drain | [Cancel drain timeout](./ASUP-E301.md) |
 | ASUP-E302 | live | cancellation-drain | [Race loser not drained](./ASUP-E302.md) |
 | ASUP-E303 | live | cancellation-drain | [Finalizer timeout](./ASUP-E303.md) |

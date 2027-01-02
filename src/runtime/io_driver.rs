@@ -42,7 +42,8 @@ use crate::runtime::reactor::{
     Event, Events, Interest, IoReactorBackend, IoReactorCapabilitySnapshot, Reactor, SlabToken,
     Source, Token, TokenSlab,
 };
-use crate::sync::pl::Mutex;
+use crate::sync::counted::{Counted, StoredWaker, before_callback};
+use crate::sync::pl::{Mutex, MutexGuard};
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::io;
@@ -179,23 +180,60 @@ const fn interest_map_capacity(events_capacity: usize) -> usize {
 /// leader, can consume it before the locked turn starts to wait, and the
 /// mutator then blocked for that turn's whole timeout. So the wake repeats
 /// until the gate is taken.
-fn lock_for_mutation<'a>(
-    driver: &'a Mutex<IoDriver>,
-    reactor: &dyn Reactor,
-) -> crate::sync::pl::MutexGuard<'a, IoDriver> {
+#[cfg_attr(any(debug_assertions, feature = "lock-metrics"), track_caller)]
+fn lock_for_mutation<'a>(driver: &'a Mutex<IoDriver>, reactor: &dyn Reactor) -> DriverGuard<'a> {
     if let Some(guard) = driver.try_lock() {
-        return guard;
+        return Counted::new(guard);
     }
     loop {
         let _ = reactor.wake();
         if let Some(guard) = driver.try_lock_for(LOCK_FOR_MUTATION_REWAKE) {
-            return guard;
+            return Counted::new(guard);
         }
     }
 }
 
 /// How long [`lock_for_mutation`] waits for the gate between wakes.
 const LOCK_FOR_MUTATION_REWAKE: Duration = Duration::from_millis(1);
+
+/// The driver gate, held by this module. [`IoDriverHandle::lock`] gives a caller
+/// the plain guard, and what runs under that one is the caller's choice.
+type DriverGuard<'a> = Counted<MutexGuard<'a, IoDriver>>;
+
+#[cfg_attr(any(debug_assertions, feature = "lock-metrics"), track_caller)]
+fn lock_driver(driver: &Mutex<IoDriver>) -> DriverGuard<'_> {
+    Counted::new(driver.lock())
+}
+
+/// The waker of one registration. It is shared, because cloning a `Waker` runs
+/// user code: a turn takes its wakers under the driver lock by counting a
+/// reference and wakes them after unlocking.
+#[derive(Clone)]
+pub(crate) struct SharedWaker(Arc<StoredWaker>);
+
+impl SharedWaker {
+    fn will_wake(&self, other: &impl Borrow<Waker>) -> bool {
+        self.0.will_wake(other)
+    }
+}
+
+impl From<StoredWaker> for SharedWaker {
+    fn from(waker: StoredWaker) -> Self {
+        Self(Arc::new(waker))
+    }
+}
+
+impl From<Waker> for SharedWaker {
+    fn from(waker: Waker) -> Self {
+        StoredWaker::from(waker).into()
+    }
+}
+
+impl Borrow<Waker> for SharedWaker {
+    fn borrow(&self) -> &Waker {
+        StoredWaker::borrow(&self.0)
+    }
+}
 
 /// Statistics for I/O driver diagnostics.
 ///
@@ -233,10 +271,8 @@ pub struct IoStats {
 pub struct IoDriver {
     /// The platform-specific reactor.
     reactor: Arc<dyn Reactor>,
-    /// Slab mapping tokens to wakers. Each one is shared, because cloning a
-    /// `Waker` runs user code: a turn takes its wakers under the driver lock
-    /// by counting a reference and wakes them after unlocking.
-    wakers: TokenSlab<Arc<Waker>>,
+    /// Slab mapping tokens to wakers.
+    wakers: TokenSlab<SharedWaker>,
     /// Runtime service that admitted each runtime-created registration.
     /// Manual registrations are absent. Weak identities add no ownership and
     /// let one participant stop without replacing a peer's stored waker.
@@ -251,7 +287,7 @@ pub struct IoDriver {
     /// Pre-allocated events buffer to avoid allocation per turn.
     events: Events,
     /// Reusable waker buffer to avoid allocation per turn.
-    waker_buf: Vec<Arc<Waker>>,
+    waker_buf: Vec<SharedWaker>,
     /// Statistics for diagnostics.
     stats: IoStats,
     /// Reactor poll failures, kept outside the public [`IoStats`] so that
@@ -361,7 +397,7 @@ impl IoDriver {
         interest: Interest,
         waker: Waker,
     ) -> io::Result<Token> {
-        self.register_detached(source, interest, Arc::new(waker))
+        self.register_detached(source, interest, waker.into())
             .map_err(|(error, _waker)| error)
     }
 
@@ -373,8 +409,8 @@ impl IoDriver {
         &mut self,
         source: &dyn Source,
         interest: Interest,
-        waker: Arc<Waker>,
-    ) -> Result<Token, (io::Error, Option<Arc<Waker>>)> {
+        waker: SharedWaker,
+    ) -> Result<Token, (io::Error, Option<SharedWaker>)> {
         // Allocate a slot in the waker slab
         let slab_key = self.wakers.insert(waker);
         let io_token = Token::new(slab_key.to_usize());
@@ -398,7 +434,7 @@ impl IoDriver {
     /// registering with the reactor. Use [`register()`](Self::register)
     /// for the full registration flow.
     pub fn register_waker(&mut self, waker: Waker) -> Token {
-        let slab_key = self.wakers.insert(Arc::new(waker));
+        let slab_key = self.wakers.insert(waker.into());
         self.stats.registrations += 1;
         Token::new(slab_key.to_usize())
     }
@@ -411,13 +447,13 @@ impl IoDriver {
     ///
     /// `true` if the waker was updated, `false` if the token was not found.
     pub fn update_waker(&mut self, token: Token, waker: Waker) -> bool {
-        self.replace_waker(token, Arc::new(waker)).0
+        self.replace_waker(token, waker.into()).0
     }
 
     /// [`Self::update_waker`], returning the waker it no longer stores (the
     /// replaced one, or the given one when it was not stored) for the caller
     /// to drop after unlocking; see [`Self::register_detached`].
-    fn replace_waker(&mut self, token: Token, waker: Arc<Waker>) -> (bool, Arc<Waker>) {
+    fn replace_waker(&mut self, token: Token, waker: SharedWaker) -> (bool, SharedWaker) {
         let slab_key = SlabToken::from_usize(token.0);
         match self.wakers.get_mut(slab_key) {
             Some(slot) if !slot.will_wake(&waker) => (true, std::mem::replace(slot, waker)),
@@ -468,7 +504,7 @@ impl IoDriver {
 
     /// [`Self::deregister`], returning the removed waker for the caller to
     /// drop after unlocking; see [`Self::register_detached`].
-    fn deregister_detached(&mut self, token: Token) -> (io::Result<()>, Option<Arc<Waker>>) {
+    fn deregister_detached(&mut self, token: Token) -> (io::Result<()>, Option<SharedWaker>) {
         // Deregister from reactor first
         let result = self.reactor.deregister(token);
 
@@ -498,7 +534,7 @@ impl IoDriver {
         &mut self,
         token: Token,
         trace: &mut IoRegistrationTraceGuard,
-    ) -> (io::Result<()>, Option<Arc<Waker>>) {
+    ) -> (io::Result<()>, Option<SharedWaker>) {
         let interest = trace
             .context
             .as_ref()
@@ -579,7 +615,7 @@ impl IoDriver {
             }
             let slab_key = SlabToken::from_usize(event.token.0);
             if let Some(waker) = self.wakers.get(slab_key) {
-                self.waker_buf.push(Arc::clone(waker));
+                self.waker_buf.push(waker.clone());
                 self.stats.wakers_dispatched += 1;
             } else {
                 self.stats.unknown_tokens += 1;
@@ -610,7 +646,7 @@ impl IoDriver {
         &mut self,
         events: Events,
         mut on_event: F,
-    ) -> smallvec::SmallVec<[Arc<Waker>; 64]>
+    ) -> smallvec::SmallVec<[SharedWaker; 64]>
     where
         F: FnMut(&Event, Option<Interest>),
     {
@@ -633,7 +669,7 @@ impl IoDriver {
         &mut self,
         events: Events,
     ) -> (
-        smallvec::SmallVec<[Arc<Waker>; 64]>,
+        smallvec::SmallVec<[SharedWaker; 64]>,
         smallvec::SmallVec<[(Event, Option<Interest>); 64]>,
     ) {
         struct Restorer<'a> {
@@ -673,7 +709,7 @@ impl IoDriver {
             }
             let slab_key = SlabToken::from_usize(event.token.0);
             if let Some(waker) = restorer.driver.wakers.get(slab_key) {
-                wakers.push(Arc::clone(waker));
+                wakers.push(waker.clone());
                 seen_tokens.push(event.token);
                 restorer.driver.stats.wakers_dispatched += 1;
             } else {
@@ -826,7 +862,7 @@ impl Drop for PollingGuard<'_> {
         // thread cannot race in via the is_polling CAS and observe an empty
         // events buffer while ours is still held in the guard.
         if let Some(events) = self.events.take() {
-            let mut driver = self.handle.inner.lock();
+            let mut driver = lock_driver(&self.handle.inner);
             driver.restore_events_only(events);
         }
         if self.clear_poll_flag {
@@ -880,7 +916,7 @@ impl IoDriverHandle {
         if service.available.load(Ordering::Acquire) || service.notified.load(Ordering::Acquire) {
             return;
         }
-        let vacated = Arc::new(Waker::noop().clone());
+        let vacated = SharedWaker::from(StoredWaker::noop());
         let wakers = {
             let mut driver = lock_for_mutation(&self.inner, self.reactor.as_ref());
             if service.notified.swap(true, Ordering::AcqRel) {
@@ -895,7 +931,7 @@ impl IoDriverHandle {
             let mut wakers = Vec::with_capacity(tokens.len());
             for token in tokens {
                 if let Some(waker) = driver.wakers.get_mut(SlabToken::from_usize(token.0)) {
-                    wakers.push(std::mem::replace(waker, Arc::clone(&vacated)));
+                    wakers.push(std::mem::replace(waker, vacated.clone()));
                 }
             }
             wakers
@@ -938,7 +974,7 @@ impl IoDriverHandle {
         waker: Waker,
     ) -> io::Result<IoRegistration> {
         let mut trace = IoRegistrationTraceGuard::capture(Arc::as_ptr(&self.inner));
-        let waker = Arc::new(waker);
+        let waker = SharedWaker::from(waker);
         let registered = {
             let mut driver = lock_for_mutation(&self.inner, self.reactor.as_ref());
             // The final wake must follow acquisition of the driver gate.
@@ -992,11 +1028,11 @@ impl IoDriverHandle {
     /// Updates the waker for an existing registration.
     #[must_use]
     pub fn update_waker(&self, token: Token, waker: Waker) -> bool {
-        let waker = Arc::new(waker);
+        let waker = SharedWaker::from(waker);
         // The guard is released at the end of this statement: the displaced
         // waker drops outside the driver lock.
         let (updated, _displaced) = {
-            let mut driver = self.inner.lock();
+            let mut driver = lock_driver(&self.inner);
             if self.is_service_available() {
                 driver.replace_waker(token, waker)
             } else {
@@ -1009,14 +1045,14 @@ impl IoDriverHandle {
     /// Returns true if the driver has no registered wakers.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        let driver = self.inner.lock();
+        let driver = lock_driver(&self.inner);
         driver.is_empty()
     }
 
     /// Returns the number of registered wakers.
     #[must_use]
     pub fn waker_count(&self) -> usize {
-        let driver = self.inner.lock();
+        let driver = lock_driver(&self.inner);
         driver.waker_count()
     }
 
@@ -1028,7 +1064,7 @@ impl IoDriverHandle {
     /// Returns a snapshot of the current I/O stats.
     #[must_use]
     pub fn stats(&self) -> IoStats {
-        let driver = self.inner.lock();
+        let driver = lock_driver(&self.inner);
         driver.stats().clone()
     }
 
@@ -1036,7 +1072,7 @@ impl IoDriverHandle {
     /// [`IoDriver::poll_error_count`].
     #[must_use]
     pub fn poll_error_count(&self) -> u64 {
-        self.inner.lock().poll_error_count()
+        lock_driver(&self.inner).poll_error_count()
     }
 
     /// Timer publication must interrupt an already-selected reactor timeout
@@ -1106,7 +1142,7 @@ impl IoDriverHandle {
             .is_ok()
         {
             let events = {
-                let mut driver = self.inner.lock();
+                let mut driver = lock_driver(&self.inner);
                 driver.take_events()
             };
 
@@ -1116,7 +1152,7 @@ impl IoDriverHandle {
             let poll_result = self.reactor.poll(guard.events_mut(), timeout);
 
             let (wakers, event_data) = {
-                let mut driver = self.inner.lock();
+                let mut driver = lock_driver(&self.inner);
                 let events = guard.take_events();
                 driver.note_poll_result(&poll_result);
                 if let Ok(n) = &poll_result {
@@ -1150,13 +1186,13 @@ impl IoDriverHandle {
     }
 
     /// Returns a lock guard for direct access to the driver.
-    pub fn lock(&self) -> crate::sync::pl::MutexGuard<'_, IoDriver> {
+    pub fn lock(&self) -> MutexGuard<'_, IoDriver> {
         self.inner.lock()
     }
 
     /// Attempts to acquire the lock for direct access to the driver.
     #[must_use]
-    pub fn try_lock(&self) -> Option<crate::sync::pl::MutexGuard<'_, IoDriver>> {
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, IoDriver>> {
         self.inner.try_lock()
     }
 }
@@ -1352,11 +1388,11 @@ impl IoRegistration {
     /// Updates the waker for this registration.
     #[must_use]
     pub fn update_waker(&self, waker: Waker) -> bool {
-        let waker = Arc::new(waker);
+        let waker = SharedWaker::from(waker);
         self.driver.upgrade().is_some_and(|driver| {
             // Retirement and replacement serialize on the same gate. Drop
             // both refused and displaced wakers after releasing that gate.
-            let mut guard = driver.lock();
+            let mut guard = lock_driver(&driver);
             if !self.is_active() || !self.is_service_available() {
                 drop(guard);
                 return false;
@@ -1427,7 +1463,7 @@ impl IoRegistration {
             .is_some_and(|stored| !stored.will_wake(waker))
         {
             drop(guard);
-            replacement = Some(Arc::new(waker.clone()));
+            replacement = Some(SharedWaker::from(StoredWaker::of(waker)));
             guard = self.lock_in_service(&driver)?;
         }
         self.wake_polling_reactor_for_interest_change();
@@ -1462,10 +1498,7 @@ impl IoRegistration {
 
     /// Locks the driver for a re-arm, unless it has stopped serving this
     /// registration.
-    fn lock_in_service<'a>(
-        &self,
-        driver: &'a Mutex<IoDriver>,
-    ) -> io::Result<crate::sync::pl::MutexGuard<'a, IoDriver>> {
+    fn lock_in_service<'a>(&self, driver: &'a Mutex<IoDriver>) -> io::Result<DriverGuard<'a>> {
         let guard = lock_for_mutation(driver, self.reactor.as_ref());
         if self.is_active() && self.is_service_available() {
             Ok(guard)
@@ -1642,10 +1675,14 @@ fn dispatch_wakers(
         let notified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let waker: &Waker = waker.borrow();
             if should_wake(waker) {
+                before_callback("a wake");
                 waker.wake_by_ref();
             }
         }));
-        let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(waker)));
+        let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            before_callback("the drop of a waker");
+            drop(waker);
+        }));
         for payload in [notified, retired].into_iter().filter_map(Result::err) {
             if !already_unwinding && first_panic.is_none() {
                 first_panic = Some(payload);
@@ -1673,7 +1710,10 @@ pub(crate) fn run_callbacks_then_wake(
     wakers: impl IntoIterator<Item = impl Borrow<Waker>>,
 ) {
     let already_unwinding = std::thread::panicking();
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(callbacks)) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        before_callback("the callbacks of an I/O event");
+        callbacks();
+    })) {
         Ok(()) => wake_each(wakers),
         Err(payload) => {
             if let Err(wake_panic) =

@@ -574,6 +574,7 @@ mod metamorphic_tests {
 #[cfg(test)]
 mod mutation_validation {
     use super::*;
+    use crate::sync::counted::StoredWaker;
 
     /// Deliberately buggy WaiterChain implementation to test MR detection
     struct BuggyWaiterChain<T> {
@@ -614,9 +615,9 @@ mod mutation_validation {
             }
         }
 
-        fn remove(&mut self, id: WaiterId) -> Option<Waker> {
+        fn remove(&mut self, id: WaiterId) -> Option<StoredWaker> {
             match self.bug_type {
-                BugType::InvalidRemoval => Some(Waker::noop().clone()), // Pretend to remove without actually doing it
+                BugType::InvalidRemoval => Some(StoredWaker::noop()), // Pretend to remove without actually doing it
                 _ => self.inner.remove(id),
             }
         }
@@ -625,7 +626,7 @@ mod mutation_validation {
         fn is_empty(&self) -> bool {
             self.inner.is_empty()
         }
-        fn pop_front(&mut self) -> Option<(WaiterId, Waker, T)> {
+        fn pop_front(&mut self) -> Option<(WaiterId, StoredWaker, T)> {
             self.inner.pop_front()
         }
         fn front_id(&self) -> Option<WaiterId> {

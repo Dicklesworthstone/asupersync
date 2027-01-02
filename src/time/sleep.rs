@@ -11,11 +11,11 @@
 
 use crate::cx::Cx;
 use crate::sync::atomic::{AtomicBool, Ordering};
+use crate::sync::counted::{Mutex, MutexGuard, StoredWaker};
 use crate::time::{TimerDriverHandle, TimerHandle};
 use crate::trace::distributed::LogicalTime;
 use crate::trace::{TraceBufferHandle, TraceEvent};
 use crate::types::{CancelKind, Time};
-use crate::sync::pl::Mutex;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -378,7 +378,7 @@ fn record_timer_event(trace: TimerTrace, build: impl FnOnce(u64) -> TraceEvent) 
 
 #[derive(Debug)]
 struct SleepState {
-    waker: Option<Waker>,
+    waker: Option<StoredWaker>,
     /// Background timing thread used when no timer driver is present.
     fallback: Option<FallbackThread>,
     /// Threads that have been asked to stop but haven't been joined yet.
@@ -389,10 +389,21 @@ struct SleepState {
     timer_driver: Option<TimerDriverHandle>,
 }
 
+/// What a wait had registered, taken out of its state. Using or dropping these
+/// can run code of the caller, so whoever has them holds no lock.
+#[derive(Default)]
+struct RetiredRegistration {
+    handle: Option<TimerHandle>,
+    driver: Option<TimerDriverHandle>,
+    fallback_handles: Vec<std::thread::JoinHandle<()>>,
+    trace: Option<TimerTrace>,
+    waker: Option<StoredWaker>,
+}
+
 #[derive(Debug)]
 struct ReadyWaker {
     ready: Arc<AtomicBool>,
-    inner: Waker,
+    inner: StoredWaker,
 }
 
 use std::task::Wake;
@@ -411,7 +422,7 @@ impl Wake for ReadyWaker {
 }
 
 #[inline]
-fn readiness_waker(ready: Arc<AtomicBool>, inner: Waker) -> Waker {
+fn readiness_waker(ready: Arc<AtomicBool>, inner: StoredWaker) -> Waker {
     Waker::from(Arc::new(ReadyWaker { ready, inner }))
 }
 
@@ -665,47 +676,16 @@ impl Sleep {
     /// Any registered timer is cancelled and will be re-registered on next poll.
     #[inline]
     pub fn reset(&mut self, deadline: Time) {
-        let (handle, driver, fallback_handles, trace) = {
-            let mut state = self.state.lock();
-            let trace = if state.timer_handle.is_some() && state.timer_driver.is_some() {
-                capture_timer_trace()
-            } else {
-                None
-            };
-            self.deadline = deadline;
-            self.polled
-                .store(false, crate::sync::atomic::Ordering::Relaxed);
-            self.completed
-                .store(false, crate::sync::atomic::Ordering::Relaxed);
-            self.ready = Arc::new(AtomicBool::new(false));
-            self.partial_ready = None;
-            state.waker = None;
-            let mut handles = std::mem::take(&mut state.zombie_fallbacks);
-            if let Some(fallback) = state.fallback.take() {
-                request_stop_fallback(&fallback);
-                handles.push(fallback.join);
-            }
-            (
-                state.timer_handle.take(),
-                state.timer_driver.take(),
-                handles,
-                trace,
-            )
-        };
-
-        // Join finished threads, park the rest: never block, never detach (GH #80).
-        crate::runtime::spawn_blocking::reap_threads(fallback_handles);
-
+        let retired = self.take_active_registration(true);
+        self.deadline = deadline;
+        self.polled
+            .store(false, crate::sync::atomic::Ordering::Relaxed);
+        self.completed
+            .store(false, crate::sync::atomic::Ordering::Relaxed);
+        self.ready = Arc::new(AtomicBool::new(false));
+        self.partial_ready = None;
         // Cancel any existing timer - will be re-registered on next poll
-        if let (Some(handle), Some(driver)) = (handle, driver) {
-            if let Some(trace) = trace {
-                let now = driver.now();
-                record_timer_event(trace, |seq| {
-                    TraceEvent::timer_cancelled(seq, now, handle.id())
-                });
-            }
-            let _ = driver.cancel(&handle);
-        }
+        Self::cancel_retired_registration(retired);
     }
 
     /// Resets this sleep to complete after the given duration from `now`.
@@ -742,38 +722,41 @@ impl Sleep {
                 .is_some()
     }
 
+    /// Locks the state to take its timer registration out, and captures the trace
+    /// evidence for that if there is one. The evidence can read a clock of the
+    /// caller, so the lock is free meanwhile. Should that clock panic, the timer
+    /// still has its owner.
+    fn lock_to_retire(
+        &self,
+        advance_clock: bool,
+    ) -> (MutexGuard<'_, SleepState>, Option<TimerTrace>) {
+        let state = self.state.lock();
+        if state.timer_handle.is_none() {
+            return (state, None);
+        }
+        drop(state);
+        let trace = capture_timer_trace_with_clock(advance_clock);
+        (self.state.lock(), trace)
+    }
+
     /// Detach every resource owned by the current wait without blocking the
     /// executor. A completed future may legally remain allocated indefinitely,
     /// so terminal cleanup cannot be deferred to `Drop`.
-    fn take_active_registration(
-        &self,
-        advance_clock: bool,
-    ) -> (
-        Option<TimerHandle>,
-        Option<TimerDriverHandle>,
-        Vec<std::thread::JoinHandle<()>>,
-        Option<TimerTrace>,
-    ) {
-        let mut state = self.state.lock();
-        let trace = if state.timer_handle.is_some() {
-            capture_timer_trace_with_clock(advance_clock)
-        } else {
-            None
-        };
-        state.waker = None;
-
+    fn take_active_registration(&self, advance_clock: bool) -> RetiredRegistration {
+        let (mut state, trace) = self.lock_to_retire(advance_clock);
         let mut fallback_handles = std::mem::take(&mut state.zombie_fallbacks);
         if let Some(fallback) = state.fallback.take() {
             request_stop_fallback(&fallback);
             fallback_handles.push(fallback.join);
         }
 
-        (
-            state.timer_handle.take(),
-            state.timer_driver.take(),
+        RetiredRegistration {
+            handle: state.timer_handle.take(),
+            driver: state.timer_driver.take(),
             fallback_handles,
             trace,
-        )
+            waker: state.waker.take(),
+        }
     }
 
     /// A deadline race can finish through its other branch while this sleep
@@ -789,7 +772,17 @@ impl Sleep {
     }
 
     fn cancel_active_registration_with_clock(&self, advance_clock: bool) {
-        let (handle, driver, fallback_handles, trace) = self.take_active_registration(advance_clock);
+        Self::cancel_retired_registration(self.take_active_registration(advance_clock));
+    }
+
+    fn cancel_retired_registration(retired: RetiredRegistration) {
+        let RetiredRegistration {
+            handle,
+            driver,
+            fallback_handles,
+            trace,
+            waker,
+        } = retired;
 
         // Joining a running fallback thread would block the executor, and dropping
         // its handle would detach a thread that is exiting (GitHub #80): reap it.
@@ -804,6 +797,8 @@ impl Sleep {
             }
             let _ = driver.cancel(&handle);
         }
+        // Last, because it can run code of the caller, which can panic.
+        drop(waker);
     }
 
     fn complete_ready_registration(
@@ -812,7 +807,13 @@ impl Sleep {
         timer_driver: Option<TimerDriverHandle>,
         explicit_clock: bool,
     ) {
-        let (handle, driver, fallback_handles, trace) = self.take_active_registration(true);
+        let RetiredRegistration {
+            handle,
+            driver,
+            fallback_handles,
+            trace,
+            waker,
+        } = self.take_active_registration(true);
 
         // See `cancel_active_registration`: terminal completion must release
         // task references promptly without synchronously joining OS threads.
@@ -834,6 +835,7 @@ impl Sleep {
                 let _ = driver.cancel(&handle);
             }
         }
+        drop(waker);
     }
 
     /// Returns whether this sleep uses a custom time source.
@@ -1055,16 +1057,24 @@ impl Sleep {
         match self.poll_with_observed_time(now, explicit_now.is_some()) {
             Poll::Ready(()) => Poll::Ready(()),
             Poll::Pending => {
+                // Wakers, clocks and timer drivers run code of the caller, so this
+                // lock is free whenever one of them is called. Nothing is lost in
+                // between: this poll owns the Sleep, and a fallback thread touches
+                // no more than the waker.
+                let mut retired_waker = None;
                 let mut state = self.state.lock();
-                let finished_handles = take_finished_fallbacks(&mut state);
                 let waker_changed = !state
                     .waker
                     .as_ref()
                     .is_some_and(|w| w.will_wake(cx.waker()));
 
                 if waker_changed {
-                    state.waker = Some(cx.waker().clone());
+                    drop(state);
+                    let waker = StoredWaker::of(cx.waker());
+                    state = self.state.lock();
+                    retired_waker = state.waker.replace(waker);
                 }
+                let finished_handles = take_finished_fallbacks(&mut state);
 
                 // Prefer timer driver over background thread
                 if let Some(timer) = timer_driver.as_ref() {
@@ -1081,30 +1091,26 @@ impl Sleep {
                         .timer_driver
                         .as_ref()
                         .is_some_and(|prev| !timer.ptr_eq(prev));
-                    if needs_cancel {
-                        // Take both the old driver and handle to avoid borrow conflicts.
-                        // The old handle is consumed by cancel(); a new one will be
-                        // registered below.
-                        let trace = if state.timer_handle.is_some() {
-                            capture_timer_trace()
-                        } else {
-                            None
-                        };
-                        let old_driver = state.timer_driver.take();
-                        let old_handle = state.timer_handle.take();
-                        if let (Some(prev_driver), Some(handle)) = (old_driver, old_handle) {
-                            if let Some(trace) = trace {
-                                record_timer_event(trace, |seq| {
-                                    TraceEvent::timer_cancelled(seq, prev_driver.now(), handle.id())
-                                });
-                            }
-                            let _ = prev_driver.cancel(&handle);
-                        }
-                        // Note: timer_handle is now None; the code below will
-                        // register a fresh handle on the new driver.
-                    }
+                    let retired = if needs_cancel {
+                        drop(state);
+                        let trace;
+                        (state, trace) = self.lock_to_retire(true);
+                        Some(RetiredRegistration {
+                            handle: state.timer_handle.take(),
+                            driver: state.timer_driver.take(),
+                            trace,
+                            ..RetiredRegistration::default()
+                        })
+                    } else {
+                        None
+                    };
 
                     state.timer_driver = Some(timer.clone());
+                    let registered = state.timer_handle;
+                    drop(state);
+                    if let Some(retired) = retired {
+                        Self::cancel_retired_registration(retired);
+                    }
 
                     // Custom or explicitly sampled deadlines can have a
                     // different epoch from the runtime. Schedule their remaining
@@ -1138,34 +1144,17 @@ impl Sleep {
                         self.partial_ready =
                             registered_partial.then(|| Arc::new(AtomicBool::new(false)));
                         let latch = self.partial_ready.as_ref().unwrap_or(&self.ready);
-                        readiness_waker(Arc::clone(latch), cx.waker().clone())
+                        readiness_waker(Arc::clone(latch), StoredWaker::of(cx.waker()))
                     };
 
                     let mut armed = false;
-                    if state.timer_handle.is_none() {
-                        // Sample before registering: a failed causal clock must
-                        // not leave a timer whose handle was never installed.
-                        let trace = capture_timer_trace();
-                        let handle = timer.register(timer_deadline, registration_waker());
-                        state.timer_handle = Some(handle);
-                        if let Some(trace) = trace {
-                            record_timer_event(trace, |seq| {
-                                TraceEvent::timer_scheduled(
-                                    seq,
-                                    timer_now,
-                                    handle.id(),
-                                    timer_deadline,
-                                )
-                            });
-                        }
-                        armed = true;
-                    } else if waker_changed {
-                        // Both event timestamps must be captured while the old
-                        // registration still has an owner.
-                        let cancelled_trace = capture_timer_trace();
-                        let scheduled_trace = capture_timer_trace();
-                        // Update existing timer with new waker
-                        if let Some(handle) = state.timer_handle.take() {
+                    if let Some(handle) = registered {
+                        if waker_changed {
+                            // Both event timestamps must be captured while the old
+                            // registration still has an owner.
+                            let cancelled_trace = capture_timer_trace();
+                            let scheduled_trace = capture_timer_trace();
+                            // Update existing timer with new waker
                             let old_id = handle.id();
                             let mut new_handle =
                                 timer.update(&handle, timer_deadline, registration_waker());
@@ -1186,7 +1175,7 @@ impl Sleep {
                                         timer.register(timer_deadline, registration_waker());
                                 }
                             }
-                            state.timer_handle = Some(new_handle);
+                            self.state.lock().timer_handle = Some(new_handle);
                             if let Some(trace) = cancelled_trace {
                                 record_timer_event(trace, |seq| {
                                     TraceEvent::timer_cancelled(seq, timer_now, old_id)
@@ -1204,6 +1193,23 @@ impl Sleep {
                             }
                             armed = true;
                         }
+                    } else {
+                        // Sample before registering: a failed causal clock must
+                        // not leave a timer whose handle was never installed.
+                        let trace = capture_timer_trace();
+                        let handle = timer.register(timer_deadline, registration_waker());
+                        self.state.lock().timer_handle = Some(handle);
+                        if let Some(trace) = trace {
+                            record_timer_event(trace, |seq| {
+                                TraceEvent::timer_scheduled(
+                                    seq,
+                                    timer_now,
+                                    handle.id(),
+                                    timer_deadline,
+                                )
+                            });
+                        }
+                        armed = true;
                     }
 
                     // If this Sleep just (re)armed on the process-global shared
@@ -1218,26 +1224,15 @@ impl Sleep {
                     let _ = armed;
                 } else {
                     // No timer driver; cancel any existing registration.
-                    let trace = if state.timer_driver.is_some() && state.timer_handle.is_some() {
-                        capture_timer_trace()
-                    } else {
-                        None
-                    };
+                    drop(state);
                     self.partial_ready = None;
-                    if let Some(prev_driver) = state.timer_driver.take() {
-                        if let Some(old_handle) = state.timer_handle.take() {
-                            if let Some(trace) = trace {
-                                record_timer_event(trace, |seq| {
-                                    TraceEvent::timer_cancelled(
-                                        seq,
-                                        prev_driver.now(),
-                                        old_handle.id(),
-                                    )
-                                });
-                            }
-                            let _ = prev_driver.cancel(&old_handle);
-                        }
-                    }
+                    let (mut state, trace) = self.lock_to_retire(true);
+                    let retired = RetiredRegistration {
+                        handle: state.timer_handle.take(),
+                        driver: state.timer_driver.take(),
+                        trace,
+                        ..RetiredRegistration::default()
+                    };
 
                     #[cfg(feature = "native-runtime")]
                     if state.fallback.is_none() {
@@ -1283,26 +1278,7 @@ impl Sleep {
                             }
 
                             ready_for_thread.store(true, Ordering::Release);
-                            let waker = {
-                                let mut state = state_clone.lock();
-                                // Reset/completion detaches without joining. A
-                                // retired thread can therefore reach this point
-                                // after a replacement registration installed a
-                                // new waker. Only the still-current fallback may
-                                // consume that shared waker.
-                                let current = state
-                                    .fallback
-                                    .as_ref()
-                                    .map(|fallback| Arc::clone(&fallback.stop));
-                                fallback_waker_for_completion(
-                                    current.as_ref(),
-                                    &stop_for_thread,
-                                    &mut state.waker,
-                                )
-                            };
-                            if let Some(waker) = waker {
-                                waker.wake();
-                            }
+                            wake_from_fallback(&state_clone, &stop_for_thread);
                             completed_for_thread.store(true, Ordering::Release);
                         });
                         let thread = handle.thread().clone();
@@ -1313,9 +1289,18 @@ impl Sleep {
                             join: handle,
                         });
                     }
+                    drop(state);
+                    if retired.handle.is_some() {
+                        Self::cancel_retired_registration(retired);
+                    }
+                    // The former registration may have fired after this poll
+                    // checked `ready`, and its wake went to the former waker.
+                    if waker_changed && self.ready.load(Ordering::Acquire) {
+                        cx.waker().wake_by_ref();
+                    }
                 }
 
-                drop(state);
+                drop(retired_waker);
                 // Cleanly reap finished threads instead of detaching them.
                 // Since they are verified finished, join() will not block.
                 for handle in finished_handles {
@@ -1349,23 +1334,42 @@ impl Drop for Sleep {
     }
 }
 
-#[inline]
+/// Wakes the poller for a fallback thread that has just set `ready`.
+///
+/// Reset and completion detach such a thread without joining it, and so does a
+/// switch to a timer driver. A thread past its final stop check gets here all the
+/// same, when a replacement may have stored a new waker. Its `ready` still counts
+/// after a switch, so it wakes too, but it gives the waker back. After a reset
+/// that is merely a permitted spurious wake of the reused future.
+///
+/// The wake runs without the lock. Nobody misses the waker meanwhile: a poll
+/// stores its own, and a replacement thread that finds none has set `ready` before
+/// it looked, for the poll that this wake brings. A Sleep that has completed or
+/// was reset in between keeps no reference to its task, so it gets none back.
 #[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
-fn fallback_waker_for_completion(
-    current: Option<&Arc<AtomicBool>>,
-    registration: &Arc<AtomicBool>,
-    waker: &mut Option<Waker>,
-) -> Option<Waker> {
-    if current.is_some_and(|current| Arc::ptr_eq(current, registration)) {
-        waker.take()
-    } else {
-        // The registration was detached by reset, completion, or a switch to
-        // a timer driver after its final stop check. Its ready latch is still
-        // authoritative across a driver transition, so preserve wake delivery;
-        // cloning avoids stealing the replacement registration's waker. After
-        // reset this is merely a permitted spurious wake of the reused future.
-        waker.clone()
+fn wake_from_fallback(state: &Mutex<SleepState>, registration: &Arc<AtomicBool>) {
+    let (waker, is_current) = {
+        let mut state = state.lock();
+        let is_current = state
+            .fallback
+            .as_ref()
+            .is_some_and(|fallback| Arc::ptr_eq(&fallback.stop, registration));
+        (state.waker.take(), is_current)
+    };
+    let Some(waker) = waker else { return };
+    if is_current {
+        waker.wake();
+        return;
     }
+    waker.wake_by_ref();
+    let mut waker = Some(waker);
+    let mut state = state.lock();
+    let is_waiting = state.timer_driver.is_some() || state.fallback.is_some();
+    if is_waiting && state.waker.is_none() {
+        state.waker = waker.take();
+    }
+    drop(state);
+    drop(waker);
 }
 
 impl Clone for Sleep {

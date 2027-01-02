@@ -13,6 +13,8 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use crate::Time;
+    // What a test keeps for itself does not count as a lock of the pool.
+    use crate::sync::pl::Mutex as PoolMutex;
     use crate::time::{TimerDriverHandle, VirtualClock};
     use crate::types::{Budget, RegionId, TaskId};
 
@@ -1161,7 +1163,8 @@ mod tests {
     fn pooled_resource_notifies_wakers_outside_return_waker_lock() {
         init_test("pooled_resource_notifies_wakers_outside_return_waker_lock");
         let (return_tx, _return_rx) = mpsc::channel();
-        let return_wakers = Arc::new(PoolMutex::new(ReturnWakerList::new()));
+        let return_wakers: ReturnWakers =
+            Arc::new(crate::sync::counted::Mutex::new(ReturnWakerList::new()));
         let (probe_tx, probe_rx) = mpsc::channel();
 
         {

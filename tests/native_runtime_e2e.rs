@@ -2552,9 +2552,10 @@ mod rt15_bracket_in_e2e {
 }
 
 /// E2E-RT-13. The code of a user may touch the object that calls it: a waker that
-/// is cloned, woken or dropped, an observer, the destructor of a payload. An
-/// object that still holds its own lock then waits for itself, and the user sees
-/// a hang without a message.
+/// is cloned, woken or dropped, an observer, the destructor of a payload, a clock.
+/// An object that still holds its own lock then waits for itself, and the user sees
+/// a hang without a message. So no such code may run under a counted lock at all,
+/// whether it touches the object or not.
 // Each case drives its futures on one thread, so none of them has to be `Send`.
 #[allow(clippy::future_not_send)]
 mod rt13_callbacks_e2e {
@@ -2572,13 +2573,13 @@ mod rt13_callbacks_e2e {
     use asupersync::service::{Buffer, BufferError, Service, Steer};
     use asupersync::stream::{Stream, StreamExt, iter, merge, partition};
     use asupersync::sync::{
-        Barrier, GenericPool, Notify, OnceCell, Pool, PoolConfig, RwLock, Semaphore,
+        Barrier, GenericPool, Notify, OnceCell, Pool, PoolConfig, RwLock, Semaphore, held_locks,
     };
-    use asupersync::time::sleep;
+    use asupersync::time::{TimeSource, TimerDriver, TimerDriverHandle, sleep};
     use asupersync::transport::sink::ChannelSink;
     use asupersync::transport::{self, SymbolSink, SymbolStream};
     use asupersync::types::symbol::{ObjectId, Symbol, SymbolId, SymbolKind};
-    use asupersync::types::{CancelKind, RegionId, TaskId};
+    use asupersync::types::{CancelKind, RegionId, TaskId, Time};
     use std::any::Any;
     use std::cell::Cell;
     use std::collections::BTreeSet;
@@ -2610,11 +2611,13 @@ mod rt13_callbacks_e2e {
         WakerDrop,
         PayloadDrop,
         Observer,
+        /// A reading of the clock that the user gave to the timers.
+        Clock,
         /// The waker of `block_on`, which can own the last handle of its runtime.
         RootWaker,
     }
 
-    use Callback::{Observer, PayloadDrop, RootWaker, WakerClone, WakerDrop, WakerWake};
+    use Callback::{Clock, Observer, PayloadDrop, RootWaker, WakerClone, WakerDrop, WakerWake};
 
     thread_local! {
         static INSIDE: Cell<bool> = const { Cell::new(false) };
@@ -2633,10 +2636,16 @@ mod rt13_callbacks_e2e {
         seen: Mutex<BTreeSet<&'static str>>,
         /// The observer's hooks that have not returned yet.
         inside: Mutex<Vec<&'static str>>,
+        /// The callbacks that ran while their thread held a counted lock.
+        under_a_lock: Mutex<BTreeSet<String>>,
     }
 
     impl Trap {
         fn run(&self, callback: Callback) {
+            if let Some(locks @ 1..) = held_locks() {
+                let report = format!("{callback:?} under {locks}");
+                self.under_a_lock.lock().unwrap().insert(report);
+            }
             if callback == WakerWake {
                 self.wakes.fetch_add(1, Ordering::AcqRel);
                 if INSIDE.get() {
@@ -3039,6 +3048,40 @@ mod rt13_callbacks_e2e {
             let timer = driver.register(later, Waker::noop().clone());
             let _ = driver.cancel(&timer);
         });
+        let cx = &ground.cx;
+        abandoned(&ground, sleep(cx.now(), Duration::from_mins(1)));
+        completed(&ground, sleep(cx.now(), Duration::from_millis(200)), || ()).await;
+        None
+    }
+
+    /// A clock that looks at the timers whenever they ask it for the time.
+    struct Looking {
+        trap: Arc<Trap>,
+        start: Instant,
+    }
+
+    impl std::fmt::Debug for Looking {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Looking")
+        }
+    }
+
+    impl TimeSource for Looking {
+        fn now(&self) -> Time {
+            self.trap.run(Clock);
+            Time::from_nanos(u64::try_from(self.start.elapsed().as_nanos()).unwrap())
+        }
+    }
+
+    async fn timer_clock(ground: Ground) -> Survivor {
+        let driver = ground.cx.timer_driver().expect("a runtime has timers");
+        // It touches only the timers. What else a runtime does while it reads its
+        // clock is no part of this case.
+        let armed = ground.trap.touch.set(Box::new(move || {
+            let _ = driver.next_deadline();
+            let _ = driver.pending_count();
+        }));
+        assert!(armed.is_ok(), "a case arms its trap once");
         let cx = &ground.cx;
         abandoned(&ground, sleep(cx.now(), Duration::from_mins(1)));
         completed(&ground, sleep(cx.now(), Duration::from_millis(200)), || ()).await;
@@ -3680,6 +3723,7 @@ mod rt13_callbacks_e2e {
         ("barrier wait", WAKER, |ground| Box::pin(barrier_wait(ground))),
         ("once cell wait", WAKER, |ground| Box::pin(once_cell_wait(ground))),
         ("timer", WAKER, |ground| Box::pin(timer(ground))),
+        ("timer under a clock of the user", &[Clock], |ground| Box::pin(timer_clock(ground))),
         ("tcp read", WAKER, |ground| Box::pin(tcp_read(ground))),
         ("tcp accept", WAKER, |ground| Box::pin(tcp_accept(ground))),
         ("udp receive", WAKER, |ground| Box::pin(udp_receive(ground))),
@@ -3744,6 +3788,7 @@ mod rt13_callbacks_e2e {
             echoes: AtomicUsize::new(0),
             seen: Mutex::new(BTreeSet::new()),
             inside: Mutex::new(Vec::new()),
+            under_a_lock: Mutex::new(BTreeSet::new()),
         });
         if case.callback == Observer {
             // Names the hook of a case that hangs, just before the parent ends it.
@@ -3763,6 +3808,14 @@ mod rt13_callbacks_e2e {
         if case.callback == Observer {
             builder = builder.metrics(Watching(Arc::clone(&trap)));
         }
+        if case.callback == Clock {
+            let clock = Arc::new(Looking {
+                trap: Arc::clone(&trap),
+                start: Instant::now(),
+            });
+            let timers = TimerDriver::with_clock(clock);
+            builder = builder.with_timer_driver(TimerDriverHandle::new(Arc::new(timers)));
+        }
         let runtime = builder.build().unwrap();
         let survivor = runtime.block_on(async {
             let ground = Ground {
@@ -3775,10 +3828,20 @@ mod rt13_callbacks_e2e {
         drop(runtime);
         drop(survivor);
         let touched = trap.touched.load(Ordering::Acquire);
+        let locks = if held_locks().is_some() {
+            "none"
+        } else {
+            "not counted"
+        };
         let observed = format!(
-            "ended, {touched} calls back, {} wakes {:?}",
+            "ended, {touched} calls back, locks held: {locks}, {} wakes {:?}",
             trap.wakes(),
             trap.seen.lock().unwrap()
+        );
+        let under_a_lock = trap.under_a_lock.lock().unwrap().clone();
+        assert!(
+            under_a_lock.is_empty(),
+            "the code of a user ran under locks of the runtime: {under_a_lock:?}"
         );
         assert!(
             touched > 0 || case.callback == RootWaker,
@@ -3835,6 +3898,7 @@ mod rt13_callbacks_e2e {
         ("net/tcp/stream.rs", "ReadinessFlag", "tcp readable after its runtime"),
         ("net/unix/listener.rs", "AcceptWaiter", "unix accept"),
         ("runtime/io_driver.rs", "IoDriver", "tcp read"),
+        ("runtime/io_driver.rs", "SharedWaker", "tcp read"),
         ("runtime/reactor/token.rs", "TokenSlab", "tcp read"),
         ("service/buffer.rs", "CapacityWaiter", "buffer capacity"),
         ("service/steer.rs", "ReadinessWaiters", "steered request"),
@@ -3843,19 +3907,21 @@ mod rt13_callbacks_e2e {
         ("stream/partition.rs", "PartitionInner", "partition half"),
         ("sync/barrier.rs", "BarrierState", "barrier wait"),
         ("sync/barrier.rs", "RegisteredCancelWaker", "barrier wait"),
+        ("sync/counted.rs", "StoredWaker", "mutex lock"),
         ("sync/notify.rs", "WaiterEntry", "notify wait"),
         ("sync/once_cell.rs", "InitWaiter", "once cell wait"),
         ("sync/once_cell.rs", "OnceCellCancelWaker", "once cell wait"),
         ("sync/semaphore.rs", "RegisteredWaker", "semaphore acquire"),
         ("sync/waiter.rs", "QueuedWaker", "mutex lock"),
+        ("time/sleep.rs", "RetiredRegistration", "timer"),
         ("time/sleep.rs", "SleepState", "timer"),
         ("time/wheel.rs", "TimerEntry", "timer"),
         ("transport/mod.rs", "ChannelWaiter", "transport receive"),
     ];
 
-    /// The other types with a waker in a field. Do not add to this list: give a new
-    /// type a case, or let it use one of the driven types. (`EventCategory` keeps no
-    /// waker, it has a variant of that name.)
+    /// The other types and statics that keep a waker. Do not add to this list: give a
+    /// new type a case, or let it use one of the driven types. (`EventCategory` keeps
+    /// no waker, it has a variant of that name.)
     #[rustfmt::skip]
     const NOT_DRIVEN: &[(&str, &[&str])] = &[
         ("atp/adapter/live.rs", &["BackpressureGateState", "LiveServerStop"]),
@@ -3875,7 +3941,7 @@ mod rt13_callbacks_e2e {
         ("grpc/client/legacy_native.rs", &["FanoutWakers", "Turn"]),
         ("grpc/health.rs", &["HealthService"]),
         ("grpc/native_upload/request_channel.rs", &["ControlState"]),
-        ("grpc/streaming.rs", &["CallCancellationState", "ResponseStream", "StreamingRequest"]),
+        ("grpc/streaming.rs", &["CallCancellationState", "StreamingRequest"]),
         ("http/h1/stream.rs", &["IncomingBodyShared", "OutgoingBodyChannelIdentity", "QueuedByteCancelWaker", "QueuedByteWaiter"]),
         ("http/h2/client/session/streaming.rs", &["State"]),
         ("http/h3_quic.rs", &["StreamingReceive"]),
@@ -3913,12 +3979,11 @@ mod rt13_callbacks_e2e {
         ("record/task.rs", &["TaskRecord"]),
         ("runtime/blocking_pool.rs", &["BlockingTaskCompletion"]),
         ("runtime/builder.rs", &["JoinState"]),
-        ("runtime/io_driver.rs", &["DispatchOnDrop"]),
-        ("runtime/io_driver/shared.rs", &["Rescue", "SlotState"]),
+        ("runtime/io_driver/shared.rs", &["SlotState"]),
         ("runtime/per_core.rs", &["JoinWaiters", "LocalTaskSlot", "TaskOutcomeState"]),
         ("runtime/scheduler/three_lane.rs", &["CaptureWake"]),
         ("runtime/scheduler/worker.rs", &["Worker"]),
-        ("runtime/spawn_blocking.rs", &["BlockingOneshotState", "DrainedBlockingInner"]),
+        ("runtime/spawn_blocking.rs", &["BlockingOneshotState", "DrainedBlockingInner", "FALLBACK_WAITERS"]),
         ("runtime/spawn_blocking/fallback_admission.rs", &["AdmissionWake", "FallbackAdmission", "Registration"]),
         ("runtime/spawn_mailbox.rs", &["AdmittedRegionSlot"]),
         ("runtime/task_handle.rs", &["RetirementBarrier"]),
@@ -3947,70 +4012,128 @@ mod rt13_callbacks_e2e {
         ("web/router.rs", &["NativeH3ProducerLifecycleState"]),
     ];
 
+    /// The part of the runtime whose locks are counted so far. Only add to it.
+    const COUNTED: [&str; 4] = ["channel/", "sync/", "time/", "runtime/io_driver"];
+
+    /// What holds a lock in that part that nobody counts, and why code of a user does
+    /// not wait behind it. Only take from this list: a new lock is a `counted::Mutex`.
+    #[rustfmt::skip]
+    const UNCOUNTED: &[(&str, &[&str], &str)] = &[
+        ("channel/broadcast.rs", &["Slot"], "one message, which its type clones under this lock"),
+        ("channel/watch.rs", &["WatchInner"], "`Ref` is a guard of the user, and `send_modify` runs a closure"),
+        ("runtime/io_driver.rs", &["IoDriverHandle", "IoRegistration"], "`lock` gives the guard away, the runtime counts its own"),
+        ("runtime/io_driver/poll_gate.rs", &["PollGate"], "no code of a user runs under it"),
+        ("runtime/io_driver/shared.rs", &["DriverOwner", "ParticipantReactor"], "the lock of `IoDriverHandle`"),
+        ("runtime/io_driver/shared.rs", &["REACTORS", "ReactorSlot"], "no code of a user runs under it"),
+        ("sync/contended_mutex.rs", &["ContendedMutex", "Metrics"], "the state of the runtime, ordered by ASUP-E205"),
+        ("sync/counted.rs", &["Counted", "KNOWN", "Mutex"], "what counts the others"),
+        ("sync/lock_ordering.rs", &["HELD_LOCKS_BY_OWNER", "LockOrderOwner"], "no code of a user runs under it"),
+        ("sync/once_cell.rs", &["OnceCell"], "its `Condvar` needs a plain guard, the others are counted"),
+        ("sync/pl.rs", &["Mutex", "MutexGuard", "RwLock", "RwLockReadGuard", "RwLockWriteGuard"], "what the others are made of"),
+        ("time/replay.rs", &["ObservationGuard", "RecordingTimeSource", "ReplayTimeSource"], "the clock of the user is read before it"),
+    ];
+
     fn words(text: &str) -> impl Iterator<Item = &str> {
         text.split(|part: char| !part.is_alphanumeric() && part != '_')
     }
 
-    /// The name of the type that a line of source code starts to declare.
-    fn declared(line: &str) -> Option<&str> {
+    /// The keyword and the name of the type or static that a line of source code
+    /// starts to declare.
+    fn declared(line: &str) -> Option<(&str, &str)> {
         let line = line.trim_start();
         let line = match line.strip_prefix("pub") {
             Some(rest) if rest.starts_with('(') => rest.split_once(')')?.1.trim_start(),
             Some(rest) => rest.trim_start(),
             None => line,
         };
-        let name = line
-            .strip_prefix("struct ")
-            .or_else(|| line.strip_prefix("enum "))?;
-        words(name).next()
+        let (keyword, rest) = line.split_once(' ')?;
+        let name = words(rest).next()?;
+        ["struct", "enum", "static"]
+            .contains(&keyword)
+            .then_some((keyword, name))
     }
 
-    /// The types of one file that name `Waker` in a field, outside its test modules.
-    /// It relies on the layout of rustfmt: a block ends at the indentation of its start.
-    fn waker_stores(file: &str, source: &str) -> BTreeSet<String> {
-        let mut stores = BTreeSet::new();
+    /// The types and statics of one file, outside its tests, for which `holds` is true
+    /// of a line of the declaration. It relies on the layout of rustfmt: a block ends at
+    /// the indentation of its start.
+    fn holders(source: &str, holds: impl Fn(&str) -> bool) -> BTreeSet<&str> {
+        let mut holders = BTreeSet::new();
         let mut lines = source.lines();
         let mut test_only = false;
         while let Some(line) = lines.next() {
+            let item = declared(line);
             let indentation = &line[..line.len() - line.trim_start().len()];
-            let ends = |line: &str| {
-                let closing = line.strip_prefix(indentation);
+            let ends = |row: &str| {
+                if item.is_some_and(|(keyword, _)| keyword == "static") {
+                    return row.trim_end().ends_with(';');
+                }
+                let closing = row.strip_prefix(indentation);
                 closing.is_some_and(|rest| rest.starts_with(['}', ')']))
             };
             let open = !line.trim_end().ends_with([';', '}']);
-            if test_only && line.trim_end().ends_with('{') && words(line).any(|word| word == "mod")
-            {
-                lines.by_ref().find(|line| ends(line));
-            } else if let Some(name) = declared(line) {
-                let mut keeps_a_waker = false;
+            if test_only && (item.is_some() || words(line).any(|word| word == "mod")) {
+                if open {
+                    lines.by_ref().find(|row| ends(row));
+                }
+            } else if let Some((_, name)) = item {
                 let mut row = Some(line);
                 while let Some(line) = row {
-                    let code = line.split("//").next().unwrap_or_default();
-                    keeps_a_waker |= words(code).any(|word| word == "Waker");
+                    if holds(line.split("//").next().unwrap_or_default()) {
+                        holders.insert(name);
+                    }
                     row = if open { lines.next() } else { None };
                     if row.is_some_and(ends) {
                         break;
                     }
                 }
-                if keeps_a_waker {
-                    stores.insert(format!("{file} {name}"));
-                }
             }
             let attribute = line.trim_start();
-            test_only =
-                attribute.starts_with("#[cfg(test)]") || (test_only && attribute.starts_with("#["));
+            test_only = attribute.starts_with("#[cfg(test)]")
+                || attribute.starts_with("#[cfg(all(test")
+                || (test_only && attribute.starts_with("#["));
         }
-        stores
+        holders
+    }
+
+    /// What keeps the waker of a caller in one file.
+    fn waker_stores(source: &str) -> BTreeSet<&str> {
+        const WAKERS: [&str; 3] = ["Waker", "StoredWaker", "SharedWaker"];
+        holders(source, |code| words(code).any(|it| WAKERS.contains(&it)))
+    }
+
+    /// What holds a lock in one file that nobody counts. A bare name is a counted lock
+    /// only if the file imports it from `counted`, in one line, or declares it itself.
+    fn uncounted_locks(source: &str) -> BTreeSet<&str> {
+        const RAW: [&str; 5] = [
+            "pl::Mutex",
+            "pl::RwLock",
+            "parking_lot::",
+            "std::sync::Mutex",
+            "std::sync::RwLock",
+        ];
+        let is_lock = |name: &&str| name.ends_with("Mutex") || name.ends_with("RwLock");
+        let imports = source.lines().filter(|line| {
+            let line = line.trim_start();
+            line.starts_with("use ") && line.contains("counted::")
+        });
+        let own = source.lines().filter_map(declared).map(|(_, name)| name);
+        let known: BTreeSet<_> = imports.flat_map(words).chain(own).filter(is_lock).collect();
+        holders(source, |code| {
+            let code = code.replace("counted::Mutex", "");
+            RAW.iter().any(|lock| code.contains(lock))
+                || words(&code).any(|name| is_lock(&name) && !known.contains(name))
+        })
     }
 
     /// A file or folder with one of these words in its name holds only tests.
     const ONLY_TESTS: &str = "test tests conformance metamorphic bench fuzz";
 
-    fn collect_waker_stores(root: &Path, folder: &Path, stores: &mut BTreeSet<String>) {
+    /// Shows `visit` the name and the text of every source file that is no test.
+    fn for_each_source(root: &Path, folder: &Path, visit: &mut impl FnMut(&str, &str)) {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
-                collect_waker_stores(root, &path, stores);
+                for_each_source(root, &path, visit);
                 continue;
             }
             let file = path.strip_prefix(root).unwrap().to_str().unwrap();
@@ -4018,10 +4141,42 @@ mod rt13_callbacks_e2e {
             let mut parts = file.split(['/', '_', '.']);
             let only_tests = parts.any(|part| words(ONLY_TESTS).any(|word| word == part));
             if path.extension().is_some_and(|it| it == "rs") && !only_tests {
-                let source = std::fs::read_to_string(&path).unwrap();
-                stores.extend(waker_stores(&file, &source));
+                visit(&file, &std::fs::read_to_string(&path).unwrap());
             }
         }
+    }
+
+    /// A new lock in the counted part fails here until it is counted.
+    #[test]
+    fn e2e_rt13_every_lock_that_nobody_counts_has_a_reason() {
+        let started = Instant::now();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = BTreeSet::new();
+        for_each_source(&root, &root, &mut |file: &str, source: &str| {
+            if COUNTED.iter().any(|part| file.starts_with(part)) {
+                let names = uncounted_locks(source);
+                found.extend(names.into_iter().map(|name| format!("{file} {name}")));
+            }
+        });
+        let listed: BTreeSet<_> = UNCOUNTED
+            .iter()
+            .flat_map(|(file, names, _)| names.iter().map(move |name| format!("{file} {name}")))
+            .collect();
+        let unlisted: Vec<_> = found.difference(&listed).collect();
+        assert!(unlisted.is_empty(), "nobody counts {unlisted:#?}");
+        let gone: Vec<_> = listed.difference(&found).collect();
+        assert!(gone.is_empty(), "take these out of the list: {gone:#?}");
+
+        let planted = "use crate::sync::counted::Mutex;\nuse crate::sync::pl::RwLock;\n\
+                       struct Counts {\n    state: Mutex<u8>,\n}\n\
+                       struct Planted {\n    state: RwLock<u8>,\n}\n\
+                       static PLANTED: pl::Mutex<u8> = pl::Mutex::new(0);\n\
+                       #[cfg(test)]\nstruct OfATest {\n    state: RwLock<u8>,\n}\n";
+        let unlisted: Vec<_> = uncounted_locks(planted).into_iter().collect();
+        assert_eq!(unlisted, ["PLANTED", "Planted"], "two planted locks");
+        let observed = format!("{} holders listed, two planted ones reported", listed.len());
+        let step = "locks that nobody counts";
+        RT_13.row(step, 0, "all listed", &observed, started);
     }
 
     /// A new type that keeps a waker fails here until somebody decides what drives it.
@@ -4030,7 +4185,10 @@ mod rt13_callbacks_e2e {
         let started = Instant::now();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut stores = BTreeSet::new();
-        collect_waker_stores(&root, &root, &mut stores);
+        for_each_source(&root, &root, &mut |file: &str, source: &str| {
+            let names = waker_stores(source);
+            stores.extend(names.into_iter().map(|name| format!("{file} {name}")));
+        });
 
         let driven = DRIVEN
             .iter()
@@ -4052,11 +4210,12 @@ mod rt13_callbacks_e2e {
         }
 
         let planted = "mod inner {\n    pub(crate) struct Planted<T> {\n        value: T,\n        \
-                       parked: Option<Waker>,\n    }\n}\n";
-        stores.extend(waker_stores("sync/planted.rs", planted));
-        let unlisted: Vec<_> = stores.difference(&listed).collect();
-        assert_eq!(unlisted, ["sync/planted.rs Planted"], "a planted type");
-        let observed = format!("{} types listed, a planted one reported", listed.len());
+                       parked: Option<Waker>,\n    }\n}\n\
+                       static PARKED: Mutex<Vec<StoredWaker>> = Mutex::new(Vec::new());\n\
+                       #[cfg(all(test, unix))]\nmod tests {\n    struct OfATest(Waker);\n}\n";
+        let unlisted: Vec<_> = waker_stores(planted).into_iter().collect();
+        assert_eq!(unlisted, ["PARKED", "Planted"], "a planted static and type");
+        let observed = format!("{} types listed, two planted ones reported", listed.len());
         RT_13.row(
             "types that keep a waker",
             0,

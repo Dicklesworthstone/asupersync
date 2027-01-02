@@ -24,7 +24,7 @@
 
 #![allow(unsafe_code)]
 
-use crate::sync::pl::Mutex as ParkingMutex;
+use crate::sync::counted::{Mutex as ParkingMutex, StoredWaker};
 use std::cell::UnsafeCell;
 use std::future::Future;
 use std::marker::PhantomData;
@@ -396,7 +396,7 @@ impl<T> Mutex<T> {
     /// `cleanup_waiter` also runs from `LockFuture::drop`): a second panic
     /// there would abort the process, so it is suppressed, matching the
     /// `Notify` drop fanout policy (br-asupersync-b3td9n).
-    fn wake_granted(&self, id: crate::sync::waiter::WaiterId, waker: Waker) {
+    fn wake_granted(&self, id: crate::sync::waiter::WaiterId, waker: StoredWaker) {
         let mut pending = Some((id, waker));
         let mut first_panic: Option<Box<dyn std::any::Any + Send>> = None;
         while let Some((failed_id, waker)) = pending.take() {
@@ -463,7 +463,7 @@ impl<T, Caps> LockFuture<'_, '_, T, Caps> {
     }
 
     #[inline]
-    fn grant_next_waiter(state: &mut MutexState) -> Option<(crate::sync::waiter::WaiterId, Waker)> {
+    fn grant_next_waiter(state: &mut MutexState) -> Option<(WaiterId, StoredWaker)> {
         // br-asupersync-wlf0xh: O(1) FIFO take via slab pop_front.
         if let Some((id, waker, _)) = state.waiters.pop_front() {
             state.granted_waiter = Some(id);
@@ -626,7 +626,7 @@ impl<'a, T, Caps> LockFuture<'a, '_, T, Caps> {
 
                     if queued_waker.is_none() {
                         drop(state);
-                        queued_waker = Some(context.waker().clone());
+                        queued_waker = Some(StoredWaker::of(context.waker()));
                         continue;
                     }
 
@@ -669,7 +669,7 @@ impl<'a, T, Caps> LockFuture<'a, '_, T, Caps> {
 
             if queued_waker.is_none() {
                 drop(state);
-                queued_waker = Some(context.waker().clone());
+                queued_waker = Some(StoredWaker::of(context.waker()));
                 continue;
             }
 

@@ -6,13 +6,14 @@
 //! on the slow path; ready operations do not acquire a cancellation slot.
 
 use crate::cx::{CancelWakerToken, Cx};
+use crate::sync::counted::StoredWaker;
 use std::task::Waker;
 
 struct Registration {
     // Keep a strong owner outside the Cx registry. Replacing or removing the
     // registry entry must not run the final executor-Waker destructor under
     // its lock. This is the same ownership rule as Cx::cancelled().
-    waker: Waker,
+    waker: StoredWaker,
     // Clearing the slot must not drop the final owner inside a completing
     // poll: an executor's destructor can panic after the value was consumed.
     token: Option<CancelWakerToken>,
@@ -33,7 +34,11 @@ impl RegistrationState {
             .registration
             .as_ref()
             .is_some_and(|registered| registered.waker.will_wake(waker));
-        let incoming = if unchanged { None } else { Some(waker.clone()) };
+        let incoming = if unchanged {
+            None
+        } else {
+            Some(StoredWaker::of(waker))
+        };
         let previous = self.registration.as_ref().and_then(|entry| entry.token);
         let token = cx.refresh_cancel_waker(previous, waker);
         let retired = if let Some(waker) = incoming {

@@ -848,7 +848,7 @@ mod tests {
         {
             let mut state = inner.lock();
             state.value = Some(());
-            state.waker = Some(waker.clone());
+            state.waker = Some(waker.clone().into());
             state.waker_id = Some(11);
         }
         drop(waker);
@@ -868,7 +868,7 @@ mod tests {
         {
             let mut state = inner.lock();
             state.sender_consumed = true;
-            state.waker = Some(waker.clone());
+            state.waker = Some(waker.clone().into());
             state.waker_id = Some(12);
         }
         drop(waker);
@@ -893,7 +893,7 @@ mod tests {
         {
             let mut state = rx.inner.lock();
             state.value = Some(37);
-            state.waker = Some(waker.clone());
+            state.waker = Some(waker.clone().into());
             state.waker_id = Some(13);
         }
         drop(waker);
@@ -949,7 +949,7 @@ mod tests {
         let (waker, drops, unlocked_drops) = oneshot_waker_drop_probe(&inner);
         {
             let mut state = inner.lock();
-            state.waker = Some(waker.clone());
+            state.waker = Some(waker.clone().into());
             state.waker_id = Some(14);
         }
         drop(waker);
@@ -1157,7 +1157,7 @@ mod tests {
         let (waker, drops, unlocked_drops) = oneshot_waker_drop_probe(&inner);
         {
             let mut state = inner.lock();
-            state.waker = Some(waker.clone());
+            state.waker = Some(waker.clone().into());
             state.waker_id = Some(15);
         }
         drop(waker);
@@ -1178,12 +1178,13 @@ mod tests {
         let close_wakes = Arc::new(AtomicUsize::new(0));
         {
             let mut state = rx.inner.lock();
-            state.waker = Some(Waker::from(Arc::new(PanicOnWakeWaker {
+            let panicking = Waker::from(Arc::new(PanicOnWakeWaker {
                 wakes: Arc::clone(&wake_count),
                 drops: Arc::clone(&drop_count),
-            })));
+            }));
+            state.waker = Some(panicking.into());
             state.waker_id = Some(16);
-            state.receiver_closed_waker = Some(counting_waker(Arc::clone(&close_wakes)));
+            state.receiver_closed_waker = Some(counting_waker(Arc::clone(&close_wakes)).into());
         }
 
         let send_result =
@@ -1211,12 +1212,13 @@ mod tests {
         let later_wakes = Arc::new(AtomicUsize::new(0));
         {
             let mut state = rx.inner.lock();
-            state.waker = Some(Waker::from(Arc::new(PanicOnWakeWaker {
+            let panicking = Waker::from(Arc::new(PanicOnWakeWaker {
                 wakes: Arc::clone(&panic_wakes),
                 drops: Arc::clone(&panic_drops),
-            })));
+            }));
+            state.waker = Some(panicking.into());
             state.waker_id = Some(17);
-            state.receiver_closed_waker = Some(counting_waker(Arc::clone(&later_wakes)));
+            state.receiver_closed_waker = Some(counting_waker(Arc::clone(&later_wakes)).into());
         }
         drop(tx);
         assert_eq!(panic_wakes.load(Ordering::SeqCst), 1);
@@ -1245,7 +1247,8 @@ mod tests {
             let (tx, mut rx) = channel::<u8>();
             let closes = Arc::new(AtomicUsize::new(0));
             tx.send(&cx, 7).expect("send");
-            rx.inner.lock().receiver_closed_waker = Some(counting_waker(Arc::clone(&closes)));
+            rx.inner.lock().receiver_closed_waker =
+                Some(counting_waker(Arc::clone(&closes)).into());
             let mut recv = Box::pin(rx.recv(&cx));
             assert!(matches!(recv.as_mut().poll(&mut ctx), Poll::Ready(Ok(7))));
             assert_eq!(
@@ -1260,7 +1263,8 @@ mod tests {
             let (tx, mut rx) = channel::<u8>();
             let closes = Arc::new(AtomicUsize::new(0));
             tx.send(&cx, 8).expect("send");
-            rx.inner.lock().receiver_closed_waker = Some(counting_waker(Arc::clone(&closes)));
+            rx.inner.lock().receiver_closed_waker =
+                Some(counting_waker(Arc::clone(&closes)).into());
             let mut recv = Box::pin(rx.recv_uninterruptible());
             assert!(matches!(recv.as_mut().poll(&mut ctx), Poll::Ready(Ok(8))));
             assert_eq!(
@@ -1276,7 +1280,8 @@ mod tests {
             let (tx, rx) = channel::<u8>();
             let closes = Arc::new(AtomicUsize::new(0));
             tx.send(&cx, 9).expect("send");
-            rx.inner.lock().receiver_closed_waker = Some(counting_waker(Arc::clone(&closes)));
+            rx.inner.lock().receiver_closed_waker =
+                Some(counting_waker(Arc::clone(&closes)).into());
             drop(rx);
             assert_eq!(
                 closes.load(Ordering::SeqCst),
@@ -1290,7 +1295,8 @@ mod tests {
         {
             let (_tx, rx) = channel::<u8>();
             let closes = Arc::new(AtomicUsize::new(0));
-            rx.inner.lock().receiver_closed_waker = Some(counting_waker(Arc::clone(&closes)));
+            rx.inner.lock().receiver_closed_waker =
+                Some(counting_waker(Arc::clone(&closes)).into());
             drop(rx);
             assert_eq!(
                 closes.load(Ordering::SeqCst),
@@ -1786,7 +1792,7 @@ mod tests {
 
         {
             let mut guard = inner.lock();
-            guard.waker = Some(std::task::Waker::noop().clone());
+            guard.waker = Some(StoredWaker::noop());
             guard.waker_id = Some(7);
         }
 

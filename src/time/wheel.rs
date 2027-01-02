@@ -29,6 +29,7 @@
 //! - Tick (with expiry): O(expired) - returns wakers
 //! - Space: O(SLOTS × LEVELS) + O(overflow timers)
 
+use crate::sync::counted::StoredWaker;
 use crate::types::Time;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
@@ -39,6 +40,10 @@ use std::time::Duration;
 /// Waker collection type for timer expiration. Stack-allocated for typical
 /// small batches (≤4 expired timers per tick).
 pub type WakerBatch = SmallVec<[Waker; 4]>;
+
+/// A [`WakerBatch`] on its way through the timer driver, which guards its wheel
+/// with a lock.
+pub(super) type StoredWakerBatch = SmallVec<[StoredWaker; 4]>;
 
 const LEVEL_COUNT: usize = 4;
 
@@ -255,7 +260,7 @@ impl TimerHandle {
 #[derive(Debug, Clone)]
 struct TimerEntry {
     deadline: Time,
-    waker: Waker,
+    waker: StoredWaker,
     id: u64,
     generation: u64,
 }
@@ -406,7 +411,7 @@ pub struct TimerWheel {
     /// stale or cleared) are kept here until [`Self::take_dropped_wakers`];
     /// with `None` they drop in place. See
     /// [`Self::with_deferred_waker_drops`].
-    dropped_wakers: Option<WakerBatch>,
+    dropped_wakers: Option<StoredWakerBatch>,
 }
 
 impl TimerWheel {
@@ -466,7 +471,7 @@ impl TimerWheel {
     /// (br-asupersync-m85zfi LOW 5).
     #[must_use]
     pub(crate) fn with_deferred_waker_drops(mut self) -> Self {
-        self.dropped_wakers = Some(WakerBatch::new());
+        self.dropped_wakers = Some(StoredWakerBatch::new());
         self
     }
 
@@ -474,7 +479,7 @@ impl TimerWheel {
     /// caller to drop once it has released its lock. Always empty unless the
     /// wheel was built with [`Self::with_deferred_waker_drops`].
     #[must_use]
-    pub(crate) fn take_dropped_wakers(&mut self) -> WakerBatch {
+    pub(super) fn take_dropped_wakers(&mut self) -> StoredWakerBatch {
         self.dropped_wakers
             .as_mut()
             .map(std::mem::take)
@@ -627,7 +632,7 @@ impl TimerWheel {
 
         let entry = TimerEntry {
             deadline,
-            waker,
+            waker: StoredWaker::from(waker),
             id,
             generation,
         };
@@ -773,6 +778,14 @@ impl TimerWheel {
 
     /// Advances time and returns expired timer wakers.
     pub fn collect_expired(&mut self, now: Time) -> WakerBatch {
+        self.take_expired(now)
+            .into_iter()
+            .map(StoredWaker::into_waker)
+            .collect()
+    }
+
+    /// [`Self::collect_expired`] for a caller that holds a lock meanwhile.
+    pub(super) fn take_expired(&mut self, now: Time) -> StoredWakerBatch {
         self.synchronize(now);
 
         self.drain_ready(now)
@@ -999,9 +1012,9 @@ impl TimerWheel {
         }
     }
 
-    fn drain_ready(&mut self, now: Time) -> WakerBatch {
+    fn drain_ready(&mut self, now: Time) -> StoredWakerBatch {
         if self.ready.is_empty() {
-            return WakerBatch::new();
+            return StoredWakerBatch::new();
         }
 
         // With coalescing, a due timer in the current window waits for that
@@ -1013,7 +1026,7 @@ impl TimerWheel {
             (end > now && self.window_holds_group(end, window)).then_some((end, window))
         });
 
-        let mut wakers = WakerBatch::new();
+        let mut wakers = StoredWakerBatch::new();
 
         // Take the ready vec out so we can mutate it in-place while also
         // accessing self.active through &mut self.

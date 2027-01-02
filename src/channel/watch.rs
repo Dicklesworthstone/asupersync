@@ -39,12 +39,13 @@
 //! ```
 
 use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use crate::sync::pl::{Mutex, RwLock, RwLockReadGuard};
+use crate::sync::counted::{Mutex, StoredWaker};
+use crate::sync::pl::{self, RwLock, RwLockReadGuard};
 use smallvec::SmallVec;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
 use super::MessageCausality;
 use super::cancel_registration::CancelRegistration;
@@ -56,7 +57,7 @@ use crate::util::{Arena, ArenaIndex};
 /// The `queued` flag is shared between the entry and the owning `Receiver`,
 /// so the future can skip re-registration while still queued.
 struct WatchWaiter {
-    waker: Waker,
+    waker: StoredWaker,
     queued: Arc<AtomicBool>,
 }
 
@@ -181,7 +182,9 @@ struct WatchInner<T> {
     /// (`send_modify_deadlock_prevention`) intact while still making concurrent
     /// writers mutually exclusive. Lock order is always `send_lock` -> `value`;
     /// nothing takes `value` before `send_lock`, so no deadlock is introduced.
-    send_lock: Mutex<()>,
+    /// It is a plain lock, like `value`: code of the caller runs under it, and
+    /// may wake others.
+    send_lock: pl::Mutex<()>,
     /// Number of active receivers (excluding sender's implicit subscription).
     receiver_count: AtomicUsize,
     /// Whether the sender has been dropped.
@@ -199,7 +202,7 @@ impl<T> WatchInner<T> {
         Self {
             value: RwLock::new((initial, 0, MessageCausality::capture_current())),
             version: Mutex::new(0),
-            send_lock: Mutex::new(()),
+            send_lock: pl::Mutex::new(()),
             receiver_count: AtomicUsize::new(1), // Counts the Receiver returned by channel()
             sender_dropped: AtomicBool::new(false),
             waiters: Mutex::new(SmallVec::new()),
@@ -365,7 +368,7 @@ impl<T> WatchInner<T> {
     /// the mutex has been released.
     /// Returns `true` if the waiter was found and refreshed, `false` if not found
     /// (caller should fall back to `register_waker` with a new `WatchWaiter`).
-    fn refresh_waker(&self, queued: &Arc<AtomicBool>, new_waker: Waker) -> bool {
+    fn refresh_waker(&self, queued: &Arc<AtomicBool>, new_waker: StoredWaker) -> bool {
         let mut incoming = Some(new_waker);
         let mut retired = SmallVec::<[WatchWaiter; 4]>::new();
         let found = {
@@ -814,14 +817,17 @@ impl<T> Receiver<T> {
             Some(w) if !w.load(Ordering::Acquire) => {
                 w.store(true, Ordering::Release);
                 self.inner.register_waker(WatchWaiter {
-                    waker: context.waker().clone(),
+                    waker: StoredWaker::of(context.waker()),
                     queued: Arc::clone(w),
                 });
             }
             Some(w) => {
-                if !self.inner.refresh_waker(w, context.waker().clone()) {
+                if !self
+                    .inner
+                    .refresh_waker(w, StoredWaker::of(context.waker()))
+                {
                     self.inner.register_waker(WatchWaiter {
-                        waker: context.waker().clone(),
+                        waker: StoredWaker::of(context.waker()),
                         queued: Arc::clone(w),
                     });
                 }
@@ -829,7 +835,7 @@ impl<T> Receiver<T> {
             None => {
                 let w = Arc::new(AtomicBool::new(true));
                 self.inner.register_waker(WatchWaiter {
-                    waker: context.waker().clone(),
+                    waker: StoredWaker::of(context.waker()),
                     queued: Arc::clone(&w),
                 });
                 self.waiter = Some(w);

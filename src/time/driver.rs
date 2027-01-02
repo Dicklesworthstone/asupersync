@@ -6,13 +6,13 @@
 
 use crate::runtime::reactor::Reactor;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::sync::counted::{Mutex, MutexGuard, before_callback};
 use crate::types::Time;
-use crate::sync::pl::Mutex;
 use std::sync::{Arc, Weak};
 use std::task::Waker;
 use std::time::Duration;
 
-use super::wheel::{CoalescingConfig, TimerWheel, TimerWheelConfig, WakerBatch};
+use super::wheel::{CoalescingConfig, StoredWakerBatch, TimerWheel, TimerWheelConfig};
 
 #[inline]
 fn duration_to_nanos_saturating(duration: Duration) -> u64 {
@@ -551,7 +551,7 @@ impl<T: TimeSource> TimerDriver<T> {
     /// waker can own the last reference to a task whose drop cancels a timer
     /// here; dropped under the lock, that re-entry would deadlock
     /// (br-asupersync-m85zfi LOW 5).
-    fn unlock(mut wheel: crate::sync::pl::MutexGuard<'_, TimerWheel>) {
+    fn unlock(mut wheel: MutexGuard<'_, TimerWheel>) {
         let dropped = wheel.take_dropped_wakers();
         drop(wheel);
         drop(dropped);
@@ -561,6 +561,10 @@ impl<T: TimeSource> TimerDriver<T> {
     #[inline]
     #[must_use]
     pub fn now(&self) -> Time {
+        // A clock is code of the caller and may use this driver. So everything
+        // here reads it before it takes the wheel's lock. The wheel ignores a
+        // reading that is older than its own time.
+        before_callback("a clock");
         self.clock.now()
     }
 
@@ -570,8 +574,8 @@ impl<T: TimeSource> TimerDriver<T> {
     /// The waker will be called when `process_timers` is called
     /// and the deadline has passed.
     pub fn register(&self, deadline: Time, waker: Waker) -> TimerHandle {
+        let now = self.now();
         let mut wheel = self.wheel.lock();
-        let now = self.clock.now();
         wheel.synchronize(now);
         crate::runtime::metrics::record_timer_registered();
         let handle = wheel.register(deadline, waker);
@@ -591,8 +595,8 @@ impl<T: TimeSource> TimerDriver<T> {
     /// one. If the supplied handle is already stale/inactive, the update fails
     /// closed and leaves the wheel unchanged.
     pub fn update(&self, handle: &TimerHandle, deadline: Time, waker: Waker) -> TimerHandle {
+        let now = self.now();
         let mut wheel = self.wheel.lock();
-        let now = self.clock.now();
         wheel.synchronize(now);
         let (updated, earlier) = if wheel.cancel(handle) {
             crate::runtime::metrics::record_timer_cancelled();
@@ -693,12 +697,14 @@ impl<T: TimeSource> TimerDriver<T> {
         // code. A shared driver must attempt every runtime even if a callback
         // or the destructor of its panic payload panics.
         for reactor in live {
+            before_callback("the wake of a reactor");
             Self::contain_deadline_notification(|| {
                 let _ = reactor.wake();
             });
             Self::contain_deadline_notification(|| drop(reactor));
         }
         for notifier in notifiers {
+            before_callback("a deadline notifier");
             Self::contain_deadline_notification(|| notifier());
             // The snapshot may own the last strong reference after a callback
             // removes itself. Its captures can also re-enter the timer driver.
@@ -726,8 +732,8 @@ impl<T: TimeSource> TimerDriver<T> {
     /// Returns the next deadline that will fire, if any.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Time> {
+        let now = self.now();
         let mut wheel = self.wheel.lock();
-        let now = self.clock.now();
         wheel.synchronize(now);
         let deadline = wheel.next_deadline().map(|deadline| deadline.max(now));
         self.observed_deadline
@@ -781,15 +787,16 @@ impl<T: TimeSource> TimerDriver<T> {
     /// strand a timer behind a park.
     #[inline]
     #[allow(clippy::significant_drop_tightening)]
-    fn collect_expired(&self) -> WakerBatch {
+    fn collect_expired(&self) -> StoredWakerBatch {
         if !self.armed.load(Ordering::Acquire) {
-            return WakerBatch::new();
+            return StoredWakerBatch::new();
         }
+        let now = self.now();
         let mut wheel = self.wheel.lock();
         if wheel.is_empty() {
-            return WakerBatch::new();
+            return StoredWakerBatch::new();
         }
-        let expired = wheel.collect_expired(self.clock.now());
+        let expired = wheel.take_expired(now);
         self.publish_armed(&wheel);
         Self::unlock(wheel);
         expired

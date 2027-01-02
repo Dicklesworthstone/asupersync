@@ -1404,6 +1404,54 @@ fn timer_driver_drops_discarded_wakers_after_releasing_the_wheel_lock() {
     crate::test_complete!("timer_driver_drops_discarded_wakers_after_releasing_the_wheel_lock");
 }
 
+/// A clock that looks at the driver it drives each time it is read.
+#[derive(Debug)]
+struct LookingClock {
+    driver: std::sync::OnceLock<std::sync::Weak<TimerDriver<Self>>>,
+    wheel_was_free: Mutex<Vec<bool>>,
+}
+
+impl TimeSource for LookingClock {
+    fn now(&self) -> Time {
+        if let Some(driver) = self.driver.get().and_then(std::sync::Weak::upgrade) {
+            let wheel_is_free = driver.wheel.try_lock().is_some();
+            self.wheel_was_free.lock().push(wheel_is_free);
+        }
+        Time::from_secs(1)
+    }
+}
+
+#[test]
+fn timer_driver_reads_its_clock_without_the_wheel_lock() {
+    init_test("timer_driver_reads_its_clock_without_the_wheel_lock");
+    let clock = Arc::new(LookingClock {
+        driver: std::sync::OnceLock::new(),
+        wheel_was_free: Mutex::new(Vec::new()),
+    });
+    let driver = Arc::new(TimerDriver::with_clock(Arc::clone(&clock)));
+    clock
+        .driver
+        .set(Arc::downgrade(&driver))
+        .expect("the clock has no driver yet");
+    let assert_looked = |step: &str| {
+        let looks = std::mem::take(&mut *clock.wheel_was_free.lock());
+        assert!(!looks.is_empty(), "{step}: the clock was not read");
+        assert!(looks.iter().all(|free| *free), "{step}: {looks:?}");
+    };
+
+    let handle = driver.register(Time::from_secs(5), futures_waker());
+    assert_looked("register");
+    let handle = driver.update(&handle, Time::from_secs(6), futures_waker());
+    assert_looked("update");
+    assert_eq!(driver.next_deadline(), Some(Time::from_secs(6)));
+    assert_looked("next_deadline");
+    assert_eq!(driver.process_timers(), 0);
+    assert_looked("process_timers");
+    assert!(driver.cancel(&handle));
+
+    crate::test_complete!("timer_driver_reads_its_clock_without_the_wheel_lock");
+}
+
 #[test]
 fn timer_driver_process_expired() {
     init_test("timer_driver_process_expired");

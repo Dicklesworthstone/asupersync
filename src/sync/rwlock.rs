@@ -69,7 +69,7 @@
 
 #![allow(unsafe_code)]
 
-use crate::sync::pl::Mutex as ParkingMutex;
+use crate::sync::counted::{Mutex as ParkingMutex, StoredWaker};
 use smallvec::SmallVec;
 use std::cell::UnsafeCell;
 use std::future::Future;
@@ -77,7 +77,7 @@ use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
 use super::waiter::{WaiterChain, WaiterId};
 use crate::cx::Cx;
@@ -399,12 +399,12 @@ impl<T> RwLock<T> {
     }
 
     #[inline]
-    fn pop_writer_waiter(state: &mut State) -> Option<Waker> {
+    fn pop_writer_waiter(state: &mut State) -> Option<StoredWaker> {
         state.writer_queue.pop_front().map(|(_, waker, _)| waker)
     }
 
     #[inline]
-    fn drain_reader_waiters(state: &mut State) -> SmallVec<[Waker; 4]> {
+    fn drain_reader_waiters(state: &mut State) -> ReleasedWakers {
         let mut wakers = SmallVec::new();
         while let Some((_, waker, _)) = state.reader_waiters.pop_front() {
             wakers.push(waker);
@@ -420,9 +420,9 @@ impl<T> RwLock<T> {
     /// runs inside an existing unwind (a guard Drop during a panic), where the
     /// wakes have already been delivered and resuming would abort, so the
     /// payload is dropped instead.
-    fn wake_released_waiters(writer_waker: Option<Waker>, reader_wakers: SmallVec<[Waker; 4]>) {
+    fn wake_released_waiters(writer_waker: Option<StoredWaker>, reader_wakers: ReleasedWakers) {
         let mut first_panic: Option<Box<dyn std::any::Any + Send>> = None;
-        let mut isolate = |waker: Waker| {
+        let mut isolate = |waker: StoredWaker| {
             if let Err(payload) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     waker.wake();
@@ -451,7 +451,7 @@ impl<T> RwLock<T> {
     }
 
     #[inline]
-    fn queued_waiter_wakers(state: &mut State) -> SmallVec<[Waker; 4]> {
+    fn queued_waiter_wakers(state: &mut State) -> ReleasedWakers {
         let mut wakers = SmallVec::new();
         wakers.extend(state.reader_waiters.clone_wakers_deferred());
         wakers.extend(state.writer_queue.clone_wakers_deferred());
@@ -468,7 +468,7 @@ impl<T> RwLock<T> {
     }
 
     #[inline]
-    fn take_eligible_reader_waiters(state: &mut State) -> SmallVec<[Waker; 4]> {
+    fn take_eligible_reader_waiters(state: &mut State) -> ReleasedWakers {
         let Some(first_writer_id) = state.writer_queue.front_tag().copied() else {
             return Self::drain_reader_waiters(state);
         };
@@ -485,7 +485,7 @@ impl<T> RwLock<T> {
     }
 
     #[inline]
-    fn take_forced_reader_turn(state: &mut State) -> SmallVec<[Waker; 4]> {
+    fn take_forced_reader_turn(state: &mut State) -> ReleasedWakers {
         let mut wakers = SmallVec::new();
         if let Some((_, waker, _)) = state.reader_waiters.pop_front() {
             wakers.push(waker);
@@ -520,7 +520,7 @@ impl<T> RwLock<T> {
     /// an older writer can leave readers ahead of the next writer even when
     /// the released slot belonged to a reader (asupersync-c11v6v, item 8).
     #[inline]
-    fn grant_next_waiters(&self, state: &mut State) -> (Option<Waker>, SmallVec<[Waker; 4]>) {
+    fn grant_next_waiters(&self, state: &mut State) -> (Option<StoredWaker>, ReleasedWakers) {
         debug_assert_eq!(state.readers, 0);
         debug_assert!(!state.writer_active);
 
@@ -646,14 +646,14 @@ impl<T> RwLock<T> {
                     state.writer_waiters = state.writer_waiters.saturating_sub(1);
                     if state.writer_waiters == 0 && !state.writer_active {
                         if poisoned {
-                            (None, SmallVec::<[Waker; 4]>::new())
+                            (None, ReleasedWakers::new())
                         } else {
                             let wakers = Self::drain_reader_waiters(&mut state);
                             state.readers += wakers.len();
                             (None, wakers)
                         }
                     } else {
-                        (None, SmallVec::<[Waker; 4]>::new())
+                        (None, ReleasedWakers::new())
                     }
                 } else {
                     // We were granted the lock but never took the guard.
@@ -669,14 +669,14 @@ impl<T> RwLock<T> {
                 state.writer_waiters = state.writer_waiters.saturating_sub(1);
                 if state.writer_waiters == 0 && !state.writer_active {
                     if poisoned {
-                        (None, SmallVec::<[Waker; 4]>::new())
+                        (None, ReleasedWakers::new())
                     } else {
                         let wakers = Self::drain_reader_waiters(&mut state);
                         state.readers += wakers.len();
                         (None, wakers)
                     }
                 } else {
-                    (None, SmallVec::<[Waker; 4]>::new())
+                    (None, ReleasedWakers::new())
                 }
             };
             drop(state);
@@ -691,7 +691,7 @@ impl<T> RwLock<T> {
 
     #[cfg(test)]
     fn debug_state(&self) -> State {
-        (*self.state.lock()).clone()
+        debug_copy(&mut self.state.lock())
     }
 }
 
@@ -734,7 +734,7 @@ impl<'a, T, Caps> Future for ReadFuture<'a, '_, T, Caps> {
             if let Some(waiter_id) = this.waiter_id {
                 if queued_waker.is_none() {
                     drop(state);
-                    queued_waker = Some(context.waker().clone());
+                    queued_waker = Some(StoredWaker::of(context.waker()));
                     continue;
                 }
 
@@ -801,7 +801,7 @@ impl<'a, T, Caps> Future for ReadFuture<'a, '_, T, Caps> {
 
             if queued_waker.is_none() {
                 drop(state);
-                queued_waker = Some(context.waker().clone());
+                queued_waker = Some(StoredWaker::of(context.waker()));
                 continue;
             }
 
@@ -863,7 +863,7 @@ impl<'a, T, Caps> Future for WriteFuture<'a, '_, T, Caps> {
             if let Some(waiter_id) = this.waiter_id {
                 if queued_waker.is_none() {
                     drop(state);
-                    queued_waker = Some(context.waker().clone());
+                    queued_waker = Some(StoredWaker::of(context.waker()));
                     continue;
                 }
 
@@ -938,7 +938,7 @@ impl<'a, T, Caps> Future for WriteFuture<'a, '_, T, Caps> {
 
             if queued_waker.is_none() {
                 drop(state);
-                queued_waker = Some(context.waker().clone());
+                queued_waker = Some(StoredWaker::of(context.waker()));
                 continue;
             }
 
@@ -1330,7 +1330,7 @@ impl<T, Caps> Future for OwnedReadFuture<'_, T, Caps> {
             if let Some(waiter_id) = this.waiter_id {
                 if queued_waker.is_none() {
                     drop(state);
-                    queued_waker = Some(context.waker().clone());
+                    queued_waker = Some(StoredWaker::of(context.waker()));
                     continue;
                 }
 
@@ -1399,7 +1399,7 @@ impl<T, Caps> Future for OwnedReadFuture<'_, T, Caps> {
 
             if queued_waker.is_none() {
                 drop(state);
-                queued_waker = Some(context.waker().clone());
+                queued_waker = Some(StoredWaker::of(context.waker()));
                 continue;
             }
 
@@ -1465,7 +1465,7 @@ impl<T, Caps> Future for OwnedWriteFuture<'_, T, Caps> {
             if let Some(waiter_id) = this.waiter_id {
                 if queued_waker.is_none() {
                     drop(state);
-                    queued_waker = Some(context.waker().clone());
+                    queued_waker = Some(StoredWaker::of(context.waker()));
                     continue;
                 }
 
@@ -1542,7 +1542,7 @@ impl<T, Caps> Future for OwnedWriteFuture<'_, T, Caps> {
 
             if queued_waker.is_none() {
                 drop(state);
-                queued_waker = Some(context.waker().clone());
+                queued_waker = Some(StoredWaker::of(context.waker()));
                 continue;
             }
 
@@ -1691,6 +1691,21 @@ impl State {
             causality.readers_released = None;
         }
     }
+}
+
+/// The wakers of waiters whose turn has come. They run after the state lock.
+/// Defined here, after the unsafe-ledger line locators, so they keep their lines.
+type ReleasedWakers = SmallVec<[StoredWaker; 4]>;
+
+/// A copy of the state for the tests. No waker may be cloned under the lock, so
+/// each queued one first moves behind a relay, and both states share it.
+#[cfg(test)]
+fn debug_copy(state: &mut State) -> State {
+    for relay in RwLock::<()>::queued_waiter_wakers(state) {
+        // The queue keeps an owner of each relay, so this drop runs no callback.
+        drop(relay.into_waker());
+    }
+    state.clone()
 }
 
 #[cfg(test)]

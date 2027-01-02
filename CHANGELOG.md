@@ -18,6 +18,15 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A callback under a lock of the runtime is reported (`asupersync-bi2462.281`)**: wakers, clocks
+    and notifiers are code of the caller. If one ran while the runtime held a lock of a channel, a
+    `sync` primitive, a timer or the I/O driver, and used the same object again, its thread waited
+    for itself for ever, and nothing said why. Builds with debug assertions now report each such
+    place once as a warning `ASUP-E206` (with `tracing-integration`). With `lock-metrics` or
+    `test-internals` it is a panic. Other builds do not look for it. Two such places are repaired. A
+    clock given to `TimerDriver::with_clock` was read under the lock of the timers, so a clock that
+    asked its own driver hung. A `Sleep` cloned and dropped the waker of its task, and read clocks,
+    under its own lock. v0.4.3 to v0.7.0 have both.
   - **`asupersync-zstd`: the streaming decoder keeps to its memory bound (`asupersync-t1fblr.9`)**:
     `StreamDecoder` keeps the last window of its output. The buffer for it doubled whenever it was
     full, so a frame with a window of 8 MiB could take about 32 MiB. It now takes at most two

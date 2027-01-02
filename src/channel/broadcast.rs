@@ -20,15 +20,16 @@
 use super::MessageCausality;
 use super::cancel_registration::CancelRegistration;
 use crate::cx::Cx;
-use crate::util::{Arena, ArenaIndex};
+use crate::sync::counted::{self, StoredWaker};
 use crate::sync::pl::Mutex;
+use crate::util::{Arena, ArenaIndex};
 use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
 /// Error returned when sending fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,7 +205,7 @@ struct Shared<T> {
     /// Total number of messages ever sent (for lag detection).
     total_sent: u64,
     /// Waiting receivers.
-    wakers: Arena<Waker>,
+    wakers: Arena<StoredWaker>,
     /// Active receiver cursors used for explicit lag telemetry.
     receiver_cursors: Arena<u64>,
     /// Number of cancellation/abort events observed by this channel.
@@ -215,6 +216,7 @@ struct Slot<T> {
     /// Shared ownership lets receivers retain a message while cloning `T`
     /// outside the channel-wide mutex. The per-message mutex preserves the
     /// channel's `T: Send + Clone` contract without adding a `T: Sync` bound.
+    /// It is a plain lock, because `T::clone` runs under it and may wake others.
     msg: Arc<Mutex<T>>,
     /// The cumulative index of this message.
     index: u64,
@@ -235,7 +237,7 @@ struct Channel<T> {
     sender_count: AtomicUsize,
     /// Number of active receivers (lock-free for reserve/clone/drop).
     receiver_count: AtomicUsize,
-    inner: Mutex<Shared<T>>,
+    inner: counted::Mutex<Shared<T>>,
 }
 
 impl<T: std::fmt::Debug> std::fmt::Debug for Channel<T> {
@@ -268,7 +270,7 @@ pub fn channel<T: Clone>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     let shared = Arc::new(Channel {
         sender_count: AtomicUsize::new(1),
         receiver_count: AtomicUsize::new(1),
-        inner: Mutex::new(Shared {
+        inner: counted::Mutex::new(Shared {
             buffer: VecDeque::with_capacity(capacity.min(PREALLOCATED_SLOTS)),
             message_causality: None,
             capacity,
@@ -635,7 +637,7 @@ impl<T> Drop for Sender<T> {
         if self.channel.sender_count.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
-        let wakers_to_wake: SmallVec<[Waker; 4]> = {
+        let wakers_to_wake: SmallVec<[StoredWaker; 4]> = {
             let mut inner = self.channel.inner.lock();
             inner.wakers.drain_values().collect()
         };
@@ -685,7 +687,7 @@ enum FinalLivenessAction {
 /// During an existing unwind, secondary panic payloads must not be dropped.
 struct CheckedSendNotifications {
     obligation: Option<Arc<crate::runtime::obligation_mailbox::ObligationGateway>>,
-    receivers: SmallVec<[Waker; 4]>,
+    receivers: SmallVec<[StoredWaker; 4]>,
 }
 
 impl Drop for CheckedSendNotifications {
@@ -726,7 +728,7 @@ impl Drop for CheckedSendNotifications {
 impl<T: Clone> SendPermit<'_, T> {
     fn checked_notifications(
         &mut self,
-        receivers: SmallVec<[Waker; 4]>,
+        receivers: SmallVec<[StoredWaker; 4]>,
     ) -> CheckedSendNotifications {
         CheckedSendNotifications {
             obligation: self
@@ -821,7 +823,7 @@ impl<T: Clone> SendPermit<'_, T> {
 
         // Drain wakers under lock (by ownership, no clone), wake outside
         // to avoid deadlock with inline-polling executors.
-        let wakers_to_wake: SmallVec<[Waker; 4]> = inner.wakers.drain_values().collect();
+        let wakers_to_wake: SmallVec<[StoredWaker; 4]> = inner.wakers.drain_values().collect();
 
         drop(inner);
         // Own the wakers before the evicted message's destructor runs: a
@@ -1078,7 +1080,7 @@ impl<T: Clone> Receiver<T> {
             }
 
             drop(inner);
-            replacement_waker = Some(current_waker.clone());
+            replacement_waker = Some(StoredWaker::of(current_waker));
         }
     }
 }

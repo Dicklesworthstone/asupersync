@@ -324,7 +324,9 @@ fn multi_producer_multi_worker_redelivery_never_duplicates_acknowledgement() {
                         if item.attempts() == 1 {
                             item.nack();
                         } else {
-                            acknowledged.lock().push(item.ack());
+                            // `ack` wakes other threads, so this thread holds no lock here.
+                            let value = item.ack();
+                            acknowledged.lock().push(value);
                         }
                     }
                     Err(QueueError::Closed) => break,

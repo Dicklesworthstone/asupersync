@@ -5,6 +5,7 @@ use crate::util::ArenaIndex;
 use std::sync::Arc as StdArc;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::task::Waker;
 use std::thread;
 
 fn init_test(name: &str) {

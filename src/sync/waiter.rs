@@ -19,7 +19,9 @@
 //! 2. `remove_waiter()` if the task is cancelled
 //! 3. `wake_next()` when resources become available
 
+use super::counted::StoredWaker;
 use slab::Slab;
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::BuildHasherDefault;
@@ -69,7 +71,7 @@ struct WaiterSlot<T> {
 /// when the returned relay is woken after the caller releases its lock.
 #[derive(Debug)]
 struct DeferredWake {
-    inner: Waker,
+    inner: StoredWaker,
 }
 
 impl Wake for DeferredWake {
@@ -95,21 +97,23 @@ pub(super) struct DeferredWaker {
 
 impl DeferredWaker {
     /// Wrap an already-owned task waker in the known relay representation.
-    pub(super) fn new(waker: Waker) -> Self {
+    pub(super) fn new(waker: impl Into<StoredWaker>) -> Self {
         Self {
-            relay: Arc::new(DeferredWake { inner: waker }),
+            relay: Arc::new(DeferredWake {
+                inner: waker.into(),
+            }),
         }
     }
 
     /// Whether the original task waker targets the same task as `other`.
-    pub(super) fn will_wake(&self, other: &Waker) -> bool {
+    pub(super) fn will_wake(&self, other: &impl Borrow<Waker>) -> bool {
         self.relay.inner.will_wake(other)
     }
 
     /// Produce a wake handle without invoking the original RawWaker's clone
     /// callback. The returned handle must be woken or retired after unlock.
-    pub(super) fn clone_waker(&self) -> Waker {
-        Waker::from(Arc::clone(&self.relay))
+    pub(super) fn clone_waker(&self) -> StoredWaker {
+        Waker::from(Arc::clone(&self.relay)).into()
     }
 }
 
@@ -119,12 +123,12 @@ impl DeferredWaker {
 /// wrapping an earlier relay and growing wake/drop depth with each notification.
 #[derive(Debug, Clone)]
 enum QueuedWaker {
-    Direct(Waker),
+    Direct(StoredWaker),
     Deferred(DeferredWaker),
 }
 
 impl QueuedWaker {
-    fn will_wake(&self, other: &Waker) -> bool {
+    fn will_wake(&self, other: &impl Borrow<Waker>) -> bool {
         match self {
             Self::Direct(waker) => waker.will_wake(other),
             Self::Deferred(waker) => waker.will_wake(other),
@@ -133,10 +137,10 @@ impl QueuedWaker {
 
     /// Transfer the queued owner without invoking a task's clone/drop callback.
     /// The caller remains responsible for waking or retiring it after unlock.
-    fn into_waker(self) -> Waker {
+    fn into_waker(self) -> StoredWaker {
         match self {
             Self::Direct(waker) => waker,
-            Self::Deferred(waker) => Waker::from(waker.relay),
+            Self::Deferred(waker) => Waker::from(waker.relay).into(),
         }
     }
 }
@@ -149,14 +153,16 @@ impl QueuedWaker {
 /// holding an internal queue lock, then release that lock before waking or
 /// retiring the returned owner. They must also retire later slot replacements
 /// or removals outside the same lock. Repeated calls reuse the existing relay.
-fn clone_waker_deferred(slot: &mut QueuedWaker) -> Waker {
+fn clone_waker_deferred(slot: &mut QueuedWaker) -> StoredWaker {
     match slot {
         QueuedWaker::Direct(waker) => {
-            let original = std::mem::replace(waker, Waker::noop().clone());
+            let original = std::mem::replace(waker, StoredWaker::noop());
             let relay = DeferredWaker::new(original);
             let outbound = relay.clone_waker();
-            // The displaced Direct variant contains only the known noop waker.
-            *slot = QueuedWaker::Deferred(relay);
+            // The displaced Direct variant contains only the known noop waker,
+            // so its drop is no callback.
+            let noop = std::mem::replace(slot, QueuedWaker::Deferred(relay));
+            drop(noop.into_waker().into_waker());
             outbound
         }
         QueuedWaker::Deferred(relay) => relay.clone_waker(),
@@ -195,12 +201,12 @@ impl<T> WaiterChain<T> {
 
     /// Push a new waiter to the BACK of the chain (FIFO insert).
     /// Returns the stable waiter id.
-    pub(crate) fn push_back_tagged(&mut self, waker: Waker, tag: T) -> WaiterId {
+    pub(crate) fn push_back_tagged(&mut self, waker: impl Into<StoredWaker>, tag: T) -> WaiterId {
         let index = self.slots.vacant_key();
         let new_id = self.next_id();
         let inserted = self.slots.insert(WaiterSlot {
             id: new_id,
-            waker: QueuedWaker::Direct(waker),
+            waker: QueuedWaker::Direct(waker.into()),
             tag,
             prev: self.tail,
             next: None,
@@ -222,12 +228,12 @@ impl<T> WaiterChain<T> {
     /// Push a new waiter to the FRONT of the chain (used for
     /// "preserve precedence after spurious requeue", e.g. when a
     /// granted waiter races with a steal).
-    pub(crate) fn push_front_tagged(&mut self, waker: Waker, tag: T) -> WaiterId {
+    pub(crate) fn push_front_tagged(&mut self, waker: impl Into<StoredWaker>, tag: T) -> WaiterId {
         let index = self.slots.vacant_key();
         let new_id = self.next_id();
         let inserted = self.slots.insert(WaiterSlot {
             id: new_id,
-            waker: QueuedWaker::Direct(waker),
+            waker: QueuedWaker::Direct(waker.into()),
             tag,
             prev: None,
             next: self.head,
@@ -247,7 +253,7 @@ impl<T> WaiterChain<T> {
     }
 
     /// Pop the front waiter (FIFO take). Returns `(id, waker, tag)`.
-    pub(crate) fn pop_front(&mut self) -> Option<(WaiterId, Waker, T)> {
+    pub(crate) fn pop_front(&mut self) -> Option<(WaiterId, StoredWaker, T)> {
         let head_index = self.head?;
         let slot = self.slots.remove(head_index);
         self.positions.remove(&slot.id);
@@ -278,7 +284,7 @@ impl<T> WaiterChain<T> {
 
     /// O(1) remove by waiter id. Returns `Some(waker)` if the id was
     /// in the chain, `None` otherwise.
-    pub(crate) fn remove(&mut self, id: WaiterId) -> Option<Waker> {
+    pub(crate) fn remove(&mut self, id: WaiterId) -> Option<StoredWaker> {
         let index = self.positions.remove(&id)?;
         let slot = self.slots.remove(index);
         match slot.prev {
@@ -309,7 +315,7 @@ impl<T> WaiterChain<T> {
                     return false;
                 }
                 if !slot.waker.will_wake(new) {
-                    slot.waker = QueuedWaker::Direct(new.clone());
+                    slot.waker = QueuedWaker::Direct(StoredWaker::of(new));
                 }
                 true
             }
@@ -324,7 +330,12 @@ impl<T> WaiterChain<T> {
     ///
     /// Callers that protect the chain with a lock can therefore move all
     /// user-controlled `RawWaker` destruction outside that lock.
-    pub(crate) fn replace_waker(&mut self, id: WaiterId, new: Waker) -> Result<Waker, Waker> {
+    pub(crate) fn replace_waker(
+        &mut self,
+        id: WaiterId,
+        new: impl Into<StoredWaker>,
+    ) -> Result<StoredWaker, StoredWaker> {
+        let new = new.into();
         let Some(&index) = self.positions.get(&id) else {
             return Err(new);
         };
@@ -344,14 +355,14 @@ impl<T> WaiterChain<T> {
     /// Returns the waker of the first element, if any.
     #[inline]
     #[allow(dead_code)]
-    pub(crate) fn front_waker(&self) -> Option<Waker> {
+    pub(crate) fn front_waker(&self) -> Option<StoredWaker> {
         self.head
             .map(|id| self.slots[id].waker.clone().into_waker())
     }
 
     /// Drain all wakers in order.
     #[allow(dead_code)]
-    pub(crate) fn drain(&mut self) -> Vec<Waker> {
+    pub(crate) fn drain(&mut self) -> Vec<StoredWaker> {
         let mut wakers = Vec::with_capacity(self.len());
         while let Some((_, waker, _)) = self.pop_front() {
             wakers.push(waker);
@@ -361,7 +372,7 @@ impl<T> WaiterChain<T> {
 
     /// Collect all wakers currently in the chain (cloning them)
     #[allow(dead_code)]
-    pub(crate) fn clone_wakers(&self) -> Vec<Waker> {
+    pub(crate) fn clone_wakers(&self) -> Vec<StoredWaker> {
         let mut wakers = Vec::with_capacity(self.len());
         let mut current = self.head;
         while let Some(id) = current {
@@ -381,7 +392,7 @@ impl<T> WaiterChain<T> {
     /// release that lock, and only then invoke user wake callbacks. Subsequent
     /// replacement/removal must likewise retire the queued relay outside the
     /// caller's lock so the original waker payload is destroyed there.
-    pub(crate) fn clone_wakers_deferred(&mut self) -> Vec<Waker> {
+    pub(crate) fn clone_wakers_deferred(&mut self) -> Vec<StoredWaker> {
         let mut wakers = Vec::with_capacity(self.len());
         let mut current = self.head;
         while let Some(index) = current {
@@ -419,12 +430,12 @@ impl<T> WaiterChain<T> {
 
 impl WaiterChain<()> {
     #[allow(dead_code)]
-    pub(crate) fn push_back(&mut self, waker: Waker) -> WaiterId {
+    pub(crate) fn push_back(&mut self, waker: impl Into<StoredWaker>) -> WaiterId {
         self.push_back_tagged(waker, ())
     }
 
     #[allow(dead_code)]
-    pub(crate) fn push_front(&mut self, waker: Waker) -> WaiterId {
+    pub(crate) fn push_front(&mut self, waker: impl Into<StoredWaker>) -> WaiterId {
         self.push_front_tagged(waker, ())
     }
 }

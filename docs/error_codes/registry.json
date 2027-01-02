@@ -1,7 +1,7 @@
 {
   "schema_version": "asupersync-error-code-registry-v1",
   "namespace": "ASUP-Exxx",
-  "updated": "2026-12-25",
+  "updated": "2027-01-01",
   "ranges": [
     {
       "range": "ASUP-E0xx",
@@ -449,6 +449,25 @@
       "doc_path": "docs/error_codes/ASUP-E205.md",
       "since": "0.3.4",
       "source_refs": ["src/sync/lock_ordering.rs"]
+    },
+    {
+      "code": "ASUP-E206",
+      "name": "callback-under-lock",
+      "area": "channels-sync",
+      "status": "live",
+      "summary": "The runtime was about to run code of the caller while its thread held a lock of the runtime.",
+      "probable_causes": [
+        "A primitive of the runtime calls a waker or another callback before it releases its state.",
+        "A value that owns a waker is dropped inside the locked section."
+      ],
+      "remediation": [
+        "Report the whole line: it names the callback, the place that calls it and the place that took the lock.",
+        "In the runtime, move the waker out of the locked state, release the lock, then wake or drop it.",
+        "In the runtime, clone the waker of a task and read a clock before taking the lock."
+      ],
+      "doc_path": "docs/error_codes/ASUP-E206.md",
+      "since": "0.7.1",
+      "source_refs": ["src/sync/counted.rs"]
     },
     {
       "code": "ASUP-E301",

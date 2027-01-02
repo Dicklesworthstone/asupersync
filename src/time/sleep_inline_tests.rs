@@ -735,44 +735,227 @@ fn waker_that_sets(flag: Arc<AtomicBool>) -> Waker {
     Waker::from(Arc::new(FlagWaker { flag }))
 }
 
+/// The state of a Sleep that waits for the fallback thread `current`, or for no
+/// thread. The thread behind it has nothing to do.
+fn state_of_a_wait(current: Option<&Arc<AtomicBool>>) -> Arc<Mutex<SleepState>> {
+    Arc::new(Mutex::new(SleepState {
+        waker: None,
+        fallback: current.map(|stop| {
+            let join = std::thread::spawn(|| {});
+            FallbackThread {
+                stop: Arc::clone(stop),
+                completed: Arc::new(AtomicBool::new(false)),
+                thread: join.thread().clone(),
+                join,
+            }
+        }),
+        zombie_fallbacks: Vec::new(),
+        timer_handle: None,
+        timer_driver: None,
+    }))
+}
+
+fn end_fallback_of(state: &Mutex<SleepState>) {
+    let fallback = state.lock().fallback.take();
+    if let Some(fallback) = fallback {
+        fallback.join.join().expect("the idle thread ends");
+    }
+}
+
 #[test]
 fn stale_fallback_registration_cannot_claim_replacement_waker() {
     init_test("stale_fallback_registration_cannot_claim_replacement_waker");
     let stale_registration = Arc::new(AtomicBool::new(true));
     let current_registration = Arc::new(AtomicBool::new(false));
     let woke = Arc::new(AtomicBool::new(false));
-    let mut replacement_waker = Some(waker_that_sets(Arc::clone(&woke)));
+    let state = state_of_a_wait(Some(&current_registration));
+    state.lock().waker = Some(waker_that_sets(Arc::clone(&woke)).into());
 
-    let stale_wake = fallback_waker_for_completion(
-        Some(&current_registration),
-        &stale_registration,
-        &mut replacement_waker,
-    )
-    .expect("stale completion preserves wake delivery without claiming ownership");
-    assert!(replacement_waker.is_some());
-    assert!(!woke.load(Ordering::SeqCst));
-    stale_wake.wake();
-    assert!(woke.load(Ordering::SeqCst));
-    woke.store(false, Ordering::SeqCst);
+    // A replacement thread is waiting.
+    wake_from_fallback(&state, &stale_registration);
+    assert!(woke.swap(false, Ordering::SeqCst), "the wake is delivered");
+    assert!(
+        state.lock().waker.is_some(),
+        "the replacement keeps its waker"
+    );
 
-    let detached_wake =
-        fallback_waker_for_completion(None, &stale_registration, &mut replacement_waker)
-            .expect("driver transition preserves wake delivery without claiming ownership");
-    assert!(replacement_waker.is_some());
-    detached_wake.wake();
-    assert!(woke.load(Ordering::SeqCst));
-    woke.store(false, Ordering::SeqCst);
+    // A timer driver has taken over.
+    end_fallback_of(&state);
+    state.lock().timer_driver = Some(TimerDriverHandle::with_virtual_clock(Arc::new(
+        VirtualClock::new(),
+    )));
+    wake_from_fallback(&state, &stale_registration);
+    assert!(woke.swap(false, Ordering::SeqCst), "the wake is delivered");
+    assert!(
+        state.lock().waker.is_some(),
+        "the driver's wait keeps its waker"
+    );
 
-    fallback_waker_for_completion(
-        Some(&current_registration),
-        &current_registration,
-        &mut replacement_waker,
-    )
-    .expect("current fallback owns the replacement waker")
-    .wake();
-    assert!(replacement_waker.is_none());
-    assert!(woke.load(Ordering::SeqCst));
+    // The Sleep has completed meanwhile: it must not hold on to its task again.
+    state.lock().timer_driver = None;
+    wake_from_fallback(&state, &stale_registration);
+    assert!(woke.swap(false, Ordering::SeqCst), "the wake is delivered");
+    assert!(state.lock().waker.is_none(), "nobody waits for this waker");
+
+    // The thread that the Sleep waits for uses the waker up.
+    let state = state_of_a_wait(Some(&current_registration));
+    state.lock().waker = Some(waker_that_sets(Arc::clone(&woke)).into());
+    wake_from_fallback(&state, &current_registration);
+    assert!(woke.load(Ordering::SeqCst), "the wake is delivered");
+    assert!(state.lock().waker.is_none(), "the waker is used up");
+    end_fallback_of(&state);
     crate::test_complete!("stale_fallback_registration_cannot_claim_replacement_waker");
+}
+
+/// Looks at the state of its Sleep while it wakes, and stores a successor there
+/// if it has one, as the poll that it brings would.
+struct ReenteringWaker {
+    state: std::sync::Weak<Mutex<SleepState>>,
+    successor: Mutex<Option<Waker>>,
+    wakes: Mutex<Vec<bool>>,
+}
+
+impl Wake for ReenteringWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let state = self.state.upgrade().expect("the state outlives the wake");
+        let successor = self.successor.lock().take();
+        let lock_is_free = state.try_lock().is_some_and(|mut state| {
+            if let Some(successor) = successor {
+                state.waker = Some(successor.into());
+            }
+            true
+        });
+        self.wakes.lock().push(lock_is_free);
+    }
+}
+
+#[test]
+fn a_fallback_thread_wakes_without_the_lock_of_its_sleep() {
+    init_test("a_fallback_thread_wakes_without_the_lock_of_its_sleep");
+    let current = Arc::new(AtomicBool::new(false));
+    let stale = Arc::new(AtomicBool::new(true));
+    for (registration, is_current) in [(&current, true), (&stale, false)] {
+        let state = state_of_a_wait(Some(&current));
+        let successor_woke = Arc::new(AtomicBool::new(false));
+        let first = Arc::new(ReenteringWaker {
+            state: Arc::downgrade(&state),
+            successor: Mutex::new(Some(waker_that_sets(Arc::clone(&successor_woke)))),
+            wakes: Mutex::new(Vec::new()),
+        });
+        state.lock().waker = Some(Waker::from(Arc::clone(&first)).into());
+
+        wake_from_fallback(&state, registration);
+        assert_eq!(*first.wakes.lock(), [true], "current: {is_current}");
+        assert_eq!(
+            Arc::strong_count(&first),
+            1,
+            "current: {is_current}, the first waker is gone"
+        );
+        // The waker that arrived during the wake stays.
+        let stored = state.lock().waker.take().expect("the successor is stored");
+        stored.wake();
+        assert!(
+            successor_woke.load(Ordering::SeqCst),
+            "current: {is_current}"
+        );
+        end_fallback_of(&state);
+    }
+    crate::test_complete!("a_fallback_thread_wakes_without_the_lock_of_its_sleep");
+}
+
+/// A waker that notes at its wake and at its end whether the lock of the Sleep
+/// that holds it is free.
+struct LockWitness {
+    state: std::sync::Weak<Mutex<SleepState>>,
+    seen: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Wake for LockWitness {
+    fn wake(self: Arc<Self>) {
+        self.look();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.look();
+    }
+}
+
+impl LockWitness {
+    fn look(&self) {
+        if let Some(state) = self.state.upgrade() {
+            let lock_is_free = state.try_lock().is_some();
+            self.seen.lock().push(lock_is_free);
+        }
+    }
+}
+
+impl Drop for LockWitness {
+    fn drop(&mut self) {
+        self.look();
+    }
+}
+
+#[test]
+fn a_sleep_releases_replaced_wakers_without_its_lock() {
+    init_test("a_sleep_releases_replaced_wakers_without_its_lock");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let witness = |sleep: &Sleep| -> Waker {
+        Arc::new(LockWitness {
+            state: Arc::downgrade(&sleep.state),
+            seen: Arc::clone(&seen),
+        })
+        .into()
+    };
+    let expect_drops = |step: &str| {
+        let seen = std::mem::take(&mut *seen.lock());
+        assert!(!seen.is_empty(), "{step}: no waker was released");
+        assert!(seen.iter().all(|free| *free), "{step}: {seen:?}");
+    };
+    let clock = Arc::new(VirtualClock::new());
+    let timer = TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+    let mut sleep = Sleep::with_timer_driver(Time::from_secs(5), timer);
+
+    let waker = witness(&sleep);
+    assert!(
+        Pin::new(&mut sleep)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    drop(waker);
+    assert!(seen.lock().is_empty(), "the Sleep and its timer hold it");
+
+    let waker = witness(&sleep);
+    assert!(
+        Pin::new(&mut sleep)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    drop(waker);
+    expect_drops("a poll with another waker");
+
+    sleep.reset(Time::from_secs(7));
+    expect_drops("reset");
+
+    let waker = witness(&sleep);
+    assert!(
+        Pin::new(&mut sleep)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    drop(waker);
+    clock.advance_to(Time::from_secs(8));
+    assert!(
+        Pin::new(&mut sleep)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    );
+    expect_drops("completion");
+
+    crate::test_complete!("a_sleep_releases_replaced_wakers_without_its_lock");
 }
 
 #[test]

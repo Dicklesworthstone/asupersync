@@ -21,13 +21,13 @@
 use crate::cx::Cx;
 use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::trace::distributed::LogicalTime;
-use crate::sync::pl::Mutex;
+use crate::sync::counted::{Mutex, MutexGuard, StoredWaker};
 use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
 /// Sentinel used by the intrusive active-waiter FIFO.
 const NO_ACTIVE_WAITER: usize = usize::MAX;
@@ -211,7 +211,7 @@ struct FreeSlot {
 #[derive(Debug)]
 struct WaiterEntry {
     /// The waker to call when notified.
-    waker: Option<Waker>,
+    waker: Option<StoredWaker>,
     /// Intrusive links in registration order while this entry is active.
     /// Both are [`NO_ACTIVE_WAITER`] after selection or removal.
     active_prev: usize,
@@ -370,7 +370,7 @@ impl WaiterSlab {
 
     /// Remove a waiter entry by index, returning its slot to the free list.
     #[inline]
-    fn remove(&mut self, index: usize) -> Option<Waker> {
+    fn remove(&mut self, index: usize) -> Option<StoredWaker> {
         let mut retired_waker = None;
         if index < self.entries.len() {
             // Reserve before taking the Waker so allocation unwind leaves its
@@ -414,7 +414,7 @@ impl WaiterSlab {
     fn take_next_active_waker(
         &mut self,
         publication: &mut Option<Arc<NotifyPublication>>,
-    ) -> Option<Waker> {
+    ) -> Option<StoredWaker> {
         let index = self.active_head;
         if index == NO_ACTIVE_WAITER {
             debug_assert_eq!(self.active, 0);
@@ -683,7 +683,7 @@ impl Notify {
         let publication = NotifyPublication::capture_current();
 
         // Collect all wakers (SmallVec avoids heap allocation for ≤8 waiters).
-        let wakers: SmallVec<[Waker; 8]> = {
+        let wakers: SmallVec<[StoredWaker; 8]> = {
             let mut waiters = self.waiters.lock();
             if publication.is_some() {
                 self.activate_causality(&mut waiters);
@@ -691,7 +691,7 @@ impl Notify {
 
             // Reserve before detaching any Waker so allocation failure cannot
             // retire a user payload while the waiter mutex is held.
-            let mut wakers: SmallVec<[Waker; 8]> = SmallVec::with_capacity(waiters.active);
+            let mut wakers: SmallVec<[StoredWaker; 8]> = SmallVec::with_capacity(waiters.active);
             // Publish receipts before the generation release. A constructor
             // sampling that generation must see causal activation too.
             if let Some(causality) = &mut waiters.causality {
@@ -746,7 +746,7 @@ impl Notify {
     /// This must be called with the waiters lock held.
     fn pass_baton(
         &self,
-        mut waiters: crate::sync::pl::MutexGuard<'_, WaiterSlab>,
+        mut waiters: MutexGuard<'_, WaiterSlab>,
         mut publication: Option<Arc<NotifyPublication>>,
     ) {
         if let Some(waker) = waiters.take_next_active_waker(&mut publication) {
@@ -770,7 +770,7 @@ impl Notify {
     #[inline]
     fn pass_baton_after_broadcast(
         &self,
-        mut waiters: crate::sync::pl::MutexGuard<'_, WaiterSlab>,
+        mut waiters: MutexGuard<'_, WaiterSlab>,
         store_if_absent: bool,
         mut publication: Option<Arc<NotifyPublication>>,
     ) {
@@ -842,7 +842,7 @@ impl Drop for Notify {
 /// forget every suppressed one. Finish all callbacks and retirements before
 /// resuming, and preserve an existing unwind (br-asupersync-b3td9n,
 /// br-asupersync-9siwk7).
-fn wake_detached(wakers: impl IntoIterator<Item = Waker>, propagate_panic: bool) {
+fn wake_detached(wakers: impl IntoIterator<Item = StoredWaker>, propagate_panic: bool) {
     let propagate_panic = propagate_panic && !std::thread::panicking();
     let mut first_panic = None;
     for waker in wakers {
@@ -870,7 +870,7 @@ fn wake_detached(wakers: impl IntoIterator<Item = Waker>, propagate_panic: bool)
 /// panicking safe Waker would be a second panic and abort the process. The
 /// payload is then suppressed, as in `Notify::drop`. Outside an unwind the
 /// panic propagates as before (br-asupersync-9siwk7).
-fn wake_baton(waker: Waker) {
+fn wake_baton(waker: StoredWaker) {
     wake_detached([waker], true);
 }
 
@@ -1003,7 +1003,7 @@ impl Notified<'_> {
 
         // A custom RawWaker clone may re-enter this Notify or panic. Prepare
         // it before locking, then re-check every readiness condition below.
-        let mut incoming_waker = Some(cx.waker().clone());
+        let mut incoming_waker = Some(StoredWaker::of(cx.waker()));
         let ready = {
             let mut waiters = self.notify.waiters.lock();
 
@@ -1069,7 +1069,7 @@ impl Notified<'_> {
             // Avoid cloning on the already-observed generation-completion
             // path. Otherwise clone before locking so custom RawWaker code
             // cannot re-enter the waiter mutex.
-            let mut incoming_waker = (!gen_changed).then(|| cx.waker().clone());
+            let mut incoming_waker = (!gen_changed).then(|| StoredWaker::of(cx.waker()));
             let mut retired_waker = None;
             let completed = {
                 let mut waiters = self.notify.waiters.lock();

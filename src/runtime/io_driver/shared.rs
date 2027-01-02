@@ -17,6 +17,7 @@
 // do).
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::sync::counted;
 use crate::sync::pl::Condvar;
 use std::sync::OnceLock;
 
@@ -36,7 +37,7 @@ enum SlotState {
     // No wakers may remain here. Keep generations across driver incarnations:
     // delayed backend events and cleanup from an older driver must not name a
     // newly registered source, even when the caller retains the same reactor.
-    Vacant(TokenSlab<Arc<Waker>>),
+    Vacant(TokenSlab<SharedWaker>),
     Live(Weak<DriverOwner>),
 }
 
@@ -52,7 +53,7 @@ pub(super) struct DriverOwner {
     poll_gate: Arc<PollGate>,
     events_capacity: usize,
     slot: Arc<ReactorSlot>,
-    registration_notifiers: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
+    registration_notifiers: counted::Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
     registration_notifications_armed: AtomicBool,
 }
 
@@ -92,6 +93,7 @@ impl DriverOwner {
         // Neither the driver gate nor the subscription list is held. The
         // callback and its final captured destructor may reenter either one.
         for notifier in live {
+            before_callback("a registration notifier");
             Self::contain_registration_notification(|| notifier());
             Self::contain_registration_notification(|| drop(notifier));
         }
@@ -149,7 +151,7 @@ pub(super) fn handle(reactor: Arc<dyn Reactor>, capacity: Option<usize>) -> IoDr
                         poll_gate: Arc::new(PollGate::default()),
                         events_capacity,
                         slot: Arc::clone(&slot),
-                        registration_notifiers: Mutex::new(Vec::new()),
+                        registration_notifiers: counted::Mutex::new(Vec::new()),
                         registration_notifications_armed: AtomicBool::new(false),
                     });
                     *state = SlotState::Live(Arc::downgrade(&owner));
@@ -296,7 +298,7 @@ impl Reactor for ParticipantReactor {
 impl Drop for DriverOwner {
     fn drop(&mut self) {
         let (vacant, tokens, wakers) = {
-            let mut driver = self.inner.lock();
+            let mut driver = lock_driver(&self.inner);
             let mut vacant = std::mem::take(&mut driver.wakers);
             let tokens: Vec<_> = vacant.iter().map(|(token, _)| token).collect();
             let mut wakers = std::mem::take(&mut driver.waker_buf);

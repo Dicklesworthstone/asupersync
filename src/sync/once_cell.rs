@@ -28,6 +28,7 @@ use std::sync::{Condvar, Mutex as StdMutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
 use crate::cx::{CancelWakerToken, Cx};
+use crate::sync::counted::{Counted, StoredWaker};
 use crate::trace::distributed::LogicalTime;
 
 /// State values for OnceCell.
@@ -58,7 +59,7 @@ impl std::error::Error for OnceCellError {}
 /// A queued waiter for cell initialization.
 #[derive(Debug)]
 struct InitWaiter {
-    waker: Waker,
+    waker: StoredWaker,
     /// Stable waiter identity for refresh/removal without per-waiter allocation.
     id: u64,
 }
@@ -246,10 +247,7 @@ impl<T> OnceCell<T> {
     #[inline]
     #[must_use]
     pub fn telemetry_snapshot(&self, primitive_id: u64) -> crate::sync::SyncTelemetrySnapshot {
-        let waiters = match self.waiters.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let waiters = self.lock_waiters();
         let state_value = self.state.load(Ordering::Acquire);
         #[cfg(test)]
         run_once_cell_test_hook(
@@ -875,7 +873,17 @@ impl<T> OnceCell<T> {
         }
     }
 
-    /// Block until initialized.
+    /// The waiters, with their lock counted as held.
+    #[cfg_attr(any(debug_assertions, feature = "lock-metrics"), track_caller)]
+    fn lock_waiters(&self) -> Counted<std::sync::MutexGuard<'_, WaiterState>> {
+        Counted::new(match self.waiters.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        })
+    }
+
+    /// Block until initialized. Nothing of a caller runs under this guard, and
+    /// the condition variable needs it plain, so it is not counted.
     fn wait_for_init_blocking(&self) {
         let mut guard = match self.waiters.lock() {
             Ok(g) => g,
@@ -895,10 +903,7 @@ impl<T> OnceCell<T> {
 
     fn transition_out_of_initializing(&self, new_state: u8) {
         let waiters = {
-            let mut guard = match self.waiters.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut guard = self.lock_waiters();
             self.state.store(new_state, Ordering::Release);
             std::mem::take(&mut guard.waiters)
         };
@@ -949,7 +954,7 @@ impl<T> OnceCell<T> {
     {
         // A custom RawWaker clone may allocate or panic. Clone before locking so
         // neither clone callbacks nor unwinding can run through the waiter mutex.
-        let mut incoming_waker = Some(waker.clone());
+        let mut incoming_waker = Some(StoredWaker::of(waker));
         #[cfg(test)]
         run_once_cell_test_hook(
             std::ptr::from_ref(self).cast::<()>() as usize,
@@ -957,10 +962,7 @@ impl<T> OnceCell<T> {
             false,
         );
         let (registered, retired_waker) = {
-            let mut guard = match self.waiters.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut guard = self.lock_waiters();
             if !should_wait(self.state.load(Ordering::Acquire)) {
                 *waiter_id = None;
                 drop(guard);
@@ -1021,10 +1023,7 @@ impl<T> OnceCell<T> {
 
     fn remove_waiter_for_cancellation(&self, waiter_id: u64) {
         let retired_waiter = {
-            let mut guard = match self.waiters.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut guard = self.lock_waiters();
             let Some(pos) = guard.waiters.iter().position(|entry| entry.id == waiter_id) else {
                 return;
             };
@@ -1148,7 +1147,7 @@ impl<T> Drop for WaitInit<'_, T> {
 /// Cancel-aware future that waits for initialization to complete.
 #[derive(Debug)]
 struct OnceCellCancelWaker {
-    waker: Waker,
+    waker: StoredWaker,
     token: CancelWakerToken,
 }
 
@@ -1171,7 +1170,7 @@ impl<T, Caps> CancelAwareWaitInit<'_, T, Caps> {
             .cancel_waker
             .as_ref()
             .is_some_and(|registered| registered.waker.will_wake(waker));
-        let incoming_waker = (!same_local_waker).then(|| waker.clone());
+        let incoming_waker = (!same_local_waker).then(|| StoredWaker::of(waker));
         let previous_token = self
             .cancel_waker
             .as_ref()

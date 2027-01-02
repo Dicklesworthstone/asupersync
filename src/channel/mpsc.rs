@@ -78,7 +78,7 @@
 //! its lock-protected atomicity to chase synthetic-benchmark
 //! throughput is a bad trade for the asupersync use-case.
 
-use crate::sync::pl::Mutex;
+use crate::sync::counted::{Mutex, StoredWaker};
 use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -237,7 +237,7 @@ pub struct MpscTelemetrySnapshot {
 /// Arc-owned executor waker registration used inside the channel mutex.
 #[derive(Debug)]
 struct RegisteredWaker {
-    waker: Waker,
+    waker: StoredWaker,
 }
 
 impl RegisteredWaker {
@@ -248,7 +248,7 @@ impl RegisteredWaker {
     #[inline]
     fn new(waker: &Waker) -> Arc<Self> {
         Arc::new(Self {
-            waker: waker.clone(),
+            waker: StoredWaker::of(waker),
         })
     }
 
@@ -530,7 +530,7 @@ impl MpscWaiterCancelFixture {
         let waiter_count = waiter_count.max(1);
         let mut inner = ChannelInner::new(usize::MAX);
         let waker = Arc::new(RegisteredWaker {
-            waker: Waker::noop().clone(),
+            waker: StoredWaker::noop(),
         });
         let mut target = None;
 

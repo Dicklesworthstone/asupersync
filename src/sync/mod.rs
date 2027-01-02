@@ -92,6 +92,7 @@ pub struct SyncTelemetrySnapshot {
 pub mod atomic;
 mod barrier;
 mod contended_mutex;
+pub(crate) mod counted;
 #[cfg(test)]
 mod cross_module_lock_ordering_test;
 pub mod lock_ordering;
@@ -123,6 +124,9 @@ mod waiter;
 
 pub use barrier::{Barrier, BarrierWaitError, BarrierWaitResult};
 pub use contended_mutex::{ContendedMutex, ContendedMutexGuard, LockMetricsSnapshot};
+#[cfg(any(test, feature = "test-internals"))]
+#[doc(hidden)]
+pub use counted::held_locks;
 pub use mutex::{LockError, Mutex, MutexGuard, OwnedMutexGuard, TryLockError};
 pub use notify::{Notified, Notify};
 pub use once_cell::{OnceCell, OnceCellError};

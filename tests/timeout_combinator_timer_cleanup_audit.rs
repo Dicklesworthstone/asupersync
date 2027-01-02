@@ -268,7 +268,7 @@ fn sleep_drop_clears_waker_to_release_task_reference() {
 
     assert!(
         body.contains("self.cancel_active_registration();")
-            && take_body.contains("state.waker = None;"),
+            && take_body.contains("state.waker.take()"),
         "REGRESSION: Sleep::Drop no longer clears the waker. \
          The waker holds a strong reference to the tasks \
          WakeState — preventing task drop and silently \

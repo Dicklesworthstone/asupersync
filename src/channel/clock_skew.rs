@@ -37,7 +37,7 @@
 //! ```
 
 use crate::sync::atomic::{AtomicU64, Ordering};
-use crate::sync::pl::Mutex;
+use crate::sync::counted::Mutex;
 use std::sync::Arc;
 
 use crate::evidence_sink::EvidenceSink;

@@ -234,10 +234,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use crate::sync::pl::Mutex as PoolMutex;
+use crate::sync::counted::{Mutex as PoolMutex, StoredWaker, before_callback};
 use smallvec::SmallVec;
 
 use crate::cx::Cx;
@@ -1442,9 +1442,9 @@ struct PoolWaiter {
 struct DetachedPoolWakers {
     state_waker: Option<DeferredWaker>,
     return_waker: Option<DeferredWaker>,
-    next_dispatcher: Option<Waker>,
+    next_dispatcher: Option<StoredWaker>,
     /// The waiter that the detach moved into the FIFO window.
-    marginal_waker: Option<Waker>,
+    marginal_waker: Option<StoredWaker>,
 }
 
 impl DetachedPoolWakers {
@@ -1519,8 +1519,8 @@ where
 
         // Construct both queue candidates before either queue lock is held.
         // A task-provided RawWaker may run user code from clone/drop callbacks.
-        let mut state_candidate = Some(DeferredWaker::new(cx.waker().clone()));
-        let mut return_candidate = Some(DeferredWaker::new(cx.waker().clone()));
+        let mut state_candidate = Some(DeferredWaker::new(StoredWaker::of(cx.waker())));
+        let mut return_candidate = Some(DeferredWaker::new(StoredWaker::of(cx.waker())));
         let mut retired_state_waker = None;
         let mut state = self.pool.state.lock();
 
@@ -1660,7 +1660,7 @@ where
             // eligibility without waking it, stranding it (with an idle resource
             // free) until `acquire_timeout`. Mirrors WaiterCleanup::drop. (br)
             let mut retired_state_waker = None;
-            let marginal_waker: Option<Waker> = {
+            let marginal_waker: Option<StoredWaker> = {
                 let mut state = self.pool.state.lock();
                 if let Some(p) = state.waiters.iter().position(|w| w.id == id) {
                     retired_state_waker = state.waiters.remove(p).map(|waiter| waiter.waker);
@@ -2130,9 +2130,10 @@ where
 
     /// Check whether an idle resource passes the configured health check.
     fn is_healthy(&self, resource: &R) -> bool {
-        self.health_check_fn
-            .as_ref()
-            .is_none_or(|check| check(resource))
+        self.health_check_fn.as_ref().is_none_or(|check| {
+            before_callback("the health check of a pool");
+            check(resource)
+        })
     }
 
     /// Undo accounting for a checkout that never reached the caller.
@@ -2183,7 +2184,7 @@ where
     #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
     fn process_returns(&self) {
         let mut panics = CheckedPoolCleanupPanics::new();
-        let mut waiters_to_wake: SmallVec<[Waker; 4]> = SmallVec::new();
+        let mut waiters_to_wake: SmallVec<[StoredWaker; 4]> = SmallVec::new();
         // Detach exactly one message from the receiver before inspecting its
         // payload. A closed-pool Return may destroy arbitrary R state, and that
         // destructor must never run while return_rx is locked.
@@ -2603,7 +2604,7 @@ where
     /// resource stays queued through its health check while `available`
     /// already counts the checkout, so a waiter that polled in that gap saw
     /// itself outside the window and parked; nothing else wakes it.
-    fn detach_waiter(&self, id: u64) -> (Option<DeferredWaker>, Option<Waker>) {
+    fn detach_waiter(&self, id: u64) -> (Option<DeferredWaker>, Option<StoredWaker>) {
         let mut state = self.state.lock();
         let Some(position) = state.waiters.iter().position(|waiter| waiter.id == id) else {
             return (None, None);
@@ -2622,7 +2623,7 @@ where
     }
 
     /// Detach a return-dispatch waiter and preserve the dispatcher baton.
-    fn detach_return_waker(&self, id: u64) -> (Option<DeferredWaker>, Option<Waker>) {
+    fn detach_return_waker(&self, id: u64) -> (Option<DeferredWaker>, Option<StoredWaker>) {
         let mut retired_waker = None;
         let next_dispatcher = {
             let mut wakers = self.return_wakers.lock();

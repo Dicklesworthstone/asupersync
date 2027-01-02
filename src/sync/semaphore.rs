@@ -34,7 +34,7 @@
 //! drop(permit);
 //! ```
 
-use crate::sync::pl::Mutex as ParkingMutex;
+use crate::sync::counted::{Mutex as ParkingMutex, StoredWaker};
 use slab::Slab;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -379,14 +379,14 @@ struct Waiter {
 /// destruction are kept outside the mutex.
 #[derive(Debug)]
 struct RegisteredWaker {
-    waker: Waker,
+    waker: StoredWaker,
 }
 
 impl RegisteredWaker {
     #[inline]
     fn new(waker: &Waker) -> Arc<Self> {
         Arc::new(Self {
-            waker: waker.clone(),
+            waker: StoredWaker::of(waker),
         })
     }
 
