@@ -452,6 +452,49 @@ fn bonded_receiver_options_commit_portable_topology() {
     );
 }
 
+/// The receipt names every published file, and here that list is larger than a
+/// frame. The donor has to learn of the commit all the same
+/// (`asupersync-bi2462.354`).
+#[test]
+fn a_donor_learns_of_a_commit_whose_paths_take_more_than_one_frame() {
+    const FILES: usize = 2_000;
+    let root = unique_tmp("long_receipt");
+    let tree = root.join("src/tree");
+    let dst_dir = (0..3).fold(root.join("dst"), |path, _| path.join("d".repeat(200)));
+    for dir in [&tree, &dst_dir] {
+        std::fs::create_dir_all(dir).expect("create dir");
+    }
+    for number in 0..FILES {
+        std::fs::write(tree.join(number.to_string()), payload(1 + number % 50))
+            .expect("write a small file");
+    }
+
+    let descriptor = derive_descriptor(&tree, &shared_config());
+    let (addr, receiver) =
+        spawn_bonded_receiver(descriptor.clone(), dst_dir.clone(), 1, shared_config());
+    let donor = spawn_bonded_donor(descriptor, addr, tree, shared_config())
+        .join()
+        .expect("donor thread");
+    let received = receiver
+        .join()
+        .expect("receiver thread")
+        .expect("bonded receive succeeds");
+
+    assert!(received.committed);
+    assert_eq!(received.committed_paths.len(), FILES);
+    let paths = received.committed_paths.iter();
+    let listed: usize = paths.map(|path| path.as_os_str().len()).sum();
+    assert!(listed > 1 << 20, "{listed} bytes of paths fit into a frame");
+    for number in 0..FILES {
+        let arrived = std::fs::read(dst_dir.join("tree").join(number.to_string()));
+        assert_eq!(arrived.expect("published file"), payload(1 + number % 50));
+    }
+    let receipt = donor.expect("the files are published").receipt;
+    assert!(receipt.committed && receipt.sha_ok && receipt.merkle_ok);
+    assert_eq!(receipt.bytes_received, received.bytes_received);
+    assert_eq!(receipt.files, received.files);
+}
+
 /// H1 (`z01bbr.8.1`) N=3 arm, scenario `ATP-BOND-N3-COMMIT`.
 ///
 /// The in-crate suite covers N=1 and N=2; the bead's acceptance asks for

@@ -259,6 +259,147 @@ mod tests {
         });
     }
 
+    /// One side of a connection whose peers agreed to split large messages.
+    struct SegmentingPeer {
+        link: QuicLink,
+        control: NativeQuicFrameTransport,
+    }
+
+    impl SegmentingPeer {
+        /// The sender and the receiver of a transfer.
+        async fn pair(cx: &Cx) -> [Self; 2] {
+            let (mut client, mut server) = connected_test_links(cx, &QuicConfig::default()).await;
+            let mut sender = NativeQuicFrameTransport::open(cx, &mut client.conn).unwrap();
+            server.conn.accept_remote_stream(cx, sender.stream).unwrap();
+            let mut receiver = NativeQuicFrameTransport::for_stream(sender.stream);
+            sender.join.negotiated = true;
+            receiver.join.negotiated = true;
+            [(client, sender), (server, receiver)].map(|(link, control)| Self { link, control })
+        }
+
+        fn queue(&mut self, cx: &Cx, message: &Frame) {
+            self.control
+                .send(cx, &mut self.link.conn, message)
+                .expect("queue a control message");
+        }
+
+        fn unanswered(&self) -> u64 {
+            self.link.unacknowledged_bytes_on(self.control.stream)
+        }
+
+        /// Sends what is queued until all of it is acknowledged.
+        async fn deliver(&mut self, cx: &Cx) {
+            let stream = self.control.stream;
+            self.link
+                .wait_for_stream_delivery(cx, stream, "deliver a test message", "delivery_test_pto")
+                .await
+                .expect("delivery");
+        }
+
+        /// The next message. Its last bytes are acknowledged when this returns.
+        async fn take(&mut self, cx: &Cx) -> Result<Frame, QuicTransportError> {
+            loop {
+                self.link
+                    .pump_inbound_for(cx, Duration::from_millis(20))
+                    .await?;
+                let message = self.control.try_recv(cx, &mut self.link.conn);
+                self.link.flush(cx).await?;
+                if let Some(message) = message? {
+                    return Ok(message);
+                }
+            }
+        }
+    }
+
+    fn large_control_message(kind: FrameType, bytes: usize) -> Frame {
+        let frame = super::super::json_frame(kind, &"x".repeat(bytes)).unwrap();
+        assert!(!super::super::control::fits_wire_frame(&frame));
+        frame
+    }
+
+    fn within_a_minute<T>(work: impl Future<Output = T>) -> T {
+        let limit = Duration::from_secs(60);
+        futures_lite::future::block_on(crate::time::timeout(crate::time::wall_now(), limit, work))
+            .expect("a control message exceeded its watchdog")
+    }
+
+    #[test]
+    fn a_manifest_and_a_proof_of_several_frames_arrive_over_real_udp() {
+        use futures_lite::future::zip;
+
+        within_a_minute(async {
+            let cx = Cx::for_testing();
+            let [mut sender, mut receiver] = SegmentingPeer::pair(&cx).await;
+            let manifest = large_control_message(FrameType::ObjectManifest, 5 << 20);
+            sender.queue(&cx, &manifest);
+            let ((), arrived) = zip(sender.deliver(&cx), receiver.take(&cx)).await;
+            assert!(arrived.unwrap() == manifest, "the manifest must be exact");
+            assert_eq!(sender.unanswered(), 0);
+
+            let proof = large_control_message(FrameType::Proof, 3 << 20);
+            receiver.queue(&cx, &proof);
+            let ((), arrived) = zip(receiver.deliver(&cx), sender.take(&cx)).await;
+            assert!(arrived.unwrap() == proof, "the Proof must be exact");
+
+            // The stream is where it was: a small message follows as ever.
+            let close = Frame::empty(FrameType::Close).unwrap();
+            sender.queue(&cx, &close);
+            let ((), arrived) = zip(sender.deliver(&cx), receiver.take(&cx)).await;
+            assert_eq!(arrived.unwrap(), close);
+        });
+    }
+
+    /// Neither side fills the path with a message of megabytes that nobody answers.
+    #[test]
+    fn unanswered_control_bytes_stay_within_their_window_over_real_udp() {
+        within_a_minute(async {
+            let cx = Cx::for_testing();
+            for peer in SegmentingPeer::pair(&cx).await.iter_mut() {
+                let role = peer.link.role;
+                peer.queue(&cx, &large_control_message(FrameType::Proof, 3 << 20));
+                for _ in 0..100 {
+                    peer.link.flush(&cx).await.unwrap();
+                }
+                let unanswered = peer.unanswered();
+                let one_packet = source_stream_max_frame_bytes() as u64;
+                let window = QUIC_CONTROL_STREAM_UNACKED_MAX_BYTES;
+                assert!(
+                    (window..window + one_packet).contains(&unanswered),
+                    "{role:?}: {unanswered} bytes without an answer"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_control_stream_that_ends_within_a_message_is_an_error_over_real_udp() {
+        use futures_lite::future::zip;
+
+        within_a_minute(async {
+            let cx = Cx::for_testing();
+            let [mut sender, mut receiver] = SegmentingPeer::pair(&cx).await;
+            let manifest = large_control_message(FrameType::ObjectManifest, 2 << 20);
+            let first = super::super::control::split(&manifest, true)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            let wire = Bytes::from(first.to_wire_bytes().unwrap());
+            let stream = sender.control.stream;
+            sender
+                .link
+                .conn
+                .write_stream_bytes(&cx, stream, wire, true)
+                .unwrap();
+            let ((), arrived) = zip(sender.deliver(&cx), receiver.take(&cx)).await;
+            assert!(
+                matches!(&arrived, Err(QuicTransportError::Frame(reason))
+                    if reason.contains("ended within a segmented message")),
+                "{arrived:?}"
+            );
+        });
+    }
+
     #[test]
     fn peer_close_ignores_tail_and_shed_datagram_ack_over_real_udp() {
         use crate::net::atp::protocol::varint::VarInt;

@@ -62,6 +62,17 @@ pub(super) fn require_full_manifest(
 const AUTH_EXTENSION: u16 = 0x5251;
 const AUTH_EXTENSION_BYTES: usize = 8 + 32;
 
+/// What the extension adds to a frame: its number and its length, then the record.
+pub(super) const SIGNATURE_WIRE_BYTES: usize = 4 + 1 + AUTH_EXTENSION_BYTES;
+
+/// Gives an envelope whose size is to be measured the room for its signature.
+pub(super) fn reserve_signature(envelope: &mut Frame) {
+    envelope
+        .header
+        .extensions
+        .insert(AUTH_EXTENSION, vec![0; AUTH_EXTENSION_BYTES]);
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ControlRole {
     Sender,

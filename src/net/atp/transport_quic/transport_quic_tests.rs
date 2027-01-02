@@ -775,6 +775,87 @@ mod tests {
         }
     }
 
+    /// `preflight_quic_proof` lets through exactly the receipts that can be sent.
+    #[test]
+    fn a_receipt_too_large_for_the_peer_is_refused_before_any_data() {
+        let inbox = PathBuf::from("/inbox").join("d".repeat(200));
+        let name = |number: usize| format!("{number:06}");
+        let session = QuicDeltaSessionContext {
+            session_id: SessionId::from_digest([7; 32]),
+            destination_root: [255; 32],
+        };
+        // Every second file is part of a pack.
+        let manifest = |files: usize| {
+            let mut manifest = sample_manifest();
+            let packed: Vec<_> = (0..files).step_by(2).map(name).collect();
+            let packed: Vec<_> = packed.iter().map(|path| (&**path, &b"p"[..])).collect();
+            manifest.entries = vec![quic_packed_entry(0, 0, &packed)];
+            let whole = (1..files).step_by(2).zip(1..);
+            let whole = whole.map(|(number, index)| quic_empty_regular_entry(index, &name(number)));
+            manifest.entries.extend(whole);
+            manifest
+        };
+        let proof = |files: usize, session: Option<QuicDeltaSessionContext>| {
+            let manifest = manifest(files);
+            let path = |number| inbox.join("data").join(name(number)).display().to_string();
+            let receipt = ReceiveReceipt {
+                committed: true,
+                bytes_received: manifest.total_bytes,
+                files: u32::MAX,
+                sha_ok: true,
+                merkle_ok: true,
+                symbols_accepted: u64::MAX,
+                feedback_rounds: u32::MAX,
+                decode_count: u64::MAX,
+                decode_micros: u64::MAX,
+                reason: None,
+                committed_paths: (0..files).map(path).collect(),
+            };
+            match session {
+                Some(session) => {
+                    let proof = make_quic_delta_proof(session, &manifest, receipt);
+                    json_frame(FrameType::Proof, &proof)
+                }
+                None => json_frame(FrameType::Proof, &receipt),
+            }
+            .expect("proof")
+        };
+
+        for session in [None, Some(session)] {
+            let counts: Vec<usize> = (2..8192).collect();
+            let fitting =
+                counts.partition_point(|files| control::fits_wire_frame(&proof(*files, session)));
+            let most = counts[fitting - 1];
+            assert!(most > 4000, "{most} files");
+            preflight_quic_proof(&inbox, &manifest(most), session, false)
+                .expect("the largest receipt of one frame");
+            let one_more = manifest(most + 1);
+            let refused = preflight_quic_proof(&inbox, &one_more, session, false);
+            assert!(
+                matches!(&refused, Err(QuicTransportError::Frame(reason))
+                    if reason.contains("did not negotiate")),
+                "{refused:?}"
+            );
+            preflight_quic_proof(&inbox, &one_more, session, true)
+                .expect("a peer that joins fragments");
+        }
+    }
+
+    #[test]
+    fn the_receipt_of_a_file_and_of_an_empty_directory_names_the_destination() {
+        let mut manifest = sample_manifest();
+        manifest.is_directory = false;
+        let long = PathBuf::from("/inbox").join("d".repeat(MAX_FRAME_SIZE as usize));
+        let refused = |manifest: &TransferManifest| {
+            preflight_quic_proof(Path::new("/inbox"), manifest, None, false).expect("a short path");
+            preflight_quic_proof(&long, manifest, None, false).is_err()
+        };
+        assert!(refused(&manifest), "a file");
+        manifest.is_directory = true;
+        manifest.entries.clear();
+        assert!(refused(&manifest), "an empty directory");
+    }
+
     #[test]
     fn validate_quic_manifest_accepts_contiguous_pack_and_rejects_gaps_and_dups() {
         let config = trusted_quic_config();

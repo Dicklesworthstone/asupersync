@@ -4423,6 +4423,9 @@ impl QuicLink {
         // generation for a whole investigation round (br-asupersync-oh6gm2).
         let mut pacer_wait_elapsed = Duration::ZERO;
         let mut control_packets_this_flush = 0usize;
+        // Counted when this flush first finds control bytes to send, and from
+        // then on without the acknowledgements that arrive while it waits.
+        let mut control_unacked: Option<u64> = None;
         let mut plain_packets = Vec::new();
         let mut flushed_stream_frames = Vec::new();
         let mut datagram_frames = 0usize;
@@ -4497,10 +4500,16 @@ impl QuicLink {
             // Control traffic is tiny and latency-critical: drain it first
             // (cwnd-exempt, burst-capped per flush), then resume paced bulk.
             let control_stream = super::first_client_bidi_stream();
+            let control_queued = self.paced_source_stream != Some(control_stream)
+                && self.conn.has_pending_stream_frames_for(control_stream);
+            let control_window_open = !control_queued
+                || *control_unacked
+                    .get_or_insert_with(|| self.unacknowledged_bytes_on(control_stream))
+                    < QUIC_CONTROL_STREAM_UNACKED_MAX_BYTES;
             let control_stream_pending = pending_datagrams == 0
                 && control_packets_this_flush < QUIC_CONTROL_STREAM_PACKETS_PER_FLUSH
-                && self.paced_source_stream != Some(control_stream)
-                && self.conn.has_pending_stream_frames_for(control_stream);
+                && control_queued
+                && control_window_open;
             let paced_source_stream_pending = !control_stream_pending
                 && pending_datagrams == 0
                 && self
@@ -4511,13 +4520,26 @@ impl QuicLink {
                 // bytes_in_flight pinned at the congestion window, so a
                 // cwnd-gated control drain only ever runs in rare dips and a
                 // multi-packet manifest never finishes (br-asupersync-daqxbz).
-                // Control traffic is bounded (a manifest tops out around a
-                // couple hundred KB) and further rate-limited by the per-flush
-                // packet cap below.
+                // The manifest of a large tree takes megabytes, so the bypass
+                // is bounded by the per-flush packet cap and by the window of
+                // unacknowledged control bytes.
                 admission
                     .max_frame_bytes
                     .min(source_stream_max_frame_bytes())
             } else if paced_source_stream_pending {
+                admission
+                    .max_frame_bytes
+                    .min(source_stream_max_frame_bytes())
+            } else if self.role == StreamRole::Server
+                && pending_datagrams == 0
+                && self.conn.has_pending_stream_frames()
+            {
+                // A receiver's packets are not in the books of the congestion
+                // control, whose window stays where it started. The Proof of a
+                // large tree would leave in one burst.
+                if !control_window_open {
+                    break;
+                }
                 admission
                     .max_frame_bytes
                     .min(source_stream_max_frame_bytes())
@@ -4645,6 +4667,11 @@ impl QuicLink {
                     if self.paced_source_stream == Some(stream_frame.stream) {
                         self.stream_rate_sent_bytes =
                             self.stream_rate_sent_bytes.saturating_add(stream_frame.len);
+                    }
+                    if stream_frame.stream == control_stream
+                        && let Some(unacked) = &mut control_unacked
+                    {
+                        *unacked = unacked.saturating_add(stream_frame.len);
                     }
                     flushed_stream_frames.push(stream_frame);
                     packet_stream_frames.push(stream_frame);
@@ -5579,6 +5606,15 @@ impl QuicLink {
                 .values()
                 .flatten()
                 .any(|frame| frame.stream == stream)
+    }
+
+    /// The bytes of `stream` that were sent and not acknowledged yet.
+    fn unacknowledged_bytes_on(&self, stream: StreamId) -> u64 {
+        self.in_flight_stream_frames
+            .values()
+            .flatten()
+            .filter(|frame| frame.stream == stream)
+            .fold(0, |bytes, frame| bytes.saturating_add(frame.len))
     }
 
     /// Send the Close that was just queued on `control`, in [`FINAL_CLOSE_PACKETS`] packets.
@@ -6881,6 +6917,58 @@ impl QuicLink {
         }
     }
 
+    /// Waits until the peer has acknowledged everything written to `stream`.
+    ///
+    /// For a message of megabytes. What the sender queued behind it would
+    /// reach the peer first and could only pile up there. The idle timeout and
+    /// the PTO count from the last acknowledged byte, so a slow path may take
+    /// as long as it needs.
+    async fn wait_for_stream_delivery(
+        &mut self,
+        cx: &Cx,
+        stream: StreamId,
+        operation: &'static str,
+        reason: &'static str,
+    ) -> Result<(), QuicTransportError> {
+        let mut missing = u64::MAX;
+        let mut progress_at = cx.now();
+        let mut retransmit_after = NEEDMORE_PTO;
+        let mut retransmit_at = progress_at + retransmit_after;
+        loop {
+            cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
+            self.flush(cx).await?;
+            if self.stream_is_acknowledged(stream) {
+                return Ok(());
+            }
+            // A resend moves bytes from one summand to the other. Only an
+            // acknowledgement makes the sum smaller.
+            let still_missing = self
+                .conn
+                .pending_stream_data_bytes_for(stream)
+                .saturating_add(self.unacknowledged_bytes_on(stream));
+            let now = cx.now();
+            if still_missing < missing {
+                missing = still_missing;
+                progress_at = now;
+                retransmit_after = NEEDMORE_PTO;
+                retransmit_at = now + retransmit_after;
+            } else if now >= progress_at + self.idle_timeout {
+                return Err(QuicTransportError::Timeout {
+                    operation,
+                    timeout: self.idle_timeout,
+                });
+            } else if now >= retransmit_at {
+                let frames = self.drain_in_flight_stream_frames_for_retransmit();
+                self.retransmit_stream_frames(cx, &frames, reason).await?;
+                retransmit_after = retransmit_after.saturating_mul(2).min(self.idle_timeout);
+                retransmit_at = cx.now() + retransmit_after;
+            }
+            let wait = retransmit_at.min(progress_at + self.idle_timeout);
+            let wait = Duration::from_nanos(wait.duration_since(cx.now()));
+            self.pump_inbound_for(cx, wait).await?;
+        }
+    }
+
     async fn next_control_frame_with_source_stream_recovery(
         &mut self,
         cx: &Cx,
@@ -7273,6 +7361,13 @@ const HANDSHAKE_RECOVERY_RESEND_PTO: Duration = Duration::from_millis(750);
 /// of paced bulk (see the flush's control-priority branch) but must not blast
 /// an entire buffered manifest into one burst on a lossy link.
 const QUIC_CONTROL_STREAM_PACKETS_PER_FLUSH: usize = 8;
+
+/// Unacknowledged bytes of the control stream past which no more of it leaves
+/// outside the congestion window. The manifest or the Proof of a large tree
+/// takes megabytes. Every acknowledgement would let a sender send eight more
+/// packets of it, and a receiver, whose packets no congestion control counts,
+/// would send all of it at once.
+const QUIC_CONTROL_STREAM_UNACKED_MAX_BYTES: u64 = 256 * 1024;
 
 /// Cap for the exponential backoff of the app-data loss stall threshold.
 ///
@@ -9647,17 +9742,26 @@ fn mirror_key(config: &QuicConfig) -> Result<Option<SecurityContext>, QuicTransp
     }
 }
 
-/// Ends a mirrored transfer that the receiver accepted, but not as it was asked for. Without
-/// the Close it would wait for the manifest until its idle timeout.
+/// Tells a receiver that accepted the transfer that no manifest will come. It would wait for
+/// one until its idle timeout.
+async fn close_without_manifest(
+    cx: &Cx,
+    link: &mut QuicLink,
+    control: &mut NativeQuicFrameTransport,
+) {
+    if super::send_native_close(cx, &mut link.conn, control).is_ok() {
+        let _ = link.flush_final_close(cx, control.stream).await;
+    }
+}
+
+/// Ends a mirrored transfer that the receiver accepted, but not as it was asked for.
 async fn give_up_mirror(
     cx: &Cx,
     link: &mut QuicLink,
     control: &mut NativeQuicFrameTransport,
     reason: &'static str,
 ) -> QuicTransportError {
-    if super::send_native_close(cx, &mut link.conn, control).is_ok() {
-        let _ = link.flush_final_close(cx, control.stream).await;
-    }
+    close_without_manifest(cx, link, control).await;
     QuicTransportError::HandshakeRejected(reason.to_string())
 }
 
@@ -9775,6 +9879,7 @@ async fn run_sender_session(
     if let Some(request) = options.mirror {
         request.offer(&mut hello_frame);
     }
+    super::control::offer(&mut hello_frame);
     control.send(cx, &mut link.conn, &hello_frame)?;
     link.flush(cx).await?;
     let hello_frames = link.last_flushed_stream_frames();
@@ -9788,6 +9893,7 @@ async fn run_sender_session(
         )
         .await?;
     let ack = parse_hello_ack(&ack_frame)?;
+    control.join.negotiated = super::control::accepted(&ack_frame)?;
     let mirror = match options.mirror.map(|request| request.granted(&ack_frame)) {
         Some(Ok(grant)) => Some(grant),
         Some(Err(reason)) => return Err(give_up_mirror(cx, link, &mut control, reason).await),
@@ -9909,9 +10015,21 @@ async fn run_sender_session(
     {
         return Err(give_up_mirror(cx, link, &mut control, reason).await);
     }
-    control.send(cx, &mut link.conn, &manifest_frame)?;
+    if let Err(error) = control.send(cx, &mut link.conn, &manifest_frame) {
+        close_without_manifest(cx, link, &mut control).await;
+        return Err(error);
+    }
     link.flush(cx).await?;
     let manifest_frames = link.last_flushed_stream_frames();
+    if !super::control::fits_wire_frame(&manifest_frame) {
+        erase_send(link.wait_for_stream_delivery(
+            cx,
+            control.stream,
+            "deliver a transfer manifest of several frames",
+            "manifest_delivery_pto",
+        ))
+        .await?;
+    }
     let held_credit = if delta_session.is_some() && options.delta_chunks() {
         Some(delta_chunks::hold_credit(cx, link, control.stream)?)
     } else {
@@ -12813,6 +12931,7 @@ async fn run_receiver_session_inner(
     if let Some(grant) = mirror {
         grant.announce(&mut ack_frame);
     }
+    control.join.negotiated = accepted && super::control::accept(&hello_frame, &mut ack_frame);
     control.send(cx, &mut link.conn, &ack_frame)?;
     link.flush(cx).await?;
     let mut ack_frames = link.last_flushed_stream_frames();
@@ -12961,6 +13080,13 @@ async fn run_receiver_session_inner(
             return Err(QuicTransportError::Integrity(reason.to_string()));
         }
         control.mirror_granted = Some(grant.request());
+    }
+    let segments = control.join.negotiated;
+    if let Err(error) = super::preflight_quic_proof(dest_dir, &manifest, delta_session, segments) {
+        let delta = delta_session.map(|session| (session, &manifest));
+        let reason = manifest_refusal_reason(&error);
+        refuse_transfer_in_band(cx, link, &mut control, reason, delta).await;
+        return Err(error);
     }
     super::quic_progress(format_args!(
         "receiver: manifest transfer={} total_bytes={} entries={} symbol_size={} max_block_size={}",

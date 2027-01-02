@@ -103,6 +103,7 @@ use crate::net::atp::protocol::session::TransferNonce;
 use crate::net::atp::protocol::varint::VarInt;
 use crate::net::atp::transport_common::admission::bounded_refusal_reason;
 use crate::net::atp::transport_common::bandwidth::BandwidthLimiter;
+use crate::net::atp::transport_common::control::{self, ControlError, ControlJoin};
 use crate::net::atp::transport_common::delta::ATP_DELTA_CHUNK_MANIFEST_SCHEMA;
 use crate::net::atp::transport_common::merkle;
 #[cfg(not(unix))]
@@ -3044,6 +3045,16 @@ pub enum RqError {
     Cancelled,
 }
 
+impl From<ControlError> for RqError {
+    fn from(error: ControlError) -> Self {
+        match error {
+            ControlError::Frame(detail) => Self::Frame(detail),
+            ControlError::Control(detail) => Self::Control(detail),
+            ControlError::Unexpected { got, expected } => Self::Unexpected { got, expected },
+        }
+    }
+}
+
 // ─── Wire control payloads (JSON over TCP) ───────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4138,12 +4149,6 @@ impl RqMerkleCommitment {
                 .extensions
                 .insert(RQ_MERKLE_AUTH_EXTENSION, tag.to_vec());
         }
-        // Header extensions count toward the transport-wide frame budget.
-        if u64::try_from(frame.encoded_len()).unwrap_or(u64::MAX) > MAX_FRAME_SIZE {
-            return Err(RqError::Frame(
-                "RQ frame exceeds its wire budget with the Merkle v2 commitment".to_string(),
-            ));
-        }
         Ok(())
     }
 
@@ -4216,6 +4221,8 @@ struct FrameTransport<S> {
     // the post-spray feedback loop's `recv()` returns it normally (fixes zz35zq: the fast-transfer
     // "unexpected frame: got Proof, expected KeepAlive while spraying" abort).
     stashed: Option<Frame>,
+    /// Puts together a manifest, request or Proof that came in several frames.
+    join: ControlJoin,
     authenticated_control: Option<AuthenticatedControl>,
     merkle_v2: Option<RqMerkleCommitment>,
     /// The mirror that both peers agreed on in the handshake.
@@ -4234,6 +4241,7 @@ where
             codec: AtpFrameCodec::new(),
             rbuf: BytesMut::new(),
             stashed: None,
+            join: ControlJoin::default(),
             authenticated_control: None,
             merkle_v2: None,
             mirror: None,
@@ -4253,6 +4261,57 @@ where
             commitment.attach(&mut frame)?;
         }
         Ok(frame)
+    }
+
+    /// Checks before a transfer takes data that the receipt of its success can be sent.
+    fn preflight_receipt(
+        &self,
+        dest_dir: &Path,
+        manifest: &TransferManifest,
+    ) -> Result<(), RqError> {
+        let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
+        let root = (manifest.is_directory && manifest.entries.is_empty()).then(|| Ok(base.clone()));
+        let files = manifest.entries.iter().flat_map(|entry| {
+            let packed = entry.members.iter().map(|member| member.rel_path.as_str());
+            let whole = match &entry.fragment {
+                // The shards of a large file become one file.
+                Some(shard) => (shard.shard_index == 0).then_some(shard.rel_path.as_str()),
+                None => entry.members.is_empty().then_some(entry.rel_path.as_str()),
+            };
+            packed.chain(whole).map(|path| {
+                if manifest.is_directory {
+                    join_relative(&base, path)
+                } else {
+                    Ok(base.clone())
+                }
+            })
+        });
+        // The counts are not known yet, so each takes the most digits it can.
+        let receipt = ReceiveReceipt {
+            committed: true,
+            bytes_received: manifest.total_bytes,
+            files: u32::MAX,
+            sha_ok: true,
+            merkle_ok: true,
+            symbols_accepted: u64::MAX,
+            feedback_rounds: u32::MAX,
+            reason: None,
+            committed_paths: Vec::new(),
+        };
+        let mut envelope =
+            Frame::empty(FrameType::Proof).map_err(|error| RqError::Frame(error.to_string()))?;
+        if let Some(commitment) = &self.merkle_v2 {
+            commitment.attach(&mut envelope)?;
+        }
+        if self.authenticated_control.is_some() {
+            authenticated_control::reserve_signature(&mut envelope);
+        }
+        control::preflight_proof(
+            &receipt,
+            root.into_iter().chain(files),
+            &envelope,
+            self.join.negotiated,
+        )
     }
 
     fn verify_merkle_proof(&self, frame: &Frame, committed: bool) -> Result<(), RqError> {
@@ -4359,18 +4418,31 @@ where
         }
     }
 
+    /// The next frame, or the next message whose frames have all arrived. Each
+    /// frame is verified on its own before it is joined to the ones before it.
     fn decode_frame(&mut self) -> Result<Option<Frame>, RqError> {
         self.ensure_healthy()?;
-        let frame = match self.codec.decode(&mut self.rbuf) {
-            Ok(frame) => frame,
-            Err(error) => {
-                self.fail_control();
-                return Err(RqError::Frame(error.to_string()));
+        loop {
+            let frame = match self.codec.decode(&mut self.rbuf) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    self.fail_control();
+                    return Err(RqError::Frame(error.to_string()));
+                }
+            };
+            let frame = match &mut self.authenticated_control {
+                Some(auth) => auth.verify_received(frame)?,
+                None => frame,
+            };
+            match self.join.push(frame) {
+                Ok(None) => {}
+                Ok(message) => return Ok(message),
+                Err(error) => {
+                    self.fail_control();
+                    return Err(error.into());
+                }
             }
-        };
-        match (frame, &mut self.authenticated_control) {
-            (Some(frame), Some(auth)) => auth.verify_received(frame).map(Some),
-            (frame, _) => Ok(frame),
         }
     }
 
@@ -4398,7 +4470,28 @@ where
         }
     }
 
+    /// Whether one wire frame can carry `frame` and the signature it may get.
+    fn fits_wire_frame(&self, frame: &Frame) -> bool {
+        let signature = match &self.authenticated_control {
+            Some(_) => authenticated_control::SIGNATURE_WIRE_BYTES,
+            None => 0,
+        };
+        frame.encoded_len().saturating_add(signature) as u64 <= MAX_FRAME_SIZE
+    }
+
+    /// Sends `frame`, in several wire frames if it is a message too large for one.
     async fn send_unflushed(&mut self, frame: &Frame) -> Result<usize, RqError> {
+        if self.fits_wire_frame(frame) {
+            return self.write_frame(frame).await;
+        }
+        let mut len = 0;
+        for fragment in control::split(frame, self.join.negotiated)? {
+            len += self.write_frame(&fragment?).await?;
+        }
+        Ok(len)
+    }
+
+    async fn write_frame(&mut self, frame: &Frame) -> Result<usize, RqError> {
         let bytes = match &mut self.authenticated_control {
             Some(auth) => auth.prepare_send(frame)?,
             None => frame
@@ -4696,8 +4789,7 @@ fn tune_control_stream_for_bulk_source(stream: &TcpStream) {
 // ─── Helpers (entry walk + merkle, shared definition with transport_tcp) ─────
 
 fn json_frame<T: Serialize>(ty: FrameType, value: &T) -> Result<Frame, RqError> {
-    let payload = serde_json::to_vec(value).map_err(|e| RqError::Control(e.to_string()))?;
-    Frame::new(ProtocolVersion::CURRENT, ty, payload).map_err(|e| RqError::Frame(e.to_string()))
+    Ok(control::json_frame(ty, value)?)
 }
 
 fn parse_json<T: for<'de> Deserialize<'de>>(frame: &Frame) -> Result<T, RqError> {
@@ -5548,19 +5640,6 @@ where
 /// Receive the sender-side handshake acknowledgement and preserve its protocol
 /// stage in the error type. Auto selection may fall back after this function,
 /// but never after the manifest or payload phase begins.
-async fn receive_sender_handshake_ack<S>(
-    cx: &Cx,
-    control: &mut FrameTransport<S>,
-    timeout: Duration,
-) -> Result<HelloAck, RqError>
-where
-    S: AsyncReadExt + AsyncWriteExt + Unpin,
-{
-    receive_sender_handshake_ack_frame(cx, control, timeout)
-        .await
-        .map(|(ack, _)| ack)
-}
-
 async fn receive_sender_handshake_ack_frame<S>(
     cx: &Cx,
     control: &mut FrameTransport<S>,
@@ -9993,7 +10072,7 @@ async fn send_path_inner(
         tune_control_stream_for_bulk_source(&stream);
         let peer = stream.peer_addr().unwrap_or(addr);
         let mut control = FrameTransport::new(stream);
-        let hello = json_frame(
+        let mut hello = json_frame(
             FrameType::Handshake,
             &Hello {
                 protocol: ATP_RQ_PROTOCOL,
@@ -10008,11 +10087,14 @@ async fn send_path_inner(
                 delta_client_auth_tag: None,
             },
         )?;
+        control::offer(&mut hello);
         control
             .send(&hello)
             .await
             .map_err(|err| sender_handshake_transport_error("send sender handshake", err))?;
-        let ack = receive_sender_handshake_ack(cx, &mut control, DEFAULT_CONNECT_TIMEOUT).await?;
+        let (ack, ack_frame) =
+            receive_sender_handshake_ack_frame(cx, &mut control, DEFAULT_CONNECT_TIMEOUT).await?;
+        control.join.negotiated = control::accepted(&ack_frame)?;
         if !ack.control_source_stream {
             return Err(RqError::HandshakeRejected(
                 "receiver declined required control source stream".to_string(),
@@ -10289,6 +10371,7 @@ async fn send_path_inner(
     if let Some(request) = mirror {
         request.offer(&mut hello_frame);
     }
+    control::offer(&mut hello_frame);
     let offer_cdc_delta = offer_cdc_delta
         && delta_transfer_nonce.is_some()
         && delta_chunks::cdc_size_supported(total_bytes);
@@ -10330,6 +10413,7 @@ async fn send_path_inner(
                 error
             }
         })?;
+    control.join.negotiated = control::accepted(&ack_frame)?;
     control.mirror = mirror
         .map(|request| request.granted(&ack_frame))
         .transpose()
@@ -12588,6 +12672,36 @@ async fn prepare_control_source_transfer(
     })
 }
 
+/// The `ObjectComplete` that will follow the source stream of `manifest`, with
+/// placeholders for the digests. It takes as many bytes as the real one.
+fn source_trailer_with_placeholders(manifest: &TransferManifest) -> RqRoundComplete {
+    let logical = |rel_path: &str, size| ObjectCompleteLogicalDigest {
+        rel_path: rel_path.to_string(),
+        size,
+        sha256_hex: sha256_hex_placeholder(),
+    };
+    let mut trailer = RqRoundComplete {
+        merkle_root_hex: Some(sha256_hex_placeholder()),
+        ..RqRoundComplete::default()
+    };
+    for entry in &manifest.entries {
+        trailer.entry_digests.push(ObjectCompleteEntryDigest {
+            index: entry.index,
+            size: entry.size,
+            sha256_hex: sha256_hex_placeholder(),
+        });
+        let files = &mut trailer.logical_digests;
+        match &entry.fragment {
+            // The shards of a large file have one digest together.
+            Some(shard) if shard.shard_index != 0 => {}
+            Some(shard) => files.push(logical(&shard.rel_path, shard.logical_size)),
+            None if entry.members.is_empty() => files.push(logical(&entry.rel_path, entry.size)),
+            None => files.extend(entry.members.iter().map(|m| logical(&m.rel_path, m.len))),
+        }
+    }
+    trailer
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_control_source_entries<S>(
     cx: &Cx,
@@ -12602,6 +12716,14 @@ async fn stream_control_source_entries<S>(
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
+    // The trailer can take more than the manifest did. Without this check it
+    // would be refused only after all the data.
+    control::preflight(
+        &Frame::empty(FrameType::ObjectComplete)
+            .map_err(|error| RqError::Frame(error.to_string()))?,
+        control::json_size(&source_trailer_with_placeholders(manifest))?,
+        control.join.negotiated,
+    )?;
     let chunk_bytes =
         bandwidth_limiter.write_quantum(control_source_data_chunk_bytes(symbol_auth.is_some()));
     let mut buf = vec![0u8; chunk_bytes];
@@ -13551,6 +13673,7 @@ where
         grant.announce(&mut ack_frame);
         control.mirror = Some(grant);
     }
+    control.join.negotiated = accepted && control::accept(&hello_frame, &mut ack_frame);
     if options.authenticated_control() && delta_handshake.is_some() {
         let context = strict_delta_context.ok_or_else(|| {
             RqError::Authentication("missing authenticated RQ full-manifest key".into())
@@ -13930,7 +14053,11 @@ where
             }
         }
     };
-    let receiver_max_block_size = match check_manifest_geometry(&manifest, &hello, &config) {
+    let admitted = check_manifest_geometry(&manifest, &hello, &config).and_then(|block_size| {
+        control.preflight_receipt(dest_dir, &manifest)?;
+        Ok(block_size)
+    });
+    let receiver_max_block_size = match admitted {
         Ok(size) => size,
         Err(error) => {
             let reason = manifest_refusal_reason(&error);

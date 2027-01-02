@@ -2633,6 +2633,10 @@ from the sender. If more than half of a file or directory is missing, these two 
 `atp` 0.7.0 on the other side takes everything but an unchanged file. `--delta off` on either side
 sends everything again.
 
+A directory can have about 60,000 files, fewer if their paths are long: the list of them takes at
+most 16 MiB. An `atp` 0.7.0 or older on the other side takes 1 MiB, about 4,000 files. A directory
+with more is refused before a file is sent, so send it in parts.
+
 `--resume` has to be given to both sides, with a shared key that stays the same. An SSH target gets
 the option from the sender, but the key has to be yours, because the sender makes a new one each
 time. The receiver needs Unix, and space for the source twice: until the transfer is complete, it

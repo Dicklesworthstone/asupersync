@@ -3193,10 +3193,14 @@ fn rq_merkle_v2_manifest_and_proof_bind_root_payload_direction_and_session() {
         vec![0; usize::try_from(MAX_FRAME_SIZE).unwrap() - 16],
     )
     .unwrap();
-    assert!(matches!(
-        plain.attach(&mut oversized),
-        Err(RqError::Frame(_))
-    ));
+    // The root counts toward the frame, so this manifest needs several, and a peer
+    // that did not agree to that gets nothing.
+    assert!(control::fits_wire_frame(&oversized));
+    plain.attach(&mut oversized).unwrap();
+    assert!(!control::fits_wire_frame(&oversized));
+    let mut transport = FrameTransport::new(PendingCloseControlIo);
+    let refused = futures_lite::future::block_on(transport.send(&oversized));
+    assert!(matches!(refused, Err(RqError::Frame(_))));
 }
 
 #[test]
@@ -7498,7 +7502,7 @@ fn sender_handshake_ack_wait_has_typed_pre_transfer_timeout() {
     let cx = Cx::for_testing();
     let mut control = FrameTransport::new(PendingCloseControlIo);
 
-    let error = futures_lite::future::block_on(receive_sender_handshake_ack(
+    let error = futures_lite::future::block_on(receive_sender_handshake_ack_frame(
         &cx,
         &mut control,
         Duration::ZERO,
@@ -7668,6 +7672,131 @@ fn control_source_stream_full_precomputed_seed_does_not_duplicate_plain_digests(
     );
     assert_eq!(report.logical_digests.len(), 1);
     assert_eq!(report.bytes_streamed, 3072);
+    assert_trailer_was_foreseen(&manifest, report);
+}
+
+/// The sender decides before the source stream whether the trailer behind it can be sent, so it has to
+/// know the size exactly.
+fn assert_trailer_was_foreseen(
+    manifest: &TransferManifest,
+    report: ControlSourceStreamDigestReport,
+) {
+    let sent = RqRoundComplete {
+        round_symbols_sent: 0,
+        entry_digests: report.entry_digests,
+        logical_digests: report.logical_digests,
+        merkle_root_hex: Some(report.merkle_root_hex),
+    };
+    assert_eq!(
+        control::json_size(&source_trailer_with_placeholders(manifest)).expect("size"),
+        serde_json::to_vec(&sent).expect("trailer").len()
+    );
+}
+
+#[test]
+fn control_source_stream_foresees_one_digest_for_the_shards_of_a_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("large.bin");
+    std::fs::write(&path, vec![9u8; 3000]).expect("write source");
+    let transfer_id = "shards-of-one-file";
+    let shard = |index: u32, offset: u64, len: u64| ManifestEntry {
+        index,
+        rel_path: format!("large.bin.shard{index}"),
+        size: len,
+        sha256_hex: sha256_hex_placeholder(),
+        members: Vec::new(),
+        fragment: Some(LargeObjectFragment {
+            rel_path: "large.bin".to_string(),
+            shard_index: index,
+            shard_count: 2,
+            logical_offset: offset,
+            len,
+            logical_size: 3000,
+            sha256_hex: sha256_hex_placeholder(),
+        }),
+    };
+    let manifest = TransferManifest {
+        transfer_id: transfer_id.to_string(),
+        root_name: "tree".to_string(),
+        is_directory: true,
+        total_bytes: 3000,
+        merkle_root_hex: sha256_hex_placeholder(),
+        metadata: None,
+        delta_manifest: None,
+        entries: vec![shard(0, 0, 2000), shard(1, 2000, 1000)],
+    };
+    let encoder = |index: u32, source_offset: usize, size: usize| EntryEncoder {
+        index,
+        object_id: entry_object_id(transfer_id, index),
+        abs_path: path.clone(),
+        source_offset,
+        size,
+        repair_cursors: Vec::new(),
+    };
+    let mut control = FrameTransport::new(CountingControlIo::default());
+    let report = futures_lite::future::block_on(stream_control_source_entries(
+        &Cx::for_testing(),
+        &mut control,
+        &[encoder(0, 0, 2000), encoder(1, 2000, 1000)],
+        &manifest,
+        &[],
+        transfer_id,
+        None,
+        &mut BandwidthLimiter::default(),
+    ))
+    .expect("stream");
+    assert_eq!(report.entry_digests.len(), 2);
+    assert_eq!(report.logical_digests.len(), 1);
+    assert_trailer_was_foreseen(&manifest, report);
+}
+
+/// br-asupersync-bi2462.354: the trailer repeats two digests for every plain file, so it can need more
+/// than one frame although the manifest did not. A peer that takes no fragments has to be told before
+/// the data and not after it.
+#[test]
+fn control_source_stream_refuses_a_trailer_that_the_peer_cannot_take_before_the_data() {
+    let entries = (0..5_000).map(|index| ManifestEntry {
+        index,
+        rel_path: format!("file-{index}"),
+        size: 1,
+        sha256_hex: sha256_hex_placeholder(),
+        members: Vec::new(),
+        fragment: None,
+    });
+    let manifest = TransferManifest {
+        transfer_id: "many-plain-files".to_string(),
+        root_name: "tree".to_string(),
+        is_directory: true,
+        total_bytes: 5_000,
+        merkle_root_hex: sha256_hex_placeholder(),
+        metadata: None,
+        delta_manifest: None,
+        entries: entries.collect(),
+    };
+    let frame = json_frame(FrameType::ObjectManifest, &manifest).expect("manifest");
+    assert!(control::fits_wire_frame(&frame), "the manifest is no hint");
+    let mut control = FrameTransport::new(CountingControlIo::default());
+    let mut stream = |negotiated| {
+        control.join.negotiated = negotiated;
+        let result = futures_lite::future::block_on(stream_control_source_entries(
+            &Cx::for_testing(),
+            &mut control,
+            &[],
+            &manifest,
+            &[],
+            &manifest.transfer_id,
+            None,
+            &mut BandwidthLimiter::default(),
+        ));
+        assert!(control.stream.bytes.is_empty(), "nothing was sent");
+        result
+    };
+    let Err(RqError::Frame(reason)) = stream(false) else {
+        panic!("a trailer larger than one frame, for a peer that takes one");
+    };
+    assert!(reason.contains("ObjectComplete takes"), "{reason}");
+    assert!(reason.ends_with("send fewer files at once"), "{reason}");
+    assert!(stream(true).is_ok(), "a peer that joins fragments");
 }
 
 /// Companion guard for br-asupersync-lbfdvs: the seed filter must KEEP
@@ -7753,6 +7882,7 @@ fn control_source_stream_seed_keeps_packed_member_digests() {
         vec!["a.bin", "b.bin"],
         "packed member digests must survive the seed filter exactly once each"
     );
+    assert_trailer_was_foreseen(&manifest, report);
 }
 
 #[test]

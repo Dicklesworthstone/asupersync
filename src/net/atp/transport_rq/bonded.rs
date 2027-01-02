@@ -2494,7 +2494,9 @@ pub async fn receive_bonded_with_enrollment_range(
                 options,
             ))
             .await?;
-            let proof = json_frame(FrameType::Proof, &receipt)?;
+            let proof = donor_proof(&receipt, |proof| {
+                conns.iter().all(|conn| conn.control.fits_wire_frame(proof))
+            })?;
             for conn in conns.iter_mut().filter(|conn| conn.alive) {
                 // Publication is final. A backpressured control must not
                 // keep later donors from receiving the verified receipt.
@@ -2682,6 +2684,20 @@ pub async fn receive_bonded_with_enrollment_range(
             plan.source_hole_blocks
         );
     }
+}
+
+/// The Proof for the donors of a transfer that is already published. Bonded peers
+/// never agree to split a message, so paths that do not `fit` into one frame stay
+/// here: a donor checks the totals, and must not take the commit for a failure.
+fn donor_proof(receipt: &ReceiveReceipt, fits: impl Fn(&Frame) -> bool) -> Result<Frame, RqError> {
+    if let Ok(proof) = json_frame(FrameType::Proof, receipt)
+        && fits(&proof)
+    {
+        return Ok(proof);
+    }
+    let mut totals = receipt.clone();
+    totals.committed_paths.clear();
+    json_frame(FrameType::Proof, &totals)
 }
 
 #[derive(Default)]

@@ -18,6 +18,14 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **ATP: directories with more than 4,000 files over QUIC and RQ (`asupersync-bi2462.354`)**: the
+    list of files had to fit into one frame of 1 MiB, and `atp send` refused a longer one. It can now
+    take 16 MiB, about 60,000 files, as over TCP. Both sides need this version for that. With an
+    older one on the other side, a list of one frame goes as before, and a longer one is refused with
+    a message that says what to do. A receiver also checks before the first file whether its
+    receipt, which names every path, can be sent. Until now a long target path could make a transfer
+    fail after its files were published. The donors of a bonded transfer then get the receipt
+    without the paths. v0.4.3 to v0.7.0 have the same code.
   - **A timer no longer waits for the next other timer (`asupersync-bi2462.356`)**: on a runtime with
     two or more workers, a sleep of 1 ms could last until the next other timer of the runtime, a time
     limit of a minute for example. An idle worker decided how long to block before it had the

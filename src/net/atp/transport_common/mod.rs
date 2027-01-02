@@ -7,6 +7,7 @@ pub mod admission;
 pub(crate) mod bandwidth;
 pub mod codec;
 pub mod compression;
+pub(crate) mod control;
 pub mod delta;
 mod file_hash;
 pub mod filter;

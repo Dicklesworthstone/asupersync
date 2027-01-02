@@ -316,6 +316,124 @@ fn transport_ready_and_stashed_frames_are_verified_exactly_once() {
     );
 }
 
+/// A manifest, request or Proof that takes several wire frames.
+fn large(kind: FrameType) -> Frame {
+    let frame = super::super::json_frame(kind, &"x".repeat(3 << 20)).unwrap();
+    assert!(!super::super::control::fits_wire_frame(&frame));
+    frame
+}
+
+/// A transport of peers that agreed to split large messages, with or without signatures.
+fn segmenting(io: TestIo, role: ControlRole, signed: bool) -> FrameTransport<TestIo> {
+    let mut transport = if signed {
+        transport(io, role)
+    } else {
+        FrameTransport::new(io)
+    };
+    transport.join.negotiated = true;
+    transport
+}
+
+#[test]
+fn large_messages_arrive_whole_with_and_without_signatures() {
+    use futures_lite::future::block_on;
+
+    for signed in [false, true] {
+        let mut sender = segmenting(TestIo::default(), ControlRole::Sender, signed);
+        let messages = [
+            large(FrameType::ObjectManifest),
+            large(FrameType::ObjectRequest),
+            large(FrameType::Proof),
+            frame(FrameType::Close),
+        ];
+        for message in &messages {
+            block_on(sender.send(message)).unwrap();
+        }
+        let input = std::mem::take(&mut sender.stream.output);
+        let io = TestIo {
+            input,
+            ..TestIo::default()
+        };
+        let mut receiver = segmenting(io, ControlRole::Receiver, signed);
+        for message in &messages {
+            let received = block_on(receiver.recv()).unwrap();
+            // Not `assert_eq!`, which would print 3 MiB twice.
+            assert!(received == *message, "changed on the way");
+        }
+        if let Some(auth) = &receiver.authenticated_control {
+            // Three messages of 13 frames each: 3 MiB and two quotation marks.
+            assert_eq!(auth.receive_sequence, 3 * 13 + 1, "each frame is signed");
+        }
+    }
+}
+
+#[test]
+fn a_changed_or_missing_fragment_ends_a_signed_control_stream() {
+    use futures_lite::future::block_on;
+
+    let message = large(FrameType::ObjectManifest);
+    let fragments: Vec<Frame> = super::super::control::split(&message, true)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for mutation in ["changed", "missing", "swapped"] {
+        let mut auth = control(ControlRole::Sender, 7);
+        let mut sealed: Vec<Frame> = fragments.iter().map(|part| seal(&mut auth, part)).collect();
+        match mutation {
+            "changed" => sealed[1].payload[0] ^= 1,
+            "missing" => drop(sealed.remove(1)),
+            _ => sealed.swap(1, 2),
+        }
+        let input = sealed
+            .iter()
+            .flat_map(|frame| frame.to_wire_bytes().unwrap())
+            .collect();
+        let io = TestIo {
+            input,
+            ..TestIo::default()
+        };
+        let mut receiver = segmenting(io, ControlRole::Receiver, true);
+        for _ in 0..2 {
+            let received = block_on(receiver.recv());
+            assert!(
+                matches!(received, Err(RqError::Authentication(_))),
+                "{mutation}: {received:?}"
+            );
+        }
+    }
+}
+
+/// A signature that the sender did not count would make the last receipt that fits too large.
+#[test]
+fn the_room_kept_for_a_signature_is_the_room_it_takes() {
+    let message = frame(FrameType::Proof);
+    let mut auth = control(ControlRole::Receiver, 7);
+    let sealed = auth.prepare_send(&message).unwrap();
+    assert_eq!(sealed.len(), message.encoded_len() + SIGNATURE_WIRE_BYTES);
+    let mut envelope = message.clone();
+    reserve_signature(&mut envelope);
+    assert_eq!(sealed.len(), envelope.encoded_len());
+}
+
+#[test]
+fn a_message_at_the_edge_of_a_frame_is_split_for_its_signature() {
+    use futures_lite::future::block_on;
+
+    let limit = super::super::MAX_FRAME_SIZE as usize;
+    let overhead = large(FrameType::Proof).encoded_len() - (3 << 20) - 2;
+    let edge = "x".repeat(limit - overhead - 2);
+    let message = super::super::json_frame(FrameType::Proof, &edge).unwrap();
+    assert_eq!(message.encoded_len(), limit);
+    for (signed, frames) in [(false, 1), (true, 4)] {
+        let mut sender = segmenting(TestIo::default(), ControlRole::Receiver, signed);
+        block_on(sender.send(&message)).unwrap();
+        let mut wire = BytesMut::from(sender.stream.output.as_slice());
+        let mut codec = AtpFrameCodec::new();
+        let sent = std::iter::from_fn(|| codec.decode(&mut wire).unwrap()).count();
+        assert_eq!(sent, frames, "signed: {signed}");
+    }
+}
+
 #[test]
 fn dropping_a_partial_write_or_flush_fences_future_control_use() {
     for pending_flush in [false, true] {

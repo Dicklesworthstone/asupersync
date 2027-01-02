@@ -3611,6 +3611,36 @@ fn a_donor_builds_one_repair_encoder_for_each_block_on_every_path() {
 }
 
 #[test]
+fn the_proof_for_donors_leaves_out_paths_that_take_more_than_one_frame() {
+    use crate::net::atp::transport_common::control::fits_wire_frame;
+
+    let mut receipt = ReceiveReceipt {
+        committed: true,
+        bytes_received: 3,
+        files: 2,
+        sha_ok: true,
+        merkle_ok: true,
+        symbols_accepted: 1,
+        feedback_rounds: 0,
+        reason: None,
+        committed_paths: vec!["/in/a".to_string(), "/in/b".to_string()],
+    };
+    let told = |receipt: &ReceiveReceipt| {
+        let proof = donor_proof(receipt, fits_wire_frame).unwrap();
+        assert!(fits_wire_frame(&proof));
+        parse_json::<ReceiveReceipt>(&proof).unwrap()
+    };
+    assert_eq!(told(&receipt), receipt);
+    // More than a frame, and more than any control message.
+    for length in [1 << 20, 17 << 20] {
+        receipt.committed_paths[1] = "p".repeat(length);
+        let mut totals = receipt.clone();
+        totals.committed_paths.clear();
+        assert_eq!(told(&receipt), totals);
+    }
+}
+
+#[test]
 fn bonded_donor_requires_a_consistent_successful_completion_proof() {
     for carrier in [
         BondedSymbolTransport::Datagram,

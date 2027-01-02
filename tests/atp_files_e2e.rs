@@ -2706,28 +2706,36 @@ mod many_files {
             let inbox = scratch.path().join("inbox");
             let size = plant(&source, files);
             let started = Instant::now();
-            let (mut receiver, address) = pair.receive(&inbox, &[]);
-            assert_limited(&receiver);
-            let mut sender = pair.send(&[], &source, address, &[]);
-            let sent = sender.event("atp_send");
-            sender.finish();
-            let received = receiver.event("atp_receive");
-            receiver.finish();
-            for report in [&sent, &received] {
-                assert_eq!(report["committed"], true, "{files} files: {report}");
-            }
-            let took = started.elapsed();
-            let arrived = contents(&inbox.join("tree"));
-            assert!(arrived == contents(&source), "{files} files: not the same");
-            assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 1);
-            let observed = json!({
-                "transport": transport, "files": files, "bytes": size,
-                "descriptors": DESCRIPTORS, "digest": sha256(json!(arrived).to_string().as_bytes()),
-                "transfer_ms": u64::try_from(took.as_millis()).unwrap(),
-            });
+            let mut observed = arrive(&pair, &source, &inbox, assert_limited);
+            observed["files"] = json!(files);
+            observed["bytes"] = json!(size);
+            observed["descriptors"] = json!(DESCRIPTORS);
             let step = format!("{transport}: {files} files, {DESCRIPTORS} open at most");
             SCENARIO.row(&step, &observed, started);
         }
+    }
+
+    /// One transfer that has to succeed. `look` sees the receiver while it waits.
+    fn arrive(pair: &Pair, source: &Path, inbox: &Path, look: fn(&Peer)) -> Value {
+        let started = Instant::now();
+        let (mut receiver, address) = pair.receive(inbox, &[]);
+        look(&receiver);
+        let mut sender = pair.send(&[], source, address, &[]);
+        let sent = sender.event("atp_send");
+        sender.finish();
+        let received = receiver.event("atp_receive");
+        receiver.finish();
+        for report in [&sent, &received] {
+            assert_eq!(report["committed"], true, "{report}");
+        }
+        let took = started.elapsed();
+        let arrived = contents(&inbox.join("tree"));
+        assert!(arrived == contents(source), "not the same files");
+        assert_eq!(std::fs::read_dir(inbox).unwrap().count(), 1);
+        json!({
+            "transport": pair.transport, "digest": sha256(json!(arrived).to_string().as_bytes()),
+            "transfer_ms": u64::try_from(took.as_millis()).unwrap(),
+        })
     }
 
     #[test]
@@ -2735,16 +2743,143 @@ mod many_files {
         arrive_over("tcp", &[2_000, 20_000]);
     }
 
-    // Over QUIC and RQ the list of all files has to fit into one frame of 1 MiB, which is about
-    // 4,000 files. With br-asupersync-bi2462.354 these two get the 20,000 files as well.
+    // The list of 5,000 files is longer than one frame of 1 MiB, which has room for about 4,000.
+    // 20,000 files arrive as well, but a slow worker needs more than `STEP_LIMIT` for them. They
+    // come in here with br-asupersync-bi2462.355.
 
     #[test]
     fn e2e_atpfile_16_more_files_than_descriptors_arrive_over_quic() {
-        arrive_over("quic", &[2_000]);
+        arrive_over("quic", &[2_000, 5_000]);
     }
 
     #[test]
     fn e2e_atpfile_16_more_files_than_descriptors_arrive_over_rq() {
-        arrive_over("rq", &[2_000]);
+        arrive_over("rq", &[2_000, 5_000]);
+    }
+
+    /// Lists of files that are too long for one frame (asupersync-bi2462.354).
+    const LISTS: Scenario = Scenario {
+        id: "E2E-ATPFILE-17",
+        bead: "asupersync-bi2462.354",
+    };
+
+    /// A transfer that has to fail on both sides, and must not leave a file. What both said.
+    fn refuse(pair: &Pair, source: &Path, inbox: &Path) -> [String; 2] {
+        std::fs::create_dir_all(inbox).unwrap();
+        let (receiver, address) = pair.receive(inbox, &[]);
+        let sender = pair.send(&[], source, address, &[]);
+        let said = [sender.fail(), receiver.fail()];
+        assert_eq!(contents(inbox), BTreeMap::new(), "after: {said:#?}");
+        said
+    }
+
+    /// Where a new program meets one of 0.7.0, which takes a list only in one frame.
+    fn peers_of_0_7_0(transport: &'static str) {
+        let atp = documented_atp();
+        let scratch = tempfile::tempdir().unwrap();
+        let identities = Identities::write_below(scratch.path());
+        let steps = [
+            "0.7.0 sends 2,000 files",
+            "2,000 files for 0.7.0",
+            "20,000 files for 0.7.0",
+            "0.7.0 sends 2,000 files into a long path",
+        ];
+        let steps = steps.map(|step| format!("{transport}: {step}"));
+        let released = match released_atp() {
+            Ok(released) => released,
+            Err(reason) => {
+                for step in &steps {
+                    LISTS.not_run(step, reason, RELEASE_BUILD);
+                }
+                return;
+            }
+        };
+        let few = scratch.path().join("few/tree");
+        let many = scratch.path().join("many/tree");
+        plant(&few, 2_000);
+        plant(&many, 20_000);
+        let pair = |sender, receiver| Pair {
+            transport,
+            sender,
+            receiver,
+            identities: &identities,
+        };
+        let inbox = |number: usize| scratch.path().join(format!("inbox-{number}"));
+
+        for (number, [from, to]) in [[released, atp], [atp, released]].into_iter().enumerate() {
+            let started = Instant::now();
+            let observed = arrive(&pair(from, to), &few, &inbox(number), |_| {});
+            LISTS.row(&steps[number], &observed, started);
+        }
+
+        // Its sender knows this before it sends a file, and its receiver does not wait on.
+        let started = Instant::now();
+        let [sender, _] = refuse(&pair(atp, released), &many, &inbox(2));
+        assert!(sender.contains("did not negotiate"), "{sender}");
+        LISTS.row(&steps[2], &json!({"said": sender}), started);
+
+        // The list of these files fits into one frame, and that of their new places does not.
+        let started = Instant::now();
+        let [_, receiver] = refuse(&pair(released, atp), &few, &long(&inbox(3)));
+        assert!(receiver.contains("did not negotiate"), "{receiver}");
+        LISTS.row(&steps[3], &json!({"said": receiver}), started);
+    }
+
+    /// A directory whose path has a thousand letters more.
+    fn long(directory: &Path) -> PathBuf {
+        (0..5).fold(directory.to_owned(), |path, _| path.join("d".repeat(200)))
+    }
+
+    /// Sends 2,000 files over every transport. `place` gets the directory to send and the inbox, and
+    /// says below which one the files lie and where they go.
+    fn send_2_000(step: &str, place: fn(&Path, &Path) -> [PathBuf; 2]) {
+        let atp = documented_atp();
+        for transport in ["tcp", "quic", "rq"] {
+            let scratch = tempfile::tempdir().unwrap();
+            let identities = Identities::write_below(scratch.path());
+            let pair = Pair {
+                transport,
+                sender: atp,
+                receiver: atp,
+                identities: &identities,
+            };
+            let source = scratch.path().join("source/tree");
+            let [files, inbox] = place(&source, &scratch.path().join("inbox"));
+            plant(&files, 2_000);
+            let started = Instant::now();
+            let observed = arrive(&pair, &source, &inbox, |_| {});
+            LISTS.row(&format!("{transport}: {step}"), &observed, started);
+        }
+    }
+
+    #[test]
+    fn e2e_atpfile_17_a_receipt_of_long_paths_arrives() {
+        send_2_000("2,000 files into a long path", |source, inbox| {
+            [source.to_owned(), long(inbox)]
+        });
+    }
+
+    /// Names this long fill more than one frame in each message that lists the files: the first one
+    /// of the sender, the one with which RQ ends its data, and the receipt.
+    #[test]
+    fn e2e_atpfile_17_lists_of_long_names_arrive() {
+        send_2_000("2,000 files with long names", |source, inbox| {
+            [long(source), inbox.to_owned()]
+        });
+    }
+
+    #[test]
+    fn e2e_atpfile_17_lists_with_a_peer_of_0_7_0_over_tcp() {
+        peers_of_0_7_0("tcp");
+    }
+
+    #[test]
+    fn e2e_atpfile_17_lists_with_a_peer_of_0_7_0_over_quic() {
+        peers_of_0_7_0("quic");
+    }
+
+    #[test]
+    fn e2e_atpfile_17_lists_with_a_peer_of_0_7_0_over_rq() {
+        peers_of_0_7_0("rq");
     }
 }

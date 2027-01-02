@@ -107,12 +107,15 @@ use crate::decoding::{
 use crate::encoding::EncodingPipeline;
 use crate::io::AsyncReadExt;
 use crate::net::atp::protocol::codec::AtpFrameCodec;
-use crate::net::atp::protocol::frames::{Frame, FrameType, MAX_FRAME_SIZE, ProtocolVersion};
+#[cfg(any(feature = "tls", test))]
+use crate::net::atp::protocol::frames::ProtocolVersion;
+use crate::net::atp::protocol::frames::{Frame, FrameType, MAX_FRAME_SIZE};
 use crate::net::atp::protocol::session::TransferNonce;
 #[cfg(any(feature = "tls", test))]
 use crate::net::atp::protocol::session::{PeerId, SessionId};
 use crate::net::atp::quic::AtpTransportMetrics;
 use crate::net::atp::transport_common::codec::{self, CodecOffer, CompressionMode};
+use crate::net::atp::transport_common::control::{self, ControlError, ControlJoin};
 use crate::net::atp::transport_common::delta::ATP_DELTA_CHUNK_MANIFEST_SCHEMA;
 #[cfg(any(feature = "tls", test))]
 use crate::net::atp::transport_common::metadata::read_entry_metadata;
@@ -903,8 +906,10 @@ const QUIC_FEEDBACK_FIRST_REPAIR_BURST_Z_ALPHA: f64 = 2.0;
 const QUIC_FEEDBACK_FIRST_REPAIR_BURST_MARGIN_SYMBOLS: usize = 2;
 const QUIC_FEEDBACK_FIRST_REPAIR_BURST_MAX_EXTRA_PER_BLOCK: usize = 32;
 const QUIC_SOURCE_STREAM_READ_CHUNK: usize = 256 * 1024;
+/// What the credit of a connection holds beside the bytes of the transfer: the
+/// largest control message, and 1 MiB for its framing and the small ones.
 #[cfg(feature = "tls")]
-const QUIC_NATIVE_STREAM_FLOW_HEADROOM_BYTES: u64 = 1024 * 1024;
+const QUIC_NATIVE_STREAM_FLOW_HEADROOM_BYTES: u64 = 1024 * 1024 + control::MAX_CONTROL_BYTES as u64;
 #[cfg(feature = "tls")]
 const QUIC_NATIVE_STREAM_FLOW_MIN_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -3230,6 +3235,16 @@ impl From<StreamingError> for QuicTransportError {
     }
 }
 
+impl From<ControlError> for QuicTransportError {
+    fn from(err: ControlError) -> Self {
+        match err {
+            ControlError::Frame(message) => Self::Frame(message),
+            ControlError::Control(message) => Self::Control(message),
+            ControlError::Unexpected { got, expected } => Self::Unexpected { got, expected },
+        }
+    }
+}
+
 impl From<crate::net::quic_native::NativeQuicConnectionError> for QuicTransportError {
     fn from(err: crate::net::quic_native::NativeQuicConnectionError) -> Self {
         match err {
@@ -3636,20 +3651,11 @@ enum QuicControlReply {
     NeedMore(QuicNeedMore),
 }
 
+/// A manifest, request or Proof may be larger than a wire frame here: its
+/// transport splits it, if the peer agreed to that.
 #[allow(dead_code)]
 fn json_frame<T: Serialize>(ty: FrameType, value: &T) -> Result<Frame, QuicTransportError> {
-    let payload =
-        serde_json::to_vec(value).map_err(|err| QuicTransportError::Control(err.to_string()))?;
-    let frame = Frame::new(ProtocolVersion::CURRENT, ty, payload)
-        .map_err(|err| QuicTransportError::Frame(err.to_string()))?;
-    let encoded_len = u64::try_from(frame.encoded_len()).unwrap_or(u64::MAX);
-    if encoded_len > MAX_FRAME_SIZE {
-        return Err(QuicTransportError::Frame(format!(
-            "{ty:?} JSON frame encodes to {encoded_len} bytes (max {MAX_FRAME_SIZE}); \
-             split or chunk the manifest/control payload"
-        )));
-    }
-    Ok(frame)
+    Ok(control::json_frame(ty, value)?)
 }
 
 #[allow(dead_code)]
@@ -7817,6 +7823,8 @@ struct NativeQuicFrameTransport {
     stream: StreamId,
     codec: AtpFrameCodec,
     rbuf: BytesMut,
+    /// Whether the peers split messages larger than a frame, and the one that is coming in.
+    join: ControlJoin,
     /// Receiver: the mirror that it granted, and makes once the files are in place.
     mirror_granted: Option<MirrorRequest>,
     /// Sender: the mirror whose report it waits for.
@@ -7837,6 +7845,7 @@ impl NativeQuicFrameTransport {
             stream,
             codec: AtpFrameCodec::new(),
             rbuf: BytesMut::new(),
+            join: ControlJoin::default(),
             mirror_granted: None,
             mirror_awaited: None,
             mirror_summary: None,
@@ -7871,7 +7880,23 @@ impl NativeQuicFrameTransport {
         self.send(cx, conn, &frame)
     }
 
+    /// Queues a message, in fragments if it is larger than a wire frame.
     fn send(
+        &mut self,
+        cx: &Cx,
+        conn: &mut NativeQuicConnection,
+        frame: &Frame,
+    ) -> Result<(), QuicTransportError> {
+        if control::fits_wire_frame(frame) {
+            return self.write_frame(cx, conn, frame);
+        }
+        for fragment in control::split(frame, self.join.negotiated)? {
+            self.write_frame(cx, conn, &fragment?)?;
+        }
+        Ok(())
+    }
+
+    fn write_frame(
         &mut self,
         cx: &Cx,
         conn: &mut NativeQuicConnection,
@@ -7906,7 +7931,10 @@ impl NativeQuicFrameTransport {
                 .decode(&mut self.rbuf)
                 .map_err(|err| QuicTransportError::Frame(err.to_string()))?
             {
-                match self.take_mirror_report(frame)? {
+                let Some(message) = self.join.push(frame)? else {
+                    continue;
+                };
+                match self.take_mirror_report(message)? {
                     Some(frame) => return Ok(Some(frame)),
                     None => continue,
                 }
@@ -7923,10 +7951,20 @@ impl NativeQuicFrameTransport {
             };
             if chunk.is_empty() {
                 if conn.is_stream_read_eof(self.stream)? {
-                    return self
+                    let last = self
                         .codec
                         .decode_eof(&mut self.rbuf)
-                        .map_err(|err| QuicTransportError::Frame(err.to_string()));
+                        .map_err(|err| QuicTransportError::Frame(err.to_string()))?;
+                    let message = match last {
+                        Some(frame) => self.join.push(frame)?,
+                        None => None,
+                    };
+                    if self.join.is_open() {
+                        return Err(QuicTransportError::Frame(
+                            "the control stream ended within a segmented message".to_string(),
+                        ));
+                    }
+                    return Ok(message);
                 }
                 return Ok(None);
             }
@@ -8453,6 +8491,53 @@ fn make_quic_delta_proof(
         destination_root: session.destination_root,
         control_seq: 1,
         receipt,
+    }
+}
+
+/// Checks before a transfer takes data that the Proof of its success can be sent.
+#[cfg(any(feature = "tls", test))]
+fn preflight_quic_proof(
+    dest_dir: &Path,
+    manifest: &TransferManifest,
+    session: Option<QuicDeltaSessionContext>,
+    segments: bool,
+) -> Result<(), QuicTransportError> {
+    let base = quic_safe_base_for_root_name(dest_dir, &manifest.root_name)?;
+    let root = (manifest.is_directory && manifest.entries.is_empty()).then(|| Ok(base.clone()));
+    let files = manifest.entries.iter().flat_map(|entry| {
+        let packed = entry.members.iter().map(|member| member.rel_path.as_str());
+        let whole = entry.members.is_empty().then_some(entry.rel_path.as_str());
+        packed.chain(whole).map(|path| {
+            if manifest.is_directory {
+                quic_join_relative(&base, path)
+            } else {
+                Ok(base.clone())
+            }
+        })
+    });
+    let paths = root.into_iter().chain(files);
+    // The counts are not known yet, so each takes the most digits it can.
+    let receipt = ReceiveReceipt {
+        committed: true,
+        bytes_received: manifest.total_bytes,
+        files: u32::MAX,
+        sha_ok: true,
+        merkle_ok: true,
+        symbols_accepted: u64::MAX,
+        feedback_rounds: u32::MAX,
+        decode_count: u64::MAX,
+        decode_micros: u64::MAX,
+        reason: None,
+        committed_paths: Vec::new(),
+    };
+    let envelope =
+        Frame::empty(FrameType::Proof).map_err(|err| QuicTransportError::Frame(err.to_string()))?;
+    match session {
+        Some(session) => {
+            let proof = make_quic_delta_proof(session, manifest, receipt);
+            control::preflight_proof(&proof, paths, &envelope, segments)
+        }
+        None => control::preflight_proof(&receipt, paths, &envelope, segments),
     }
 }
 

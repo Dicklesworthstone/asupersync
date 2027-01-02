@@ -2250,28 +2250,8 @@ fn fallback_reason_label(reason: DeltaResyncFallbackReason) -> &'static str {
 }
 
 /// Count serialized bytes without first allocating an oversized JSON payload.
-#[derive(Default)]
-struct JsonSizeCounter(usize);
-
-impl std::io::Write for JsonSizeCounter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_add(bytes.len())
-            .ok_or_else(|| std::io::Error::other("JSON byte count overflows usize"))?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn serialized_json_size(value: &impl Serialize) -> Result<usize, TransportError> {
-    let mut size = JsonSizeCounter::default();
-    serde_json::to_writer(&mut size, value)
-        .map_err(|error| TransportError::Control(error.to_string()))?;
-    Ok(size.0)
+    Ok(control::json_size(value)?)
 }
 
 /// Reserve the actual binary header, including the commitment this sender
@@ -3223,54 +3203,23 @@ fn preflight_receive_receipt(
         reason: None,
         committed_paths: Vec::new(),
     };
-    let mut size = serialized_json_size(&receipt)?;
-    let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
-    let mut paths = 0usize;
-    let mut admit_path = |path: &Path| -> Result<(), TransportError> {
-        let path_size = serialized_json_size(&path.display().to_string())?;
-        size = size
-            .checked_add(path_size)
-            .and_then(|size| size.checked_add(usize::from(paths != 0)))
-            .ok_or_else(|| TransportError::Frame("Proof JSON byte count overflow".into()))?;
-        paths += 1;
-        if size > control::MAX_CONTROL_BYTES {
-            return Err(TransportError::Frame(format!(
-                "successful Proof JSON needs more than {} bytes; destination paths exceed the bounded control-message limit",
-                control::MAX_CONTROL_BYTES,
-            )));
-        }
-        Ok(())
-    };
-    if manifest.is_directory && manifest.entries.is_empty() {
-        admit_path(&base)?;
-    }
-    for entry in &manifest.entries {
-        if manifest.is_directory {
-            admit_path(&join_relative(&base, &entry.rel_path)?)?;
-        } else {
-            admit_path(&base)?;
-        }
-    }
-    if !control_segments {
-        let mut envelope = Frame::empty(FrameType::Proof)
+    let mut envelope =
+        Frame::empty(FrameType::Proof).map_err(|error| TransportError::Frame(error.to_string()))?;
+    if let Some(root) = merkle_v2_root {
+        merkle::attach_root_v2(&mut envelope, root)
             .map_err(|error| TransportError::Frame(error.to_string()))?;
-        envelope.header = crate::net::atp::protocol::frames::FrameHeader::new(
-            ProtocolVersion::CURRENT,
-            FrameType::Proof,
-            size as u64,
-        )
-        .map_err(|error| TransportError::Frame(error.to_string()))?;
-        if let Some(root) = merkle_v2_root {
-            merkle::attach_root_v2(&mut envelope, root)
-                .map_err(|error| TransportError::Frame(error.to_string()))?;
-        }
-        if size.saturating_add(envelope.header.encoded_len()) as u64 > MAX_FRAME_SIZE {
-            return Err(TransportError::Frame(format!(
-                "successful Proof JSON needs {size} bytes; peer did not negotiate control segmentation"
-            )));
-        }
     }
-    Ok(())
+    let base = safe_base_for_root_name(dest_dir, &manifest.root_name)?;
+    let root = (manifest.is_directory && manifest.entries.is_empty()).then(|| Ok(base.clone()));
+    let files = manifest.entries.iter().map(|entry| {
+        if manifest.is_directory {
+            join_relative(&base, &entry.rel_path)
+        } else {
+            Ok(base.clone())
+        }
+    });
+    let paths = root.into_iter().chain(files);
+    control::preflight_proof(&receipt, paths, &envelope, control_segments)
 }
 
 /// Polls of a receipt send that keep the receive's cancellation masked.

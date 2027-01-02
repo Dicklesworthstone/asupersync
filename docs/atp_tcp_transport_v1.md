@@ -51,10 +51,11 @@ sender                                   receiver
 ### Negotiated control segmentation
 
 Directory file lists, delta requests, and final committed-path lists can exceed
-one frame even when the file contents are small. Matching TCP peers negotiate
-bounded segmentation for `ObjectManifest`, `ObjectRequest`, and `Proof`. No
-other frame type uses this extension, and the canonical **1 MiB maximum encoded
-frame size remains unchanged**.
+one frame even when the file contents are small. Matching peers negotiate
+bounded segmentation for `ObjectManifest`, `ObjectRequest`, and `Proof`, and RQ
+also for `ObjectComplete`. No other frame type uses this extension, and the
+canonical **1 MiB maximum encoded frame size remains unchanged**. TCP, RQ and
+native QUIC use the same profile; what is special to the other two is below.
 
 - The sender adds extension `0x0107` to `Handshake`; a supporting receiver
   answers with `0x0108` on `HandshakeAck`. Both records contain exactly
@@ -88,10 +89,36 @@ An oversized final path list is refused under the negotiated 16 MiB limit or
 the legacy one-frame limit. Already-in-sync receipts carry no newly committed
 paths and retain their existing no-op behavior.
 
+An entry of a manifest takes about 260 bytes with a path of ordinary length. One
+frame therefore lists about 4,000 files, and the 16 MiB of a logical message
+about 60,000. Releases up to 0.7.0 have only the one frame, over every
+transport. Send a larger directory in parts.
+
 This profile changes framing, not trust: plaintext TCP remains unauthenticated.
 Use an authenticated tunnel, such as `atp pull`'s owned SSH reverse tunnel, or
-an authenticated transport when the network is not trusted. RQ and native QUIC
-control framing do not acquire this TCP extension automatically.
+an authenticated transport when the network is not trusted.
+
+Over RQ and native QUIC:
+
+- With a shared key, RQ signs every fragment like any other control frame, so a
+  changed, missing or exchanged fragment ends the transfer. The room for the
+  signature counts towards the frame. A Merkle root and its authentication tag
+  cover the whole message and are repeated on each fragment.
+- When RQ sends the files over its control stream, the `ObjectComplete` behind
+  them has a digest for every object and every file. The sender counts its bytes
+  before the first file, and refuses a transfer whose `ObjectComplete` could not
+  be sent. Over TCP and native QUIC this message does not grow with the files.
+- The control stream of native QUIC is exempt from the congestion window. A
+  sender keeps at most **256 KiB** of it unacknowledged, so that a long list does
+  not flood the path.
+- A native QUIC sender whose list takes more than one frame sends file data only
+  after the receiver has acknowledged the list. A list of one frame is still
+  followed by the data at once.
+- Chunk lists of RQ and QUIC delta transfers still have to fit into one frame.
+  A larger one is left out, and the file or directory is sent whole.
+- Bonded RQ transfers do not negotiate the profile and need no manifest: each
+  donor derives it from its own copy. If the final path list does not fit into
+  one frame, the donors get the receipt without it.
 
 ### Negotiated compression (optional)
 
