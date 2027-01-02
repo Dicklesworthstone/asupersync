@@ -18,6 +18,13 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Traces name the cancellation that a task really has (`asupersync-exeimj`)**: if a task's own
+    `Cx` was cancelled first, for example for shutdown, and a weaker request reached the task
+    afterwards, the trace event `CancelRequest` and the lifecycle event `TaskCancelRequested` named
+    the weaker one, and a cancelled region put the task into the cancel lane with the lower
+    priority. They now name the reason and the budget that the task keeps. A request for a region
+    that is already closed is no longer traced as `RegionCancelled`; the metric
+    `asupersync.cancellations` counts it as before.
   - **Kafka: a scoped consumer that leaves its group enrolls no more offsets
     (`asupersync-bi2462.115`)**: a `ConsumerGroupMetadata` that the body of
     `KafkaConsumer::spawn_scoped` had handed out stayed valid while the member was leaving its

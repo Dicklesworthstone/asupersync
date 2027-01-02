@@ -5145,10 +5145,16 @@ impl RuntimeState {
         reason: &CancelReason,
         budget: Budget,
     ) -> CancellationEffects<bool> {
-        let Some((effects, owner)) = self.update_task(task_id, |record| {
+        // The task's Cx may have been cancelled before, for a stronger reason.
+        // The event states what the record keeps of the two.
+        let Some((effects, owner, kept_kind, kept_budget)) = self.update_task(task_id, |record| {
             let owner = record.owner;
             let effects = record.request_cancel_with_budget_and_publication(reason.clone(), budget);
-            (effects, owner)
+            let kept_kind = record
+                .cancel_reason()
+                .map_or(reason.kind, CancelReason::kind);
+            let kept_budget = record.cleanup_budget().unwrap_or(budget);
+            (effects, owner, kept_kind, kept_budget)
         }) else {
             return CancellationEffects::ready(false);
         };
@@ -5159,9 +5165,9 @@ impl RuntimeState {
                 crate::trace::LifecycleEventKind::TaskCancelRequested {
                     task: crate::trace::SlotIdentity::from_task(task_id),
                     region: crate::trace::SlotIdentity::from_region(owner),
-                    reason_kind: reason.kind.into(),
-                    cleanup_poll_quota: budget.poll_quota,
-                    cleanup_cost_quota: budget.cost_quota,
+                    reason_kind: kept_kind.into(),
+                    cleanup_poll_quota: kept_budget.poll_quota,
+                    cleanup_cost_quota: kept_budget.cost_quota,
                 },
             );
             if let Some(validation_result) =
@@ -5189,24 +5195,30 @@ impl RuntimeState {
         task_id: TaskId,
         reason: &CancelReason,
     ) -> CancellationEffects<Option<HandleCancelRoute>> {
-        let Some((effects, owner)) = self.update_task(task_id, |record| {
+        let Some((effects, owner, kept_kind, kept_budget)) = self.update_task(task_id, |record| {
             let owner = record.owner;
             let effects = record.request_cancel_for_handle(reason);
-            (effects, owner)
+            // As in `cancel_task_with_budget`: what the record keeps.
+            let kept_kind = record
+                .cancel_reason()
+                .map_or(reason.kind, CancelReason::kind);
+            let kept_budget = record
+                .cleanup_budget()
+                .unwrap_or_else(|| reason.cleanup_budget());
+            (effects, owner, kept_kind, kept_budget)
         }) else {
             return CancellationEffects::ready(None);
         };
         let (update, mut wakes) = effects.into_parts();
         if update.newly_cancelled {
-            let cleanup_budget = reason.cleanup_budget();
             self.record_lifecycle_event(
                 self.current_runtime_time(),
                 crate::trace::LifecycleEventKind::TaskCancelRequested {
                     task: crate::trace::SlotIdentity::from_task(task_id),
                     region: crate::trace::SlotIdentity::from_region(owner),
-                    reason_kind: reason.kind.into(),
-                    cleanup_poll_quota: cleanup_budget.poll_quota,
-                    cleanup_cost_quota: cleanup_budget.cost_quota,
+                    reason_kind: kept_kind.into(),
+                    cleanup_poll_quota: kept_budget.poll_quota,
+                    cleanup_cost_quota: kept_budget.cost_quota,
                 },
             );
             if let Some(validation_result) =
@@ -10083,9 +10095,9 @@ impl RuntimeState {
             let res = tasks
                 .resolve(&mut self.tasks)
                 .update_task(task_id, |task_record| {
-                    let capture_first_request = capture_start.is_some()
-                        && !task_record.state.is_terminal()
-                        && task_record.cancel_reason().is_none();
+                    let first_request =
+                        !task_record.state.is_terminal() && task_record.cancel_reason().is_none();
+                    let capture_first_request = capture_start.is_some() && first_request;
                     let mut unwitnessed_cx_cancel = capture_first_request
                         && task_record.cx_inner.as_ref().is_some_and(|inner| {
                             let inner = inner.read();
@@ -10093,17 +10105,35 @@ impl RuntimeState {
                         });
                     let effects = task_record
                         .request_cancel_with_budget_and_publication(reason.clone(), budget);
+                    // The task's Cx may have been cancelled before, for a
+                    // stronger reason. The record keeps that reason and the
+                    // tighter budget, so the trace and the lane take them too.
+                    let stronger_reason = task_record
+                        .cancel_reason()
+                        .filter(|kept| first_request && *kept != reason)
+                        .cloned();
+                    let kept_budget = task_record.cleanup_budget().unwrap_or(budget);
                     // A Cx producer may race the precheck before the record
                     // takes its publication lock. Do not attest an incoming
                     // reason that the authoritative request already strengthened.
-                    unwitnessed_cx_cancel |= capture_first_request
-                        && task_record
-                            .cancel_reason()
-                            .is_some_and(|effective| effective != reason);
+                    unwitnessed_cx_cancel |= capture_first_request && stronger_reason.is_some();
                     let captured_budget = capture_start.and_then(|_| task_record.cleanup_budget());
-                    (effects, captured_budget, unwitnessed_cx_cancel)
+                    (
+                        effects,
+                        stronger_reason,
+                        kept_budget,
+                        captured_budget,
+                        unwitnessed_cx_cancel,
+                    )
                 });
-            let Some((effects, captured_budget, unwitnessed_cx_cancel)) = res else {
+            let Some((
+                effects,
+                stronger_reason,
+                kept_budget,
+                captured_budget,
+                unwitnessed_cx_cancel,
+            )) = res
+            else {
                 self.trace
                     .finish_cancellation_publication(capture_start, None, None, false);
                 continue;
@@ -10125,18 +10155,19 @@ impl RuntimeState {
                 // tasks — the S3a divergence class).
                 let holder_logical_time =
                     self.logical_time_from_table(tasks.resolve_ref(&self.tasks), task_id);
+                let kept_reason = stronger_reason.as_ref().unwrap_or(reason);
                 self.record_task_trace_event_with_logical_time(holder_logical_time, |seq| {
                     request_sequence = Some(seq);
-                    TraceEvent::cancel_request(seq, now, task_id, region, reason.clone())
+                    TraceEvent::cancel_request(seq, now, task_id, region, kept_reason.clone())
                 });
                 self.record_lifecycle_event(
                     now,
                     crate::trace::LifecycleEventKind::TaskCancelRequested {
                         task: crate::trace::SlotIdentity::from_task(task_id),
                         region: crate::trace::SlotIdentity::from_region(region),
-                        reason_kind: reason.kind.into(),
-                        cleanup_poll_quota: budget.poll_quota,
-                        cleanup_cost_quota: budget.cost_quota,
+                        reason_kind: kept_reason.kind.into(),
+                        cleanup_poll_quota: kept_budget.poll_quota,
+                        cleanup_cost_quota: kept_budget.cost_quota,
                     },
                 );
             }
@@ -10147,7 +10178,7 @@ impl RuntimeState {
                 unwitnessed_cx_cancel || (changed && !newly_cancelled),
             );
             if changed && publication.is_published() {
-                tasks_to_cancel.push((task_id, budget.priority));
+                tasks_to_cancel.push((task_id, kept_budget.priority));
             }
         }
         CancellationEffects::new(tasks_to_cancel, wakes)
@@ -10423,22 +10454,29 @@ impl RuntimeState {
             region_reasons.insert(rid, (region_reason.clone(), cleanup_budget));
             let region_cancel_kind = region_reason.kind;
 
-            self.record_trace_event(|seq| {
-                TraceEvent::region_cancelled(seq, now, rid, region_reason.clone())
-            });
+            // A request can come after its region has closed or is gone. That
+            // cancels nothing, so the trace does not say that it did. The
+            // metric below counts requests, and counts this one as well.
+            let region_cancel_observed = regions
+                .resolve_ref(&self.regions)
+                .get(rid.arena_index())
+                .is_some_and(|region| region.state() != crate::record::region::RegionState::Closed);
+            if region_cancel_observed {
+                self.record_trace_event(|seq| {
+                    TraceEvent::region_cancelled(seq, now, rid, region_reason.clone())
+                });
+            }
 
             let mut drain_stamp = None;
-            let mut region_cancel_observed = false;
             let mut close_transition = None;
             let mut principal_cx = None;
             if let Some(region) = regions
                 .resolve_mut(&mut self.regions)
                 .get_mut(rid.arena_index())
             {
-                if region.state() != crate::record::region::RegionState::Closed {
+                if region_cancel_observed {
                     region.await_cancel_batches(wakes.batch_gates());
                     drain_stamp = Some(region.cancel_report_stamp());
-                    region_cancel_observed = true;
                     principal_cx = region.principal_cx();
                 }
                 // Use the properly chained reason.
@@ -10549,14 +10587,14 @@ impl RuntimeState {
                 let capture_start = self.trace.begin_cancellation_publication(task_id);
                 let Some((
                     effects,
-                    task_budget_res,
+                    stronger_reason,
+                    kept_budget,
                     task_live,
                     captured_budget,
                     unwitnessed_cx_cancel,
                 )) = tasks.resolve(&mut self.tasks).update_task(task_id, |task| {
-                    let capture_first_request = capture_start.is_some()
-                        && !task.state.is_terminal()
-                        && task.cancel_reason().is_none();
+                    let first_request = !task.state.is_terminal() && task.cancel_reason().is_none();
+                    let capture_first_request = capture_start.is_some() && first_request;
                     let mut unwitnessed_cx_cancel = capture_first_request
                         && task.cx_inner.as_ref().is_some_and(|inner| {
                             let inner = inner.read();
@@ -10572,14 +10610,18 @@ impl RuntimeState {
                         task_reason.clone(),
                         task_budget,
                     );
-                    unwitnessed_cx_cancel |= capture_first_request
-                        && task
-                            .cancel_reason()
-                            .is_some_and(|effective| effective != &task_reason);
+                    // As for a cancelled sibling: what the record kept.
+                    let stronger_reason = task
+                        .cancel_reason()
+                        .filter(|kept| first_request && *kept != &task_reason)
+                        .cloned();
+                    let kept_budget = task.cleanup_budget().unwrap_or(task_budget);
+                    unwitnessed_cx_cancel |= capture_first_request && stronger_reason.is_some();
                     let captured_budget = capture_start.and_then(|_| task.cleanup_budget());
                     (
                         effects,
-                        task_budget,
+                        stronger_reason,
+                        kept_budget,
                         !task.state.is_terminal(),
                         captured_budget,
                         unwitnessed_cx_cancel,
@@ -10610,18 +10652,19 @@ impl RuntimeState {
                     // tasks — the S3a divergence class).
                     let holder_logical_time =
                         self.logical_time_from_table(tasks.resolve_ref(&self.tasks), task_id);
+                    let kept_reason = stronger_reason.as_ref().unwrap_or(&task_reason);
                     self.record_task_trace_event_with_logical_time(holder_logical_time, |seq| {
                         request_sequence = Some(seq);
-                        TraceEvent::cancel_request(seq, now, task_id, rid, task_reason.clone())
+                        TraceEvent::cancel_request(seq, now, task_id, rid, kept_reason.clone())
                     });
                     self.record_lifecycle_event(
                         now,
                         crate::trace::LifecycleEventKind::TaskCancelRequested {
                             task: crate::trace::SlotIdentity::from_task(task_id),
                             region: crate::trace::SlotIdentity::from_region(rid),
-                            reason_kind: task_reason.kind.into(),
-                            cleanup_poll_quota: task_budget_res.poll_quota,
-                            cleanup_cost_quota: task_budget_res.cost_quota,
+                            reason_kind: kept_reason.kind.into(),
+                            cleanup_poll_quota: kept_budget.poll_quota,
+                            cleanup_cost_quota: kept_budget.cost_quota,
                         },
                     );
                 }
@@ -10639,7 +10682,7 @@ impl RuntimeState {
                     unwitnessed_cx_cancel || (changed && !newly_cancelled) || finalizer_tightened,
                 );
                 if (changed || finalizer_tightened) && publication.is_published() {
-                    tasks_to_cancel.push((task_id, task_budget_res.priority));
+                    tasks_to_cancel.push((task_id, kept_budget.priority));
                 }
             }
         }

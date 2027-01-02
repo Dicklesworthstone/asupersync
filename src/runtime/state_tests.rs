@@ -3906,6 +3906,199 @@ fn repeated_subtree_shutdown_tightens_every_cleanup_phase_without_rewriting_attr
     }
 }
 
+/// A task's own context is cancelled for shutdown, then a weaker request
+/// reaches its record. The record keeps shutdown and its tight budget. What
+/// the request reports about the task, and the task's place in the cancel
+/// lane, must say so too, whichever way the request came.
+#[test]
+fn a_request_weaker_than_the_tasks_own_cancellation_reports_what_the_record_keeps() {
+    use crate::trace::{LifecycleCancelKind, LifecycleEventKind};
+
+    let weaker = CancelReason::fail_fast();
+    let shutdown = CancelReason::shutdown().cleanup_budget();
+    for way in ["region", "sibling", "task", "handle"] {
+        let mut state = RuntimeState::new();
+        let observer = state.enable_lifecycle_observation(
+            crate::trace::LifecycleRuntimeKind::Native,
+            None,
+            crate::trace::LifecycleObservationConfig::default(),
+        );
+        let root = state.create_root_region(Budget::INFINITE);
+        let (task, _handle) = state
+            .create_task(root, Budget::INFINITE, async {})
+            .expect("create the cancelled task");
+        let (failed, _failed_handle) = state
+            .create_task(root, Budget::INFINITE, async {})
+            .expect("create its sibling");
+        state
+            .task(task)
+            .and_then(|record| record.cx.clone())
+            .expect("the task has a context")
+            .cancel_with_reason(CancelReason::shutdown());
+        assert!(
+            matches!(state.task(task).unwrap().state, TaskState::Created),
+            "{way}: the record has not heard of the cancellation yet"
+        );
+
+        let in_lane = |lane: &[(TaskId, u8)]| {
+            lane.iter()
+                .find_map(|&(id, priority)| (id == task).then_some(priority))
+        };
+        let (priority, wakes) = match way {
+            "region" => {
+                let (lane, wakes) = state.cancel_request(root, &weaker, None).into_parts();
+                (in_lane(&lane), wakes)
+            }
+            "sibling" => {
+                let (lane, wakes) = state
+                    .cancel_sibling_tasks(
+                        &AdmissionRegionTarget::Embedded,
+                        &mut AdmissionTaskTarget::Embedded,
+                        root,
+                        failed,
+                        &weaker,
+                    )
+                    .into_parts();
+                (in_lane(&lane), wakes)
+            }
+            "task" => {
+                let (newly_cancelled, wakes) = state.cancel_task(task, &weaker).into_parts();
+                assert!(newly_cancelled, "the record hears of it only now");
+                // This way leaves the lane to its caller.
+                (Some(shutdown.priority), wakes)
+            }
+            _ => {
+                let (route, wakes) = state.cancel_task_for_handle(task, &weaker).into_parts();
+                (route.map(|route| route.priority), wakes)
+            }
+        };
+        wakes.dispatch();
+
+        let (kept, budget) = requested_cleanup(&state, task);
+        assert_eq!(kept.kind, CancelKind::Shutdown, "{way}");
+        assert_eq!(budget, shutdown, "{way}");
+        assert_eq!(priority, Some(shutdown.priority), "{way}: cancel lane");
+
+        let reported: Vec<_> = observer
+            .snapshot()
+            .events
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                LifecycleEventKind::TaskCancelRequested {
+                    task: subject,
+                    reason_kind,
+                    cleanup_poll_quota,
+                    ..
+                } if subject == crate::trace::SlotIdentity::from_task(task) => {
+                    Some((reason_kind, cleanup_poll_quota))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reported,
+            [(LifecycleCancelKind::Shutdown, shutdown.poll_quota)],
+            "{way}: lifecycle event"
+        );
+
+        if matches!(way, "region" | "sibling") {
+            let traced: Vec<_> = state
+                .trace
+                .snapshot()
+                .iter()
+                .filter_map(|event| match &event.data {
+                    TraceData::Cancel {
+                        task: subject,
+                        reason,
+                        ..
+                    } if event.kind == TraceEventKind::CancelRequest && *subject == task => {
+                        Some(reason.kind)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(traced, [CancelKind::Shutdown], "{way}: trace event");
+        }
+    }
+}
+
+/// A later request can tighten the budget and still be the weaker one. The
+/// task goes into the cancel lane again, and not further back than before.
+#[test]
+fn a_weaker_request_that_tightens_the_budget_keeps_the_tasks_place_in_the_cancel_lane() {
+    let mut state = RuntimeState::new();
+    let root = state.create_root_region(Budget::INFINITE);
+    let task = insert_task(&mut state, root);
+    let (lane, wakes) = state
+        .cancel_request(root, &CancelReason::shutdown(), None)
+        .into_parts();
+    wakes.dispatch();
+    assert_eq!(lane, [(task, 255)]);
+
+    let (lane, wakes) = state
+        .cancel_request_with_shutdown_budget(
+            root,
+            &CancelReason::user("close"),
+            None,
+            Some(Budget::INFINITE.with_poll_quota(7)),
+        )
+        .into_parts();
+    wakes.dispatch();
+    let (kept, budget) = requested_cleanup(&state, task);
+    assert_eq!(kept.kind, CancelKind::Shutdown);
+    assert_eq!((budget.poll_quota, budget.priority), (7, 255));
+    assert_eq!(lane, [(task, 255)]);
+}
+
+/// A request for a region that is gone cancels nothing. The metric counts
+/// requests, so it counts this one. The trace records what was cancelled.
+#[test]
+fn a_request_for_a_region_that_is_gone_is_counted_and_not_traced() {
+    fn cancelled_regions(state: &RuntimeState) -> Vec<RegionId> {
+        state
+            .trace
+            .snapshot()
+            .iter()
+            .filter_map(|event| match &event.data {
+                TraceData::RegionCancel { region, .. }
+                    if event.kind == TraceEventKind::RegionCancelled =>
+                {
+                    Some(*region)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    let metrics = Arc::new(TestMetrics::default());
+    let mut state = RuntimeState::new_with_metrics(metrics.clone());
+    let root = state.create_root_region(Budget::INFINITE);
+    let child = create_child_region(&mut state, root);
+    assert!(
+        state
+            .region(child)
+            .expect("the child is open")
+            .begin_close(None)
+    );
+    state.advance_region_state(child);
+    assert!(state.region(child).is_none(), "the child is gone");
+
+    let (lane, wakes) = state
+        .cancel_request(child, &CancelReason::timeout(), None)
+        .into_parts();
+    wakes.dispatch();
+    assert!(lane.is_empty());
+    assert!(cancelled_regions(&state).is_empty());
+    assert_eq!(metrics.cancellations.load(Ordering::Relaxed), 1);
+
+    let (_, wakes) = state
+        .cancel_request(root, &CancelReason::timeout(), None)
+        .into_parts();
+    wakes.dispatch();
+    assert_eq!(cancelled_regions(&state), [root]);
+    assert_eq!(metrics.cancellations.load(Ordering::Relaxed), 2);
+}
+
 #[test]
 fn cascading_cleanup_preserves_non_shutdown_reason_budgets() {
     for kind in [
