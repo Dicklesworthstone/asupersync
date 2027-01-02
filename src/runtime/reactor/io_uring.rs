@@ -1792,6 +1792,7 @@ mod imp {
             let mut poll_completions = SmallVec::<[(u64, i32, u32); 64]>::new();
             let mut timeout = timeout;
             let mut looked_again = false;
+            let mut dropped = false;
             loop {
                 refused.extend(self.submit_requested_polls(&mut ring));
                 // Refused polls have to be reported now, so there is no wait then,
@@ -1802,16 +1803,15 @@ mod imp {
                 if let Err(error) = ring.wait(timeout)
                     && refused.is_empty()
                     && poll_completions.is_empty()
+                    && !dropped
                 {
                     self.wake_rearm_needed
                         .store(wake_rearm_result.is_err(), Ordering::Release);
                     return Err(error);
                 }
 
-                let mut completions = SmallVec::<[(u64, i32, u32); 64]>::new();
-                for cqe in ring.completion() {
-                    completions.push((cqe.user_data(), cqe.result(), cqe.flags()));
-                }
+                let (completions, lost) = ring.take_completions();
+                dropped |= lost;
 
                 let mut woken = false;
                 for (user_data, res, flags) in completions {
@@ -1857,10 +1857,11 @@ mod imp {
                         }
                         continue;
                     }
-                    if user_data == REMOVE_USER_DATA {
-                        continue;
-                    }
                     poll_completions.push((user_data, res, flags));
+                }
+                // The lost completion can be that of the wake poll itself.
+                if lost && !woken {
+                    wake_rearm_result = self.rearm_wake_poll(&mut ring);
                 }
 
                 // The wait may have ended for a poll that another thread requested
@@ -1883,7 +1884,7 @@ mod imp {
 
             let mut emitted_events = SmallVec::<[Event; 64]>::new();
             let mut deferred_poll_removes = SmallVec::<[u64; 16]>::new();
-            if !refused.is_empty() || !poll_completions.is_empty() {
+            if dropped || !refused.is_empty() || !poll_completions.is_empty() {
                 let mut state = self.state.lock();
                 state.note_refused_polls(&refused);
                 let refused = refused
@@ -1895,6 +1896,9 @@ mod imp {
                     &mut emitted_events,
                     &mut deferred_poll_removes,
                 );
+                if dropped {
+                    self.replace_armed_polls_locked(&mut state, &mut emitted_events);
+                }
             }
             // Deferred removes name ended polls, or replaced ones already cancelled.
             for poll_user_data in deferred_poll_removes {
@@ -1907,19 +1911,15 @@ mod imp {
             match wake_rearm_result {
                 Ok(()) => Ok(events.len()),
                 Err(err) => {
-                    // The failed rearm was recorded while holding the ring;
-                    // another poll may already have repaired it. Do not
-                    // overwrite that newer state after releasing the lock.
+                    // The failed rearm was recorded while holding the ring. Another
+                    // poll may have repaired it since: leave that state alone.
                     if events.is_empty() {
-                        // Nothing to deliver, so surfacing the error loses no
-                        // completions.
+                        // Nothing to deliver, so the error loses no completion.
                         Err(err)
                     } else {
-                        // Completions were already dequeued from the kernel CQ
-                        // and turned into events. Returning Err here would make
-                        // the io_driver skip waker dispatch and strand those
-                        // tasks (the very hang this fix prevents), so deliver
-                        // the events; the deferred rearm retries next cycle.
+                        // The kernel will not repeat the completions behind these
+                        // events. Err would make the io_driver skip their wakers
+                        // and strand the tasks; the next cycle retries the rearm.
                         Ok(events.len())
                     }
                 }
@@ -2152,11 +2152,11 @@ mod imp {
                         "unexpected io_uring error kind: {err:?}"
                     );
                     // A skipped test is indistinguishable from a passing one in
-                    // the summary line; say so on stderr (visible under
+                    // the summary line; `skip` says so on stderr (visible under
                     // --nocapture) so a "2 passed in 0.00s" lane on a host
                     // without io_uring is not mistaken for proof
                     // (asupersync-ttg5bg).
-                    eprintln!("skipping io_uring test: reactor construction failed: {err}");
+                    skip(format_args!("reactor construction failed: {err}"));
                     None
                 }
             }
@@ -2814,7 +2814,7 @@ mod imp {
                 .and_then(|info| info.active_poll_user_data)
         }
 
-        fn tracked_poll_op_count(reactor: &IoUringReactor) -> usize {
+        pub(super) fn tracked_poll_op_count(reactor: &IoUringReactor) -> usize {
             reactor.state.lock().poll_ops.len()
         }
 
@@ -3724,25 +3724,25 @@ mod imp {
         /// `IORING_CQE_F_MORE` (include/uapi/linux/io_uring.h).
         const CQE_F_MORE: u32 = 1 << 1;
         /// Longest wait for a completion or an event a test says must arrive.
-        const EDGE_WAIT: Duration = Duration::from_secs(2);
+        pub(super) const EDGE_WAIT: Duration = Duration::from_secs(2);
         /// Window in which a test says nothing may be delivered.
-        const EDGE_QUIET: Duration = Duration::from_millis(150);
+        pub(super) const EDGE_QUIET: Duration = Duration::from_millis(150);
 
-        fn edge_interest() -> Interest {
+        pub(super) fn edge_interest() -> Interest {
             Interest::READABLE | Interest::EDGE_TRIGGERED
         }
 
         /// A reactor for a live-kernel edge test, or `None`, said on stderr, when
         /// the host has no io_uring or its kernel rejects multishot poll. Any
-        /// other probe outcome fails the test instead of skipping it.
-        fn edge_reactor_or_skip() -> Option<IoUringReactor> {
+        /// other probe outcome fails the test instead of skipping it. A lane
+        /// that has to prove something sets `ASUPERSYNC_REQUIRE_IO_URING=1`,
+        /// which makes `skip` fail the test.
+        pub(super) fn edge_reactor_or_skip() -> Option<IoUringReactor> {
             let reactor = new_or_skip()?;
             match reactor.multishot_poll_probe_outcome() {
                 IoUringProbeOutcome::Supported => Some(reactor),
                 IoUringProbeOutcome::Unsupported => {
-                    eprintln!(
-                        "skipping io_uring edge test: the kernel rejects IORING_POLL_ADD_MULTI"
-                    );
+                    skip(format_args!("the kernel rejects IORING_POLL_ADD_MULTI"));
                     None
                 }
                 outcome => panic!("the multishot poll probe did not complete: {outcome:?}"),
@@ -3750,7 +3750,7 @@ mod imp {
         }
 
         /// A connected pair whose first end, the one registered, is nonblocking.
-        fn nonblocking_pair() -> (UnixStream, UnixStream) {
+        pub(super) fn nonblocking_pair() -> (UnixStream, UnixStream) {
             let (local, peer) = UnixStream::pair().expect("unix stream pair");
             local
                 .set_nonblocking(true)
@@ -3759,7 +3759,7 @@ mod imp {
         }
 
         /// Reads until the stream would block; returns the bytes read.
-        fn drain_readable(stream: &UnixStream) -> usize {
+        pub(super) fn drain_readable(stream: &UnixStream) -> usize {
             let mut reader = stream;
             let mut buffer = [0_u8; 64];
             let mut total = 0;
@@ -3776,7 +3776,7 @@ mod imp {
 
         /// Readiness `poll` delivers for `token` within `window`, in short
         /// slices; with `until_first` it stops at the first slice that had any.
-        fn readiness_for(
+        pub(super) fn readiness_for(
             reactor: &IoUringReactor,
             token: Token,
             window: Duration,
@@ -3804,7 +3804,7 @@ mod imp {
 
         /// One poll cycle without a wait: this thread arms the wake poll and
         /// submits what was registered. Nothing may be ready yet.
-        fn submit_registered(reactor: &IoUringReactor) {
+        pub(super) fn submit_registered(reactor: &IoUringReactor) {
             let mut events = Events::with_capacity(4);
             reactor
                 .poll(&mut events, Some(Duration::ZERO))
@@ -3866,7 +3866,7 @@ mod imp {
             None
         }
 
-        fn readable_seen(seen: &[Interest]) -> bool {
+        pub(super) fn readable_seen(seen: &[Interest]) -> bool {
             seen.iter().any(Interest::is_readable)
         }
 
@@ -4885,7 +4885,7 @@ mod imp {
             assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
             ext_arg_supported(true).expect("EXT_ARG is accepted");
 
-            let Ok(reactor) = IoUringReactor::new() else {
+            let Some(reactor) = new_or_skip() else {
                 return;
             };
             assert!(
@@ -5189,6 +5189,8 @@ mod imp {
         ring: IoUring,
         staged_poll_fd: Option<OwnedFd>,
         pending_poll_removes: VecDeque<(u64, bool)>,
+        /// The ring's count of dropped completions when it was last read.
+        seen_dropped: u32,
         #[cfg(test)]
         fail_submissions: bool,
         #[cfg(test)]
@@ -5201,6 +5203,7 @@ mod imp {
                 ring,
                 staged_poll_fd: None,
                 pending_poll_removes: VecDeque::new(),
+                seen_dropped: 0,
                 #[cfg(test)]
                 fail_submissions: false,
                 #[cfg(test)]
@@ -5235,6 +5238,7 @@ mod imp {
             result
         }
 
+        /// Waits for a completion. `wait_outcome` has the errors that are none.
         fn wait(&mut self, timeout: Option<Duration>) -> io::Result<()> {
             #[cfg(test)]
             if self.fail_submissions {
@@ -5248,15 +5252,11 @@ mod imp {
                         .sec(duration.as_secs())
                         .nsec(duration.subsec_nanos());
                     let args = types::SubmitArgs::new().timespec(&ts);
-                    match self.ring.submitter().submit_with_args(1, &args) {
-                        // An expired timed wait is not an operational error.
-                        Err(error) if error.raw_os_error() == Some(libc::ETIME) => Ok(0),
-                        result => result,
-                    }
+                    self.ring.submitter().submit_with_args(1, &args)
                 }
             };
             self.release_consumed_poll_fd();
-            result.map(|_| ())
+            wait_outcome(result)
         }
 
         fn finish_staged_poll_submission(&mut self) -> io::Result<()> {
@@ -5438,6 +5438,317 @@ mod imp {
                 if let Some(guard) = self.ring.try_lock_for(Duration::from_millis(1)) {
                     return guard;
                 }
+            }
+        }
+    }
+
+    // br-asupersync-46kfli: a completion that the kernel dropped. A kernel that
+    // has no room in the completion queue keeps the completion aside, and drops
+    // it only when it has no memory for that either. The ring then counts the
+    // loss, but nothing says whose completion it was.
+
+    /// Turns the result of a wait into a failure of the ring, or none. A timed
+    /// wait that expires is none. Neither is `EBADR`, with which the next wait
+    /// reports a dropped completion once (Linux 5.19+): `take_completions` sees
+    /// the same loss in the ring's counter, on every kernel.
+    fn wait_outcome(result: io::Result<usize>) -> io::Result<()> {
+        match result {
+            Err(error) if !matches!(error.raw_os_error(), Some(libc::ETIME | libc::EBADR)) => {
+                Err(error)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    impl RingState {
+        /// Takes the completions `(user_data, result, CQE flags)` out of the
+        /// ring, and says whether the kernel has dropped one since the last call.
+        ///
+        /// Completions of cancellations are left out: nobody waits for them. So
+        /// is a second completion of the wake poll. After a loss there can be two
+        /// wake polls, which complete together, and the caller arms one again for
+        /// each completion that it gets.
+        fn take_completions(&mut self) -> (SmallVec<[(u64, i32, u32); 64]>, bool) {
+            let mut completions = SmallVec::new();
+            let mut woken = false;
+            let mut queue = self.ring.completion();
+            for cqe in queue.by_ref() {
+                let user_data = cqe.user_data();
+                let repeated_wake =
+                    user_data == WAKE_USER_DATA && std::mem::replace(&mut woken, true);
+                if user_data != REMOVE_USER_DATA && !repeated_wake {
+                    completions.push((user_data, cqe.result(), cqe.flags()));
+                }
+            }
+            let dropped = queue.overflow();
+            let lost = std::mem::replace(&mut self.seen_dropped, dropped) != dropped;
+            (completions, lost)
+        }
+    }
+
+    impl IoUringReactor {
+        /// Arms every armed poll anew, after the kernel dropped a completion.
+        ///
+        /// The poll whose completion is lost may have ended with it, while its
+        /// registration still counts as armed: its task would wait forever. A
+        /// fresh poll reports the readiness that it finds, so no replaced poll
+        /// takes an event with it, and an edge-triggered source may at worst be
+        /// reported once more than necessary.
+        fn replace_armed_polls_locked(
+            &self,
+            state: &mut ReactorState,
+            emitted_events: &mut SmallVec<[Event; 64]>,
+        ) {
+            let armed: Vec<(Token, u64, bool)> = state
+                .registrations
+                .iter_mut()
+                .filter_map(|(&token, info)| {
+                    let user_data = info.active_poll_user_data.take()?;
+                    Some((token, user_data, is_multishot(info.interest)))
+                })
+                .collect();
+            let mut ended_polls = SmallVec::<[u64; 16]>::new();
+            for (token, user_data, multishot) in armed {
+                state.poll_ops.remove(&user_data);
+                self.rearm_poll_locked(state, token, emitted_events, &mut ended_polls);
+                let _ = self.submit_poll_remove(user_data, multishot);
+            }
+            for user_data in ended_polls {
+                let _ = self.submit_poll_remove(user_data, false);
+            }
+        }
+    }
+
+    /// Says on stderr that a test of the live kernel did not run, and fails it
+    /// under `ASUPERSYNC_REQUIRE_IO_URING=1`, like the skips of
+    /// `tests/conformance_io_uring_buffer_pool.rs`.
+    #[cfg(test)]
+    fn skip(reason: std::fmt::Arguments<'_>) {
+        assert!(
+            !std::env::var("ASUPERSYNC_REQUIRE_IO_URING").is_ok_and(|value| value == "1"),
+            "ASUPERSYNC_REQUIRE_IO_URING=1, but {reason}"
+        );
+        eprintln!("skipping io_uring test: {reason}");
+    }
+
+    #[cfg(test)]
+    mod dropped_completion_tests {
+        use super::tests::{
+            EDGE_QUIET, EDGE_WAIT, drain_readable, edge_interest, edge_reactor_or_skip,
+            new_or_skip, nonblocking_pair, readable_seen, readiness_for, submit_registered,
+            tracked_poll_op_count,
+        };
+        use super::*;
+        use std::io::Read;
+        use std::time::Instant;
+
+        /// The user_data of the poll that the reactor takes for armed.
+        fn armed(reactor: &IoUringReactor, key: Token) -> u64 {
+            reactor.state.lock().registrations[&key]
+                .active_poll_user_data
+                .expect("the registration should count as armed")
+        }
+
+        /// Lets the kernel post what is due and returns the number of
+        /// completions that wait in the ring. Takes none of them.
+        fn posted(reactor: &IoUringReactor) -> usize {
+            let mut ring = reactor.ring.lock();
+            ring.wait(Some(Duration::ZERO)).expect("enter the kernel");
+            ring.completion().len()
+        }
+
+        fn wait_for_posted(reactor: &IoUringReactor, count: usize) {
+            let deadline = Instant::now() + EDGE_WAIT;
+            while posted(reactor) < count {
+                assert!(
+                    Instant::now() < deadline,
+                    "the kernel never posted {count} completions"
+                );
+                std::thread::yield_now();
+            }
+        }
+
+        /// Loses the completions that wait in the ring as a kernel without
+        /// memory does: nobody gets them, and the ring's counter is ahead of
+        /// what the reactor saw last. Returns their user_data, sorted.
+        fn lose_posted(reactor: &IoUringReactor) -> Vec<u64> {
+            let mut ring = reactor.ring.lock();
+            let mut lost: Vec<u64> = ring.completion().map(|cqe| cqe.user_data()).collect();
+            let count = u32::try_from(lost.len()).expect("few completions");
+            ring.seen_dropped = ring.seen_dropped.wrapping_sub(count);
+            lost.sort_unstable();
+            lost
+        }
+
+        #[test]
+        fn tasks_whose_completion_the_kernel_dropped_are_woken_all_the_same() {
+            let Some(reactor) = edge_reactor_or_skip() else {
+                return;
+            };
+            let (once, mut once_peer) = nonblocking_pair();
+            let (edge, mut edge_peer) = nonblocking_pair();
+            let (idle, mut idle_peer) = nonblocking_pair();
+            let [once_key, edge_key, idle_key] = [9_001, 9_002, 9_003].map(Token::new);
+            for (source, key, interest) in [
+                (&once, once_key, Interest::READABLE),
+                (&edge, edge_key, edge_interest()),
+                (&idle, idle_key, Interest::READABLE),
+            ] {
+                reactor.register(source, key, interest).expect("register");
+            }
+            submit_registered(&reactor);
+            let [once_poll, edge_poll, idle_poll] =
+                [once_key, edge_key, idle_key].map(|key| armed(&reactor, key));
+
+            once_peer.write_all(b"x").expect("make the first ready");
+            edge_peer.write_all(b"x").expect("make the second ready");
+            reactor.wake().expect("wake the reactor");
+            wait_for_posted(&reactor, 3);
+            assert_eq!(
+                lose_posted(&reactor),
+                [once_poll, edge_poll, WAKE_USER_DATA],
+                "both polls and the wake poll lose their completion"
+            );
+            assert_eq!(
+                armed(&reactor, once_key),
+                once_poll,
+                "the reactor knows nothing yet"
+            );
+
+            let deadline = Instant::now() + EDGE_WAIT;
+            let mut events = Events::with_capacity(8);
+            let mut ready = Vec::new();
+            while !(ready.contains(&once_key) && ready.contains(&edge_key)) {
+                assert!(
+                    Instant::now() < deadline,
+                    "a task waits forever for a dropped completion; ready: {ready:?}"
+                );
+                reactor
+                    .poll(&mut events, Some(Duration::from_millis(20)))
+                    .expect("a dropped completion is not an error of the reactor");
+                for event in &events {
+                    assert!(event.ready.is_readable() && !event.is_error(), "{event:?}");
+                    ready.push(event.token);
+                }
+            }
+            assert!(!ready.contains(&idle_key), "nothing was ready there");
+
+            // The wake poll lost its completion too, and is armed again.
+            readiness_for(&reactor, idle_key, EDGE_QUIET, false);
+            assert!(!reactor.wake_pending.load(Ordering::Acquire));
+            reactor.wake().expect("wake the reactor again");
+            wait_for_posted(&reactor, 1);
+
+            // The poll that lost nothing was replaced, and reports once.
+            assert_ne!(armed(&reactor, idle_key), idle_poll);
+            assert_ne!(armed(&reactor, edge_key), edge_poll);
+            idle_peer.write_all(b"x").expect("make the third ready");
+            let delivered = readiness_for(&reactor, idle_key, EDGE_QUIET, false);
+            assert!(
+                delivered.len() == 1 && readable_seen(&delivered),
+                "{delivered:?}"
+            );
+            assert_eq!(tracked_poll_op_count(&reactor), 1, "only the edge poll");
+
+            // No replaced poll keeps the file of its source open. With a byte left
+            // unread, the peer would read ECONNRESET and not the end.
+            for source in [&once, &edge, &idle] {
+                assert_eq!(drain_readable(source), 1);
+            }
+            for key in [once_key, edge_key, idle_key] {
+                reactor.deregister(key).expect("deregister");
+            }
+            drop((once, edge, idle));
+            for mut peer in [once_peer, edge_peer, idle_peer] {
+                peer.set_read_timeout(Some(EDGE_WAIT))
+                    .expect("bound the read");
+                let end = peer.read(&mut [0]);
+                assert!(matches!(end, Ok(0)), "a poll holds the socket: {end:?}");
+            }
+        }
+
+        #[test]
+        fn of_two_wake_polls_that_complete_together_one_is_armed_again() {
+            let Some(reactor) = new_or_skip() else {
+                return;
+            };
+            submit_registered(&reactor);
+            reactor
+                .rearm_wake_poll(&mut reactor.ring.lock())
+                .expect("arm a second wake poll");
+
+            reactor.wake().expect("wake both");
+            wait_for_posted(&reactor, 2);
+            let mut events = Events::with_capacity(4);
+            reactor
+                .poll(&mut events, Some(EDGE_WAIT))
+                .expect("take both completions");
+            assert!(events.is_empty(), "{events:?}");
+
+            reactor.wake().expect("wake the one that is left");
+            wait_for_posted(&reactor, 1);
+            std::thread::sleep(EDGE_QUIET);
+            assert_eq!(posted(&reactor), 1);
+        }
+
+        /// The kernel, not the test, ends or keeps the poll here. Without room
+        /// for a completion with `IORING_CQE_F_MORE` it ends a multishot poll, or
+        /// keeps the completion aside, depending on its version.
+        #[test]
+        fn an_edge_poll_goes_on_after_the_completion_queue_was_full() {
+            let Some(reactor) = edge_reactor_or_skip() else {
+                return;
+            };
+            let (left, mut right) = nonblocking_pair();
+            let key = Token::new(9_004);
+            reactor
+                .register(&left, key, edge_interest())
+                .expect("register");
+            submit_registered(&reactor);
+            let first = armed(&reactor, key);
+
+            // This thread submitted the poll, so the kernel posts the completion
+            // of each edge before the write that makes it returns.
+            let capacity = reactor.ring.lock().completion().capacity();
+            for _ in 0..2 * capacity {
+                right.write_all(b"x").expect("make an edge");
+                assert_eq!(drain_readable(&left), 1);
+            }
+            assert!(
+                reactor.ring.lock().completion().is_full(),
+                "{} edges left room in the completion queue",
+                2 * capacity
+            );
+
+            let backlog = readiness_for(&reactor, key, EDGE_QUIET, false);
+            assert!(readable_seen(&backlog));
+            assert!(backlog.iter().all(|ready| !ready.is_error()));
+            let now = armed(&reactor, key);
+            eprintln!(
+                "io_uring_full_completion_queue edges={} delivered={} ended_by_the_kernel={}",
+                2 * capacity,
+                backlog.len(),
+                now != first
+            );
+            for _ in 0..2 {
+                right.write_all(b"y").expect("make a later edge");
+                let edge = readiness_for(&reactor, key, EDGE_WAIT, true);
+                assert!(readable_seen(&edge), "a later edge is lost: {edge:?}");
+                assert_eq!(drain_readable(&left), 1);
+            }
+            reactor.deregister(key).expect("deregister");
+        }
+
+        #[test]
+        fn an_expired_wait_and_a_dropped_completion_are_no_failures_of_the_ring() {
+            for errno in [libc::ETIME, libc::EBADR] {
+                wait_outcome(Err(io::Error::from_raw_os_error(errno))).expect("no failure");
+            }
+            wait_outcome(Ok(3)).expect("three entries submitted");
+            for errno in [libc::EINTR, libc::EBUSY, libc::ENOMEM, libc::EBADF] {
+                let error = wait_outcome(Err(io::Error::from_raw_os_error(errno)))
+                    .expect_err("the caller has to know");
+                assert_eq!(error.raw_os_error(), Some(errno));
             }
         }
     }

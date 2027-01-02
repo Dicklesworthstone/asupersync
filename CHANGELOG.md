@@ -1715,6 +1715,16 @@ artifacts.
   and `modify` no longer return the error themselves: the registration gets an
   error event, and the next `modify` returns the reason. Feature `io-uring` only.
   Affects 0.4.3 to 0.7.0.
+- **The io_uring reactor makes up for a completion that the kernel dropped
+  (`asupersync-46kfli`).** When the completion queue is full and the kernel has no
+  memory to keep a completion aside, it drops the completion. The reactor did not
+  notice, so the task behind it could wait forever. If it was the completion of
+  the reactor's own wake-up poll, nothing could interrupt a waiting reactor any
+  more. The reactor now sees the loss in the ring's counter and arms every poll
+  anew, and each reports what is ready. An edge-triggered source may be reported
+  once more than necessary. `Reactor::poll` no longer returns the error `EBADR`,
+  with which Linux 5.19 and later report such a loss. Feature `io-uring` only.
+  Affects 0.4.3 to 0.7.0.
 - **A closed region is quiescent when its close is announced
   (`asupersync-bi2462.327`).** With two or more workers, `Runtime::is_quiescent()`
   could be false for up to a few milliseconds after `block_on` had returned,
