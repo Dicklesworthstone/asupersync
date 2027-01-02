@@ -53,6 +53,140 @@ fn drained(runtime: &Runtime) {
     assert_eq!(report.pending_obligations, 0);
 }
 
+/// What the system reports for a full disk, and for one that fails.
+#[cfg(not(windows))]
+const DISK_ERRORS: [i32; 2] = [28, 5]; // ENOSPC, EIO
+#[cfg(windows)]
+const DISK_ERRORS: [i32; 2] = [112, 1117]; // ERROR_DISK_FULL, ERROR_IO_DEVICE
+
+/// The calls that are to fail, by target path: an operation can run on any
+/// thread, and other tests replace files at the same time.
+static FAULTS: std::sync::Mutex<Vec<(PathBuf, AtomicStep, i32)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn faults() -> std::sync::MutexGuard<'static, Vec<(PathBuf, AtomicStep, i32)>> {
+    FAULTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The error that a test has set for this call. It is reported once.
+pub(super) fn injected_fault(target: &Path, step: AtomicStep) -> Option<io::Error> {
+    let mut faults = faults();
+    let found = faults
+        .iter()
+        .position(|(path, at, _)| path == target && *at == step)?;
+    Some(io::Error::from_raw_os_error(faults.swap_remove(found).2))
+}
+
+/// Every function that replaces a file atomically.
+#[derive(Clone, Copy, Debug)]
+enum Replace {
+    WriteAtomic,
+    WriteAtomicOffloaded,
+    ScopedWriteAtomic,
+    ScopedCopyAtomicBounded,
+}
+
+impl Replace {
+    const ALL: [Self; 4] = [
+        Self::WriteAtomic,
+        Self::WriteAtomicOffloaded,
+        Self::ScopedWriteAtomic,
+        Self::ScopedCopyAtomicBounded,
+    ];
+
+    /// Give `target` the contents of `source`.
+    async fn run(self, cx: &Cx, source: &Path, target: &Path) -> io::Result<()> {
+        let contents = std::fs::read(source)?;
+        let scoped = match self {
+            Self::WriteAtomic => return crate::fs::write_atomic(target, contents).await,
+            Self::WriteAtomicOffloaded => {
+                return crate::fs::write_atomic_offloaded(target, contents).await;
+            }
+            Self::ScopedWriteAtomic => cx.scoped_fs().write_atomic(target, contents).await,
+            Self::ScopedCopyAtomicBounded => cx
+                .scoped_fs()
+                .copy_atomic_bounded(source, target, 1024)
+                .await
+                .map(|copied| assert_eq!(copied, contents.len() as u64)),
+        };
+        scoped.map_err(|error| match error {
+            ScopedFsError::Io(error) => error,
+            other => panic!("{self:?} did not run: {other}"),
+        })
+    }
+}
+
+/// Let one call fail in each of these functions, over an existing target and
+/// for a new one. The error has to arrive as the system gave it, no temporary
+/// file may stay, and the next attempt has to succeed. `replaced` says whether
+/// the target has its new contents when the error is reported.
+fn fail_at(step: AtomicStep, replaced: bool) {
+    bounded(move || {
+        let runtime = runtime(1, true);
+        let dir = tempfile::tempdir().unwrap();
+        let (source, target) = (dir.path().join("source"), dir.path().join("target"));
+        std::fs::write(&source, b"new").unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            for replace in Replace::ALL {
+                for errno in DISK_ERRORS {
+                    for old in [Some(b"old"), None] {
+                        let case = format!("{replace:?}, {step:?}, error {errno}, {old:?}");
+                        match old {
+                            Some(old) => std::fs::write(&target, old).unwrap(),
+                            None => std::fs::remove_file(&target).unwrap(),
+                        }
+                        faults().push((target.clone(), step, errno));
+                        let error = replace
+                            .run(&cx, &source, &target)
+                            .await
+                            .expect_err("the failed call has to be reported");
+                        assert_eq!(error.raw_os_error(), Some(errno), "{case}");
+                        assert_eq!(
+                            error.kind() == io::ErrorKind::StorageFull,
+                            errno == DISK_ERRORS[0],
+                            "{case}"
+                        );
+                        let left = std::fs::read(&target).ok();
+                        let expected = if replaced { Some(b"new") } else { old };
+                        assert_eq!(left.as_deref(), expected.map(|bytes| &bytes[..]), "{case}");
+                        let names: &[&str] = if left.is_some() {
+                            &["source", "target"]
+                        } else {
+                            &["source"]
+                        };
+                        assert_eq!(files(dir.path()), names, "{case}");
+
+                        replace.run(&cx, &source, &target).await.unwrap();
+                        assert_eq!(std::fs::read(&target).unwrap(), b"new", "{case}");
+                        assert_eq!(files(dir.path()), ["source", "target"], "{case}");
+                    }
+                }
+            }
+        });
+        drained(&runtime);
+    });
+}
+
+#[test]
+fn a_failed_file_sync_keeps_the_old_file_and_leaves_no_temporary() {
+    fail_at(AtomicStep::SyncFile, false);
+}
+
+#[test]
+fn a_failed_rename_keeps_the_old_file_and_leaves_no_temporary() {
+    fail_at(AtomicStep::Rename, false);
+}
+
+/// The error comes after the replacement and is no proof that the old file is
+/// still there, as `StagedAtomicWrite::commit` documents.
+#[test]
+fn a_failed_directory_sync_is_reported_although_the_file_is_replaced() {
+    fail_at(AtomicStep::SyncParentDir, true);
+}
+
 #[test]
 fn staging_error_and_panic_close_the_file_before_discarding_it() {
     for panic in [false, true] {

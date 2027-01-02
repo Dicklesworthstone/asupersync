@@ -382,9 +382,9 @@
     }
   ],
   "fault_injection_scenarios": [
-    {"id": "FI-01", "domain": "filesystem", "injection_point": "Vfs::write / VfsFile write path", "expected_behavior": "io::Error propagated without partial state", "owner_module": "src/fs/vfs.rs", "mapped_gap": "FS-G3"},
-    {"id": "FI-02", "domain": "filesystem", "injection_point": "Vfs::read / VfsFile read path", "expected_behavior": "io::Error propagated; no silent data corruption", "owner_module": "src/fs/vfs.rs", "mapped_gap": "FS-G3"},
-    {"id": "FI-03", "domain": "filesystem", "injection_point": "Vfs::open", "expected_behavior": "io::Error with PermissionDenied; no handle leak", "owner_module": "src/fs/vfs.rs", "mapped_gap": "FS-G3"},
+    {"id": "FI-01", "domain": "filesystem", "injection_point": "Linux: /dev/full and a tmpfs of 1 MiB; unit tests: file sync, rename and directory sync of an atomic replacement", "expected_behavior": "ErrorKind::StorageFull; the atomic functions keep the old file and leave no temporary one, a failed directory sync is reported after the replacement", "owner_module": "src/fs/path_ops.rs", "mapped_gap": "FS-G3"},
+    {"id": "FI-02", "domain": "filesystem", "injection_point": "Linux: read of /proc/self/mem; unit tests: the same three calls as in FI-01", "expected_behavior": "the error arrives with its number", "owner_module": "src/fs/path_ops.rs", "mapped_gap": "FS-G3"},
+    {"id": "FI-03", "domain": "filesystem", "injection_point": "none: no test opens a file that the system refuses", "expected_behavior": "ErrorKind::PermissionDenied", "owner_module": "src/fs/file.rs", "mapped_gap": "FS-G3"},
     {"id": "FI-04", "domain": "process", "injection_point": "Command::spawn with nonexistent binary", "expected_behavior": "ProcessError::NotFound with program name", "owner_module": "src/process.rs", "mapped_gap": "PR-G3"},
     {"id": "FI-05", "domain": "process", "injection_point": "Command::spawn with non-executable path", "expected_behavior": "ProcessError::PermissionDenied with program name", "owner_module": "src/process.rs", "mapped_gap": "PR-G3"},
     {"id": "FI-06", "domain": "signal", "injection_point": "signal(kind) for unsupported platform or POSIX-only Windows signal", "expected_behavior": "io::Error with unsupported message", "owner_module": "src/signal/signal.rs", "mapped_gap": "SG-G1"},

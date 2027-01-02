@@ -259,9 +259,9 @@ This section closes `asupersync-2oh2u.3.7` by defining executable conformance co
 
 | Scenario | Domain | Injection Point | Expected Behavior | Owner Module | Mapped Gap |
 |---|---|---|---|---|---|
-| FI-01: ENOSPC on write | filesystem | `Vfs::write` / `VfsFile` write path | `io::Error` with `ErrorKind::Other` or platform-specific; caller observes error without partial state | `src/fs/vfs.rs` | `FS-G3` |
-| FI-02: EIO on read | filesystem | `Vfs::read` / `VfsFile` read path | `io::Error` propagated; no silent data corruption | `src/fs/vfs.rs` | `FS-G3` |
-| FI-03: EACCES on open | filesystem | `Vfs::open` | `io::Error` with `PermissionDenied`; no handle leak | `src/fs/vfs.rs` | `FS-G3` |
+| FI-01: ENOSPC on write | filesystem | Linux: `/dev/full` and a tmpfs of 1 MiB (`tests/fs_verification.rs`, FS-VERIFY-037 and 038). Everywhere, in unit tests: the file sync, the rename and the directory sync of an atomic replacement fail | `ErrorKind::StorageFull`. The atomic functions keep the old file and leave no temporary one, but a failed directory sync is reported after the replacement. `write` and `copy` change the target in place and promise nothing about it | `src/fs/path_ops.rs` | `FS-G3` |
+| FI-02: EIO | filesystem | Linux: a read of `/proc/self/mem` (FS-VERIFY-039). Everywhere, in unit tests: the same three calls as in FI-01 | The error arrives with its number | `src/fs/path_ops.rs` | `FS-G3` |
+| FI-03: EACCES on open | filesystem | None: no test opens a file that the system refuses | `ErrorKind::PermissionDenied` | `src/fs/file.rs` | `FS-G3` |
 | FI-04: Invalid program spawn | process | `Command::spawn` with nonexistent binary | `ProcessError::NotFound` with program name | `src/process.rs` | `PR-G3` |
 | FI-05: Permission denied spawn | process | `Command::spawn` with non-executable path | `ProcessError::PermissionDenied` with program name | `src/process.rs` | `PR-G3` |
 | FI-06: Signal on unsupported platform | signal | `signal(kind)` on non-Unix | `io::Error` with unsupported message; deterministic fallback | `src/signal/signal.rs` | `SG-G1` |
@@ -398,7 +398,7 @@ Every T3.10 scenario run MUST emit structured events containing at least:
 
 | Drill ID | Failure Class | Injection Method | Recovery Assertion | Quiescence Check |
 |---|---|---|---|---|
-| `T310-FD-01` | FS write failure (ENOSPC) | VFS mock or temp filesystem limit | Error propagated; no partial file; caller can retry | No leaked file handles |
+| `T310-FD-01` | FS write failure (ENOSPC) | The faults of FI-01 | Error propagated; an atomic replacement leaves no partial file; the next attempt succeeds | No leaked file handles |
 | `T310-FD-02` | Process spawn failure | Invalid program path | ProcessError::NotFound; parent unaffected | No zombie processes |
 | `T310-FD-03` | Signal delivery timeout | No signal sent within deadline | Graceful timeout path taken; shutdown controller still functional | Controller reusable |
 | `T310-FD-04` | Cascading cancellation | Cancel parent task during cross-domain workflow | All child operations cancelled; resources released | No obligation leaks |

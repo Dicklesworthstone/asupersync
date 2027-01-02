@@ -104,6 +104,34 @@ fn checkpoint<Caps>(cx: &Cx<Caps>) -> io::Result<()> {
         .map_err(|error| io::Error::new(io::ErrorKind::Interrupted, error))
 }
 
+/// The system calls of an atomic replacement that can fail after its contents
+/// are written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AtomicStep {
+    /// The sync of the temporary file, which ends staging.
+    SyncFile,
+    /// The rename over the target.
+    Rename,
+    /// The sync of the target's directory. The target is replaced already.
+    SyncParentDir,
+}
+
+/// Make one of these calls for the replacement of `target`. In unit tests it
+/// can fail as it would on a full or broken disk (br-asupersync-bi2462.258).
+pub(super) fn atomic_step(
+    target: &Path,
+    step: AtomicStep,
+    call: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(error) = tests::injected_fault(target, step) {
+        return Err(error);
+    }
+    #[cfg(not(test))]
+    let _ = (target, step);
+    call()
+}
+
 // The legacy byte-slice API uses this same staging engine with no-op
 // checkpoints and its existing creation mode. Only the new scoped path opts
 // into private staging/new-file permissions; shipped legacy defaults stay put.
@@ -166,7 +194,7 @@ pub(super) fn stage_with(
         file.set_permissions(permissions)?;
     }
     checkpoint()?;
-    file.sync_all()?;
+    atomic_step(path, AtomicStep::SyncFile, || file.sync_all())?;
     drop(file);
     checkpoint()?;
     hook.block_until_released();

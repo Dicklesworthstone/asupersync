@@ -16,6 +16,7 @@ use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::Duration;
 
 mod scoped_atomic;
+use scoped_atomic::{AtomicStep, atomic_step};
 
 /// Deterministic handshake for testing soft-cancelled filesystem operations.
 #[cfg(feature = "test-internals")]
@@ -558,14 +559,15 @@ impl StagedAtomicWrite {
     fn commit_with_hook(mut self, hook: OperationProbeHook) -> io::Result<()> {
         hook.block_until_released();
         let parent = normalized_parent(&self.target_path);
-        let rename_res = std::fs::rename(self.temp_path.path(), &self.target_path);
-        if rename_res.is_ok() {
+        let renamed = atomic_step(&self.target_path, AtomicStep::Rename, || {
+            std::fs::rename(self.temp_path.path(), &self.target_path)
+        });
+        let result = renamed.and_then(|()| {
             self.temp_path.disarm();
-        }
-        let result = match rename_res {
-            Ok(()) => sync_parent_dir(parent),
-            Err(err) => Err(err),
-        };
+            atomic_step(&self.target_path, AtomicStep::SyncParentDir, || {
+                sync_parent_dir(parent)
+            })
+        });
         hook.mark_completed();
         result
     }

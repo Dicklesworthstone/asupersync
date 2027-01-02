@@ -58,12 +58,18 @@
 //! - FS-VERIFY-034: Read dir on non-directory
 //! - FS-VERIFY-035: create_new on existing file (EEXIST)
 //! - FS-VERIFY-036: Remove non-empty directory
+//! - FS-VERIFY-037: Write to a full device (ENOSPC, Linux)
+//! - FS-VERIFY-038: Replace a file on a full disk (ENOSPC, Linux, ignored)
+//! - FS-VERIFY-039: Read error (EIO, Linux)
 
 mod common;
 use common::*;
 
+use asupersync::cx::Cx;
+use asupersync::fs::scoped::ScopedFsError;
 use asupersync::fs::{self, BufReader, BufWriter, File, OpenOptions};
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
+use asupersync::runtime::RuntimeBuilder;
 use asupersync::stream::{StreamExt, TryStreamError};
 use futures_lite::future::block_on;
 use std::io;
@@ -1259,4 +1265,178 @@ fn fs_verify_036_remove_nonempty_dir() {
         "remove nonempty dir test failed: {result:?}"
     );
     test_complete!("fs_verify_036_remove_nonempty_dir");
+}
+
+/// FS-VERIFY-037: Write to a full device (ENOSPC)
+///
+/// Verifies that write, copy and an open file report a full disk as
+/// `StorageFull`. `/dev/full` refuses every byte.
+#[cfg(target_os = "linux")]
+#[test]
+fn fs_verify_037_full_device() {
+    init_test("fs_verify_037_full_device");
+
+    let result = block_on(async {
+        let dir = tempdir()?;
+        let source = dir.path().join("source");
+        fs::write(&source, b"content").await?;
+
+        let err = fs::write("/dev/full", b"content").await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull, "write");
+
+        let err = fs::copy(&source, "/dev/full").await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull, "copy");
+
+        let mut file = OpenOptions::new().write(true).open("/dev/full").await?;
+        let written = match file.write_all(b"content").await {
+            Ok(()) => file.flush().await,
+            err => err,
+        };
+        assert_eq!(
+            written.unwrap_err().kind(),
+            io::ErrorKind::StorageFull,
+            "open file"
+        );
+
+        Ok::<_, io::Error>(())
+    });
+
+    assert!(result.is_ok(), "full device test failed: {result:?}");
+    test_complete!("fs_verify_037_full_device");
+}
+
+/// FS-VERIFY-038: Replace a file on a full disk
+///
+/// A child process mounts a tmpfs of 1 MiB in a namespace of its own and
+/// gives a file there new contents of 2 MiB. Every function has to report
+/// `StorageFull`. Those that replace the file atomically leave the old one and
+/// no temporary file. On a tmpfs of 8 MiB the same calls succeed.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs user and mount namespaces (unshare -Urm); run with -- --include-ignored"]
+fn fs_verify_038_full_disk() {
+    const MOUNT: &str = r#"mount -t tmpfs -o "size=$1m" tmpfs "$2" && shift 2 && exec "$@""#;
+    if let Some(disk) = std::env::var_os("FS_VERIFY_038_DISK") {
+        let full = std::env::var("FS_VERIFY_038_MEBIBYTES").unwrap() == "1";
+        return replace_a_file_on(disk.as_ref(), full);
+    }
+    init_test("fs_verify_038_full_disk");
+
+    for (mebibytes, observed) in [("1", "StorageFull"), ("8", "replaced")] {
+        let started = std::time::Instant::now();
+        let disk = tempdir().unwrap();
+        let child = std::process::Command::new("timeout")
+            .args(["60", "unshare", "-Urm", "sh", "-c", MOUNT, "sh", mebibytes])
+            .arg(disk.path())
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "fs_verify_038_full_disk"])
+            .args(["--include-ignored", "--nocapture"])
+            .env("FS_VERIFY_038_DISK", disk.path())
+            .env("FS_VERIFY_038_MEBIBYTES", mebibytes)
+            .output()
+            .expect("start the child process");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "{mebibytes} MiB: {}\n{stdout}\n{}",
+            child.status,
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let commit = std::env::var("E2E_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
+        println!(
+            "E2E_ROW {{\"schema_version\":1,\"bead_id\":\"asupersync-bi2462.258\",\
+             \"scenario_id\":\"E2E-SVC-04\",\"step\":\"2 MiB on a disk of {mebibytes} MiB\",\
+             \"commit\":\"{commit}\",\"expected_outcome\":\"{observed}\",\
+             \"observed_outcome\":\"{observed}\",\"duration_ms\":{}}}",
+            started.elapsed().as_millis()
+        );
+    }
+    test_complete!("fs_verify_038_full_disk");
+}
+
+/// FS-VERIFY-039: Read error (EIO)
+///
+/// Verifies that read and an open file report a failed read as the system gave
+/// it. Nothing is mapped at address 0, where `/proc/self/mem` starts.
+#[cfg(target_os = "linux")]
+#[test]
+fn fs_verify_039_read_error() {
+    init_test("fs_verify_039_read_error");
+    const EIO: i32 = 5;
+
+    let result = block_on(async {
+        let err = fs::read("/proc/self/mem").await.unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(EIO), "read");
+
+        let mut file = File::open("/proc/self/mem").await?;
+        let err = file.read(&mut [0; 16]).await.unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(EIO), "open file");
+
+        Ok::<_, io::Error>(())
+    });
+
+    assert!(result.is_ok(), "read error test failed: {result:?}");
+    test_complete!("fs_verify_039_read_error");
+}
+
+/// What the child process of FS-VERIFY-038 does on its disk.
+#[cfg(target_os = "linux")]
+fn replace_a_file_on(disk: &std::path::Path, full: bool) {
+    let io_error = |error| match error {
+        ScopedFsError::Io(error) => error,
+        other => panic!("the operation did not run: {other}"),
+    };
+    let elsewhere = tempdir().unwrap();
+    let (source, target) = (elsewhere.path().join("source"), disk.join("target"));
+    let new = vec![7_u8; 2 << 20];
+    std::fs::write(&source, &new).unwrap();
+
+    let runtime = RuntimeBuilder::current_thread()
+        .blocking_threads(1, 1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let scoped = Cx::current().unwrap().scoped_fs();
+        for (call, atomic) in [
+            ("write", false),
+            ("copy", false),
+            ("write_atomic", true),
+            ("write_atomic_offloaded", true),
+            ("ScopedFs::write_atomic", true),
+            ("ScopedFs::copy_atomic_bounded", true),
+        ] {
+            std::fs::write(&target, b"old").unwrap();
+            let result = match call {
+                "write" => fs::write(&target, &new).await,
+                "copy" => fs::copy(&source, &target).await.map(drop),
+                "write_atomic" => fs::write_atomic(&target, &new).await,
+                "write_atomic_offloaded" => fs::write_atomic_offloaded(&target, &new).await,
+                "ScopedFs::write_atomic" => scoped
+                    .write_atomic(target.clone(), new.clone())
+                    .await
+                    .map_err(io_error),
+                _ => scoped
+                    .copy_atomic_bounded(source.clone(), target.clone(), 2 << 20)
+                    .await
+                    .map(drop)
+                    .map_err(io_error),
+            };
+            if full {
+                let error = result.expect_err(call);
+                assert_eq!(error.kind(), io::ErrorKind::StorageFull, "{call}: {error}");
+            } else {
+                result.expect(call);
+            }
+            // `write` and `copy` change the file in place and promise nothing here.
+            if atomic || !full {
+                let expected = if full { &b"old"[..] } else { &new[..] };
+                assert!(std::fs::read(&target).unwrap() == expected, "{call}");
+            }
+            let names: Vec<_> = std::fs::read_dir(disk)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["target"], "{call}");
+        }
+    });
 }

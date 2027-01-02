@@ -2922,6 +2922,19 @@ PERIODIC_LANES = (
         expected_targets=PROCESS_TREE_SUITES,
         min_passed=60,
     ),
+    # Files on a full disk: a plain run ignores the test that mounts a small one in namespaces of its own. A worker that
+    # forbids them turns this lane red (bi2462.258).
+    Periodic(
+        "full-disk",
+        (
+            *LEAN_TEST_ENV, "cargo", "test", "-j", "4", "-p", "asupersync", "--test", "fs_verification",
+            "--", "--include-ignored", "--nocapture",
+        ),
+        dt.timedelta(days=7),
+        "test",
+        expected_targets=("fs_verification",),
+        min_passed=39,
+    ),
     # What a collector gets from the exporters, the official one among them; the worker downloads it once and checks its
     # digest. And the counts of a million tasks while they are exported (bi2462.226), and what pressure policies do to a
     # runtime, one of them under a memory limit (bi2462.227).
