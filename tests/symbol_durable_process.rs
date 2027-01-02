@@ -242,8 +242,13 @@ fn durable_replica_process() {
     println!("{PREFIX}DONE {}", store.stats().batches);
 }
 
+/// How long a replica may take from its spawn to READY. A reopening receiver replays its
+/// whole journal (several MiB for the chunked cases) before; on a loaded host that exceeded 10 s.
+const READY_WITHIN: Duration = Duration::from_secs(60);
+
 struct Process {
     child: Child,
+    started: Instant,
     input: Option<ChildStdin>,
     pump: Option<JoinHandle<()>>,
     messages: mpsc::Receiver<String>,
@@ -255,6 +260,7 @@ impl Process {
         Self::start_with_workers(path, mode, 1)
     }
     fn start_with_workers(path: &Path, mode: &str, workers: usize) -> Self {
+        let started = Instant::now();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -276,6 +282,7 @@ impl Process {
         let (tx, rx) = mpsc::sync_channel(4);
         let mut process = Self {
             child,
+            started,
             input,
             pump: None,
             messages: rx,
@@ -292,17 +299,23 @@ impl Process {
                 }
             }
         }));
-        // A reopening receiver replays its whole journal (several MiB for the
-        // chunked cases) before READY; on a loaded host that exceeded 10 s.
+        // `Disconnected` means that the replica ended without READY, and `Timeout` that it is slow.
+        // `drop` says which state it was in.
         let ready = process
             .messages
-            .recv_timeout(Duration::from_secs(60))
-            .expect("worker readiness");
+            .recv_timeout(READY_WITHIN)
+            .unwrap_or_else(|error| panic!("worker readiness ({mode}): {error:?}"));
         process.address = ready
             .strip_prefix("READY ")
             .expect("ready receipt")
             .parse()
             .unwrap();
+        eprintln!(
+            "DURABLE_REPLICA pid={} mode={mode} workers={workers} address={} ready_ms={}",
+            process.child.id(),
+            process.address,
+            started.elapsed().as_millis()
+        );
         process
     }
     fn reap(&mut self, crash: bool) -> (ExitStatus, bool) {
@@ -344,7 +357,7 @@ impl Process {
         let (status, forced) = self.reap(false);
         assert!(
             !forced && status.success(),
-            "worker failed or watchdog terminated it"
+            "worker failed or watchdog terminated it: {status}, forced={forced}"
         );
         assert!(
             self.messages
@@ -357,6 +370,29 @@ impl Drop for Process {
     fn drop(&mut self) {
         if self.reaped {
             return;
+        }
+        if thread::panicking() {
+            // Asked before the kill below: a lost connection to a replica that was alive has
+            // another cause than one to a replica that had ended. An ending process closes its
+            // sockets a moment before it can be reaped, hence the short wait.
+            let age = self.started.elapsed();
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let state = loop {
+                match self.child.try_wait() {
+                    Ok(Some(status)) => break format!("ended, {status}"),
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(None) => break "running".to_owned(),
+                    Err(error) => break format!("unknown, {error}"),
+                }
+            };
+            eprintln!(
+                "DURABLE_REPLICA pid={} address={} at_failure=\"{state}\" age_ms={}",
+                self.child.id(),
+                self.address,
+                age.as_millis()
+            );
         }
         drop(self.input.take());
         // Failure cleanup is not a successful graceful-shutdown receipt.

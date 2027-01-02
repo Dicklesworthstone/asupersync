@@ -140,7 +140,10 @@ impl Sink {
         let worker = thread::spawn(move || {
             let mut expected = start;
             let mut seen = Vec::new();
-            let deadline = Instant::now() + Duration::from_secs(45);
+            // Only against a test that hangs; `quit` ends the wait otherwise. A test may start two
+            // replicas while the sink waits. If the sink gave up before them, a slow start would
+            // look like a refused connection.
+            let deadline = Instant::now() + 2 * READY_WITHIN + Duration::from_secs(60);
             while expected < end {
                 let (mut socket, _) = loop {
                     if stop.load(Ordering::Acquire) {
@@ -198,9 +201,17 @@ impl Sink {
 }
 impl Drop for Sink {
     fn drop(&mut self) {
+        // Asked before `quit`, which ends a waiting sink as well.
+        let ended = self.worker.as_ref().is_some_and(JoinHandle::is_finished);
         self.quit.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            let result = worker.join();
+            if thread::panicking() {
+                eprintln!(
+                    "DURABLE_SINK address={} ended_before_failure={ended} result={result:?}",
+                    self.address
+                );
+            }
         }
     }
 }
