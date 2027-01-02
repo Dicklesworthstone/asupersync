@@ -2897,6 +2897,7 @@ PERIODIC_LANES = (
     # Their size and their files are checked every day, in suite[gate-controls] (bi2462.170, b1dgjj).
     # It also checks a program without default features for macOS, FreeBSD and Windows (bi2462.295). The worker
     # adds the standard libraries that it lacks; without them the lane is red and not silently shorter.
+    # Projects with `mysql` and with `http3` but no `tls` build and run: both were broken on main (bi2462.197, .275).
     Periodic(
         "build-matrix",
         (
@@ -2907,7 +2908,7 @@ PERIODIC_LANES = (
         dt.timedelta(days=7),
         "test",
         expected_targets=("build_matrix_e2e",),
-        min_passed=4,
+        min_passed=6,
     ),
     # A process tree ends with its region: stubborn and escaping descendants, 200 cancellations, exact exit reports
     # (bi2462.251). No other lane runs these two suites, and two tests of the second stayed red.

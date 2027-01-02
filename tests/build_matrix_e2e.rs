@@ -23,6 +23,16 @@ struct Scenario {
     bead: &'static str,
 }
 
+const BUILD_02: Scenario = Scenario {
+    id: "E2E-BUILD-02",
+    bead: "asupersync-bi2462.197",
+};
+
+const BUILD_04: Scenario = Scenario {
+    id: "E2E-BUILD-04",
+    bead: "asupersync-bi2462.275",
+};
+
 const BUILD_05: Scenario = Scenario {
     id: "E2E-BUILD-05",
     bead: "asupersync-bi2462.279",
@@ -213,6 +223,65 @@ impl Project {
         }
         Value::Object(versions)
     }
+}
+
+/// For 26 days nobody could build with `mysql`: the default check does not reach
+/// the client. The steps of this scenario inside the workspace, `cargo check` of
+/// all targets with `mysql`, `mysql,tls` and all features, are the feature lanes
+/// of scripts/main_watchdog.py.
+#[test]
+fn e2e_build_02_a_project_with_mysql_builds_and_reads_its_address() {
+    let program = r#"
+use asupersync::database::{MySqlConnectOptions, MySqlSslMode};
+
+fn main() {
+    let options =
+        MySqlConnectOptions::parse("mysql://app@db.example:3307/shop?ssl-mode=required").unwrap();
+    assert_eq!(options.ssl_mode, MySqlSslMode::Required);
+    println!("{} {} {:?}", options.host, options.port, options.database);
+}
+"#;
+    let printed = Project::new(BUILD_02, "mysql", &["mysql"], "", program)
+        .cargo("build and run", &["run", "--quiet"]);
+    assert_eq!(printed, "db.example 3307 Some(\"shop\")\n");
+}
+
+/// `http3` does not bring `tls`: a program may supply its own QUIC handshake.
+/// Together with `tls`, as most builds have it, code that needs both features
+/// hides a wrong condition.
+#[test]
+fn e2e_build_04_http3_builds_without_and_with_tls() {
+    let program = r#"
+use asupersync::http::h3::{
+    H3PseudoHeaders, H3QpackMode, H3RequestHead, NativeH3Session,
+    qpack_decode_request_field_section_with_settings, qpack_encode_request_field_section,
+};
+
+fn main() {
+    let text = |text: &str| Some(text.to_owned());
+    let pseudo = H3PseudoHeaders {
+        method: text("GET"),
+        scheme: text("https"),
+        authority: text("example.com"),
+        path: text("/"),
+        ..H3PseudoHeaders::default()
+    };
+    let head = H3RequestHead::new(pseudo, Vec::new()).unwrap();
+    let wire = qpack_encode_request_field_section(&head).unwrap();
+    let mode = H3QpackMode::StaticOnly;
+    let read = qpack_decode_request_field_section_with_settings(&wire, mode, None, None, false);
+    assert_eq!(read.unwrap(), head);
+    let _session = NativeH3Session::client();
+    println!("request head of {} bytes", wire.len());
+}
+"#;
+    let run = |consumer, features: &[&str]| {
+        Project::new(BUILD_04, consumer, features, "", program)
+            .cargo("build and run", &["run", "--quiet"])
+    };
+    let alone = run("http3", &["http3"]);
+    assert!(alone.starts_with("request head of "), "{alone}");
+    assert_eq!(run("http3 and tls", &["http3", "tls"]), alone);
 }
 
 /// Cargo takes one 0.8.x of `regex-syntax` per build. An exact version of it in
