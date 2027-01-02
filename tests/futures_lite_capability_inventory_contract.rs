@@ -1961,21 +1961,33 @@ fn production_public_and_comment_only_sites_match_source() {
     let remote = read_repo_file("src/remote.rs");
     let multipart = read_repo_file("src/web/multipart.rs");
     let race_call = format!("{TOKEN}::future::race(");
-    assert_eq!(remote.matches(&race_call).count(), 3);
-    assert_eq!(multipart.matches(&race_call).count(), 1);
+    // One race in each of these seven functions.
+    assert_eq!(remote.matches(&race_call).count(), 7);
     for function in [
-        "remote_session_race_io",
-        "remote_client_race_cancellation",
-        "drive_native_remote_session",
+        "async fn remote_session_race_io<F>(",
+        "async fn exchange_event<T>(",
+        "async fn remote_client_race_cancellation<F>(",
+        "async fn cancellation(&self) -> CancelReason",
+        "async fn remote_client_race_origin<F>(",
+        "async fn drive_native_remote_session(",
+        "fn send_spawn_with_admission(",
     ] {
-        assert!(remote.contains(&format!("async fn {function}")));
+        assert!(remote.contains(function), "{function}");
     }
     // The native driver cancels and renews on its own owned session after a
     // control win (bi2462.123 and b0484c39f renamed the call arguments).
     assert!(remote.contains("session.cancel(cx, reason.clone())"));
     assert!(remote.contains("session.renew_lease(cx, requested_lease)"));
-    assert!(multipart.contains("wait_for_streaming_multipart_cancellation(cx).await"));
-    assert!(multipart.contains("return Err(StreamingMultipartError::cancelled(kind))"));
+    // Since 02ce4397f both multipart body waits poll the request's cancellation
+    // themselves, before the body, and need no race.
+    assert!(!multipart.contains(&race_call));
+    for wait in [
+        "StreamingBodyCancellation::new(cx)",
+        "if let Some(error) = cancellation.poll_cancelled(poll_cx)",
+        ".record_request_cancellation_if_active()",
+    ] {
+        assert_eq!(multipart.matches(wait).count(), 2, "{wait}");
+    }
 
     let notify = read_repo_file("src/sync/notify.rs");
     let notify_tests = read_repo_file("src/sync/notify_tests.rs");
@@ -2066,7 +2078,7 @@ fn owned_stream_semantics_are_explicit_and_fail_closed() {
 
     let extension = read_repo_file("src/stream/mod.rs");
     for required in [
-        "Neither trait adds a global `Send`, `Sync`, `Unpin`, or `'static` bound",
+        "These traits add no global `Send`, `Sync`, `Unpin`, or `'static` bound",
         "Cancellation and drop behavior is adapter-specific",
         "Dropping the returned future before it resolves releases the mutable",
         "Address-sensitive (`!Unpin`) streams",
