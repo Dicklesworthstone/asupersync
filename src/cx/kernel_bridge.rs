@@ -1,25 +1,42 @@
-//! Experimental: not used by the runtime. Open defects: `asupersync-bi2462.179`.
+//! Experimental: not used by the runtime. Contract: `asupersync-fos-ucr-04-tdr`.
 //!
-//! Single-owner reconciliation between `asupersync::{Cx, Budget}` and
+//! One account for `asupersync::{Cx, Budget}` and
 //! `franken_kernel::{Cx, Budget, KernelContext}` (FrankenOS UCR-04).
 //!
-//! # Ownership Model
+//! # Ownership model
 //!
-//! A [`UnifiedCx`] wraps one live runtime [`Cx`] and owns a single
-//! authoritative balance node shared across both public interfaces:
+//! A [`UnifiedCx`] wraps one live runtime [`Cx`] and owns one account that both
+//! interfaces read and change:
 //!
-//! - Runtime callers inspect `&asupersync::Cx` via [`UnifiedCx::asupersync_cx`],
-//!   whose live `CxInner::budget` and cancellation state stay synchronously
-//!   reconciled with the ledger.
+//! - Runtime callers inspect `&asupersync::Cx` via [`UnifiedCx::asupersync_cx`].
+//!   Its budget and cancellation state follow the account.
 //! - Kernel/model callers receive `&dyn franken_kernel::KernelContext` (the
 //!   exact same `UnifiedCx`) or a read-only [`franken_kernel::Cx`] snapshot via
 //!   [`UnifiedCx::kernel_cx_snapshot`].
-//! - Carve/spend/cancel/finalize operations are atomic and strictly conserving:
-//!   carving a child escrows budget out of the parent's spendable balance so no
-//!   parallel spendable grants can exist; child charges debit only the child's
-//!   escrow (never double-charging the parent); finalizing a child returns only
-//!   its unspent remainder to the parent; and any conversion or child grant
-//!   that would amplify authority fails closed with [`BudgetError`].
+//!
+//! # Time is narrowed, cost and polls are carved
+//!
+//! The account follows rules K1 to K7 of the kernel profile, section 12 of
+//! `asupersync_v4_formal_semantics.md`:
+//!
+//! - **Cost and polls are amounts.** A grant takes them out of what the parent
+//!   can spend, a charge spends them once, and what a child leaves returns to
+//!   its parent. At every step
+//!   `limit = free + spent + granted to live children`.
+//! - **A deadline is a point in time.** A child's deadline is the instant of the
+//!   grant plus [`ChildGrantSpec::ms`], or the parent's deadline if that is
+//!   earlier. A grant takes no time from the parent, and no time returns at the
+//!   end. Children that run side by side may each have the whole window that
+//!   their parent has left. At its deadline the runtime cancels a context, also
+//!   while its task is parked.
+//! - **A priority is a ceiling.** A child keeps its own or gets its parent's,
+//!   whichever is lower.
+//!
+//! The scheduler debits every poll of a task from the budget in its [`Cx`].
+//! Each call on a context counts these polls before it does anything else, so
+//! none of them is given back. When a cancelled task starts to clean up, the
+//! runtime replaces that budget with a cleanup budget. From then on the account
+//! leaves it alone, and polls made since the last call stay uncounted.
 
 #![forbid(unsafe_code)]
 
@@ -147,21 +164,8 @@ pub fn kernel_budget_to_asupersync(kernel: KernelBudget, now: Time) -> Result<Bu
     if kernel.is_unlimited() {
         return Ok(Budget::INFINITE);
     }
-    let remaining_ms = kernel.remaining_ms();
-    let delta_ns = remaining_ms
-        .checked_mul(NANOS_PER_MS)
-        .ok_or(BudgetError::DeadlineOverflow {
-            now_ns: now.as_nanos(),
-            remaining_ms,
-        })?;
-    let deadline_ns =
-        now.as_nanos()
-            .checked_add(delta_ns)
-            .ok_or(BudgetError::DeadlineOverflow {
-                now_ns: now.as_nanos(),
-                remaining_ms,
-            })?;
-    Ok(Budget::new().with_deadline(Time::from_nanos(deadline_ns)))
+    let Deadline(deadline) = Deadline::after(now, kernel.remaining_ms())?;
+    Ok(Budget::new().with_deadline(deadline))
 }
 
 /// Tighten an existing `parent` `asupersync::Budget` using a
@@ -263,20 +267,22 @@ impl CapabilitySet for UnifiedCapView {
 /// Specification for carving a child context from a parent [`UnifiedCx`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChildGrantSpec {
-    /// Milliseconds to escrow from parent into child.
+    /// The longest time the child may run, in milliseconds from the grant. The
+    /// parent keeps its own time. A window that ends after the parent's deadline
+    /// is cut there.
     pub ms: u64,
-    /// Optional cost units to escrow from parent into child (`None` inherits
+    /// Cost units taken from the parent for the child (`None` inherits
     /// unbounded cost ONLY if parent's cost is unbounded; rejected otherwise).
     pub cost_quota: Option<u64>,
-    /// Poll quota to escrow from parent into child.
+    /// Polls taken from the parent for the child.
     pub poll_quota: u32,
     /// Optional narrowed capability subset (`None` inherits parent's set).
     pub capabilities: Option<Vec<String>>,
 }
 
 impl ChildGrantSpec {
-    /// Build a child grant specification with explicit millisecond, cost, and
-    /// poll quotas.
+    /// Build a child grant from a time window in milliseconds, a cost quota and
+    /// a poll quota.
     #[must_use]
     pub const fn new(ms: u64, cost_quota: Option<u64>, poll_quota: u32) -> Self {
         Self {
@@ -295,28 +301,218 @@ impl ChildGrantSpec {
     }
 }
 
-struct NodeState {
+/// A point in time. Every operation moves it earlier or leaves it, and none
+/// takes time from another context (K3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Deadline(Time);
+
+impl Deadline {
+    fn after(now: Time, ms: u64) -> Result<Self, BudgetError> {
+        ms.checked_mul(NANOS_PER_MS)
+            .and_then(|ns| now.as_nanos().checked_add(ns))
+            .map(|ns| Self(Time::from_nanos(ns)))
+            .ok_or(BudgetError::DeadlineOverflow {
+                now_ns: now.as_nanos(),
+                remaining_ms: ms,
+            })
+    }
+
+    fn meet(self, other: Self) -> Self {
+        self.min(other)
+    }
+
+    const fn earlier_by(self, ms: u64) -> Self {
+        let ns = ms.saturating_mul(NANOS_PER_MS);
+        Self(Time::from_nanos(self.0.as_nanos().saturating_sub(ns)))
+    }
+
+    const fn remaining_ms(self, now: Time) -> u64 {
+        self.0.as_nanos().saturating_sub(now.as_nanos()) / NANOS_PER_MS
+    }
+}
+
+/// An amount that is spent once (K1, K4, K5). What is free is not stored: it is
+/// what the limit leaves after everything spent and granted, so the
+/// conservation law (K6) cannot be broken by a forgotten update.
+#[derive(Clone, Copy, Debug)]
+struct Quota {
+    /// `None` is unbounded.
+    limit: Option<u64>,
+    spent_self: u64,
+    spent_by_children: u64,
+    granted: u64,
+}
+
+impl Quota {
+    const fn new(limit: Option<u64>) -> Self {
+        Self {
+            limit,
+            spent_self: 0,
+            spent_by_children: 0,
+            granted: 0,
+        }
+    }
+
+    const fn spent(&self) -> u64 {
+        self.spent_self.saturating_add(self.spent_by_children)
+    }
+
+    fn free(&self) -> Option<u64> {
+        self.limit.map(|limit| limit - self.spent() - self.granted)
+    }
+
+    /// Refuses an amount that is not free. `None` asks for an unbounded amount.
+    fn check(&self, dimension: BudgetDimension, amount: Option<u64>) -> Result<(), BudgetError> {
+        match (self.free(), amount) {
+            (Some(free), None) => Err(BudgetError::AuthorityAmplification {
+                dimension,
+                parent_limit: Some(free),
+                requested_limit: None,
+            }),
+            (Some(free), Some(amount)) if amount > free => Err(BudgetError::InsufficientBalance {
+                dimension,
+                requested: amount,
+                available: free,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Spends a checked amount.
+    const fn spend(&mut self, amount: u64) {
+        self.spent_self = self.spent_self.saturating_add(amount);
+    }
+
+    /// Takes a checked amount out for a child.
+    const fn split(&mut self, limit: Option<u64>) -> Self {
+        if let (Some(_), Some(limit)) = (self.limit, limit) {
+            self.granted += limit;
+        }
+        Self::new(limit)
+    }
+
+    /// Takes a child's quota back: what it spent is spent, the rest is free.
+    const fn settle(&mut self, child: &Self) {
+        if let (Some(_), Some(limit)) = (self.limit, child.limit) {
+            self.granted -= limit;
+        }
+        self.spent_by_children = self.spent_by_children.saturating_add(child.spent());
+    }
+
+    /// Counts what somebody else has taken since this quota was last written.
+    fn lower_to(&mut self, live: Option<u64>) {
+        if let (Some(free), Some(live)) = (self.free(), live) {
+            self.spend(free.saturating_sub(live));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Open,
+    /// The [`UnifiedCx`] was dropped while a child was live. The last child to
+    /// settle closes the account.
+    Abandoned,
+    Closed,
+}
+
+struct Account {
     owner: BudgetOwner,
-    anchor_now: Time,
-    priority: u8,
-    initial_ms: u64,
-    spendable_ms: u64,
-    spent_self_ms: u64,
-    spent_by_finalized_children_ms: u64,
-    reserved_by_active_children_ms: u64,
-    cost_initial: Option<u64>,
-    cost_spendable: Option<u64>,
-    cost_spent_self: u64,
-    cost_spent_by_finalized_children: u64,
-    cost_reserved_by_active_children: u64,
-    poll_initial: u32,
-    poll_spendable: u32,
-    poll_spent_self: u32,
-    poll_spent_by_finalized_children: u32,
-    poll_reserved_by_active_children: u32,
+    phase: Phase,
+    /// The latest instant this account knows of.
+    now: Time,
+    deadline: Deadline,
+    granted_ms: u64,
+    given_up_ms: u64,
+    cost: Quota,
+    polls: Quota,
     cancel_lineage: Option<CancelLineage>,
-    finalized: bool,
-    active_children: Vec<Weak<UnifiedNode>>,
+    live_children: usize,
+    /// For cancellations and earlier deadlines. Who is live is decided by
+    /// `live_children` alone.
+    children: Vec<Weak<UnifiedNode>>,
+}
+
+impl Account {
+    const fn open(
+        owner: BudgetOwner,
+        now: Time,
+        deadline: Deadline,
+        cost: Quota,
+        polls: Quota,
+    ) -> Self {
+        Self {
+            owner,
+            phase: Phase::Open,
+            now,
+            deadline,
+            granted_ms: deadline.remaining_ms(now),
+            given_up_ms: 0,
+            cost,
+            polls,
+            cancel_lineage: None,
+            live_children: 0,
+            children: Vec::new(),
+        }
+    }
+
+    fn check_usable(&self) -> Result<(), BudgetError> {
+        if self.phase != Phase::Open {
+            return Err(BudgetError::ContextFinalized);
+        }
+        if let Some(lineage) = self.cancel_lineage.clone() {
+            return Err(BudgetError::ContextCancelled { lineage });
+        }
+        Ok(())
+    }
+
+    fn remaining_ms(&self) -> u64 {
+        if self.phase == Phase::Open {
+            self.deadline.remaining_ms(self.now)
+        } else {
+            0
+        }
+    }
+
+    /// What can still be spent of a quota of this account.
+    fn spendable(&self, quota: &Quota) -> Option<u64> {
+        if self.phase == Phase::Open {
+            quota.free()
+        } else {
+            quota.limit.map(|_| 0)
+        }
+    }
+
+    fn give_up_ms(&mut self, ms: u64) {
+        self.deadline = self.deadline.earlier_by(ms);
+        self.given_up_ms += ms;
+    }
+
+    /// Takes over what the runtime has spent or narrowed in its own budget.
+    fn count_runtime_use(&mut self, live: Budget) {
+        if let Some(deadline) = live.deadline {
+            self.deadline = self.deadline.meet(Deadline(deadline));
+        }
+        self.cost.lower_to(live.cost_quota);
+        self.polls.lower_to(Some(u64::from(live.poll_quota)));
+    }
+
+    fn runtime_budget(&self, priority: u8) -> Budget {
+        if self.phase != Phase::Open {
+            return Budget::ZERO;
+        }
+        Budget {
+            deadline: Some(self.deadline.0),
+            poll_quota: poll_count(self.polls.free().unwrap_or(u64::MAX)),
+            cost_quota: self.cost.free(),
+            priority,
+        }
+    }
+}
+
+/// Poll quotas start as `u32`, so nothing is cut here.
+fn poll_count(amount: u64) -> u32 {
+    u32::try_from(amount).unwrap_or(u32::MAX)
 }
 
 struct UnifiedNode {
@@ -325,33 +521,95 @@ struct UnifiedNode {
     parent_region: Option<KernelRegionId>,
     task: KernelTaskId,
     depth: u32,
+    priority: u8,
     capabilities: Vec<String>,
     runtime_cx: Cx,
+    /// The runtime context whose clock the whole tree reads, or `None` if its
+    /// callers pass the time.
+    clock: Option<Cx>,
     parent: Option<Arc<Self>>,
-    state: crate::sync::pl::Mutex<NodeState>,
+    account: crate::sync::pl::Mutex<Account>,
 }
 
 impl UnifiedNode {
-    fn sync_runtime_budget(&self, st: &NodeState) {
-        let mut inner = self.runtime_cx.inner.write();
-        if st.finalized {
-            inner.budget = Budget::ZERO;
-            return;
-        }
-        let deadline = st
-            .spendable_ms
-            .checked_mul(NANOS_PER_MS)
-            .and_then(|ns| st.anchor_now.as_nanos().checked_add(ns))
-            .map(Time::from_nanos);
-        inner.budget = Budget {
-            deadline,
-            poll_quota: st.poll_spendable,
-            cost_quota: st.cost_spendable,
-            priority: st.priority,
+    /// The one way to change an account. It reads the clock, counts what the
+    /// runtime has used since the last call, runs `operation`, writes the
+    /// result into the runtime context and passes an earlier deadline on to the
+    /// children.
+    ///
+    /// Two accounts are never locked at the same time, and no reference to a
+    /// node is dropped under a lock, because that could drop a whole tree there.
+    fn with_account<R>(&self, now: Option<Time>, operation: impl FnOnce(&mut Account) -> R) -> R {
+        let now = now.or_else(|| self.clock.as_ref().map(Cx::now));
+        let (result, deadline, open, children) = {
+            let mut account = self.account.lock();
+            let before = account.deadline;
+            let result = self.reconciled(&mut account, now, operation);
+            if account.deadline == before {
+                return result;
+            }
+            let children: Vec<Arc<Self>> =
+                account.children.iter().filter_map(Weak::upgrade).collect();
+            let open = account.phase == Phase::Open;
+            (result, account.deadline, open, children)
         };
+        if open {
+            self.arm_deadline();
+        }
+        for child in children {
+            child.narrow(deadline);
+        }
+        result
     }
 
-    /// Check ancestor nodes without holding `self.state` so two node locks are
+    /// Lets the runtime cancel this context at its deadline even if its task is
+    /// parked then. The runtime itself arms that timer only once, when it admits
+    /// the task, so a deadline that is set or moved later needs a new one.
+    fn arm_deadline(&self) {
+        let deadline = || self.runtime_cx.inner.read().budget.deadline;
+        loop {
+            let armed_for = deadline();
+            let retired = self.runtime_cx.inner.write().budget_deadline_timer.take();
+            drop(retired);
+            self.runtime_cx.arm_budget_deadline();
+            // Two callers may have crossed: the one that armed the later
+            // deadline sees the earlier one here.
+            if deadline() == armed_for {
+                return;
+            }
+        }
+    }
+
+    fn reconciled<R>(
+        &self,
+        account: &mut Account,
+        now: Option<Time>,
+        operation: impl FnOnce(&mut Account) -> R,
+    ) -> R {
+        // The scheduler debits polls under this lock.
+        let mut inner = self.runtime_cx.inner.write();
+        // A cancelled task that cleans up keeps the budget the runtime gave it.
+        let shared = account.phase == Phase::Open && !inner.cleanup_phase;
+        if shared {
+            account.count_runtime_use(inner.budget);
+        }
+        if let Some(now) = now {
+            account.now = account.now.max(now);
+        }
+        let result = operation(account);
+        if shared {
+            inner.budget = account.runtime_budget(self.priority);
+        }
+        result
+    }
+
+    fn narrow(&self, deadline: Deadline) {
+        self.with_account(None, |account| {
+            account.deadline = account.deadline.meet(deadline);
+        });
+    }
+
+    /// Check ancestor nodes without holding `self.account` so two node locks are
     /// never held simultaneously, and propagate any direct runtime cancellation
     /// down into `self`.
     fn sync_cancellation_from_ancestors_and_runtime(&self) -> Option<CancelLineage> {
@@ -368,9 +626,9 @@ impl UnifiedNode {
                 reason_code: anc.reason_code,
             };
             {
-                let mut st = self.state.lock();
-                if st.cancel_lineage.is_none() {
-                    st.cancel_lineage = Some(derived.clone());
+                let mut account = self.account.lock();
+                if account.cancel_lineage.is_none() {
+                    account.cancel_lineage = Some(derived.clone());
                 }
             }
             if !self.runtime_cx.is_cancel_requested() {
@@ -380,47 +638,45 @@ impl UnifiedNode {
             return Some(derived);
         }
 
-        let mut st = self.state.lock();
-        if st.cancel_lineage.is_none() && self.runtime_cx.is_cancel_requested() {
+        let mut account = self.account.lock();
+        if account.cancel_lineage.is_none() && self.runtime_cx.is_cancel_requested() {
             let reason_code = self
                 .runtime_cx
                 .cancel_reason()
                 .map_or_else(|| "cancelled".to_string(), |r| format!("{:?}", r.kind));
-            st.cancel_lineage = Some(CancelLineage {
+            account.cancel_lineage = Some(CancelLineage {
                 origin_region: self.region,
                 current_region: self.region,
                 depth: self.depth,
                 reason_code,
             });
         }
-        st.cancel_lineage.clone()
+        account.cancel_lineage.clone()
     }
 
-    fn snapshot_from_state(&self, st: &NodeState) -> BalanceSnapshot {
+    fn snapshot(&self, account: &Account) -> BalanceSnapshot {
         BalanceSnapshot {
-            owner: st.owner,
+            owner: account.owner,
             region: self.region,
             parent_region: self.parent_region,
             task: self.task,
             trace_id: self.trace_id,
             depth: self.depth,
-            initial_ms: st.initial_ms,
-            spendable_ms: st.spendable_ms,
-            spent_self_ms: st.spent_self_ms,
-            spent_by_finalized_children_ms: st.spent_by_finalized_children_ms,
-            reserved_by_active_children_ms: st.reserved_by_active_children_ms,
-            cost_initial: st.cost_initial,
-            cost_spendable: st.cost_spendable,
-            cost_spent_self: st.cost_spent_self,
-            cost_spent_by_finalized_children: st.cost_spent_by_finalized_children,
-            cost_reserved_by_active_children: st.cost_reserved_by_active_children,
-            poll_initial: st.poll_initial,
-            poll_spendable: st.poll_spendable,
-            poll_spent_self: st.poll_spent_self,
-            poll_spent_by_finalized_children: st.poll_spent_by_finalized_children,
-            poll_reserved_by_active_children: st.poll_reserved_by_active_children,
-            cancelled: st.cancel_lineage.is_some(),
-            finalized: st.finalized,
+            initial_ms: account.granted_ms,
+            spendable_ms: account.remaining_ms(),
+            spent_self_ms: account.given_up_ms,
+            cost_initial: account.cost.limit,
+            cost_spendable: account.spendable(&account.cost),
+            cost_spent_self: account.cost.spent_self,
+            cost_spent_by_finalized_children: account.cost.spent_by_children,
+            cost_reserved_by_active_children: account.cost.granted,
+            poll_initial: poll_count(account.polls.limit.unwrap_or(u64::MAX)),
+            poll_spendable: poll_count(account.spendable(&account.polls).unwrap_or(u64::MAX)),
+            poll_spent_self: poll_count(account.polls.spent_self),
+            poll_spent_by_finalized_children: poll_count(account.polls.spent_by_children),
+            poll_reserved_by_active_children: poll_count(account.polls.granted),
+            cancelled: account.cancel_lineage.is_some(),
+            finalized: account.phase == Phase::Closed,
         }
     }
 
@@ -431,25 +687,68 @@ impl UnifiedNode {
         reason_code: &str,
     ) {
         let children: Vec<Arc<Self>> = {
-            let mut st = self.state.lock();
-            if st.cancel_lineage.is_none() {
-                st.cancel_lineage = Some(CancelLineage {
+            let mut account = self.account.lock();
+            if account.cancel_lineage.is_none() {
+                account.cancel_lineage = Some(CancelLineage {
                     origin_region,
                     current_region: self.region,
                     depth: self.depth,
                     reason_code: reason_code.to_string(),
                 });
             }
-            st.active_children
-                .iter()
-                .filter_map(Weak::upgrade)
-                .collect()
+            account.children.iter().filter_map(Weak::upgrade).collect()
         };
         if !self.runtime_cx.is_cancel_requested() {
             self.runtime_cx.cancel_with_reason(reason.clone());
         }
         for child in children {
             child.propagate_cancel_subtree(origin_region, reason, reason_code);
+        }
+    }
+
+    /// Closes an account without live children.
+    fn close(&self, account: &mut Account) -> FinalizationReceipt {
+        debug_assert_eq!(account.live_children, 0);
+        account.phase = Phase::Closed;
+        account.children.clear();
+        FinalizationReceipt {
+            region: self.region,
+            parent_region: self.parent_region,
+            granted_ms: account.granted_ms,
+            spent_ms: account.given_up_ms,
+            carved_cost: account.cost.limit,
+            spent_cost: account.cost.spent(),
+            returned_cost: account.cost.free(),
+            carved_polls: poll_count(account.polls.limit.unwrap_or(u64::MAX)),
+            spent_polls: poll_count(account.polls.spent()),
+            returned_polls: poll_count(account.polls.free().unwrap_or(u64::MAX)),
+            was_cancelled: account.cancel_lineage.is_some(),
+        }
+    }
+
+    /// Returns the quotas of this closed node to its parent, and then those of
+    /// every ancestor that waited only for its last child.
+    fn settle_with_ancestors(&self, mut cost: Quota, mut polls: Quota) {
+        let mut closed = self;
+        while let Some(parent) = &closed.parent {
+            let waited = parent.with_account(None, |account| {
+                account.cost.settle(&cost);
+                account.polls.settle(&polls);
+                account.live_children -= 1;
+                account.children.retain(|child| {
+                    !std::ptr::eq(child.as_ptr(), closed) && child.strong_count() > 0
+                });
+                if account.phase != Phase::Abandoned || account.live_children > 0 {
+                    return None;
+                }
+                parent.close(account);
+                Some((account.cost, account.polls))
+            });
+            let Some(quotas) = waited else {
+                return;
+            };
+            (cost, polls) = quotas;
+            closed = parent;
         }
     }
 }
@@ -463,12 +762,22 @@ impl UnifiedNode {
 /// responsible for carving children and calling [`UnifiedCx::finalize`]. Pass
 /// `&UnifiedCx` simultaneously to runtime code (via [`Self::asupersync_cx`])
 /// and kernel/model code (as `&dyn franken_kernel::KernelContext`).
+///
+/// Keep a child for as long as its work runs. Dropping it ends it as
+/// [`UnifiedCx::finalize`] does, only without a receipt: its runtime context has
+/// no budget from then on, what it spent stays spent, and the rest returns to
+/// the parent. If it still has live children, this happens when the last of
+/// them ends. Dropping a root leaves its runtime context as it is.
 pub struct UnifiedCx {
     node: Arc<UnifiedNode>,
 }
 
 impl UnifiedCx {
-    /// Wrap a live runtime [`Cx`] in a single-owner [`UnifiedCx`] root ledger.
+    /// Wrap a live runtime [`Cx`] in a root context whose callers pass the time.
+    ///
+    /// Remaining milliseconds are counted from `now`, or from the latest later
+    /// instant given to [`Self::carve_child_at`] or [`Self::bind_child_cx_at`].
+    /// [`Self::on_runtime_clock`] reads the clock of the runtime instead.
     ///
     /// Rejects any `initial_ms`, `cost_quota`, or `poll_quota` that would
     /// amplify the authority already held by `runtime_cx.budget()` at `now`.
@@ -487,6 +796,40 @@ impl UnifiedCx {
         cost_quota: Option<u64>,
         poll_quota: u32,
         now: Time,
+    ) -> Result<Self, BudgetError> {
+        Self::root(
+            runtime_cx, trace_id, initial_ms, cost_quota, poll_quota, now, None,
+        )
+    }
+
+    /// Wrap a live runtime [`Cx`] in a root context that reads the time from
+    /// [`Cx::now`] of `runtime_cx`, for itself and for every context below it.
+    ///
+    /// # Errors
+    ///
+    /// The same as for [`Self::from_runtime_cx`].
+    pub fn on_runtime_clock(
+        runtime_cx: Cx,
+        trace_id: TraceId,
+        initial_ms: u64,
+        cost_quota: Option<u64>,
+        poll_quota: u32,
+    ) -> Result<Self, BudgetError> {
+        let now = runtime_cx.now();
+        let clock = Some(runtime_cx.clone());
+        Self::root(
+            runtime_cx, trace_id, initial_ms, cost_quota, poll_quota, now, clock,
+        )
+    }
+
+    fn root(
+        runtime_cx: Cx,
+        trace_id: TraceId,
+        initial_ms: u64,
+        cost_quota: Option<u64>,
+        poll_quota: u32,
+        now: Time,
+        clock: Option<Cx>,
     ) -> Result<Self, BudgetError> {
         let region = region_id_to_kernel(runtime_cx.region_id());
         let task = task_id_to_kernel(runtime_cx.task_id());
@@ -544,45 +887,28 @@ impl UnifiedCx {
             });
         }
 
-        let caps = runtime_capability_names(&runtime_cx);
-        let state = NodeState {
-            owner: BudgetOwner::RuntimeAuthoritative,
-            anchor_now: now,
-            priority: current_budget.priority,
-            initial_ms,
-            spendable_ms: initial_ms,
-            spent_self_ms: 0,
-            spent_by_finalized_children_ms: 0,
-            reserved_by_active_children_ms: 0,
-            cost_initial: cost_quota,
-            cost_spendable: cost_quota,
-            cost_spent_self: 0,
-            cost_spent_by_finalized_children: 0,
-            cost_reserved_by_active_children: 0,
-            poll_initial: poll_quota,
-            poll_spendable: poll_quota,
-            poll_spent_self: 0,
-            poll_spent_by_finalized_children: 0,
-            poll_reserved_by_active_children: 0,
-            cancel_lineage: None,
-            finalized: false,
-            active_children: Vec::new(),
-        };
+        let account = Account::open(
+            BudgetOwner::RuntimeAuthoritative,
+            now,
+            Deadline::after(now, initial_ms)?,
+            Quota::new(cost_quota),
+            Quota::new(Some(u64::from(poll_quota))),
+        );
         let node = Arc::new(UnifiedNode {
             trace_id,
             region,
             parent_region: None,
             task,
             depth: 0,
-            capabilities: caps,
+            priority: current_budget.priority,
+            capabilities: runtime_capability_names(&runtime_cx),
             runtime_cx,
+            clock,
             parent: None,
-            state: crate::sync::pl::Mutex::new(state),
+            account: crate::sync::pl::Mutex::new(account),
         });
-        {
-            let st = node.state.lock();
-            node.sync_runtime_budget(&st);
-        }
+        node.with_account(None, |_| ());
+        node.arm_deadline();
         Ok(Self { node })
     }
 
@@ -598,13 +924,13 @@ impl UnifiedCx {
     /// this context.
     #[must_use]
     pub fn kernel_cx_snapshot(&self) -> KernelCx<'_, UnifiedCapView> {
-        let _ = self.node.sync_cancellation_from_ancestors_and_runtime();
-        let st = self.node.state.lock();
-        let budget = if st.finalized || st.cancel_lineage.is_some() {
-            KernelBudget::new(0)
-        } else {
-            KernelBudget::new(st.spendable_ms)
-        };
+        let budget = self.read(|account| {
+            KernelBudget::new(if account.cancel_lineage.is_some() {
+                0
+            } else {
+                account.remaining_ms()
+            })
+        });
         KernelCx::snapshot_at_depth(
             self.node.trace_id,
             budget,
@@ -613,45 +939,85 @@ impl UnifiedCx {
         )
     }
 
-    /// Carve a scoped child [`UnifiedCx`] backed by a fresh child runtime [`Cx`],
-    /// escrowing `spec` out of `self`'s spendable balance so no parallel grant
-    /// is created.
+    /// Grant `spec` to a new child [`UnifiedCx`] backed by a fresh child runtime
+    /// [`Cx`]. The child's cost and polls come out of what `self` can spend; its
+    /// deadline is never later than that of `self`.
+    ///
+    /// The child's time runs from the present on the runtime's clock
+    /// ([`Self::on_runtime_clock`]), or else from the latest instant this
+    /// context was given. Use [`Self::carve_child_at`] to pass the instant.
     ///
     /// # Errors
     ///
-    /// Returns [`BudgetError`] on insufficient balance, authority/capability
-    /// amplification, cancellation, or finalization.
+    /// Returns [`BudgetError`] on insufficient balance, an elapsed deadline,
+    /// authority/capability amplification, cancellation, or finalization.
     pub fn carve_child(&self, spec: ChildGrantSpec) -> Result<Self, BudgetError> {
-        let child_region = next_bootstrap_region_id();
-        let child_task = next_bootstrap_task_id();
-        let child_cx = Cx::new_with_drivers(
-            child_region,
-            child_task,
-            self.node.runtime_cx.budget(),
+        self.grant(self.fresh_child_cx(), spec, None)
+    }
+
+    /// [`Self::carve_child`] at the instant `now`.
+    ///
+    /// # Errors
+    ///
+    /// The same as for [`Self::carve_child`].
+    pub fn carve_child_at(&self, spec: ChildGrantSpec, now: Time) -> Result<Self, BudgetError> {
+        self.grant(self.fresh_child_cx(), spec, Some(now))
+    }
+
+    /// Grant `spec` to an already-allocated runtime child [`Cx`] (for example
+    /// from a live `Runtime` / `Scope` child region).
+    ///
+    /// A limit that `child_cx` already has stays in force: in each dimension the
+    /// child gets the lower of the two, and only that amount leaves `self`. The
+    /// child's time runs as described for [`Self::carve_child`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BudgetError`] on region collision (`child_cx.region_id() ==
+    /// self.region_id()`), insufficient balance, an elapsed deadline,
+    /// authority/capability amplification, cancellation, or finalization.
+    pub fn bind_child_cx(&self, child_cx: Cx, spec: ChildGrantSpec) -> Result<Self, BudgetError> {
+        self.grant(child_cx, spec, None)
+    }
+
+    /// [`Self::bind_child_cx`] at the instant `now`.
+    ///
+    /// # Errors
+    ///
+    /// The same as for [`Self::bind_child_cx`].
+    pub fn bind_child_cx_at(
+        &self,
+        child_cx: Cx,
+        spec: ChildGrantSpec,
+        now: Time,
+    ) -> Result<Self, BudgetError> {
+        self.grant(child_cx, spec, Some(now))
+    }
+
+    fn fresh_child_cx(&self) -> Cx {
+        Cx::new_with_drivers(
+            next_bootstrap_region_id(),
+            next_bootstrap_task_id(),
+            Budget::INFINITE.with_priority(self.node.priority),
             None,
             None,
             None,
             self.node.runtime_cx.timer_driver(),
             None,
-        );
-        self.bind_child_cx(child_cx, spec)
+        )
     }
 
-    /// Bind an already-allocated runtime child [`Cx`] (for example from a live
-    /// `Runtime` / `Scope` child region) into this context's authoritative
-    /// budget tree, escrowing `spec` from `self`'s spendable balance.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BudgetError`] on region collision (`child_cx.region_id() ==
-    /// self.region_id()`), insufficient balance, authority/capability
-    /// amplification, cancellation, or finalization.
-    pub fn bind_child_cx(&self, child_cx: Cx, spec: ChildGrantSpec) -> Result<Self, BudgetError> {
+    fn grant(
+        &self,
+        child_cx: Cx,
+        spec: ChildGrantSpec,
+        now: Option<Time>,
+    ) -> Result<Self, BudgetError> {
+        let parent = &self.node;
         let child_region = region_id_to_kernel(child_cx.region_id());
-        let child_task = task_id_to_kernel(child_cx.task_id());
-        if child_region == self.node.region {
+        if child_region == parent.region {
             return Err(BudgetError::RegionLineageMismatch {
-                parent_region: self.node.region,
+                parent_region: parent.region,
                 child_region,
             });
         }
@@ -660,11 +1026,11 @@ impl UnifiedCx {
         }
 
         // Validate capability narrowing before taking any balance lock.
-        let child_caps = match spec.capabilities {
+        let capabilities = match spec.capabilities {
             Some(requested) => {
                 let mut missing = Vec::new();
                 for cap in &requested {
-                    if !self.node.capabilities.contains(cap) {
+                    if !parent.capabilities.contains(cap) {
                         missing.push(cap.clone());
                     }
                 }
@@ -675,121 +1041,91 @@ impl UnifiedCx {
                 }
                 requested
             }
-            None => self.node.capabilities.clone(),
+            None => parent.capabilities.clone(),
         };
 
+        let own = child_cx.budget();
+        let child_task = task_id_to_kernel(child_cx.task_id());
+        let node = self.change(now, |account| {
+            let mut deadline = Deadline::after(account.now, spec.ms)?.meet(account.deadline);
+            if let Some(own) = own.deadline {
+                deadline = deadline.meet(Deadline(own));
+            }
+            if deadline.0 <= account.now {
+                return Err(BudgetError::DeadlineElapsed {
+                    now_ns: account.now.as_nanos(),
+                    deadline_ns: deadline.0.as_nanos(),
+                });
+            }
+            // Every dimension is checked before the first one is touched (K2).
+            account
+                .cost
+                .check(BudgetDimension::CostQuota, spec.cost_quota)?;
+            account
+                .polls
+                .check(BudgetDimension::PollQuota, Some(u64::from(spec.poll_quota)))?;
+
+            let cost = match (spec.cost_quota, own.cost_quota) {
+                (Some(asked), Some(own)) => Some(asked.min(own)),
+                (asked, own) => asked.or(own),
+            };
+            let polls = u64::from(spec.poll_quota.min(own.poll_quota));
+            let child = Account::open(
+                BudgetOwner::ChildEscrow,
+                account.now,
+                deadline,
+                account.cost.split(cost),
+                account.polls.split(Some(polls)),
+            );
+            let node = Arc::new(UnifiedNode {
+                trace_id: parent.trace_id,
+                region: child_region,
+                parent_region: Some(parent.region),
+                task: child_task,
+                depth: parent.depth.saturating_add(1),
+                priority: parent.priority.min(own.priority),
+                capabilities,
+                // A clone, so that a refused grant drops no context in here.
+                runtime_cx: child_cx.clone(),
+                clock: parent.clock.clone(),
+                parent: Some(Arc::clone(parent)),
+                account: crate::sync::pl::Mutex::new(child),
+            });
+            account.live_children += 1;
+            account.children.push(Arc::downgrade(&node));
+            Ok(node)
+        })?;
+        node.with_account(None, |_| ());
+        node.arm_deadline();
+        Ok(Self { node })
+    }
+
+    /// Reads the account as it is now, whatever its phase.
+    fn read<R>(&self, read: impl FnOnce(&Account) -> R) -> R {
         let _ = self.node.sync_cancellation_from_ancestors_and_runtime();
-        let mut parent_st = self.node.state.lock();
-        if parent_st.finalized {
-            return Err(BudgetError::ContextFinalized);
-        }
-        if let Some(lineage) = parent_st.cancel_lineage.clone() {
-            return Err(BudgetError::ContextCancelled { lineage });
-        }
+        self.node.with_account(None, |account| read(account))
+    }
 
-        // Check nanosecond deadline representability for the child grant.
-        let _ = kernel_budget_to_asupersync(KernelBudget::new(spec.ms), parent_st.anchor_now)?;
-
-        // Check millisecond escrow availability.
-        if spec.ms > parent_st.spendable_ms {
-            return Err(BudgetError::InsufficientBalance {
-                dimension: BudgetDimension::TimeMs,
-                requested: spec.ms,
-                available: parent_st.spendable_ms,
-            });
-        }
-
-        // Check cost escrow availability and authority monotonicity.
-        match (parent_st.cost_spendable, spec.cost_quota) {
-            (Some(parent_cost), None) => {
-                return Err(BudgetError::AuthorityAmplification {
-                    dimension: BudgetDimension::CostQuota,
-                    parent_limit: Some(parent_cost),
-                    requested_limit: None,
-                });
-            }
-            (Some(parent_cost), Some(req_cost)) if req_cost > parent_cost => {
-                return Err(BudgetError::InsufficientBalance {
-                    dimension: BudgetDimension::CostQuota,
-                    requested: req_cost,
-                    available: parent_cost,
-                });
-            }
-            _ => {}
-        }
-
-        // Check poll escrow availability.
-        if spec.poll_quota > parent_st.poll_spendable {
-            return Err(BudgetError::InsufficientBalance {
-                dimension: BudgetDimension::PollQuota,
-                requested: u64::from(spec.poll_quota),
-                available: u64::from(parent_st.poll_spendable),
-            });
-        }
-
-        // Atomically escrow carved grants out of parent's spendable balance.
-        parent_st.spendable_ms -= spec.ms;
-        parent_st.reserved_by_active_children_ms += spec.ms;
-        if let (Some(parent_cost), Some(req_cost)) =
-            (parent_st.cost_spendable.as_mut(), spec.cost_quota)
-        {
-            *parent_cost -= req_cost;
-            parent_st.cost_reserved_by_active_children += req_cost;
-        }
-        parent_st.poll_spendable -= spec.poll_quota;
-        parent_st.poll_reserved_by_active_children += spec.poll_quota;
-
-        let child_state = NodeState {
-            owner: BudgetOwner::ChildEscrow,
-            anchor_now: parent_st.anchor_now,
-            priority: parent_st.priority,
-            initial_ms: spec.ms,
-            spendable_ms: spec.ms,
-            spent_self_ms: 0,
-            spent_by_finalized_children_ms: 0,
-            reserved_by_active_children_ms: 0,
-            cost_initial: spec.cost_quota,
-            cost_spendable: spec.cost_quota,
-            cost_spent_self: 0,
-            cost_spent_by_finalized_children: 0,
-            cost_reserved_by_active_children: 0,
-            poll_initial: spec.poll_quota,
-            poll_spendable: spec.poll_quota,
-            poll_spent_self: 0,
-            poll_spent_by_finalized_children: 0,
-            poll_reserved_by_active_children: 0,
-            cancel_lineage: None,
-            finalized: false,
-            active_children: Vec::new(),
-        };
-
-        let child_node = Arc::new(UnifiedNode {
-            trace_id: self.node.trace_id,
-            region: child_region,
-            parent_region: Some(self.node.region),
-            task: child_task,
-            depth: self.node.depth.saturating_add(1),
-            capabilities: child_caps,
-            runtime_cx: child_cx,
-            parent: Some(Arc::clone(&self.node)),
-            state: crate::sync::pl::Mutex::new(child_state),
-        });
-
-        parent_st.active_children.push(Arc::downgrade(&child_node));
-        self.node.sync_runtime_budget(&parent_st);
-        drop(parent_st);
-
-        {
-            let child_st = child_node.state.lock();
-            child_node.sync_runtime_budget(&child_st);
-        }
-
-        Ok(Self { node: child_node })
+    /// Changes the account unless it is closed or cancelled.
+    fn change<R>(
+        &self,
+        now: Option<Time>,
+        change: impl FnOnce(&mut Account) -> Result<R, BudgetError>,
+    ) -> Result<R, BudgetError> {
+        let _ = self.node.sync_cancellation_from_ancestors_and_runtime();
+        self.node.with_account(now, |account| {
+            account.check_usable()?;
+            change(account)
+        })
     }
 
     /// Atomically charge `(ms, cost, polls)` against this context's single
     /// authoritative balance (used by runtime-side callers). Either all three
     /// dimensions succeed together or none is mutated.
+    ///
+    /// Charged milliseconds move the deadline of this context that much earlier,
+    /// and with it that of every child that would now outlive it. Time that
+    /// passes on the runtime's clock needs no charge.
     ///
     /// # Errors
     ///
@@ -801,79 +1137,47 @@ impl UnifiedCx {
         cost: u64,
         polls: u32,
     ) -> Result<BalanceSnapshot, BudgetError> {
-        let _ = self.node.sync_cancellation_from_ancestors_and_runtime();
-        let mut st = self.node.state.lock();
-        if st.finalized {
-            return Err(BudgetError::ContextFinalized);
-        }
-        if let Some(lineage) = st.cancel_lineage.clone() {
-            return Err(BudgetError::ContextCancelled { lineage });
-        }
-        if ms > st.spendable_ms {
-            return Err(BudgetError::InsufficientBalance {
-                dimension: BudgetDimension::TimeMs,
-                requested: ms,
-                available: st.spendable_ms,
-            });
-        }
-        if let Some(avail_cost) = st.cost_spendable {
-            if cost > avail_cost {
+        let polls = u64::from(polls);
+        self.change(None, |account| {
+            let available = account.remaining_ms();
+            if ms > available {
                 return Err(BudgetError::InsufficientBalance {
-                    dimension: BudgetDimension::CostQuota,
-                    requested: cost,
-                    available: avail_cost,
+                    dimension: BudgetDimension::TimeMs,
+                    requested: ms,
+                    available,
                 });
             }
-        }
-        if polls > st.poll_spendable {
-            return Err(BudgetError::InsufficientBalance {
-                dimension: BudgetDimension::PollQuota,
-                requested: u64::from(polls),
-                available: u64::from(st.poll_spendable),
-            });
-        }
+            account.cost.check(BudgetDimension::CostQuota, Some(cost))?;
+            account
+                .polls
+                .check(BudgetDimension::PollQuota, Some(polls))?;
 
-        st.spendable_ms -= ms;
-        st.spent_self_ms += ms;
-        if let Some(avail_cost) = st.cost_spendable.as_mut() {
-            *avail_cost -= cost;
-        }
-        st.cost_spent_self += cost;
-        st.poll_spendable -= polls;
-        st.poll_spent_self += polls;
-
-        self.node.sync_runtime_budget(&st);
-        Ok(self.node.snapshot_from_state(&st))
+            account.give_up_ms(ms);
+            account.cost.spend(cost);
+            account.polls.spend(polls);
+            Ok(self.node.snapshot(account))
+        })
     }
 
     /// Reconcile a candidate [`franken_kernel::Budget`] returned from a
     /// kernel-side calculation back into this context, rejecting any authority
-    /// amplification and debiting the exact delta once.
+    /// amplification and giving up the exact difference once.
     ///
     /// # Errors
     ///
     /// Returns [`BudgetError::AuthorityAmplification`] if `candidate` exceeds
-    /// the current spendable balance (including `UNLIMITED`), or
+    /// the time this context has left (including `UNLIMITED`), or
     /// [`BudgetError::ContextCancelled`] / [`BudgetError::ContextFinalized`].
     pub fn reconcile_kernel_budget(
         &self,
         candidate: KernelBudget,
     ) -> Result<BalanceSnapshot, BudgetError> {
-        let _ = self.node.sync_cancellation_from_ancestors_and_runtime();
-        let mut st = self.node.state.lock();
-        if st.finalized {
-            return Err(BudgetError::ContextFinalized);
-        }
-        if let Some(lineage) = st.cancel_lineage.clone() {
-            return Err(BudgetError::ContextCancelled { lineage });
-        }
-        let current = KernelBudget::new(st.spendable_ms);
-        let tightened = current.try_tighten(candidate)?;
-        let delta = st.spendable_ms - tightened.remaining_ms();
-        st.spendable_ms -= delta;
-        st.spent_self_ms += delta;
-        self.node.sync_runtime_budget(&st);
-        Ok(self.node.snapshot_from_state(&st))
+        self.change(None, |account| {
+            let current = account.remaining_ms();
+            let tightened = KernelBudget::new(current).try_tighten(candidate)?;
+            account.give_up_ms(current - tightened.remaining_ms());
+            Ok(self.node.snapshot(account))
+        })
     }
 
     /// Request cancellation on this context and propagate cancellation down to
@@ -897,100 +1201,39 @@ impl UnifiedCx {
             .propagate_cancel_subtree(self.node.region, &reason, &reason_code);
     }
 
-    /// Finalize this context and atomically settle any unspent escrow back to
-    /// its parent without duplicating charges.
+    /// Finalize this context and atomically settle unspent cost and polls back
+    /// to its parent without duplicating charges. Its runtime context has no
+    /// budget from then on, unless its task is already cleaning up after a
+    /// cancellation: that task keeps its cleanup budget.
     ///
     /// # Errors
     ///
     /// - [`BudgetError::ContextFinalized`] if already finalized.
     /// - [`BudgetError::ActiveChildrenUnfinalized`] if any child context carved
-    ///   from this node has not yet finalized.
+    ///   from this node is still live.
     pub fn finalize(&self) -> Result<FinalizationReceipt, BudgetError> {
-        let _ = self.node.sync_cancellation_from_ancestors_and_runtime();
-        let receipt = {
-            let mut st = self.node.state.lock();
-            if st.finalized {
+        let node = &self.node;
+        let _ = node.sync_cancellation_from_ancestors_and_runtime();
+        let (receipt, cost, polls) = node.with_account(None, |account| {
+            if account.phase != Phase::Open {
                 return Err(BudgetError::ContextFinalized);
             }
-            let active_unfinalized = st
-                .active_children
-                .iter()
-                .filter_map(Weak::upgrade)
-                .filter(|child| !child.state.lock().finalized)
-                .count();
-            if active_unfinalized > 0 {
+            if account.live_children > 0 {
                 return Err(BudgetError::ActiveChildrenUnfinalized {
-                    active_children: active_unfinalized,
+                    active_children: account.live_children,
                 });
             }
-
-            let spent_ms = st.spent_self_ms + st.spent_by_finalized_children_ms;
-            let returned_ms = st.initial_ms - spent_ms;
-            let spent_cost = st.cost_spent_self + st.cost_spent_by_finalized_children;
-            let returned_cost = st.cost_initial.map(|init| init - spent_cost);
-            let spent_polls = st.poll_spent_self + st.poll_spent_by_finalized_children;
-            let returned_polls = st.poll_initial - spent_polls;
-
-            st.finalized = true;
-            st.spendable_ms = 0;
-            st.cost_spendable = st.cost_initial.map(|_| 0);
-            st.poll_spendable = 0;
-            st.active_children.clear();
-            self.node.sync_runtime_budget(&st);
-
-            FinalizationReceipt {
-                region: self.node.region,
-                parent_region: self.node.parent_region,
-                carved_ms: st.initial_ms,
-                spent_ms,
-                returned_ms,
-                carved_cost: st.cost_initial,
-                spent_cost,
-                returned_cost,
-                carved_polls: st.poll_initial,
-                spent_polls,
-                returned_polls,
-                was_cancelled: st.cancel_lineage.is_some(),
-            }
-        };
-
-        if let Some(parent) = &self.node.parent {
-            let mut p_st = parent.state.lock();
-            p_st.reserved_by_active_children_ms -= receipt.carved_ms;
-            p_st.spent_by_finalized_children_ms += receipt.spent_ms;
-            p_st.spendable_ms += receipt.returned_ms;
-
-            if let (Some(carved_cost), Some(returned_cost)) =
-                (receipt.carved_cost, receipt.returned_cost)
-            {
-                if p_st.cost_spendable.is_some() {
-                    if let Some(p_spendable_cost) = p_st.cost_spendable.as_mut() {
-                        *p_spendable_cost += returned_cost;
-                    }
-                    p_st.cost_reserved_by_active_children -= carved_cost;
-                    p_st.cost_spent_by_finalized_children += receipt.spent_cost;
-                }
-            } else {
-                p_st.cost_spent_by_finalized_children += receipt.spent_cost;
-            }
-
-            p_st.poll_reserved_by_active_children -= receipt.carved_polls;
-            p_st.poll_spent_by_finalized_children += receipt.spent_polls;
-            p_st.poll_spendable += receipt.returned_polls;
-
-            p_st.active_children
-                .retain(|weak| weak.upgrade().is_some_and(|c| !Arc::ptr_eq(&c, &self.node)));
-            parent.sync_runtime_budget(&p_st);
-        }
-
+            Ok((node.close(account), account.cost, account.polls))
+        })?;
+        node.settle_with_ancestors(cost, polls);
         Ok(receipt)
     }
 
-    /// Return the anchor timestamp associated with this context's deadline
-    /// conversion.
+    /// Return the instant that this context's remaining milliseconds are counted
+    /// from: the latest one it knows of.
     #[must_use]
     pub fn anchor_time(&self) -> Time {
-        self.node.state.lock().anchor_now
+        self.read(|account| account.now)
     }
 
     /// Return the remaining millisecond duration computed directly from the
@@ -999,6 +1242,29 @@ impl UnifiedCx {
     pub fn runtime_remaining_duration(&self) -> Option<Duration> {
         let anchor = self.anchor_time();
         self.node.runtime_cx.budget().remaining_time(anchor)
+    }
+}
+
+impl Drop for UnifiedCx {
+    fn drop(&mut self) {
+        let node = &self.node;
+        if node.parent.is_none() {
+            return;
+        }
+        let closed = node.with_account(None, |account| {
+            if account.phase != Phase::Open {
+                return None;
+            }
+            if account.live_children > 0 {
+                account.phase = Phase::Abandoned;
+                return None;
+            }
+            node.close(account);
+            Some((account.cost, account.polls))
+        });
+        if let Some((cost, polls)) = closed {
+            node.settle_with_ancestors(cost, polls);
+        }
     }
 }
 
@@ -1024,15 +1290,11 @@ impl KernelContext for UnifiedCx {
     }
 
     fn budget(&self) -> KernelBudget {
-        let _ = self.node.sync_cancellation_from_ancestors_and_runtime();
-        let st = self.node.state.lock();
-        KernelBudget::new(st.spendable_ms)
+        self.read(|account| KernelBudget::new(account.remaining_ms()))
     }
 
     fn balance_snapshot(&self) -> BalanceSnapshot {
-        let _ = self.node.sync_cancellation_from_ancestors_and_runtime();
-        let st = self.node.state.lock();
-        self.node.snapshot_from_state(&st)
+        self.read(|account| self.node.snapshot(account))
     }
 
     fn is_cancelled(&self) -> bool {
@@ -1046,7 +1308,7 @@ impl KernelContext for UnifiedCx {
     }
 
     fn is_finalized(&self) -> bool {
-        self.node.state.lock().finalized
+        self.node.account.lock().phase == Phase::Closed
     }
 
     fn capability_names(&self) -> Vec<String> {
@@ -1088,4 +1350,81 @@ fn runtime_capability_names(cx: &Cx) -> Vec<String> {
         names.push("remote".to_string());
     }
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COST: BudgetDimension = BudgetDimension::CostQuota;
+
+    #[test]
+    fn a_quota_adds_up_after_every_step() {
+        let mut parent = Quota::new(Some(10));
+        parent.spend(3);
+        assert_eq!(parent.free(), Some(7));
+        let mut child = parent.split(Some(5));
+        assert_eq!((parent.free(), child.free()), (Some(2), Some(5)));
+        assert_eq!(
+            parent.check(COST, Some(3)),
+            Err(BudgetError::InsufficientBalance {
+                dimension: COST,
+                requested: 3,
+                available: 2,
+            })
+        );
+        assert!(parent.check(COST, None).is_err());
+
+        child.spend(4);
+        parent.settle(&child);
+        assert_eq!((parent.free(), parent.spent()), (Some(3), 7));
+
+        // Somebody else took two. A higher number gives nothing back.
+        parent.lower_to(Some(1));
+        assert_eq!((parent.free(), parent.spent()), (Some(1), 9));
+        parent.lower_to(Some(8));
+        parent.lower_to(None);
+        assert_eq!((parent.free(), parent.spent()), (Some(1), 9));
+    }
+
+    #[test]
+    fn an_unbounded_quota_counts_what_was_spent() {
+        let mut parent = Quota::new(None);
+        assert!(parent.check(COST, None).is_ok());
+        let mut bounded = parent.split(Some(5));
+        let mut unbounded = parent.split(None);
+        bounded.spend(5);
+        unbounded.spend(u64::MAX);
+        parent.settle(&bounded);
+        assert_eq!((parent.free(), parent.spent()), (None, 5));
+        parent.settle(&unbounded);
+        assert_eq!((parent.free(), parent.spent()), (None, u64::MAX));
+    }
+
+    #[test]
+    fn a_deadline_only_moves_earlier() {
+        let now = Time::from_millis(10);
+        let deadline = Deadline::after(now, 5).expect("15 ms");
+        assert_eq!(deadline, Deadline(Time::from_millis(15)));
+        assert_eq!(deadline.remaining_ms(now), 5);
+        // Less than a millisecond counts as none.
+        assert_eq!(deadline.remaining_ms(Time::from_nanos(14_000_001)), 0);
+        assert_eq!(deadline.remaining_ms(Time::from_millis(20)), 0);
+
+        let earlier = deadline.earlier_by(3);
+        assert_eq!(earlier, Deadline(Time::from_millis(12)));
+        assert_eq!(deadline.meet(earlier), earlier);
+        assert_eq!(earlier.meet(deadline), earlier);
+        assert_eq!(deadline.earlier_by(u64::MAX), Deadline(Time::ZERO));
+
+        for ms in [u64::MAX, u64::MAX / NANOS_PER_MS] {
+            assert_eq!(
+                Deadline::after(now, ms),
+                Err(BudgetError::DeadlineOverflow {
+                    now_ns: now.as_nanos(),
+                    remaining_ms: ms,
+                })
+            );
+        }
+    }
 }

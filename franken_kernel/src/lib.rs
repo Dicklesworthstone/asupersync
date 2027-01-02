@@ -890,6 +890,13 @@ pub enum BudgetError {
         /// Millisecond budget that overflowed.
         remaining_ms: u64,
     },
+    /// A child grant refused because its deadline would not lie in the future.
+    DeadlineElapsed {
+        /// Instant of the grant in nanoseconds.
+        now_ns: u64,
+        /// Earliest deadline that applies to the child, in nanoseconds.
+        deadline_ns: u64,
+    },
     /// Exact conversion refused a sub-millisecond remainder that cannot be
     /// represented losslessly in `franken_kernel::Budget`.
     SubMillisecondPrecisionLoss {
@@ -957,6 +964,13 @@ impl fmt::Display for BudgetError {
                 f,
                 "deadline nanosecond overflow: now_ns={now_ns}, remaining_ms={remaining_ms}"
             ),
+            Self::DeadlineElapsed {
+                now_ns,
+                deadline_ns,
+            } => write!(
+                f,
+                "child deadline already elapsed: now_ns={now_ns}, deadline_ns={deadline_ns}"
+            ),
             Self::SubMillisecondPrecisionLoss { remaining_ns } => write!(
                 f,
                 "sub-millisecond precision loss for remaining_ns={remaining_ns}"
@@ -1018,16 +1032,15 @@ pub struct BalanceSnapshot {
     pub trace_id: TraceId,
     /// Nesting depth (`0` for root).
     pub depth: u32,
-    /// Initial millisecond grant carved into this node.
+    /// Milliseconds from the grant to the deadline it set. The parent keeps its
+    /// own time, so the windows of several children may overlap.
     pub initial_ms: u64,
-    /// Currently spendable milliseconds on this node.
+    /// Milliseconds left until the deadline, as of the latest instant the owner
+    /// knows of.
     pub spendable_ms: u64,
-    /// Milliseconds spent directly by this node.
+    /// Milliseconds by which charges on this node moved its deadline earlier.
+    /// Time that simply passed is not in here.
     pub spent_self_ms: u64,
-    /// Milliseconds spent by already-finalized child subtrees.
-    pub spent_by_finalized_children_ms: u64,
-    /// Milliseconds currently escrowed to active unfinalized children.
-    pub reserved_by_active_children_ms: u64,
     /// Initial cost quota (`None` if unbounded).
     pub cost_initial: Option<u64>,
     /// Currently spendable cost quota (`None` if unbounded).
@@ -1055,29 +1068,23 @@ pub struct BalanceSnapshot {
 }
 
 impl BalanceSnapshot {
-    /// Checks exact budget conservation across all tracked dimensions.
+    /// Checks that no dimension holds more than its grant.
     ///
-    /// For any active (non-finalized) node, `initial == spendable + spent_self +
-    /// spent_by_finalized_children + reserved_by_active_children` holds with zero
-    /// drift and zero duplicated charges. Once finalized, `spendable == 0` and
+    /// Cost and polls are amounts. For a node that is not finalized, `initial ==
+    /// spendable + spent_self + spent_by_finalized_children +
+    /// reserved_by_active_children`. Once finalized, `spendable == 0` and
     /// `reserved == 0` while `spent_self + spent_by_finalized_children <= initial`.
+    ///
+    /// Time is a deadline, which passes by itself and may be moved earlier, so
+    /// `spendable_ms + spent_self_ms <= initial_ms`. Once finalized,
+    /// `spendable_ms == 0`.
     #[must_use]
     pub fn conservation_holds(&self) -> bool {
-        let ms_ok = if self.finalized {
-            self.spendable_ms == 0
-                && self.reserved_by_active_children_ms == 0
-                && self
-                    .spent_self_ms
-                    .saturating_add(self.spent_by_finalized_children_ms)
-                    <= self.initial_ms
-        } else {
-            let accounted = self
-                .spendable_ms
-                .checked_add(self.spent_self_ms)
-                .and_then(|v| v.checked_add(self.spent_by_finalized_children_ms))
-                .and_then(|v| v.checked_add(self.reserved_by_active_children_ms));
-            matches!(accounted, Some(total) if total == self.initial_ms)
-        };
+        let ms_ok = (!self.finalized || self.spendable_ms == 0)
+            && matches!(
+                self.spendable_ms.checked_add(self.spent_self_ms),
+                Some(total) if total <= self.initial_ms
+            );
 
         let cost_ok = match (self.cost_initial, self.cost_spendable) {
             (Some(initial), Some(spendable)) => {
@@ -1128,12 +1135,12 @@ pub struct FinalizationReceipt {
     pub region: KernelRegionId,
     /// Parent region that received any returned escrow (`None` for root).
     pub parent_region: Option<KernelRegionId>,
-    /// Milliseconds originally carved for this context.
-    pub carved_ms: u64,
-    /// Total milliseconds spent by this context and its finalized descendants.
+    /// Milliseconds from the grant to the deadline it set. They were never taken
+    /// from the parent, so none are returned.
+    pub granted_ms: u64,
+    /// Milliseconds by which charges on this context moved its own deadline
+    /// earlier. Charges on its descendants are not in here.
     pub spent_ms: u64,
-    /// Unspent milliseconds returned to the parent (`carved_ms - spent_ms`).
-    pub returned_ms: u64,
     /// Initial cost quota carved (`None` if unbounded).
     pub carved_cost: Option<u64>,
     /// Total cost spent by this context and its finalized descendants.

@@ -958,6 +958,17 @@ artifacts.
     `global_runtime_mutex_acquisitions` are gone: they were the constant 0, not
     a measurement. The configuration and report structs are
     `#[non_exhaustive]`. None of this was in a release.
+  - **Kernel budget bridge (`asupersync-bi2462.179`)**: in `cx::kernel_bridge`
+    a deadline is no longer spent like a quota. A parent that grants 600 of its
+    1,000 ms to a child keeps its 1,000 ms, and the child ends at 600 ms or with
+    its parent. Cost and polls are still taken from the parent, and a child that
+    is dropped returns only what it did not spend. A bound child keeps the
+    tighter limits it already has, and never gets a higher priority than its
+    parent. `UnifiedCx::on_runtime_clock` reads the runtime's clock;
+    `carve_child_at` and `bind_child_cx_at` take the instant of the grant. In
+    `franken_kernel`, `BalanceSnapshot` and `FinalizationReceipt` lose the
+    fields for time taken from and returned to a parent, and
+    `BudgetError::DeadlineElapsed` is new. None of this was in a release.
   - **Resource attributes reach the collector (`asupersync-bi2462.226`)**:
     `OtelMetrics::with_exporter_and_resource_detection` and
     `with_provider_builder_and_resource_detection` build the SDK provider with
