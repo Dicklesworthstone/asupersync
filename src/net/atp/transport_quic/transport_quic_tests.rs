@@ -10377,6 +10377,19 @@ mod tests {
             QuicTransportError::Source(message) if message.contains("symlink or reparse point")
         ));
         assert!(!outside.join("payload/file.bin").exists());
+
+        // A path that leaves the base is refused as well. A link before that place is what is reported.
+        for (base, reason) in [
+            (base, "symlink or reparse point"),
+            (outside.join("payload"), "unsafe destination component"),
+        ] {
+            let error = block_on(reject_quic_destination_symlink_prefix(
+                &base,
+                &base.join(".."),
+            ))
+            .expect_err("a path that leaves the base must be refused");
+            assert!(error.to_string().contains(reason), "{error}");
+        }
     }
 
     #[test]

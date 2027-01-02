@@ -12311,6 +12311,52 @@ fn packed_member_batch_oneshot_spans_and_fallback_commit_identically() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn rq_members_are_prepared_in_their_order_and_the_first_missing_one_is_named() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let members: Vec<_> = (0..100_u32)
+        .map(|index| PackedMemberWrite {
+            offset: 0,
+            len: 0,
+            write_path: root.path().join(format!("member-{index}")),
+            out_path: root.path().join(format!("out-{index}")),
+            metadata: EntryMetadata {
+                unix_mode: Some(0o600 + index % 8),
+                ..EntryMetadata::default()
+            },
+        })
+        .collect();
+    for (index, member) in members.iter().enumerate() {
+        std::fs::write(&member.write_path, format!("text {index}")).unwrap();
+    }
+    let prepared = futures_lite::future::block_on(prepare_rq_members_for_commit(&members))
+        .expect("every member is there");
+    assert_eq!(prepared.len(), members.len());
+    let mut parents = DeferredParentSyncs::default();
+    for (index, ((_, synced), member)) in prepared.into_iter().zip(&members).enumerate() {
+        futures_lite::future::block_on(
+            parents.commit_synced_regular_file(synced, &member.out_path),
+        )
+        .expect("publish a synced member");
+        let text = std::fs::read_to_string(&member.out_path).unwrap();
+        assert_eq!(text, format!("text {index}"));
+        let mode = std::fs::metadata(&member.out_path).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(&mode.permissions());
+        assert_eq!(mode & 0o7777, 0o600 + u32::try_from(index).unwrap() % 8);
+    }
+
+    for (index, member) in members.iter().enumerate() {
+        if index != 70 && index != 65 {
+            std::fs::write(&member.write_path, b"again").unwrap();
+        }
+    }
+    let error = futures_lite::future::block_on(prepare_rq_members_for_commit(&members))
+        .expect_err("two members are missing")
+        .to_string();
+    assert!(error.contains("member-65"), "{error}");
+}
+
 #[test]
 fn packed_member_staging_guard_cleans_unclaimed_blocking_result() {
     let temp = tempfile::tempdir().expect("tempdir");

@@ -26,16 +26,19 @@
 //! fallback. Fields the receiver cannot apply (for example `uid`/`gid` without
 //! privilege) are reported as skipped, never fatal.
 
-use crate::sync::atomic::{AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 
 use crate::atp::object::MetadataPolicy;
 use crate::atp::safety::validate_portable_path_component;
+use crate::stream::StreamExt as _;
 use crate::util::entropy::{EntropySource, OsEntropy};
 
 use super::filter::FilterSet;
@@ -101,6 +104,31 @@ pub async fn path_is_link_or_reparse(path: &Path) -> std::io::Result<bool> {
 /// inspected.
 pub fn path_is_link_or_reparse_sync(path: &Path) -> std::io::Result<bool> {
     classify_path_link_sync(path).map(|kind| !matches!(kind, PathLinkKind::NotLink))
+}
+
+/// The first of `paths`, in their order, that is a symbolic link or a Windows reparse point.
+/// A path that does not exist is none.
+///
+/// All of them are checked in one blocking job. A receiver checks every directory above a file,
+/// twice for each file, and a job for each directory took longer than the checks themselves
+/// (br-asupersync-dfdwyt, br-asupersync-bi2462.355).
+///
+/// # Errors
+///
+/// The error of the first path that cannot be inspected, unless a link comes before it.
+pub(crate) async fn first_link_or_reparse(paths: Vec<PathBuf>) -> io::Result<Option<PathBuf>> {
+    crate::runtime::spawn_blocking_io(move || {
+        for path in paths {
+            match path_is_link_or_reparse_sync(&path) {
+                Ok(true) => return Ok(Some(path)),
+                Ok(false) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    })
+    .await
 }
 
 /// Kind of filesystem entry recorded in a manifest.
@@ -1015,6 +1043,42 @@ pub async fn commit_staged_regular_file_transactionally(
         .await?
         .install(out_path, None)
         .await
+}
+
+/// How many files of a pack a receiver syncs at the same time, over QUIC and over RQ.
+///
+/// A sync waits for the disk, mostly for the journal of the file system. That is written once
+/// for all syncs that wait together, so sixteen at a time take little longer than one
+/// (br-asupersync-bi2462.355). Each holds one open file. TCP has the same limit for its batches.
+pub(crate) const PACKED_SYNC_CONCURRENCY: usize = 16;
+
+/// Runs `start(0)`, `start(1)` and so on up to `count`, with at most
+/// [`PACKED_SYNC_CONCURRENCY`] at the same time, and hands each result to `done` in that order.
+///
+/// After an error nothing more starts. What runs is waited for, because it may still write to
+/// files that the caller removes next, and its results go to `done` too. Then the first error
+/// in the order of the numbers is returned, whichever came first in time.
+pub(crate) async fn sync_side_by_side<'a, T, E>(
+    count: usize,
+    start: impl Fn(usize) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>,
+    mut done: impl FnMut(T),
+) -> Result<(), E> {
+    let failed = AtomicBool::new(false);
+    let numbers = (0..count).take_while(|_| !failed.load(Ordering::Acquire));
+    let mut running = crate::stream::iter(numbers.map(start)).buffered(PACKED_SYNC_CONCURRENCY);
+    let mut first_error = None;
+    while let Some(result) = running.next().await {
+        match result {
+            Ok(value) => done(value),
+            Err(error) => {
+                failed.store(true, Ordering::Release);
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// A regular staging file opened before restrictive metadata is applied.

@@ -1535,6 +1535,75 @@ fn bare_regular_omits_optional_fields_in_json() {
 
 #[cfg(unix)]
 #[test]
+fn the_first_link_of_a_chain_is_found_and_only_a_missing_path_is_passed_over() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let at = |name: &str| root.path().join(name);
+    std::fs::write(at("file"), b"payload").unwrap();
+    std::os::unix::fs::symlink("nowhere", at("link")).unwrap();
+    std::os::unix::fs::symlink(at("file"), at("second")).unwrap();
+    // Nothing can lie below a file, so this path cannot be inspected.
+    let first = |names: &[&str]| {
+        let paths = names.iter().map(|name| at(name)).collect();
+        futures_lite::future::block_on(first_link_or_reparse(paths)).map_err(|error| error.kind())
+    };
+    assert_eq!(first(&[]), Ok(None));
+    assert_eq!(first(&["file", "missing"]), Ok(None));
+    assert_eq!(first(&["missing", "link", "second"]), Ok(Some(at("link"))));
+    assert_eq!(first(&["link", "file/below"]), Ok(Some(at("link"))));
+    assert_eq!(
+        first(&["file/below", "link"]),
+        Err(io::ErrorKind::NotADirectory)
+    );
+}
+
+#[test]
+fn syncs_side_by_side_are_bounded_and_ordered_and_end_before_an_error_returns() {
+    // (jobs, the ones that fail): job 25 fails after job 30 in time, and before it in order.
+    let cases: [(usize, &[usize]); 5] =
+        [(0, &[]), (5, &[]), (100, &[]), (100, &[30, 25]), (1, &[0])];
+    for (count, failing) in cases {
+        let (started, running) = (AtomicU64::new(0), AtomicU64::new(0));
+        let most = AtomicU64::new(0);
+        let mut done = Vec::new();
+        let result = futures_lite::future::block_on(sync_side_by_side(
+            count,
+            |index| {
+                let (started, running, most) = (&started, &running, &most);
+                Box::pin(async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    // The first of every sixteen takes longest.
+                    for _ in 0..(20 - index % PACKED_SYNC_CONCURRENCY) {
+                        futures_lite::future::yield_now().await;
+                    }
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    if failing.contains(&index) {
+                        Err(index)
+                    } else {
+                        Ok(index)
+                    }
+                })
+            },
+            |index| done.push(index),
+        ));
+        let limit = PACKED_SYNC_CONCURRENCY.min(count);
+        assert_eq!(most.load(Ordering::SeqCst), limit as u64, "{count} jobs");
+        assert_eq!(running.load(Ordering::SeqCst), 0, "{count} jobs");
+        let first = failing.iter().min().copied();
+        assert_eq!(result, first.map_or(Ok(()), Err));
+        let started = usize::try_from(started.load(Ordering::SeqCst)).unwrap();
+        let mut expected: Vec<_> = (0..started).collect();
+        expected.retain(|index| !failing.contains(index));
+        assert_eq!(done, expected);
+        // After an error only those that ran next to it.
+        let bound = first.map_or(count, |first| count.min(first + PACKED_SYNC_CONCURRENCY));
+        assert_eq!(started, bound, "{count} jobs, {failing:?} fail");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn install_staged_regular_file_sync_checks_both_leaves() {
     let root = tempfile::tempdir().expect("temporary directory");
     let out = root.path().join("out.bin");
@@ -1681,11 +1750,12 @@ fn forbidden_blocking_pool_refuses_metadata_helpers_before_touching_the_filesyst
     // A spawn-restricted context hides the public pool handle; the refusal must not depend on it.
     let mut cx = crate::cx::Cx::for_testing().with_blocking_pool_handle(Some(forbidden.handle()));
     cx.runtime_mask = crate::cx::cap::CapMask::none();
-    let (link, class, read, manifest, inode, apply, mkfifo) = {
+    let (link, chain, class, read, manifest, inode, apply, mkfifo) = {
         let _current = crate::cx::Cx::set_current(Some(cx));
         futures_lite::future::block_on(async {
             (
                 path_is_link_or_reparse(&file).await,
+                first_link_or_reparse(vec![file.clone()]).await,
                 classify_path_link(&file).await,
                 read_entry_metadata(&file, &policy).await,
                 capture_directory_metadata_manifest(root.path(), &policy).await,
@@ -1697,6 +1767,10 @@ fn forbidden_blocking_pool_refuses_metadata_helpers_before_touching_the_filesyst
     };
     assert_eq!(
         link.err().map(|error| error.kind()),
+        Some(io::ErrorKind::Unsupported)
+    );
+    assert_eq!(
+        chain.err().map(|error| error.kind()),
         Some(io::ErrorKind::Unsupported)
     );
     assert_eq!(
@@ -1733,6 +1807,8 @@ fn forbidden_blocking_pool_refuses_metadata_helpers_before_touching_the_filesyst
         let _current = crate::cx::Cx::set_current(Some(cx));
         futures_lite::future::block_on(async {
             assert!(matches!(path_is_link_or_reparse(&file).await, Ok(false)));
+            let chain = first_link_or_reparse(vec![file.clone()]).await;
+            assert!(matches!(chain, Ok(None)));
             assert!(read_entry_metadata(&file, &policy).await.is_ok());
             assert!(matches!(inode_key_if_regular(&file).await, Ok(Some(_))));
             assert!(apply_entry_metadata(&file, &wanted).await.is_ok());

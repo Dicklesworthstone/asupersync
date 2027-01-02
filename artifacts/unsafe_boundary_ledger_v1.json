@@ -2215,32 +2215,32 @@
       "operation_locators": [
         {
           "kind": "allow_unsafe_code",
-          "line": 252,
+          "line": 280,
           "pattern": "#[allow(unsafe_code)] // Win32 tag query over an RAII-owned std::fs::File handle."
         },
         {
           "kind": "unsafe_block",
-          "line": 270,
+          "line": 298,
           "pattern": "let queried = unsafe {"
         },
         {
           "kind": "allow_unsafe_code",
-          "line": 3127,
+          "line": 3191,
           "pattern": "#[allow(unsafe_code)] // Stable Win32 file identity query over an RAII-owned std::fs::File."
         },
         {
           "kind": "unsafe_block",
-          "line": 3161,
+          "line": 3225,
           "pattern": "let queried = unsafe {"
         },
         {
           "kind": "allow_unsafe_code",
-          "line": 3435,
+          "line": 3499,
           "pattern": "#[allow(unsafe_code)] // Win32 metadata update through an RAII-owned file handle."
         },
         {
           "kind": "unsafe_block",
-          "line": 3457,
+          "line": 3521,
           "pattern": "if unsafe {"
         }
       ]

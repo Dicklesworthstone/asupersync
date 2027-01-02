@@ -115,8 +115,8 @@ use crate::net::atp::transport_common::metadata::{
     DeferredParentSyncs, DirectoryMetadataEntry, DirectoryMetadataManifest, EntryMetadata,
     FileKind, HardlinkIdentity, MetadataApplyReport, PathLinkKind, StagedFileSync,
     SyncedStagedFile, classify_path_link, classify_path_link_sync, commit_hardlink_transactionally,
-    commit_symlink_transactionally, create_directory_tree_durably, inode_key_if_regular_sync,
-    metadata_commitment, path_is_link_or_reparse, read_entry_metadata_sync,
+    commit_symlink_transactionally, create_directory_tree_durably, first_link_or_reparse,
+    inode_key_if_regular_sync, metadata_commitment, read_entry_metadata_sync, sync_side_by_side,
     validate_entry_metadata_for_receive, verify_reused_regular_file, write_sparse_zero_runs,
     write_sparse_zero_runs_sync,
 };
@@ -16252,20 +16252,7 @@ async fn create_receive_staging_guard(
 }
 
 async fn reject_rq_destination_ancestors(path: &Path) -> Result<(), RqError> {
-    for candidate in path.ancestors() {
-        match path_is_link_or_reparse(candidate).await {
-            Ok(true) => {
-                return Err(RqError::Source(format!(
-                    "destination path crosses existing symlink or reparse point: {}",
-                    candidate.display()
-                )));
-            }
-            Ok(false) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(RqError::Io(error)),
-        }
-    }
-    Ok(())
+    reject_existing_symlinks(path.ancestors().map(Path::to_path_buf).collect()).await
 }
 
 // Full, uncached destination check used immediately before filesystem mutation.
@@ -16346,14 +16333,16 @@ async fn reject_destination_symlink_prefix_cached(
 }
 
 async fn reject_existing_symlink(path: &Path) -> Result<(), RqError> {
-    match path_is_link_or_reparse(path).await {
-        Ok(true) => Err(RqError::Source(format!(
+    reject_existing_symlinks(vec![path.to_path_buf()]).await
+}
+
+async fn reject_existing_symlinks(paths: Vec<PathBuf>) -> Result<(), RqError> {
+    match first_link_or_reparse(paths).await.map_err(RqError::Io)? {
+        Some(link) => Err(RqError::Source(format!(
             "destination path crosses existing symlink or reparse point: {}",
-            path.display()
+            link.display()
         ))),
-        Ok(false) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(RqError::Io(err)),
+        None => Ok(()),
     }
 }
 
@@ -16852,6 +16841,28 @@ async fn prepare_rq_entry_metadata_for_commit(
         .await
         .map_err(|error| RqError::Source(error.into_message()))?;
     Ok((after_commit, synced))
+}
+
+/// [`prepare_rq_entry_metadata_for_commit`] for every member of a pack, in the order of
+/// `members`. A disk takes milliseconds for each sync that it does alone, so
+/// [`sync_side_by_side`] runs several at the same time (br-asupersync-bi2462.355).
+async fn prepare_rq_members_for_commit(
+    members: &[PackedMemberWrite],
+) -> Result<Vec<(Option<EntryMetadata>, SyncedStagedFile)>, RqError> {
+    let mut prepared = Vec::with_capacity(members.len());
+    sync_side_by_side(
+        members.len(),
+        |index| {
+            let member = &members[index];
+            erase_send(prepare_rq_entry_metadata_for_commit(
+                &member.write_path,
+                &member.metadata,
+            ))
+        },
+        |member| prepared.push(member),
+    )
+    .await?;
+    Ok(prepared)
 }
 
 #[cfg(all(test, unix))]
@@ -17984,17 +17995,11 @@ async fn verify_and_commit_files(
                         options.sparse_files(),
                     )
                     .await?;
-                    let mut deferred_metadata = Vec::with_capacity(members.len());
-                    let mut synced_members = Vec::with_capacity(members.len());
-                    for member in &members {
-                        let (deferred, synced) = prepare_rq_entry_metadata_for_commit(
-                            &member.write_path,
-                            &member.metadata,
-                        )
-                        .await?;
-                        deferred_metadata.push(deferred);
-                        synced_members.push(synced);
-                    }
+                    let (deferred_metadata, synced_members): (Vec<_>, Vec<_>) =
+                        prepare_rq_members_for_commit(&members)
+                            .await?
+                            .into_iter()
+                            .unzip();
                     for (member, synced) in members.iter().zip(synced_members) {
                         reject_destination_symlink_prefix(&base, &member.out_path).await?;
                         if let Some(parent) = member.out_path.parent() {

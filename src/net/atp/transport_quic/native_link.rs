@@ -76,7 +76,9 @@ use crate::net::atp::protocol::frames::{Frame, FrameType, ProtocolVersion};
 use crate::net::atp::protocol::quic_frames::QuicFrame;
 use crate::net::atp::quic::packet_protection::{AtpPacketProtection, AtpPacketProtectionConfig};
 use crate::net::atp::transport_common::codec::{self, CodecAccept, CodecOffer, EntryCompression};
-use crate::net::atp::transport_common::metadata::{StagedFileSync, SyncedStagedFile};
+use crate::net::atp::transport_common::metadata::{
+    PACKED_SYNC_CONCURRENCY, StagedFileSync, SyncedStagedFile, sync_side_by_side,
+};
 use crate::net::atp::transport_common::mirror::{MirrorGrant, mirror_for_sender};
 use crate::net::atp::transport_common::{
     EntryDigest, EntryMetadata, MetadataApplyReport, MirrorRequest, MirrorSummary,
@@ -11151,6 +11153,7 @@ struct QuicPackedMemberWrite {
     metadata: Option<EntryMetadata>,
 }
 
+#[derive(Debug)]
 struct QuicPackedStagingGuard {
     path: PathBuf,
     staging_root: PathBuf,
@@ -11183,6 +11186,7 @@ impl Drop for QuicPackedStagingGuard {
     }
 }
 
+#[derive(Default)]
 struct QuicPackedBatchWrite {
     reports: Vec<(PathBuf, MetadataApplyReport)>,
     guards: Vec<QuicPackedStagingGuard>,
@@ -11190,12 +11194,45 @@ struct QuicPackedBatchWrite {
     synced_members: Vec<SyncedStagedFile>,
 }
 
+impl QuicPackedBatchWrite {
+    fn append(&mut self, mut part: Self) {
+        self.reports.append(&mut part.reports);
+        self.guards.append(&mut part.guards);
+        self.metadata_deferred.append(&mut part.metadata_deferred);
+        self.synced_members.append(&mut part.synced_members);
+    }
+}
+
+/// Why one part of a pack could not be written, with the guards of the files it made.
+///
+/// A guard removes the staging folder of the whole pack. The other parts may still write
+/// there, and would then fail with a misleading "not found". So the guards stay alive until
+/// every part that has started is done.
+#[derive(Debug)]
+struct QuicPackedPartFailure {
+    error: std::io::Error,
+    guards: Vec<QuicPackedStagingGuard>,
+}
+
+impl From<std::io::Error> for QuicPackedPartFailure {
+    fn from(error: std::io::Error) -> Self {
+        Self {
+            error,
+            guards: Vec::new(),
+        }
+    }
+}
+
 /// One-shot packed-member commit cap (mirrors the RQ tier): above this staged
 /// span the batch falls back to the streaming cursor loop.
 const QUIC_PACKED_MEMBER_BATCH_ONESHOT_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Commit an entire packed small-file batch inside ONE blocking-pool task:
-/// read the verified staged span once, then create/write every member with
+/// The most members that one blocking job writes and syncs. A receive that is dropped ends
+/// after the jobs that have started, so this bounds what they still do.
+const QUIC_PACKED_PART_MAX_MEMBERS: usize = 64;
+
+/// Commit one part of a packed small-file batch inside ONE blocking-pool task:
+/// read its verified staged span once, then create/write every member with
 /// raw `std::fs`. The serial async loop pays several pool round-trips per
 /// tiny file — the dispatch-overhead commit tail that MATRIX-211 eliminated
 /// on the RQ tier.
@@ -11204,13 +11241,15 @@ fn write_quic_packed_member_batch_oneshot(
     members: Vec<QuicPackedMemberWrite>,
     span_len: usize,
     sparse_files: bool,
-) -> std::io::Result<QuicPackedBatchWrite> {
-    use std::io::{Read as _, Write as _};
+) -> Result<QuicPackedBatchWrite, QuicPackedPartFailure> {
+    use std::io::{Read as _, Seek as _, Write as _};
 
     let staging_root = staging_path
         .parent()
         .ok_or_else(|| std::io::Error::other("packed staging path has no parent"))?
         .to_path_buf();
+    let span_start = members.iter().map(|member| member.offset).min();
+    let span_start = span_start.unwrap_or(0);
     let mut reports = Vec::new();
     let mut guards = Vec::with_capacity(members.len());
     let mut metadata_deferred = Vec::with_capacity(members.len());
@@ -11218,10 +11257,12 @@ fn write_quic_packed_member_batch_oneshot(
     let operation = (|| -> std::io::Result<()> {
         let mut staged = vec![0u8; span_len];
         let mut source = std::fs::File::open(&staging_path)?;
+        source.seek(std::io::SeekFrom::Start(span_start))?;
         source.read_exact(&mut staged)?;
+        drop(source);
 
         for member in &members {
-            let start = usize::try_from(member.offset)
+            let start = usize::try_from(member.offset - span_start)
                 .map_err(|_| std::io::Error::other("packed member offset exceeds span"))?;
             let len = usize::try_from(member.len)
                 .map_err(|_| std::io::Error::other("packed member length exceeds span"))?;
@@ -11233,8 +11274,10 @@ fn write_quic_packed_member_batch_oneshot(
                 .write(true)
                 .create_new(true)
                 .open(&member.staging_path)?;
-            let guard =
-                QuicPackedStagingGuard::new(member.staging_path.clone(), staging_root.clone());
+            guards.push(QuicPackedStagingGuard::new(
+                member.staging_path.clone(),
+                staging_root.clone(),
+            ));
             if sparse_files {
                 out.set_len(member.len)?;
                 crate::net::atp::transport_common::metadata::write_sparse_zero_runs_sync(
@@ -11261,13 +11304,11 @@ fn write_quic_packed_member_batch_oneshot(
             synced_members
                 .push(StagedFileSync::from_file(member.staging_path.clone(), out)?.sync_sync()?);
             metadata_deferred.push(deferred);
-            guards.push(guard);
         }
         Ok(())
     })();
     if let Err(error) = operation {
-        drop(guards);
-        return Err(error);
+        return Err(QuicPackedPartFailure { error, guards });
     }
     Ok(QuicPackedBatchWrite {
         reports,
@@ -11281,7 +11322,7 @@ fn write_quic_packed_member_batch_streaming(
     staging_path: PathBuf,
     members: Vec<QuicPackedMemberWrite>,
     sparse_files: bool,
-) -> std::io::Result<QuicPackedBatchWrite> {
+) -> Result<QuicPackedBatchWrite, QuicPackedPartFailure> {
     use std::io::{Read as _, Seek as _, Write as _};
 
     let staging_root = staging_path
@@ -11300,8 +11341,10 @@ fn write_quic_packed_member_batch_streaming(
                 .write(true)
                 .create_new(true)
                 .open(&member.staging_path)?;
-            let guard =
-                QuicPackedStagingGuard::new(member.staging_path.clone(), staging_root.clone());
+            guards.push(QuicPackedStagingGuard::new(
+                member.staging_path.clone(),
+                staging_root.clone(),
+            ));
             let copied = if sparse_files {
                 out.set_len(member.len)?;
                 let mut remaining = member.len;
@@ -11352,13 +11395,11 @@ fn write_quic_packed_member_batch_streaming(
             synced_members
                 .push(StagedFileSync::from_file(member.staging_path.clone(), out)?.sync_sync()?);
             metadata_deferred.push(deferred);
-            guards.push(guard);
         }
         Ok(())
     })();
     if let Err(error) = operation {
-        drop(guards);
-        return Err(error);
+        return Err(QuicPackedPartFailure { error, guards });
     }
     Ok(QuicPackedBatchWrite {
         reports,
@@ -11425,57 +11466,132 @@ fn quic_packed_batches_sync_restrictive_members_before_publication() {
     }
 }
 
+/// How many bytes of the pack lie between the first and the last byte of `members`.
+fn quic_packed_span_len(members: &[QuicPackedMemberWrite]) -> u64 {
+    let start = members.iter().map(|member| member.offset).min();
+    let end = members
+        .iter()
+        .map(|member| member.offset.saturating_add(member.len))
+        .max();
+    end.unwrap_or(0) - start.unwrap_or(0)
+}
+
 /// Split a verified staged pack into guarded member staging files.
+///
+/// Each member is on the disk before this returns, and a disk takes milliseconds for each sync
+/// that it does alone. So the pack is cut into parts, and [`sync_side_by_side`] writes and
+/// syncs several of them at the same time (br-asupersync-bi2462.355). The result has the order
+/// of `members`. After an error the files are removed when no part runs any more.
 async fn write_quic_packed_member_batch(
     staging_path: &Path,
     members: &[QuicPackedMemberWrite],
     sparse_files: bool,
 ) -> Result<QuicPackedBatchWrite, QuicTransportError> {
-    let span_end = members
-        .iter()
-        .map(|member| member.offset.saturating_add(member.len))
-        .max()
-        .unwrap_or(0);
-    if members.len() > 1
-        && span_end <= QUIC_PACKED_MEMBER_BATCH_ONESHOT_MAX_BYTES
-        && let Ok(span_len) = usize::try_from(span_end)
-    {
-        let staging = staging_path.to_path_buf();
-        let batch = members
-            .iter()
-            .map(|member| QuicPackedMemberWrite {
-                offset: member.offset,
-                len: member.len,
-                staging_path: member.staging_path.clone(),
-                out_path: member.out_path.clone(),
-                metadata: member.metadata.clone(),
+    let oneshot = members.len() > 1
+        && quic_packed_span_len(members) <= QUIC_PACKED_MEMBER_BATCH_ONESHOT_MAX_BYTES;
+    let part_len = members
+        .len()
+        .div_ceil(PACKED_SYNC_CONCURRENCY)
+        .clamp(1, QUIC_PACKED_PART_MAX_MEMBERS);
+    let mut batch = QuicPackedBatchWrite::default();
+    let written = sync_side_by_side(
+        members.len().div_ceil(part_len),
+        |index| {
+            let start = index * part_len;
+            let end = members.len().min(start + part_len);
+            let part = members[start..end]
+                .iter()
+                .map(|member| QuicPackedMemberWrite {
+                    offset: member.offset,
+                    len: member.len,
+                    staging_path: member.staging_path.clone(),
+                    out_path: member.out_path.clone(),
+                    metadata: member.metadata.clone(),
+                })
+                .collect::<Vec<_>>();
+            let staging = staging_path.to_path_buf();
+            erase_send(async move {
+                crate::runtime::spawn_blocking_io(move || {
+                    Ok(match usize::try_from(quic_packed_span_len(&part)) {
+                        Ok(span_len) if oneshot => write_quic_packed_member_batch_oneshot(
+                            staging,
+                            part,
+                            span_len,
+                            sparse_files,
+                        ),
+                        _ => write_quic_packed_member_batch_streaming(staging, part, sparse_files),
+                    })
+                })
+                .await?
             })
-            .collect::<Vec<_>>();
-        let staging_display = staging_path.display().to_string();
-        return crate::runtime::spawn_blocking_io(move || {
-            write_quic_packed_member_batch_oneshot(staging, batch, span_len, sparse_files)
-        })
-        .await
-        .map_err(|err| QuicTransportError::Source(format!("{staging_display}: {err}")));
+        },
+        |part| batch.append(part),
+    )
+    .await;
+    if let Err(QuicPackedPartFailure { error, guards }) = written {
+        drop(guards);
+        return Err(QuicTransportError::Source(format!(
+            "{}: {error}",
+            staging_path.display()
+        )));
     }
+    Ok(batch)
+}
 
-    let staging = staging_path.to_path_buf();
-    let batch = members
-        .iter()
-        .map(|member| QuicPackedMemberWrite {
-            offset: member.offset,
-            len: member.len,
-            staging_path: member.staging_path.clone(),
-            out_path: member.out_path.clone(),
-            metadata: member.metadata.clone(),
-        })
-        .collect::<Vec<_>>();
-    let staging_display = staging_path.display().to_string();
-    crate::runtime::spawn_blocking_io(move || {
-        write_quic_packed_member_batch_streaming(staging, batch, sparse_files)
-    })
-    .await
-    .map_err(|err| QuicTransportError::Source(format!("{staging_display}: {err}")))
+#[cfg(all(test, unix))]
+#[test]
+fn a_quic_pack_written_in_parts_keeps_its_order_and_cleans_up_after_an_error() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    // The last one takes more parts than run at the same time.
+    for count in [1, 2, 40, 1_100] {
+        let cases = [None, Some(0), Some(count / 2), Some(count - 1)];
+        // With one file the last three are the same case, so the folder is named by its turn.
+        for (turn, fail_at) in cases.into_iter().enumerate() {
+            let staging = root.path().join(format!("staging-{count}-{turn}"));
+            std::fs::create_dir(&staging).unwrap();
+            let pack = staging.join("pack");
+            let texts: Vec<String> = (0..count).map(|index| format!("text {index}\n")).collect();
+            std::fs::write(&pack, texts.concat()).unwrap();
+            let mut offset = 0;
+            let members: Vec<_> = texts
+                .iter()
+                .enumerate()
+                .map(|(index, text)| {
+                    let len = text.len() as u64;
+                    offset += len;
+                    QuicPackedMemberWrite {
+                        offset: offset - len,
+                        len,
+                        staging_path: staging.join(format!("member-{index}")),
+                        out_path: root.path().join(format!("out-{index}")),
+                        metadata: None,
+                    }
+                })
+                .collect();
+            if let Some(index) = fail_at {
+                std::fs::write(&members[index].staging_path, b"in the way").unwrap();
+            }
+            let written = futures_lite::future::block_on(write_quic_packed_member_batch(
+                &pack, &members, false,
+            ));
+            if fail_at.is_some() {
+                let error = written.err().expect("a member could not be created");
+                assert!(error.to_string().contains("File exists"), "{error}");
+                // Nothing was made for a single one, and the folder belongs to the receive then.
+                let cleaned = count == 1 || !staging.exists();
+                assert!(cleaned, "{count} files, {fail_at:?} in the way");
+                continue;
+            }
+            let batch = written.expect("nothing is in the way");
+            assert_eq!(batch.guards.len(), count);
+            assert_eq!(batch.metadata_deferred, vec![false; count]);
+            assert_eq!(batch.synced_members.len(), count);
+            for ((member, guard), text) in members.iter().zip(&batch.guards).zip(&texts) {
+                assert_eq!(guard.path, member.staging_path);
+                assert_eq!(&std::fs::read_to_string(&guard.path).unwrap(), text);
+            }
+        }
+    }
 }
 
 /// Verify each packed member's SHA-256 against the staged pack and append the

@@ -122,8 +122,9 @@ use crate::net::atp::transport_common::metadata::read_entry_metadata;
 use crate::net::atp::transport_common::metadata::refuse_if_blocking_forbidden;
 use crate::net::atp::transport_common::metadata::{
     DeferredParentSyncs, HardlinkIdentity, commit_hardlink_transactionally,
-    commit_symlink_transactionally, create_directory_tree_durably, path_is_link_or_reparse,
-    validate_entry_metadata_for_receive, validate_symlink_metadata_for_receive,
+    commit_symlink_transactionally, create_directory_tree_durably, first_link_or_reparse,
+    path_is_link_or_reparse, validate_entry_metadata_for_receive,
+    validate_symlink_metadata_for_receive,
 };
 #[cfg(test)]
 use crate::net::atp::transport_common::metadata::{
@@ -10938,50 +10939,53 @@ async fn reject_quic_destination_symlink_path(
     // every outer ancestor on each mutation too: otherwise replacing dest_dir
     // with a junction after the one-time prepare pass makes `base` appear to be
     // a normal directory reached through an escaped namespace.
-    for ancestor in base
+    //
+    // macOS lays out /tmp, /var and /etc as symlinks into /private; they are
+    // the operating system's own namespace, not an escape route a peer could
+    // plant (br-asupersync-bi2462.21.3).
+    let mut chain: Vec<PathBuf> = base
         .ancestors()
         .skip(1)
-        .filter(|path| !path.as_os_str().is_empty())
-    {
-        if is_os_symlinked_mount_point(ancestor) {
-            // macOS lays out /tmp, /var and /etc as symlinks into /private;
-            // they are the operating system's own namespace, not an escape
-            // route a peer could plant (br-asupersync-bi2462.21.3).
-            continue;
-        }
-        reject_quic_existing_symlink(ancestor).await?;
-    }
+        .filter(|path| !path.as_os_str().is_empty() && !is_os_symlinked_mount_point(path))
+        .map(Path::to_path_buf)
+        .collect();
 
     let components = rel.components().collect::<Vec<_>>();
     let mut current = base.to_path_buf();
     if include_leaf || !components.is_empty() {
-        reject_quic_existing_symlink(&current).await?;
+        chain.push(current.clone());
     }
     let component_count = components.len();
+    let mut unsafe_component = None;
     for (index, component) in components.into_iter().enumerate() {
         let Component::Normal(component) = component else {
-            return Err(QuicTransportError::Source(format!(
+            unsafe_component = Some(QuicTransportError::Source(format!(
                 "unsafe destination component in {}",
                 out_path.display()
             )));
+            break;
         };
         current.push(component);
         if include_leaf || index + 1 < component_count {
-            reject_quic_existing_symlink(&current).await?;
+            chain.push(current.clone());
         }
     }
-    Ok(())
+    // A link before the unsafe component is reported first.
+    reject_quic_existing_symlinks(chain).await?;
+    unsafe_component.map_or(Ok(()), Err)
 }
 
 async fn reject_quic_existing_symlink(path: &Path) -> Result<(), QuicTransportError> {
-    match path_is_link_or_reparse(path).await {
-        Ok(true) => Err(QuicTransportError::Source(format!(
+    reject_quic_existing_symlinks(vec![path.to_path_buf()]).await
+}
+
+async fn reject_quic_existing_symlinks(paths: Vec<PathBuf>) -> Result<(), QuicTransportError> {
+    match first_link_or_reparse(paths).await? {
+        Some(link) => Err(QuicTransportError::Source(format!(
             "destination path crosses existing symlink or reparse point: {}",
-            path.display()
+            link.display()
         ))),
-        Ok(false) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
+        None => Ok(()),
     }
 }
 
