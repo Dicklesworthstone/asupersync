@@ -4865,12 +4865,8 @@ fn rq_uncached_commit_guard_rejects_prefix_created_after_cached_plan() {
     std::fs::create_dir_all(&base).expect("create destination base");
     let out_path = base.join("late/payload.txt");
     let mut verified = BTreeSet::new();
-    futures_lite::future::block_on(reject_destination_symlink_prefix_cached(
-        &base,
-        &out_path,
-        &mut verified,
-    ))
-    .expect("missing prefix passes planning check");
+    reject_destination_symlink_prefix_cached(&base, &out_path, &mut verified)
+        .expect("missing prefix passes planning check");
 
     std::os::unix::fs::symlink(outside.path(), base.join("late"))
         .expect("replace missing prefix with symlink");
@@ -4972,6 +4968,179 @@ fn rq_commit_rejects_existing_destination_symlink_prefix() {
         !outside.path().join("payload.txt").exists(),
         "RQ commit must not follow a destination symlink outside dest_dir"
     );
+}
+
+/// br-asupersync-bi2462.355: every blocking job is a hand-off to another thread and back, and the
+/// receiver made about a dozen of them for each small file of a pack.
+#[cfg(unix)]
+#[test]
+fn an_rq_pack_of_small_files_takes_far_fewer_blocking_jobs_than_files() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const FILES: usize = 400;
+    let dest = canon_tempdir();
+    let files: Vec<(String, Vec<u8>)> = (0..FILES)
+        .map(|index| {
+            let name = format!("dir{}/{index:03}.txt", index % 4);
+            (name, format!("file {index}\n").into_bytes())
+        })
+        .collect();
+    let pack: Vec<u8> = files.iter().flat_map(|(_, bytes)| bytes.clone()).collect();
+    let digests: Vec<_> = files
+        .iter()
+        .map(|(name, bytes)| digest_for_bytes(name, bytes))
+        .collect();
+    let mut offset = 0;
+    let members = digests
+        .iter()
+        .map(|digest| {
+            offset += digest.size;
+            PackedMember {
+                rel_path: digest.rel_path.clone(),
+                offset: offset - digest.size,
+                len: digest.size,
+                sha256_hex: hex_encode(&digest.content_sha256),
+            }
+        })
+        .collect();
+    let metadata = EntryMetadata {
+        unix_mode: Some(0o640),
+        ..EntryMetadata::default()
+    };
+    let named: Vec<_> = files
+        .iter()
+        .map(|(name, _)| (name.as_str(), &metadata))
+        .collect();
+    let manifest = TransferManifest {
+        transfer_id: "rq-pack-jobs".to_string(),
+        root_name: "tree".to_string(),
+        is_directory: true,
+        total_bytes: pack.len() as u64,
+        merkle_root_hex: flat_merkle_root_from_digests(&digests),
+        metadata: Some(RqMetadataManifest {
+            version: RQ_METADATA_MANIFEST_VERSION,
+            commitment_hex: rq_metadata_commitment(&named),
+            entries: named
+                .iter()
+                .map(|(name, metadata)| RqMetadataEntry {
+                    rel_path: (*name).to_string(),
+                    metadata: (*metadata).clone(),
+                })
+                .collect(),
+            directories: None,
+        }),
+        delta_manifest: None,
+        entries: vec![ManifestEntry {
+            index: 0,
+            rel_path: ".atp-pack-0".to_string(),
+            size: pack.len() as u64,
+            sha256_hex: hex_encode(&Sha256::digest(&pack)),
+            members,
+            fragment: None,
+        }],
+    };
+    let staging = dest.path().join("staging");
+    std::fs::create_dir(&staging).unwrap();
+    std::fs::write(staging.join("0"), &pack).unwrap();
+    let mut decoders = [complete_staged_decoder(
+        &manifest.entries[0],
+        &manifest.transfer_id,
+        staging.join("0"),
+    )];
+
+    let pool = crate::runtime::BlockingPool::new(0, 32);
+    let cx = Cx::for_testing().with_blocking_pool_handle(Some(pool.handle()));
+    let receipt = {
+        let _current = Cx::set_current(Some(cx));
+        futures_lite::future::block_on(verify_and_commit(
+            &manifest,
+            &mut decoders,
+            dest.path(),
+            0,
+            0,
+            &BTreeMap::new(),
+            &CompletionDigestIndex::default(),
+        ))
+        .expect("publish the pack")
+    };
+    let jobs = pool.handle().submitted_jobs();
+    assert!(receipt.committed, "{:?}", receipt.reason);
+    let expected: Vec<_> = files
+        .iter()
+        .map(|(name, _)| dest.path().join("tree").join(name))
+        .collect();
+    assert_eq!(
+        receipt.committed_paths,
+        expected
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>(),
+        "in the order of the manifest"
+    );
+    for (path, (_, bytes)) in expected.iter().zip(&files) {
+        assert_eq!(&std::fs::read(path).unwrap(), bytes);
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o640, "{}", path.display());
+    }
+    println!("PACK505 rq {jobs} blocking jobs for {FILES} files");
+    assert!(
+        jobs < FILES as u64 / 4,
+        "{jobs} blocking jobs for {FILES} files"
+    );
+}
+
+/// One read takes in as many members as its buffer holds, and a member that does not follow the
+/// one before it starts anew.
+#[test]
+fn members_of_an_rq_pack_are_hashed_from_any_buffer_in_any_order() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let pack = temp.path().join("pack");
+    // The two dashes belong to nobody.
+    std::fs::write(&pack, b"alphabeta--gamma").unwrap();
+    let member = |rel_path: &str, offset, text: &str| PackedMember {
+        rel_path: rel_path.to_string(),
+        offset,
+        len: text.len() as u64,
+        sha256_hex: hex_encode(&Sha256::digest(text)),
+    };
+    let (a, b) = (member("a", 0, "alpha"), member("b", 5, "beta"));
+    let (empty, c) = (member("empty", 9, ""), member("c", 11, "gamma"));
+    let mut wrong = b.clone();
+    wrong.sha256_hex.clone_from(&a.sha256_hex);
+    let hash = |members: &[PackedMember], size: usize| {
+        let (mut digests, mut files) = (Vec::new(), 0);
+        let mut buffer = vec![0; size];
+        let right = futures_lite::future::block_on(hash_packed_members_streaming(
+            &pack,
+            members,
+            &mut digests,
+            &mut files,
+            &mut buffer,
+        ))?;
+        assert_eq!(files, members.len() as u64);
+        let hashes: Vec<_> = digests
+            .iter()
+            .map(|digest| hex_encode(&digest.content_sha256))
+            .collect();
+        Ok::<_, RqError>((right, hashes))
+    };
+    let in_order = [a.clone(), b.clone(), empty.clone(), c.clone()];
+    let backwards = [c.clone(), empty, b.clone(), a.clone()];
+    for size in [1, 3, 5, 64] {
+        for members in [&in_order, &backwards] {
+            let expected: Vec<_> = members
+                .iter()
+                .map(|member| member.sha256_hex.clone())
+                .collect();
+            assert_eq!(hash(members, size).unwrap(), (true, expected), "{size}");
+        }
+        let (right, _) = hash(&[a.clone(), wrong.clone(), c.clone()], size).unwrap();
+        assert!(!right, "a wrong hash with a buffer of {size}");
+        let mut beyond = c.clone();
+        beyond.len += 1;
+        let error = hash(&[a.clone(), beyond], size).expect_err("the pack ends before");
+        assert!(error.to_string().contains("short read"), "{error}");
+    }
 }
 
 #[test]

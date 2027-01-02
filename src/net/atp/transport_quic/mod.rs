@@ -10927,6 +10927,32 @@ async fn reject_quic_destination_symlink_path(
     out_path: &Path,
     include_leaf: bool,
 ) -> Result<(), QuicTransportError> {
+    let (chain, unsafe_component) = quic_destination_symlink_chain(base, out_path, include_leaf)?;
+    // A link before the unsafe component is reported first.
+    reject_quic_existing_symlinks(chain).await?;
+    unsafe_component.map_or(Ok(()), Err)
+}
+
+/// [`reject_quic_destination_symlink_prefix`] for a caller that is on a blocking thread already.
+#[cfg(feature = "tls")]
+fn reject_quic_destination_symlink_prefix_sync(
+    base: &Path,
+    out_path: &Path,
+) -> Result<(), QuicTransportError> {
+    use crate::net::atp::transport_common::metadata::first_link_or_reparse_sync;
+
+    let (chain, unsafe_component) = quic_destination_symlink_chain(base, out_path, true)?;
+    refuse_quic_symlink(first_link_or_reparse_sync(chain)?)?;
+    unsafe_component.map_or(Ok(()), Err)
+}
+
+/// The paths on which a link would lead a write to `out_path` out of its destination, and the
+/// error for the first component that is not a plain name. The paths end before that one.
+fn quic_destination_symlink_chain(
+    base: &Path,
+    out_path: &Path,
+    include_leaf: bool,
+) -> Result<(Vec<PathBuf>, Option<QuicTransportError>), QuicTransportError> {
     let rel = out_path.strip_prefix(base).map_err(|_| {
         QuicTransportError::Source(format!(
             "destination path {} is outside safe base {}",
@@ -10970,9 +10996,7 @@ async fn reject_quic_destination_symlink_path(
             chain.push(current.clone());
         }
     }
-    // A link before the unsafe component is reported first.
-    reject_quic_existing_symlinks(chain).await?;
-    unsafe_component.map_or(Ok(()), Err)
+    Ok((chain, unsafe_component))
 }
 
 async fn reject_quic_existing_symlink(path: &Path) -> Result<(), QuicTransportError> {
@@ -10980,7 +11004,11 @@ async fn reject_quic_existing_symlink(path: &Path) -> Result<(), QuicTransportEr
 }
 
 async fn reject_quic_existing_symlinks(paths: Vec<PathBuf>) -> Result<(), QuicTransportError> {
-    match first_link_or_reparse(paths).await? {
+    refuse_quic_symlink(first_link_or_reparse(paths).await?)
+}
+
+fn refuse_quic_symlink(found: Option<PathBuf>) -> Result<(), QuicTransportError> {
+    match found {
         Some(link) => Err(QuicTransportError::Source(format!(
             "destination path crosses existing symlink or reparse point: {}",
             link.display()

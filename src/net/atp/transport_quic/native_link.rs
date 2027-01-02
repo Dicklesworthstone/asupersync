@@ -77,7 +77,8 @@ use crate::net::atp::protocol::quic_frames::QuicFrame;
 use crate::net::atp::quic::packet_protection::{AtpPacketProtection, AtpPacketProtectionConfig};
 use crate::net::atp::transport_common::codec::{self, CodecAccept, CodecOffer, EntryCompression};
 use crate::net::atp::transport_common::metadata::{
-    PACKED_SYNC_CONCURRENCY, StagedFileSync, SyncedStagedFile, sync_side_by_side,
+    DeferredParentSyncs, PUBLISH_BATCH, StagedFileSync, SyncedStagedFile, packed_part_len,
+    publish_synced_files, sync_side_by_side,
 };
 use crate::net::atp::transport_common::mirror::{MirrorGrant, mirror_for_sender};
 use crate::net::atp::transport_common::{
@@ -194,8 +195,8 @@ const LOCAL_WORK_KEEP_ALIVE_CADENCE: Duration = Duration::from_millis(200);
 /// for [`SOURCE_STREAM_PTO`] sends again whatever is in flight.
 const LOCAL_WORK_ACK_CADENCE: Duration = Duration::from_millis(20);
 
-/// Rate limiter for [`keep_peer_alive_during_local_work`]: at most one
-/// keep-alive per cadence, measured from the previous emission.
+/// Rate limiter for [`keep_peer_alive_while`]: at most one keep-alive per
+/// cadence, measured from the previous emission.
 struct LocalWorkKeepAlive {
     last: Instant,
 }
@@ -214,24 +215,6 @@ impl LocalWorkKeepAlive {
         self.last = now;
         true
     }
-}
-
-/// Called from long local work loops on the receiver. When a keep-alive is
-/// due, drain whatever the socket already holds without waiting (so the
-/// sender's outstanding frames get acknowledged and its stall retransmits
-/// stop), then flush: the ACK frames plus a keep-alive PING prove liveness.
-/// Returns whether a keep-alive was emitted.
-async fn keep_peer_alive_during_local_work(
-    cx: &Cx,
-    link: &mut QuicLink,
-    control: &mut NativeQuicFrameTransport,
-    cadence: &mut LocalWorkKeepAlive,
-) -> Result<bool, QuicTransportError> {
-    if !cadence.due(Instant::now(), LOCAL_WORK_KEEP_ALIVE_CADENCE) {
-        return Ok(false);
-    }
-    emit_keep_alive(cx, link, control).await?;
-    Ok(true)
 }
 
 /// One keep-alive emission: drain whatever the socket already holds without
@@ -11227,10 +11210,6 @@ impl From<std::io::Error> for QuicPackedPartFailure {
 /// span the batch falls back to the streaming cursor loop.
 const QUIC_PACKED_MEMBER_BATCH_ONESHOT_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
-/// The most members that one blocking job writes and syncs. A receive that is dropped ends
-/// after the jobs that have started, so this bounds what they still do.
-const QUIC_PACKED_PART_MAX_MEMBERS: usize = 64;
-
 /// Commit one part of a packed small-file batch inside ONE blocking-pool task:
 /// read its verified staged span once, then create/write every member with
 /// raw `std::fs`. The serial async loop pays several pool round-trips per
@@ -11489,10 +11468,7 @@ async fn write_quic_packed_member_batch(
 ) -> Result<QuicPackedBatchWrite, QuicTransportError> {
     let oneshot = members.len() > 1
         && quic_packed_span_len(members) <= QUIC_PACKED_MEMBER_BATCH_ONESHOT_MAX_BYTES;
-    let part_len = members
-        .len()
-        .div_ceil(PACKED_SYNC_CONCURRENCY)
-        .clamp(1, QUIC_PACKED_PART_MAX_MEMBERS);
+    let part_len = packed_part_len(members.len());
     let mut batch = QuicPackedBatchWrite::default();
     let written = sync_side_by_side(
         members.len().div_ceil(part_len),
@@ -11536,6 +11512,81 @@ async fn write_quic_packed_member_batch(
         )));
     }
     Ok(batch)
+}
+
+/// Where the members of a pack are staged and where they go. No way there may cross a link.
+///
+/// This check comes before the first write and authorizes none: another one runs right before
+/// each member gets its name. All members share one blocking job (br-asupersync-bi2462.355).
+async fn plan_quic_packed_members(
+    cx: &Cx,
+    base: &Path,
+    entry: &super::ManifestEntry,
+    pack_path: &Path,
+) -> Result<Vec<QuicPackedMemberWrite>, QuicTransportError> {
+    let mut writes = Vec::with_capacity(entry.members.len());
+    for (member_index, member) in entry.members.iter().enumerate() {
+        receiver_member_path_delay_for_testing(cx).await;
+        writes.push(QuicPackedMemberWrite {
+            offset: member.offset,
+            len: member.len,
+            staging_path: pack_path
+                .with_file_name(format!("member-{}-{member_index}", entry.index)),
+            out_path: super::quic_join_relative(base, &member.rel_path)?,
+            metadata: member.metadata.clone(),
+        });
+    }
+    let base = base.to_path_buf();
+    let out_paths: Vec<_> = writes.iter().map(|write| write.out_path.clone()).collect();
+    crate::runtime::spawn_blocking_io(move || {
+        Ok(out_paths.iter().try_for_each(|out_path| {
+            super::reject_quic_destination_symlink_prefix_sync(&base, out_path)
+        }))
+    })
+    .await??;
+    Ok(writes)
+}
+
+/// Gives the members of a pack that `batch` wrote their names at the destination, in their order.
+/// Takes them from `batch`, and disarms the guards of those that have their name.
+async fn publish_quic_packed_members(
+    cx: &Cx,
+    base: &Path,
+    members: &[crate::net::atp::transport_tcp::PackedMember],
+    writes: &[QuicPackedMemberWrite],
+    batch: &mut QuicPackedBatchWrite,
+    parent_syncs: &mut DeferredParentSyncs,
+) -> Result<(), QuicTransportError> {
+    let mut synced = std::mem::take(&mut batch.synced_members).into_iter();
+    let mut guards = batch.guards.iter_mut().zip(&batch.metadata_deferred);
+    for (members, writes) in members
+        .chunks(PUBLISH_BATCH)
+        .zip(writes.chunks(PUBLISH_BATCH))
+    {
+        cx.checkpoint().map_err(|_| QuicTransportError::Cancelled)?;
+        let out_paths = writes.iter().map(|write| write.out_path.clone());
+        let files = out_paths
+            .zip(synced.by_ref())
+            .map(|(out_path, synced)| (synced, out_path))
+            .collect();
+        let base = base.to_path_buf();
+        publish_synced_files(
+            files,
+            parent_syncs,
+            move |out_path| super::reject_quic_destination_symlink_prefix_sync(&base, out_path),
+            QuicTransportError::from,
+        )
+        .await?;
+        for ((member, write), (guard, metadata_deferred)) in
+            members.iter().zip(writes).zip(guards.by_ref())
+        {
+            guard.disarm();
+            if *metadata_deferred {
+                super::apply_quic_member_metadata(cx, &write.out_path, member).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -11608,29 +11659,37 @@ async fn hash_quic_packed_members_streaming(
         .map_err(|err| QuicTransportError::Source(format!("{}: {err}", staging_path.display())))?;
     let mut cursor = 0u64;
     let mut members_ok = true;
+    // What was read into `read_buf` and is not hashed yet, from `cursor` on. Every read is a job
+    // on another thread, so one read takes as many small members as fit
+    // (br-asupersync-bi2462.355).
+    let mut ahead = 0..0;
     for member in members {
         if cursor != member.offset {
             file.seek(std::io::SeekFrom::Start(member.offset)).await?;
             cursor = member.offset;
+            ahead = 0..0;
         }
         let mut sha = Sha256::new();
         let mut content_id = crate::atp::object::ContentId::streaming();
         let mut remaining = member.len;
         while remaining > 0 {
-            let want =
-                usize::try_from(remaining.min(read_buf.len() as u64)).unwrap_or(read_buf.len());
-            let n = file.read(&mut read_buf[..want]).await.map_err(|err| {
-                QuicTransportError::Source(format!("{}: {err}", staging_path.display()))
-            })?;
-            if n == 0 {
+            if ahead.is_empty() {
+                ahead = 0..file.read(read_buf).await.map_err(|err| {
+                    QuicTransportError::Source(format!("{}: {err}", staging_path.display()))
+                })?;
+            }
+            if ahead.is_empty() {
                 return Err(QuicTransportError::Source(format!(
                     "{}: short read while verifying packed member {}",
                     staging_path.display(),
                     member.rel_path
                 )));
             }
-            sha.update(&read_buf[..n]);
-            content_id.update(&read_buf[..n]);
+            let n = usize::try_from(remaining).map_or(ahead.len(), |left| left.min(ahead.len()));
+            let bytes = &read_buf[ahead.start..ahead.start + n];
+            sha.update(bytes);
+            content_id.update(bytes);
+            ahead.start += n;
             remaining -= n as u64;
             cursor = cursor.saturating_add(n as u64);
         }
@@ -11844,77 +11903,33 @@ async fn publish_staged_entries(
                 // batch (the staged pack itself is scratch; the staging-dir
                 // guard reclaims it).
                 //
-                // One keep-alive cadence covers the whole packed commit, from
-                // resolving the member paths on. That loop awaits a blocking
-                // symlink check per member: for 2000 members it kept the
+                // The peer is kept alive during all of it, from resolving the
+                // member paths on. For 2000 members that step alone kept the
                 // receiver silent for 10 s on an idle machine and past the
                 // sender's idle budget under load, so the sender gave up on a
                 // transfer the receiver then committed (br-asupersync-r02ssd).
-                let mut member_keep_alive = LocalWorkKeepAlive::new(Instant::now());
-                let mut writes = Vec::with_capacity(entry.members.len());
-                for (member_index, member) in entry.members.iter().enumerate() {
-                    keep_peer_alive_during_local_work(cx, link, control, &mut member_keep_alive)
-                        .await?;
-                    receiver_member_path_delay_for_testing(cx).await;
-                    let member_path = super::quic_join_relative(&base, &member.rel_path)?;
-                    super::reject_quic_destination_symlink_prefix(&base, &member_path).await?;
-                    writes.push(QuicPackedMemberWrite {
-                        offset: member.offset,
-                        len: member.len,
-                        staging_path: staged_entry
-                            .staging_path
-                            .with_file_name(format!("member-{}-{member_index}", entry.index)),
-                        out_path: member_path,
-                        metadata: member.metadata.clone(),
-                    });
-                }
-                let mut batch = keep_peer_alive_while(
-                    cx,
-                    link,
-                    control,
-                    write_quic_packed_member_batch(
-                        &staged_entry.staging_path,
-                        &writes,
-                        options.sparse_files(),
-                    ),
-                )
-                .await?;
+                let staging_path = staged_entry.staging_path.as_path();
+                let write = async {
+                    let writes = plan_quic_packed_members(cx, &base, entry, staging_path).await?;
+                    let sparse_files = options.sparse_files();
+                    let batch =
+                        write_quic_packed_member_batch(staging_path, &writes, sparse_files).await?;
+                    Ok::<_, QuicTransportError>((writes, batch))
+                };
+                let (writes, mut batch) = keep_peer_alive_while(cx, link, control, write).await?;
                 for (path, report) in &batch.reports {
                     super::trace_quic_metadata_skips(cx, path, report);
                 }
-                let mut member_clock = Instant::now();
-                for (member_index, ((member, write), synced)) in entry
-                    .members
-                    .iter()
-                    .zip(&writes)
-                    .zip(batch.synced_members.drain(..))
-                    .enumerate()
-                {
-                    keep_peer_alive_during_local_work(cx, link, control, &mut member_keep_alive)
-                        .await?;
-                    if member_index % 250 == 0 {
-                        quic_rqtrace!(
-                            "receiver: commit_member entry={} index={member_index} of={} since_prev_ms={}",
-                            entry.index,
-                            entry.members.len(),
-                            member_clock.elapsed().as_millis()
-                        );
-                        member_clock = Instant::now();
-                        trace_blocking_roundtrip_probe("commit_member").await;
-                    }
-                    if let Some(parent) = write.out_path.parent() {
-                        parent_syncs.create_dir_all(parent).await?;
-                    }
-                    super::reject_quic_destination_symlink_prefix(&base, &write.out_path).await?;
-                    parent_syncs
-                        .commit_synced_regular_file(synced, &write.out_path)
-                        .await?;
-                    batch.guards[member_index].disarm();
-                    if batch.metadata_deferred[member_index] {
-                        super::apply_quic_member_metadata(cx, &write.out_path, member).await?;
-                    }
-                    committed_paths.push(write.out_path.clone());
-                }
+                let publish = publish_quic_packed_members(
+                    cx,
+                    &base,
+                    &entry.members,
+                    &writes,
+                    &mut batch,
+                    &mut parent_syncs,
+                );
+                keep_peer_alive_while(cx, link, control, publish).await?;
+                committed_paths.extend(writes.into_iter().map(|write| write.out_path));
                 send_and_flush_native_keep_alive(cx, link, control).await?;
                 continue;
             }

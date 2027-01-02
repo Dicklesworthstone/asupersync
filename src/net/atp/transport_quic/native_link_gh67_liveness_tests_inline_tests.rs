@@ -1654,6 +1654,152 @@ async fn assert_source_intake_failure_reaches_the_sender(staging_failure: bool) 
     assert!(!staging_dir.exists(), "owned partial staging is reclaimed");
 }
 
+/// br-asupersync-bi2462.355: every blocking job is a hand-off to another thread and back, and the
+/// receiver made several of them for each small file of a pack.
+#[cfg(unix)]
+#[test]
+fn a_quic_pack_of_small_files_takes_far_fewer_blocking_jobs_than_files() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const FILES: usize = 400;
+    let files: Vec<(String, Vec<u8>)> = (0..FILES)
+        .map(|index| {
+            let name = format!("dir{}/{index:03}.txt", index % 4);
+            (name, format!("file {index}\n").into_bytes())
+        })
+        .collect();
+    let pack: Vec<u8> = files.iter().flat_map(|(_, bytes)| bytes.clone()).collect();
+    let metadata = EntryMetadata {
+        unix_mode: Some(0o640),
+        ..EntryMetadata::default()
+    };
+    let mut manifest = super::super::manifest_from_entries("tree", true, &files);
+    let mut offset = 0;
+    let members = std::mem::take(&mut manifest.entries)
+        .into_iter()
+        .map(|entry| {
+            offset += entry.size;
+            crate::net::atp::transport_tcp::PackedMember {
+                rel_path: entry.rel_path,
+                offset: offset - entry.size,
+                len: entry.size,
+                sha256_hex: entry.sha256_hex,
+                metadata: Some(metadata.clone()),
+            }
+        })
+        .collect();
+    manifest.entries = vec![super::super::ManifestEntry {
+        index: 0,
+        rel_path: ".atp-pack-0".to_string(),
+        size: pack.len() as u64,
+        sha256_hex: hex_encode(&Sha256::digest(&pack)),
+        metadata: None,
+        members,
+    }];
+    manifest.metadata_root_hex = super::super::manifest_metadata_commitment(&manifest);
+
+    let temp = tempfile::tempdir().expect("temporary destination");
+    let dest = temp.path().canonicalize().unwrap();
+    let staging = dest.join("staging");
+    std::fs::create_dir(&staging).unwrap();
+    std::fs::write(staging.join("0"), &pack).unwrap();
+    let mut staged = [QuicStagedEntryReceive::new(
+        staging.join("0"),
+        pack.len() as u64,
+        1,
+    )];
+    staged[0].created = true;
+
+    let pool = crate::runtime::BlockingPool::new(0, 32);
+    let cx = Cx::for_testing().with_blocking_pool_handle(Some(pool.handle()));
+    let _current = Cx::set_current(Some(cx.clone()));
+    let (receipt, paths, jobs) = block_on(async {
+        let config = QuicConfig::default();
+        let (mut client, mut server) = established_loopback_links(&cx, &config).await;
+        let (_, mut control) = opened_control_streams(&cx, &mut client, &mut server).await;
+        let before = pool.handle().submitted_jobs();
+        let (receipt, paths) = publish_staged_entries(
+            &cx,
+            &mut server,
+            &mut control,
+            &dest,
+            &manifest,
+            &mut staged,
+            &config,
+            &QuicReceiveOptions::default(),
+        )
+        .await
+        .expect("publish the pack");
+        (receipt, paths, pool.handle().submitted_jobs() - before)
+    });
+    assert!(receipt.committed, "{:?}", receipt.reason);
+    let expected: Vec<_> = files
+        .iter()
+        .map(|(name, _)| dest.join("tree").join(name))
+        .collect();
+    assert_eq!(paths, expected, "in the order of the manifest");
+    for (path, (_, bytes)) in paths.iter().zip(&files) {
+        assert_eq!(&std::fs::read(path).unwrap(), bytes);
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o640, "{}", path.display());
+    }
+    println!("PACK505 quic {jobs} blocking jobs for {FILES} files");
+    assert!(
+        jobs < FILES as u64 / 4,
+        "{jobs} blocking jobs for {FILES} files"
+    );
+}
+
+/// One read takes in as many members as its buffer holds, and a member that does not follow the
+/// one before it starts anew.
+#[test]
+fn members_of_a_quic_pack_are_hashed_from_any_buffer_in_any_order() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let pack = temp.path().join("pack");
+    // The two dashes belong to nobody.
+    std::fs::write(&pack, b"alphabeta--gamma").unwrap();
+    let member =
+        |rel_path: &str, offset, text: &str| crate::net::atp::transport_tcp::PackedMember {
+            rel_path: rel_path.to_string(),
+            offset,
+            len: text.len() as u64,
+            sha256_hex: hex_encode(&Sha256::digest(text)),
+            metadata: None,
+        };
+    let (a, b) = (member("a", 0, "alpha"), member("b", 5, "beta"));
+    let (empty, c) = (member("empty", 9, ""), member("c", 11, "gamma"));
+    let mut wrong = b.clone();
+    wrong.sha256_hex.clone_from(&a.sha256_hex);
+    let hash = |members: &[crate::net::atp::transport_tcp::PackedMember], size: usize| {
+        let mut digests = Vec::new();
+        let mut buffer = vec![0; size];
+        let hashing = hash_quic_packed_members_streaming(&pack, members, &mut digests, &mut buffer);
+        let right = block_on(hashing)?;
+        let hashes: Vec<_> = digests
+            .iter()
+            .map(|digest| hex_encode(&digest.content_sha256))
+            .collect();
+        Ok::<_, QuicTransportError>((right, hashes))
+    };
+    let in_order = [a.clone(), b.clone(), empty.clone(), c.clone()];
+    let backwards = [c.clone(), empty, b.clone(), a.clone()];
+    for size in [1, 3, 5, 64] {
+        for members in [&in_order, &backwards] {
+            let expected: Vec<_> = members
+                .iter()
+                .map(|member| member.sha256_hex.clone())
+                .collect();
+            assert_eq!(hash(members, size).unwrap(), (true, expected), "{size}");
+        }
+        let (right, _) = hash(&[a.clone(), wrong.clone(), c.clone()], size).unwrap();
+        assert!(!right, "a wrong hash with a buffer of {size}");
+        let mut beyond = c.clone();
+        beyond.len += 1;
+        let error = hash(&[a.clone(), beyond], size).expect_err("the pack ends before");
+        assert!(error.to_string().contains("short read"), "{error}");
+    }
+}
+
 #[test]
 fn a_source_staging_write_failure_reaches_the_sender() {
     block_on(assert_source_intake_failure_reaches_the_sender(true));

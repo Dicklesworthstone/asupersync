@@ -33,6 +33,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -117,18 +118,20 @@ pub fn path_is_link_or_reparse_sync(path: &Path) -> std::io::Result<bool> {
 ///
 /// The error of the first path that cannot be inspected, unless a link comes before it.
 pub(crate) async fn first_link_or_reparse(paths: Vec<PathBuf>) -> io::Result<Option<PathBuf>> {
-    crate::runtime::spawn_blocking_io(move || {
-        for path in paths {
-            match path_is_link_or_reparse_sync(&path) {
-                Ok(true) => return Ok(Some(path)),
-                Ok(false) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+    crate::runtime::spawn_blocking_io(move || first_link_or_reparse_sync(paths)).await
+}
+
+/// [`first_link_or_reparse`] for a caller that is on a blocking thread already.
+pub(crate) fn first_link_or_reparse_sync(paths: Vec<PathBuf>) -> io::Result<Option<PathBuf>> {
+    for path in paths {
+        match path_is_link_or_reparse_sync(&path) {
+            Ok(true) => return Ok(Some(path)),
+            Ok(false) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
-        Ok(None)
-    })
-    .await
+    }
+    Ok(None)
 }
 
 /// Kind of filesystem entry recorded in a manifest.
@@ -1052,6 +1055,17 @@ pub async fn commit_staged_regular_file_transactionally(
 /// (br-asupersync-bi2462.355). Each holds one open file. TCP has the same limit for its batches.
 pub(crate) const PACKED_SYNC_CONCURRENCY: usize = 16;
 
+/// The most members of a pack that one blocking job takes. A receive that is dropped ends after
+/// the jobs that have started, so this bounds what they still do.
+const PACKED_PART_MAX_MEMBERS: usize = 64;
+
+/// How many members each job takes when [`sync_side_by_side`] prepares a pack of `members`.
+pub(crate) fn packed_part_len(members: usize) -> usize {
+    members
+        .div_ceil(PACKED_SYNC_CONCURRENCY)
+        .clamp(1, PACKED_PART_MAX_MEMBERS)
+}
+
 /// Runs `start(0)`, `start(1)` and so on up to `count`, with at most
 /// [`PACKED_SYNC_CONCURRENCY`] at the same time, and hands each result to `done` in that order.
 ///
@@ -1102,7 +1116,7 @@ impl StagedFileSync {
             })
     }
 
-    fn open_sync(path: PathBuf) -> io::Result<Self> {
+    pub(crate) fn open_sync(path: PathBuf) -> io::Result<Self> {
         // Never follow a symlink or block while opening a FIFO.
         if !std::fs::symlink_metadata(&path)?.is_file() {
             return Err(io::Error::new(
@@ -3777,6 +3791,100 @@ impl SyncedStagedFile {
                 out_path.display()
             ))
         })
+    }
+}
+
+/// The most files that a receiver hands to one [`publish_synced_files`]. A receiver that is
+/// cancelled ends after these. On Windows each file comes alone, because there some metadata
+/// follows right after the rename.
+pub(crate) const PUBLISH_BATCH: usize = if cfg!(windows) {
+    1
+} else {
+    PACKED_PART_MAX_MEMBERS
+};
+
+/// Tells the blocking job of a [`publish_synced_files`] that its future is gone.
+#[cfg(not(windows))]
+struct PublishFence(Arc<AtomicBool>);
+
+#[cfg(not(windows))]
+impl Drop for PublishFence {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Gives files that are on the disk their names at the destination, in the order of `files`, and
+/// records the directories to sync in `parent_syncs`.
+///
+/// `check` is the transport's search for links on the way to a destination. It runs before the
+/// directories above a file are created, and once more right before the file gets its name. After
+/// the first error no later file is touched. The ones before it keep their new names.
+///
+/// This is one blocking job. With a job for each check, each directory and each rename, every
+/// small file went to another thread up to seven times (br-asupersync-bi2462.355). When the
+/// future is dropped, no further file gets its name, except for one whose rename has begun.
+/// Windows keeps the steps apart: a read-only destination needs the second attempt of
+/// [`DeferredParentSyncs::commit_synced_regular_file`].
+pub(crate) async fn publish_synced_files<E>(
+    files: Vec<(SyncedStagedFile, PathBuf)>,
+    parent_syncs: &mut DeferredParentSyncs,
+    check: impl Fn(&Path) -> Result<(), E> + Send + Sync + 'static,
+    commit_error: fn(StreamingError) -> E,
+) -> Result<(), E>
+where
+    E: From<io::Error> + Send + 'static,
+{
+    #[cfg(windows)]
+    {
+        let check = Arc::new(check);
+        for (staged, out_path) in files {
+            for before_directories in [true, false] {
+                let (check, path) = (Arc::clone(&check), out_path.clone());
+                crate::runtime::spawn_blocking_io(move || Ok(check(&path))).await??;
+                if before_directories && let Some(parent) = out_path.parent() {
+                    parent_syncs.create_dir_all(parent).await?;
+                }
+            }
+            parent_syncs
+                .commit_synced_regular_file(staged, &out_path)
+                .await
+                .map_err(commit_error)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let _fence = PublishFence(Arc::clone(&dropped));
+        let (directories, published) = crate::runtime::spawn_blocking_io(move || {
+            // Nobody reads this error: its receiver is gone.
+            let go_on = || {
+                if dropped.load(Ordering::Acquire) {
+                    Err(io::Error::from(io::ErrorKind::Interrupted))
+                } else {
+                    Ok(())
+                }
+            };
+            let mut directories = DeferredParentSyncs::default();
+            let published: Result<(), E> = files.into_iter().try_for_each(|(staged, out_path)| {
+                go_on()?;
+                check(&out_path)?;
+                if let Some(parent) = out_path.parent() {
+                    directories.create_dir_all_sync(parent)?;
+                }
+                check(&out_path)?;
+                go_on()?;
+                staged.install_sync(&out_path).map_err(commit_error)?;
+                directories.record(&out_path);
+                Ok(())
+            });
+            Ok((directories, published))
+        })
+        .await?;
+        parent_syncs.merge(directories);
+        published
     }
 }
 

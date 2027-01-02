@@ -140,9 +140,11 @@ artifacts.
   - **ATP over QUIC and RQ: a receiver waits less for its disk with many small files
     (`asupersync-bi2462.355`)**: such files travel in packs, and the receiver saved the files of a
     pack one after the other, each with its own wait for the disk. It now has up to 16 of them on
-    the way at a time. It also looks for links in the path of a file in one step, no longer in one
-    step for each directory. As before, every file is on the disk before it is published, and the
-    files are published in their order.
+    the way at a time. It also hands many files at once to the threads that hash, check and publish
+    them, where before up to a dozen hand-offs came with each file. As before, every file is on the
+    disk before it is published, and the files are published in their order. A receiver that is
+    cancelled stops after the 64 files it is publishing. Over QUIC, a link that somebody puts into
+    the destination during the transfer is now found before folders are created behind it.
   - **ATP over QUIC: a limit in bytes for symbols that wait (`asupersync-bi2462.353`)**: while the
     disk of a receiver stood still, up to 65,536 symbols could wait in memory, whatever their size.
     With symbols of 15 KiB that is almost 1 GB per transfer. Now at most 96 MiB wait, and the sender

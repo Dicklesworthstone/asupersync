@@ -1293,6 +1293,13 @@ impl BlockingPoolHandle {
         self.inner.pending_count.load(Ordering::Relaxed)
     }
 
+    /// How many jobs this pool was given so far. A test counts hand-offs to other threads with it.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn submitted_jobs(&self) -> u64 {
+        // The ids start at one.
+        self.inner.next_task_id.load(Ordering::Relaxed) - 1
+    }
+
     /// Returns the number of active threads.
     #[must_use]
     pub fn active_threads(&self) -> usize {

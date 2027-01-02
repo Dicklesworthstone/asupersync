@@ -106,19 +106,16 @@ use crate::net::atp::transport_common::bandwidth::BandwidthLimiter;
 use crate::net::atp::transport_common::control::{self, ControlError, ControlJoin};
 use crate::net::atp::transport_common::delta::ATP_DELTA_CHUNK_MANIFEST_SCHEMA;
 use crate::net::atp::transport_common::merkle;
-#[cfg(not(unix))]
-use crate::net::atp::transport_common::metadata::apply_entry_metadata;
-#[cfg(unix)]
-use crate::net::atp::transport_common::metadata::apply_entry_metadata_sync;
 use crate::net::atp::transport_common::metadata::refuse_if_blocking_forbidden;
 use crate::net::atp::transport_common::metadata::{
     DeferredParentSyncs, DirectoryMetadataEntry, DirectoryMetadataManifest, EntryMetadata,
-    FileKind, HardlinkIdentity, MetadataApplyReport, PathLinkKind, StagedFileSync,
-    SyncedStagedFile, classify_path_link, classify_path_link_sync, commit_hardlink_transactionally,
-    commit_symlink_transactionally, create_directory_tree_durably, first_link_or_reparse,
-    inode_key_if_regular_sync, metadata_commitment, read_entry_metadata_sync, sync_side_by_side,
-    validate_entry_metadata_for_receive, verify_reused_regular_file, write_sparse_zero_runs,
-    write_sparse_zero_runs_sync,
+    FileKind, HardlinkIdentity, MetadataApplyReport, PUBLISH_BATCH, PathLinkKind, StagedFileSync,
+    SyncedStagedFile, apply_entry_metadata_sync, classify_path_link, classify_path_link_sync,
+    commit_hardlink_transactionally, commit_symlink_transactionally, create_directory_tree_durably,
+    first_link_or_reparse, first_link_or_reparse_sync, inode_key_if_regular_sync,
+    metadata_commitment, packed_part_len, publish_synced_files, read_entry_metadata_sync,
+    sync_side_by_side, validate_entry_metadata_for_receive, verify_reused_regular_file,
+    write_sparse_zero_runs, write_sparse_zero_runs_sync,
 };
 use crate::net::atp::transport_common::mirror::{MirrorGrant, mirror_for_sender, poll_for};
 use crate::net::atp::transport_common::publication;
@@ -16271,36 +16268,39 @@ async fn reject_destination_symlink_path(
     out_path: &Path,
     include_leaf: bool,
 ) -> Result<(), RqError> {
-    let rel = out_path.strip_prefix(base).map_err(|_| {
-        RqError::Source(format!(
-            "destination path {} is outside safe base {}",
-            out_path.display(),
-            base.display()
-        ))
-    })?;
+    let chain = destination_symlink_chain(base, out_path, include_leaf)?;
+    reject_existing_symlinks(chain).await
+}
 
-    for component in rel.components() {
-        let Component::Normal(_) = component else {
-            return Err(RqError::Source(format!(
-                "unsafe destination component in {}",
-                out_path.display()
-            )));
-        };
-    }
-    if include_leaf {
-        reject_rq_destination_ancestors(out_path).await
-    } else if let Some(parent) = out_path.parent() {
-        reject_rq_destination_ancestors(parent).await
-    } else {
-        Ok(())
-    }
+/// [`reject_destination_symlink_prefix`] for a caller that is on a blocking thread already.
+fn reject_destination_symlink_prefix_sync(base: &Path, out_path: &Path) -> Result<(), RqError> {
+    reject_existing_symlinks_sync(destination_symlink_chain(base, out_path, true)?)
+}
+
+/// [`reject_destination_symlink_ancestors`] for a caller that is on a blocking thread already.
+fn reject_destination_symlink_ancestors_sync(base: &Path, out_path: &Path) -> Result<(), RqError> {
+    reject_existing_symlinks_sync(destination_symlink_chain(base, out_path, false)?)
+}
+
+/// The paths on which a link would lead a write to `out_path` out of its destination.
+fn destination_symlink_chain(
+    base: &Path,
+    out_path: &Path,
+    include_leaf: bool,
+) -> Result<Vec<PathBuf>, RqError> {
+    validated_destination_components(base, out_path)?;
+    Ok(out_path
+        .ancestors()
+        .skip(usize::from(!include_leaf))
+        .map(Path::to_path_buf)
+        .collect())
 }
 
 /// Planning-time variant that skips path prefixes already inspected in
 /// `verified`. This catches ordinary conflicts cheaply across many files, but it
 /// is not write authorization: every mutation repeats
 /// [`reject_destination_symlink_prefix`] uncached immediately beforehand.
-async fn reject_destination_symlink_prefix_cached(
+fn reject_destination_symlink_prefix_cached(
     base: &Path,
     out_path: &Path,
     verified: &mut BTreeSet<PathBuf>,
@@ -16315,7 +16315,7 @@ async fn reject_destination_symlink_prefix_cached(
 
     let mut current = base.to_path_buf();
     if verified.insert(current.clone()) {
-        reject_existing_symlink(&current).await?;
+        reject_existing_symlinks_sync(vec![current.clone()])?;
     }
     for component in rel.components() {
         let Component::Normal(component) = component else {
@@ -16326,7 +16326,7 @@ async fn reject_destination_symlink_prefix_cached(
         };
         current.push(component);
         if verified.insert(current.clone()) {
-            reject_existing_symlink(&current).await?;
+            reject_existing_symlinks_sync(vec![current.clone()])?;
         }
     }
     Ok(())
@@ -16337,7 +16337,16 @@ async fn reject_existing_symlink(path: &Path) -> Result<(), RqError> {
 }
 
 async fn reject_existing_symlinks(paths: Vec<PathBuf>) -> Result<(), RqError> {
-    match first_link_or_reparse(paths).await.map_err(RqError::Io)? {
+    refuse_symlink(first_link_or_reparse(paths).await?)
+}
+
+/// [`reject_existing_symlinks`] for a caller that is on a blocking thread already.
+fn reject_existing_symlinks_sync(paths: Vec<PathBuf>) -> Result<(), RqError> {
+    refuse_symlink(first_link_or_reparse_sync(paths)?)
+}
+
+fn refuse_symlink(found: Option<PathBuf>) -> Result<(), RqError> {
+    match found {
         Some(link) => Err(RqError::Source(format!(
             "destination path crosses existing symlink or reparse point: {}",
             link.display()
@@ -16368,8 +16377,15 @@ fn validated_destination_components(
         .collect()
 }
 
-async fn preflight_required_destination_directory(path: &Path) -> Result<(), RqError> {
-    let kind = match classify_path_link(path).await {
+/// Looks at `path` unless it is in `verified`, where it goes otherwise.
+fn preflight_required_destination_directory(
+    path: &Path,
+    verified: &mut BTreeSet<PathBuf>,
+) -> Result<(), RqError> {
+    if !verified.insert(path.to_path_buf()) {
+        return Ok(());
+    }
+    let kind = match classify_path_link_sync(path) {
         Ok(kind) => kind,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
@@ -16380,7 +16396,7 @@ async fn preflight_required_destination_directory(path: &Path) -> Result<(), RqE
         }
     };
     match kind {
-        PathLinkKind::NotLink => match crate::fs::symlink_metadata(path).await {
+        PathLinkKind::NotLink => match std::fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_dir() => Ok(()),
             Ok(_) => Err(RqError::Source(format!(
                 "destination path component is not a directory: {}",
@@ -16403,11 +16419,11 @@ async fn preflight_required_destination_directory(path: &Path) -> Result<(), RqE
     }
 }
 
-async fn preflight_replaceable_destination_leaf(
+fn preflight_replaceable_destination_leaf(
     path: &Path,
     allow_symlink_leaf: bool,
 ) -> Result<(), RqError> {
-    let kind = match classify_path_link(path).await {
+    let kind = match classify_path_link_sync(path) {
         Ok(kind) => kind,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
@@ -16418,7 +16434,7 @@ async fn preflight_replaceable_destination_leaf(
         }
     };
     match kind {
-        PathLinkKind::NotLink => match crate::fs::symlink_metadata(path).await {
+        PathLinkKind::NotLink => match std::fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_dir() => Err(RqError::Source(format!(
                 "destination leaf is a real directory and cannot be replaced: {}",
                 path.display()
@@ -16442,12 +16458,58 @@ async fn preflight_replaceable_destination_leaf(
     }
 }
 
-async fn preflight_destination_leaf(
+/// One file, symbolic link or FIFO that a receive is going to create or replace.
+struct PlannedDestination {
+    out_path: PathBuf,
+    /// It is a symbolic link itself, so it may take the place of one.
+    is_symlink: bool,
+}
+
+impl PlannedDestination {
+    fn new(out_path: &Path, is_symlink: bool) -> Self {
+        Self {
+            out_path: out_path.to_path_buf(),
+            is_symlink,
+        }
+    }
+}
+
+/// How many planned destinations one blocking job checks.
+const DESTINATION_CHECK_BATCH: usize = 1024;
+
+/// Runs `check` on each of `planned`, in their order, up to the first error. The set that it gets
+/// is for directories that need only one look in the whole pass.
+///
+/// This comes before the first write and authorizes none. The checks of a file are a few system
+/// calls, and as jobs of their own they handed every small file to another thread four times
+/// (br-asupersync-bi2462.355).
+async fn check_destinations<T: Send + Sync + 'static>(
     base: &Path,
-    out_path: &Path,
-    directory_transfer: bool,
-    allow_symlink_leaf: bool,
+    planned: &Arc<Vec<T>>,
+    check: impl Fn(&Path, &T, &mut BTreeSet<PathBuf>) -> Result<(), RqError> + Copy + Send + 'static,
 ) -> Result<(), RqError> {
+    let mut verified = BTreeSet::new();
+    for start in (0..planned.len()).step_by(DESTINATION_CHECK_BATCH) {
+        let (base, planned) = (base.to_path_buf(), Arc::clone(planned));
+        verified = crate::runtime::spawn_blocking_io(move || {
+            let end = planned.len().min(start + DESTINATION_CHECK_BATCH);
+            let checked = planned[start..end]
+                .iter()
+                .try_for_each(|destination| check(&base, destination, &mut verified));
+            Ok(checked.map(|()| verified))
+        })
+        .await??;
+    }
+    Ok(())
+}
+
+fn preflight_destination_leaf(
+    base: &Path,
+    planned: &PlannedDestination,
+    directory_transfer: bool,
+    verified: &mut BTreeSet<PathBuf>,
+) -> Result<(), RqError> {
+    let out_path = &planned.out_path;
     let components = validated_destination_components(base, out_path)?;
     if !directory_transfer {
         if !components.is_empty() {
@@ -16457,10 +16519,10 @@ async fn preflight_destination_leaf(
                 base.display()
             )));
         }
-        return preflight_replaceable_destination_leaf(base, allow_symlink_leaf).await;
+        return preflight_replaceable_destination_leaf(base, planned.is_symlink);
     }
 
-    preflight_required_destination_directory(base).await?;
+    preflight_required_destination_directory(base, verified)?;
     let Some((leaf, parents)) = components.split_last() else {
         return Err(RqError::Source(format!(
             "directory entry resolves to transfer root rather than a leaf: {}",
@@ -16470,19 +16532,23 @@ async fn preflight_destination_leaf(
     let mut current = base.to_path_buf();
     for component in parents {
         current.push(component);
-        preflight_required_destination_directory(&current).await?;
+        preflight_required_destination_directory(&current, verified)?;
     }
     current.push(leaf);
-    preflight_replaceable_destination_leaf(&current, allow_symlink_leaf).await
+    preflight_replaceable_destination_leaf(&current, planned.is_symlink)
 }
 
-async fn preflight_destination_directory(base: &Path, out_path: &Path) -> Result<(), RqError> {
+fn preflight_destination_directory(
+    base: &Path,
+    out_path: &Path,
+    verified: &mut BTreeSet<PathBuf>,
+) -> Result<(), RqError> {
     let components = validated_destination_components(base, out_path)?;
     let mut current = base.to_path_buf();
-    preflight_required_destination_directory(&current).await?;
+    preflight_required_destination_directory(&current, verified)?;
     for component in components {
         current.push(component);
-        preflight_required_destination_directory(&current).await?;
+        preflight_required_destination_directory(&current, verified)?;
     }
     Ok(())
 }
@@ -16693,35 +16759,34 @@ async fn apply_rq_entry_metadata(
     if metadata.is_bare() {
         return Ok(MetadataApplyReport::default());
     }
+    refuse_if_blocking_forbidden().map_err(|error| RqError::Source(error.into_message()))?;
+    let (out_path, metadata) = (out_path.to_path_buf(), metadata.clone());
+    crate::runtime::spawn_blocking(move || apply_rq_entry_metadata_sync(&out_path, &metadata)).await
+}
+
+/// [`apply_rq_entry_metadata`] for a caller that is on a blocking thread already.
+fn apply_rq_entry_metadata_sync(
+    out_path: &Path,
+    metadata: &EntryMetadata,
+) -> Result<MetadataApplyReport, RqError> {
+    if metadata.is_bare() {
+        return Ok(MetadataApplyReport::default());
+    }
+    let failed = |error: StreamingError| RqError::Source(error.into_message());
+    let report = apply_entry_metadata_sync(out_path, metadata).map_err(failed)?;
     #[cfg(unix)]
-    let observed = {
-        let out_path = out_path.to_path_buf();
-        let metadata = metadata.clone();
-        let verification_policy = MetadataPolicy {
+    let observed = if matches!(metadata.file_kind, FileKind::Regular)
+        && (metadata.unix_mode.is_some() || metadata.mtime_unix_secs.is_some())
+    {
+        let policy = MetadataPolicy {
             preserve_unix_permissions: metadata.unix_mode.is_some(),
             preserve_timestamps: metadata.mtime_unix_secs.is_some(),
             ..MetadataPolicy::portable()
         };
-        let verify_exact = matches!(metadata.file_kind, FileKind::Regular)
-            && (metadata.unix_mode.is_some() || metadata.mtime_unix_secs.is_some());
-        refuse_if_blocking_forbidden().map_err(|error| RqError::Source(error.into_message()))?;
-        let (report, observed) = crate::runtime::spawn_blocking(move || {
-            let report = apply_entry_metadata_sync(&out_path, &metadata)?;
-            let observed = verify_exact
-                .then(|| read_entry_metadata_sync(&out_path, &verification_policy))
-                .transpose()?;
-            Ok::<_, StreamingError>((report, observed))
-        })
-        .await
-        .map_err(|error| RqError::Source(error.into_message()))?;
-        (report, observed)
+        Some(read_entry_metadata_sync(out_path, &policy).map_err(failed)?)
+    } else {
+        None
     };
-    #[cfg(not(unix))]
-    let report = apply_entry_metadata(out_path, metadata)
-        .await
-        .map_err(|error| RqError::Source(error.into_message()))?;
-    #[cfg(unix)]
-    let (report, observed) = observed;
     for (field, reason) in &report.skipped {
         rqtrace!(
             "receiver: metadata field {field} skipped for {}: {reason}",
@@ -16824,45 +16889,95 @@ fn split_rq_metadata_for_commit(
     (before_commit, None)
 }
 
+/// A staged file whose bytes and metadata are on the disk, with the metadata that has to wait
+/// until it has its name at the destination.
+type PreparedRqFile = (Option<EntryMetadata>, SyncedStagedFile);
+
+/// Applies the metadata to a staged file and syncs it, in one blocking job.
 async fn prepare_rq_entry_metadata_for_commit(
     staging_path: &Path,
     metadata: &EntryMetadata,
-) -> Result<(Option<EntryMetadata>, SyncedStagedFile), RqError> {
+) -> Result<PreparedRqFile, RqError> {
+    let (staging_path, metadata) = (staging_path.to_path_buf(), metadata.clone());
+    crate::runtime::spawn_blocking_io(move || {
+        Ok(prepare_rq_entry_metadata_for_commit_sync(
+            &staging_path,
+            &metadata,
+        ))
+    })
+    .await?
+}
+
+/// [`prepare_rq_entry_metadata_for_commit`] for a caller that is on a blocking thread already.
+fn prepare_rq_entry_metadata_for_commit_sync(
+    staging_path: &Path,
+    metadata: &EntryMetadata,
+) -> Result<PreparedRqFile, RqError> {
+    let failed = |step: &str, error: std::io::Error| {
+        RqError::Source(format!("{}: {step}: {error}", staging_path.display()))
+    };
     // Open before mode/ownership changes can make the verified staging file
     // inaccessible. Sync after metadata, and close before the next member so
     // a large packed transfer does not retain one descriptor per file.
-    let sync = StagedFileSync::open(staging_path)
-        .await
-        .map_err(|error| RqError::Source(error.into_message()))?;
+    let sync = StagedFileSync::open_sync(staging_path.to_path_buf())
+        .map_err(|error| failed("open staged file for sync", error))?;
     let (before_commit, after_commit) = split_rq_metadata_for_commit(metadata);
-    apply_rq_entry_metadata(staging_path, &before_commit).await?;
+    apply_rq_entry_metadata_sync(staging_path, &before_commit)?;
     let synced = sync
-        .sync()
-        .await
-        .map_err(|error| RqError::Source(error.into_message()))?;
+        .sync_sync()
+        .map_err(|error| failed("sync staged file before commit", error))?;
     Ok((after_commit, synced))
 }
 
 /// [`prepare_rq_entry_metadata_for_commit`] for every member of a pack, in the order of
-/// `members`. A disk takes milliseconds for each sync that it does alone, so
-/// [`sync_side_by_side`] runs several at the same time (br-asupersync-bi2462.355).
+/// `members`. A disk takes milliseconds for each sync that it does alone, so the pack is cut
+/// into parts, and [`sync_side_by_side`] runs several at the same time
+/// (br-asupersync-bi2462.355).
 async fn prepare_rq_members_for_commit(
     members: &[PackedMemberWrite],
-) -> Result<Vec<(Option<EntryMetadata>, SyncedStagedFile)>, RqError> {
+) -> Result<Vec<PreparedRqFile>, RqError> {
+    let part_len = packed_part_len(members.len());
     let mut prepared = Vec::with_capacity(members.len());
     sync_side_by_side(
-        members.len(),
+        members.len().div_ceil(part_len),
         |index| {
-            let member = &members[index];
-            erase_send(prepare_rq_entry_metadata_for_commit(
-                &member.write_path,
-                &member.metadata,
-            ))
+            let start = index * part_len;
+            let part = members[start..members.len().min(start + part_len)].to_vec();
+            erase_send(async move {
+                crate::runtime::spawn_blocking_io(move || {
+                    Ok(part
+                        .iter()
+                        .map(|member| {
+                            prepare_rq_entry_metadata_for_commit_sync(
+                                &member.write_path,
+                                &member.metadata,
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>())
+                })
+                .await?
+            })
         },
-        |member| prepared.push(member),
+        |mut part| prepared.append(&mut part),
     )
     .await?;
     Ok(prepared)
+}
+
+/// Gives at most [`PUBLISH_BATCH`] synced files their names below `base`, in the order of `files`.
+async fn publish_rq_files(
+    base: &Path,
+    files: Vec<(SyncedStagedFile, PathBuf)>,
+    parent_syncs: &mut DeferredParentSyncs,
+) -> Result<(), RqError> {
+    let base = base.to_path_buf();
+    publish_synced_files(
+        files,
+        parent_syncs,
+        move |out_path| reject_destination_symlink_prefix_sync(&base, out_path),
+        |error| RqError::Source(error.into_message()),
+    )
+    .await
 }
 
 #[cfg(all(test, unix))]
@@ -17013,6 +17128,9 @@ async fn hash_packed_members_streaming(
         .map_err(|e| RqError::Source(format!("{}: {e}", staging_path.display())))?;
     let mut cursor = 0u64;
     let mut sha_ok = true;
+    // What was read into `buf` and is not hashed yet, from `cursor` on. Every read is a job on
+    // another thread, so one read takes as many small members as fit (br-asupersync-bi2462.355).
+    let mut ahead = 0..0;
 
     for member in members {
         let next_cursor = member.offset.checked_add(member.len).ok_or_else(|| {
@@ -17025,26 +17143,31 @@ async fn hash_packed_members_streaming(
         if cursor != member.offset {
             file.seek(std::io::SeekFrom::Start(member.offset)).await?;
             cursor = member.offset;
+            ahead = 0..0;
         }
 
         let mut sha = Sha256::new();
         let mut content_id = crate::atp::object::ContentId::streaming();
         let mut remaining = member.len;
         while remaining > 0 {
-            let want = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
-            let n = file
-                .read(&mut buf[..want])
-                .await
-                .map_err(|e| RqError::Source(format!("{}: {e}", staging_path.display())))?;
-            if n == 0 {
+            if ahead.is_empty() {
+                ahead = 0..file
+                    .read(buf)
+                    .await
+                    .map_err(|e| RqError::Source(format!("{}: {e}", staging_path.display())))?;
+            }
+            if ahead.is_empty() {
                 return Err(RqError::Source(format!(
                     "{}: short read while verifying packed member {}",
                     staging_path.display(),
                     member.rel_path
                 )));
             }
-            sha.update(&buf[..n]);
-            content_id.update(&buf[..n]);
+            let n = usize::try_from(remaining).map_or(ahead.len(), |left| left.min(ahead.len()));
+            let bytes = &buf[ahead.start..ahead.start + n];
+            sha.update(bytes);
+            content_id.update(bytes);
+            ahead.start += n;
             remaining -= n as u64;
             cursor = cursor.saturating_add(n as u64);
         }
@@ -17823,119 +17946,69 @@ async fn verify_and_commit_files(
         // first final-namespace mutation. This is an early failure boundary,
         // not write authorization: every mutation below retains its uncached
         // symlink/reparse checks to catch concurrent replacement races.
-        if manifest.is_directory {
-            preflight_destination_directory(&base, &base).await?;
-        }
+        let mut planned = Vec::with_capacity(logical_digests.len());
         for write in &writes {
             match write {
                 CommitWrite::Rename { out_path, .. } | CommitWrite::Fragments { out_path, .. } => {
-                    preflight_destination_leaf(&base, out_path, manifest.is_directory, false)
-                        .await?;
+                    planned.push(PlannedDestination::new(out_path, false));
                 }
                 CommitWrite::Topology {
                     out_path, metadata, ..
                 } => {
-                    if metadata.file_kind.is_special() {
-                        if cfg!(unix)
+                    let is_written = !metadata.file_kind.is_special()
+                        || (cfg!(unix)
                             && matches!(metadata.file_kind, FileKind::Fifo)
-                            && options.allow_special_files()
-                        {
-                            preflight_destination_leaf(
-                                &base,
-                                out_path,
-                                manifest.is_directory,
-                                false,
-                            )
-                            .await?;
-                        }
-                    } else {
-                        preflight_destination_leaf(
-                            &base,
-                            out_path,
-                            manifest.is_directory,
-                            matches!(metadata.file_kind, FileKind::Symlink),
-                        )
-                        .await?;
+                            && options.allow_special_files());
+                    if is_written {
+                        let is_symlink = matches!(metadata.file_kind, FileKind::Symlink);
+                        planned.push(PlannedDestination::new(out_path, is_symlink));
                     }
                 }
-                CommitWrite::Members { members, .. } => {
-                    for member in members {
-                        preflight_destination_leaf(
-                            &base,
-                            &member.out_path,
-                            manifest.is_directory,
-                            false,
-                        )
-                        .await?;
-                    }
-                }
+                CommitWrite::Members { members, .. } => planned.extend(
+                    members
+                        .iter()
+                        .map(|member| PlannedDestination::new(&member.out_path, false)),
+                ),
             }
         }
-        if let Some(directories) = manifest
+        let planned = Arc::new(planned);
+        let directory_transfer = manifest.is_directory;
+        check_destinations(&base, &planned, move |base, planned, verified| {
+            preflight_destination_leaf(base, planned, directory_transfer, verified)
+        })
+        .await?;
+        let mut directories = Vec::new();
+        if manifest.is_directory {
+            directories.push(base.clone());
+        }
+        if let Some(metadata) = manifest
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.directories.as_ref())
         {
-            for entry in &directories.entries {
-                let out_path = join_relative(&base, &entry.rel_path)?;
-                preflight_destination_directory(&base, &out_path).await?;
+            for entry in &metadata.entries {
+                directories.push(join_relative(&base, &entry.rel_path)?);
             }
         }
+        let directories = Arc::new(directories);
+        check_destinations(&base, &directories, |base, directory, verified| {
+            preflight_destination_directory(base, directory, verified)
+        })
+        .await?;
         commit_plan_micros = commit_plan_micros.saturating_add(elapsed_micros_since(plan_started));
 
         let symlink_started = trace_commit.then(Instant::now);
         // Dedup the planning-time prefix checks across paths. This rejects
         // ordinary conflicts before any write; every mutation below repeats an
         // uncached full-path check to catch prefixes replaced after this pass.
-        let mut verified_prefixes: BTreeSet<PathBuf> = BTreeSet::new();
-        for write in &writes {
-            match write {
-                CommitWrite::Rename { out_path, .. } | CommitWrite::Fragments { out_path, .. } => {
-                    reject_destination_symlink_prefix_cached(
-                        &base,
-                        out_path,
-                        &mut verified_prefixes,
-                    )
-                    .await?;
-                }
-                CommitWrite::Topology {
-                    out_path, metadata, ..
-                } => {
-                    if metadata.file_kind.is_special() {
-                        #[cfg(unix)]
-                        if matches!(metadata.file_kind, FileKind::Fifo)
-                            && options.allow_special_files()
-                        {
-                            reject_destination_symlink_prefix_cached(
-                                &base,
-                                out_path,
-                                &mut verified_prefixes,
-                            )
-                            .await?;
-                        }
-                    } else if matches!(metadata.file_kind, FileKind::Symlink) {
-                        reject_destination_symlink_ancestors(&base, out_path).await?;
-                    } else {
-                        reject_destination_symlink_prefix_cached(
-                            &base,
-                            out_path,
-                            &mut verified_prefixes,
-                        )
-                        .await?;
-                    }
-                }
-                CommitWrite::Members { members, .. } => {
-                    for member in members {
-                        reject_destination_symlink_prefix_cached(
-                            &base,
-                            &member.out_path,
-                            &mut verified_prefixes,
-                        )
-                        .await?;
-                    }
-                }
+        check_destinations(&base, &planned, |base, planned, verified| {
+            if planned.is_symlink {
+                reject_destination_symlink_ancestors_sync(base, &planned.out_path)
+            } else {
+                reject_destination_symlink_prefix_cached(base, &planned.out_path, verified)
             }
-        }
+        })
+        .await?;
         symlink_guard_micros =
             symlink_guard_micros.saturating_add(elapsed_micros_since(symlink_started));
 
@@ -17966,15 +18039,8 @@ async fn verify_and_commit_files(
                     };
                     let (deferred_metadata, synced) =
                         prepare_rq_entry_metadata_for_commit(&staging_path, &metadata).await?;
-                    reject_destination_symlink_prefix(&base, &out_path).await?;
-                    if let Some(parent) = out_path.parent() {
-                        parent_syncs.create_dir_all(parent).await?;
-                    }
-                    reject_destination_symlink_prefix(&base, &out_path).await?;
-                    parent_syncs
-                        .commit_synced_regular_file(synced, &out_path)
-                        .await
-                        .map_err(|error| RqError::Source(error.into_message()))?;
+                    let file = vec![(synced, out_path.clone())];
+                    publish_rq_files(&base, file, &mut parent_syncs).await?;
                     if let Some(deferred_metadata) = deferred_metadata {
                         apply_rq_entry_metadata(&out_path, &deferred_metadata).await?;
                     }
@@ -17995,32 +18061,23 @@ async fn verify_and_commit_files(
                         options.sparse_files(),
                     )
                     .await?;
-                    let (deferred_metadata, synced_members): (Vec<_>, Vec<_>) =
-                        prepare_rq_members_for_commit(&members)
-                            .await?
-                            .into_iter()
+                    let mut prepared = prepare_rq_members_for_commit(&members).await?.into_iter();
+                    for members in members.chunks(PUBLISH_BATCH) {
+                        let (deferred_metadata, files): (Vec<_>, Vec<_>) = members
+                            .iter()
+                            .zip(prepared.by_ref())
+                            .map(|(member, (deferred_metadata, synced))| {
+                                (deferred_metadata, (synced, member.out_path.clone()))
+                            })
                             .unzip();
-                    for (member, synced) in members.iter().zip(synced_members) {
-                        reject_destination_symlink_prefix(&base, &member.out_path).await?;
-                        if let Some(parent) = member.out_path.parent() {
-                            parent_syncs.create_dir_all(parent).await?;
-                        }
-                        reject_destination_symlink_prefix(&base, &member.out_path).await?;
-                        parent_syncs
-                            .commit_synced_regular_file(synced, &member.out_path)
-                            .await
-                            .map_err(|error| RqError::Source(error.into_message()))?;
-                    }
-                    for (member, deferred_metadata) in members.iter().zip(deferred_metadata) {
-                        if let Some(deferred_metadata) = deferred_metadata {
-                            apply_rq_entry_metadata(&member.out_path, &deferred_metadata).await?;
+                        publish_rq_files(&base, files, &mut parent_syncs).await?;
+                        for (member, metadata) in members.iter().zip(deferred_metadata) {
+                            if let Some(metadata) = metadata {
+                                apply_rq_entry_metadata(&member.out_path, &metadata).await?;
+                            }
+                            committed_paths.push(member.out_path.display().to_string());
                         }
                     }
-                    committed_paths.extend(
-                        members
-                            .into_iter()
-                            .map(|member| member.out_path.display().to_string()),
-                    );
                 }
                 CommitWrite::Topology {
                     rel_path,
@@ -18105,15 +18162,8 @@ async fn verify_and_commit_files(
                     }
                     let (deferred_metadata, synced) =
                         prepare_rq_entry_metadata_for_commit(&staging_path, &metadata).await?;
-                    reject_destination_symlink_prefix(&base, &out_path).await?;
-                    if let Some(parent) = out_path.parent() {
-                        parent_syncs.create_dir_all(parent).await?;
-                    }
-                    reject_destination_symlink_prefix(&base, &out_path).await?;
-                    parent_syncs
-                        .commit_synced_regular_file(synced, &out_path)
-                        .await
-                        .map_err(|error| RqError::Source(error.into_message()))?;
+                    let file = vec![(synced, out_path.clone())];
+                    publish_rq_files(&base, file, &mut parent_syncs).await?;
                     if let Some(deferred_metadata) = deferred_metadata {
                         apply_rq_entry_metadata(&out_path, &deferred_metadata).await?;
                     }

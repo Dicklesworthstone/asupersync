@@ -1735,6 +1735,7 @@ fn forbidden_blocking_pool_refuses_metadata_helpers_before_touching_the_filesyst
     std::fs::write(&file, b"payload").unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     let fifo = root.path().join("pipe");
+    let files = synced_test_files(root.path(), &["published"]);
     let policy = MetadataPolicy::portable();
     let mut wanted =
         read_entry_metadata_sync(&file, &policy).expect("read metadata outside any context");
@@ -1750,10 +1751,13 @@ fn forbidden_blocking_pool_refuses_metadata_helpers_before_touching_the_filesyst
     // A spawn-restricted context hides the public pool handle; the refusal must not depend on it.
     let mut cx = crate::cx::Cx::for_testing().with_blocking_pool_handle(Some(forbidden.handle()));
     cx.runtime_mask = crate::cx::cap::CapMask::none();
-    let (link, chain, class, read, manifest, inode, apply, mkfifo) = {
+    let mut parents = DeferredParentSyncs::default();
+    let publication = publish_synced_files(files, &mut parents, |_| Ok(()), other_error);
+    let (publish, link, chain, class, read, manifest, inode, apply, mkfifo) = {
         let _current = crate::cx::Cx::set_current(Some(cx));
         futures_lite::future::block_on(async {
             (
+                publication.await,
                 path_is_link_or_reparse(&file).await,
                 first_link_or_reparse(vec![file.clone()]).await,
                 classify_path_link(&file).await,
@@ -1765,6 +1769,11 @@ fn forbidden_blocking_pool_refuses_metadata_helpers_before_touching_the_filesyst
             )
         })
     };
+    assert_eq!(
+        publish.err().map(|error| error.kind()),
+        Some(io::ErrorKind::Unsupported)
+    );
+    assert!(root.path().join("0.part").exists() && !root.path().join("out").exists());
     assert_eq!(
         link.err().map(|error| error.kind()),
         Some(io::ErrorKind::Unsupported)
@@ -1817,4 +1826,143 @@ fn forbidden_blocking_pool_refuses_metadata_helpers_before_touching_the_filesyst
     }
     assert!(std::fs::symlink_metadata(&fifo).is_ok());
     assert!(open.shutdown_and_wait(std::time::Duration::from_secs(5)));
+}
+
+/// Synced files "0.part", "1.part" and so on below `root`, each with its name below `root`/out.
+#[cfg(unix)]
+fn synced_test_files(root: &Path, names: &[&str]) -> Vec<(SyncedStagedFile, PathBuf)> {
+    let staged = |(index, name): (usize, &&str)| {
+        let path = root.join(format!("{index}.part"));
+        std::fs::write(&path, format!("file {index}")).expect("staged file");
+        let synced = sync_staged_regular_file_sync(&path).expect("sync the staged file");
+        (synced, root.join("out").join(name))
+    };
+    names.iter().enumerate().map(staged).collect()
+}
+
+#[cfg(unix)]
+fn other_error(error: StreamingError) -> io::Error {
+    io::Error::other(error.into_message())
+}
+
+#[cfg(unix)]
+#[test]
+fn files_get_their_names_in_order_up_to_the_first_error() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let root = temp.path().canonicalize().unwrap();
+    let names = ["a/0", "a/1", "b/2", "b/3", "c/4"];
+    let files = synced_test_files(&root, &names);
+    // A real directory is never replaced.
+    std::fs::create_dir_all(root.join("out/b/3")).unwrap();
+    let checked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let check = {
+        let checked = Arc::clone(&checked);
+        move |path: &Path| {
+            checked.lock().unwrap().push(path.to_path_buf());
+            Ok(())
+        }
+    };
+    let mut parents = DeferredParentSyncs::default();
+    let publication = publish_synced_files(files, &mut parents, check, other_error);
+    let error = futures_lite::future::block_on(publication).expect_err("a directory is in the way");
+    assert!(error.to_string().contains("real directory"), "{error}");
+    for (index, name) in names.iter().enumerate() {
+        let (out, staged) = (root.join("out").join(name), format!("{index}.part"));
+        assert_eq!(root.join(staged).exists(), index >= 3, "{name}");
+        let text = std::fs::read_to_string(out).ok();
+        assert_eq!(text, (index < 3).then(|| format!("file {index}")), "{name}");
+    }
+    assert!(
+        !root.join("out/c").exists(),
+        "no directory for a file after the error"
+    );
+    // Before the directories of a file, and right before it gets its name.
+    let twice: Vec<_> = names[..4]
+        .iter()
+        .flat_map(|name| [name, name])
+        .map(|name| root.join("out").join(name))
+        .collect();
+    assert_eq!(*checked.lock().unwrap(), twice);
+    for directory in ["out/a", "out/b"] {
+        let directory = root.join(directory);
+        assert!(parents.parents.contains(&directory), "{directory:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn nothing_is_made_behind_a_link_on_the_way_to_a_destination() {
+    // The link is there at the first check, or it comes between the two.
+    for planted_at in [1, 2] {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let root = temp.path().canonicalize().unwrap();
+        let (way, outside) = (root.join("out/way"), root.join("outside"));
+        std::fs::create_dir_all(&way).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let files = synced_test_files(&root, &["way/new/0", "way/1"]);
+        let checks = AtomicU64::new(0);
+        let check = {
+            let (way, outside, aside) = (way.clone(), outside.clone(), root.join("aside"));
+            move |path: &Path| {
+                if checks.fetch_add(1, Ordering::SeqCst) + 1 == planted_at {
+                    std::fs::rename(&way, &aside).unwrap();
+                    std::os::unix::fs::symlink(&outside, &way).unwrap();
+                }
+                let chain = path.ancestors().map(Path::to_path_buf).collect();
+                first_link_or_reparse_sync(chain)?.map_or(Ok(()), |link| {
+                    Err(io::Error::other(format!("link: {}", link.display())))
+                })
+            }
+        };
+        let mut parents = DeferredParentSyncs::default();
+        let publication = publish_synced_files(files, &mut parents, check, other_error);
+        let error = futures_lite::future::block_on(publication).expect_err("a link is in the way");
+        assert_eq!(error.to_string(), format!("link: {}", way.display()));
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(root.join("0.part").exists() && root.join("1.part").exists());
+    }
+}
+
+/// The job goes on when its future is dropped. It must not give another file its name then: the
+/// receive is over, and the next one may be at work at the same destination.
+#[cfg(unix)]
+#[test]
+fn a_dropped_publication_gives_no_further_file_its_name() {
+    // There are two checks for each of the three files. The drop comes during one of them.
+    for dropped_in in 0..6 {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let root = temp.path().canonicalize().unwrap();
+        let names = ["0", "1", "2"];
+        let files = synced_test_files(&root, &names);
+        let pool = crate::runtime::BlockingPool::new(1, 1);
+        let cx = crate::cx::Cx::for_testing().with_blocking_pool_handle(Some(pool.handle()));
+        let _current = crate::cx::Cx::set_current(Some(cx));
+        let (reached, is_reached) = std::sync::mpsc::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel();
+        let may_go_on = std::sync::Mutex::new(may_go_on);
+        let checks = AtomicU64::new(0);
+        let check = move |_: &Path| {
+            if checks.fetch_add(1, Ordering::SeqCst) == dropped_in {
+                reached.send(()).expect("report the check");
+                may_go_on.lock().unwrap().recv().expect("the drop is over");
+            }
+            Ok(())
+        };
+        let mut parents = DeferredParentSyncs::default();
+        let publication = publish_synced_files(files, &mut parents, check, other_error);
+        let mut publication = Box::pin(publication);
+        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(publication.as_mut().poll(&mut task).is_pending());
+        let patience = std::time::Duration::from_secs(10);
+        is_reached.recv_timeout(patience).expect("the check runs");
+        drop(publication);
+        go_on.send(()).expect("the check still waits");
+        assert!(pool.shutdown_and_wait(patience));
+        for (index, name) in (0..).zip(names) {
+            let has_name = index < dropped_in / 2;
+            let (out, staged) = (root.join("out").join(name), format!("{index}.part"));
+            assert_eq!(out.exists(), has_name, "file {index}, check {dropped_in}");
+            assert_eq!(root.join(staged).exists(), !has_name, "file {index}");
+        }
+    }
 }
