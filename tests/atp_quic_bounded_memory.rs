@@ -1,8 +1,14 @@
-//! Bounded-memory proof for ATP-over-QUIC over real loopback UDP.
+//! What the receiver of an ATP transfer over QUIC holds in memory, over real loopback UDP
+//! (br-asupersync-bi2462.353).
 //!
-//! This mirrors `atp_tcp_bounded_memory`: write a large single file in chunks,
-//! transfer it through the public QUIC path, stream-compare the committed bytes,
-//! and assert peak RSS growth stays far below the transfer size.
+//! The receiver and the sender are processes of their own, so a number belongs to one side. The proof
+//! compares: with a file four times as large and a disk that stands still three times as long, the
+//! receiver still grows by no more than the symbols it lets wait and a fixed allowance.
+//!
+//! How many symbols arrive while the disk stands still depends on the socket buffers that the
+//! system allows. So this test does not show on every machine that the limit for them matters.
+//! `waiting_symbols_stay_within_their_bytes_over_real_udp` in the library does: it fills the queue
+//! in rounds of a fixed size, with the limit and without one.
 
 #![cfg(all(feature = "tls", feature = "test-internals"))]
 // An integration test is its own crate and does not inherit `src/lib.rs`'s
@@ -12,33 +18,39 @@
 #![recursion_limit = "256"]
 
 use std::io::{Read as _, Write as _};
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
-
-#[path = "support/test_dir.rs"]
-mod test_dir;
-use test_dir::TestDir;
+use std::time::{Duration, Instant};
 
 use asupersync::cx::Cx;
 use asupersync::net::atp::transport_quic::native_link::{
     QuicClientTls, QuicServerTls, bind_server_endpoint, receive_on_endpoint,
+    set_receiver_staging_stalls_for_testing, set_receiver_waiting_symbol_limit_for_testing,
 };
-use asupersync::net::atp::transport_quic::{
-    QuicConfig, QuicTransportError, ReceiveReport, SendReport, send_path,
-};
+use asupersync::net::atp::transport_quic::{QuicConfig, send_path};
 use asupersync::net::quic_native::handshake_driver::{ATP_QUIC_ALPN, client_config, server_config};
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::security::SecurityContext;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 
-/// Stay below the package transfer guard while remaining large enough that
-/// whole-object buffering would exceed the RSS ceiling.
-const TRANSFER_BYTES: usize = 24 * 1024 * 1024;
-const PEAK_RSS_GROWTH_CEILING: u64 = 20 * 1024 * 1024;
-const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
-const HARNESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+const MIB: usize = 1024 * 1024;
+/// How many symbols the receiver lets wait in this test. The product's limit is 96 MiB, which a
+/// file of this size would not reach.
+const WAITING: usize = 4 * MIB;
+/// What a receiver may take beside them: its buffers, the blocks it decodes and the allocator.
+const ALLOWANCE: usize = 12 * MIB;
+const TEST_TIMEOUT: Duration = Duration::from_secs(90);
+/// After this time a process of a transfer ends itself.
+const PROCESS_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Tells a process of this test that it is the receiver: the bytes of the file, for how many
+/// milliseconds the disk stands still, and how many bytes of symbols may wait.
+const RECEIVER: &str = "ATP_QUIC_MEMORY_RECEIVER";
+/// Tells a process of this test that it is the sender: the receiver's address.
+const SENDER: &str = "ATP_QUIC_MEMORY_SENDER";
+const SOURCE: &str = "ATP_QUIC_MEMORY_SOURCE";
 
 const LEAF_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
 MIIBwTCCAWigAwIBAgIUTQyiZ96ufyKHVqRYRZBXpRQABGMwCgYIKoZIzj0EAwIw\n\
@@ -70,10 +82,6 @@ vtYwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwID\n\
 RwAwRAIgFLcs0Qdsy190QfKzpvLj28srfpw6wZ2PURF20N+twm8CIFZMWnG65VsE\n\
 WkX8ykcdUfalGtZ1XFOTo+aaWs+3gyI1\n\
 -----END CERTIFICATE-----\n";
-
-fn unique_tmp(label: &str) -> TestDir {
-    TestDir::new(&format!("atp_quic_mem_{label}_"))
-}
 
 fn parse_one_cert(pem: &str) -> CertificateDer<'static> {
     let mut reader = std::io::BufReader::new(pem.as_bytes());
@@ -108,15 +116,42 @@ fn server_tls() -> QuicServerTls {
     }
 }
 
-fn peak_rss_bytes() -> Option<u64> {
+/// The anonymous memory of this process now, where the system tells it (Linux). Unlike `VmHWM` it
+/// leaves out the pages of the program file, which a first transfer has to load.
+fn anonymous_bytes() -> Option<usize> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmHWM:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb * 1024);
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("RssAnon:"))?;
+    let kib: usize = line.split_whitespace().next()?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// Runs `work` and prints by how much the anonymous memory grew at most, looked at every 2 ms. If
+/// `work` takes too long, this process ends.
+fn print_growth<T>(side: &str, work: impl FnOnce() -> T) -> T {
+    let before = anonymous_bytes();
+    let (stop, stopped) = mpsc::channel::<()>();
+    let watcher = thread::spawn(move || {
+        let started = Instant::now();
+        let mut peak = before;
+        while stopped.recv_timeout(Duration::from_millis(2)) == Err(mpsc::RecvTimeoutError::Timeout)
+        {
+            peak = peak.max(anonymous_bytes());
+            if started.elapsed() > PROCESS_TIMEOUT {
+                eprintln!("the transfer did not end within {PROCESS_TIMEOUT:?}");
+                std::process::exit(3);
+            }
         }
+        peak
+    });
+    let result = work();
+    drop(stop);
+    let peak = watcher.join().expect("the watcher");
+    if let (Some(before), Some(peak)) = (before, peak) {
+        println!("the {side} grew by {} bytes", peak - before);
     }
-    None
+    result
 }
 
 fn write_payload_streaming(path: &Path, len: usize) {
@@ -160,151 +195,150 @@ fn files_are_identical(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn config_pair(seed: u64) -> (QuicConfig, QuicConfig) {
-    let mut send = QuicConfig::default().with_symbol_auth(SecurityContext::for_testing(seed));
-    send.client_tls = Some(client_tls());
-    send.chunk_size = 64 * 1024;
-    send.symbol_size = 15 * 1024;
-    send.max_block_size = 120 * 1024;
-    send.max_datagram_size = 16 * 1024;
-    send.max_transfer_bytes = TRANSFER_BYTES as u64;
-    send.repair_overhead = 1.0;
-    send.idle_timeout = TEST_TIMEOUT;
-    send.handshake_timeout = TEST_TIMEOUT;
-    send.accept_timeout = TEST_TIMEOUT;
-
-    let mut recv = QuicConfig::default().with_symbol_auth(SecurityContext::for_testing(seed));
-    recv.server_tls = Some(server_tls());
-    recv.chunk_size = send.chunk_size;
-    recv.symbol_size = send.symbol_size;
-    recv.max_block_size = send.max_block_size;
-    recv.max_datagram_size = send.max_datagram_size;
-    recv.max_transfer_bytes = send.max_transfer_bytes;
-    recv.repair_overhead = send.repair_overhead;
-    recv.idle_timeout = TEST_TIMEOUT;
-    recv.handshake_timeout = TEST_TIMEOUT;
-    recv.accept_timeout = TEST_TIMEOUT;
-    (send, recv)
+/// What both sides share. Symbol authentication makes the sender choose symbols.
+fn config(bytes: usize) -> QuicConfig {
+    let mut config = QuicConfig::default().with_symbol_auth(SecurityContext::for_testing(0xB05));
+    config.chunk_size = 64 * 1024;
+    config.symbol_size = 15 * 1024;
+    config.max_block_size = 120 * 1024;
+    config.max_datagram_size = 16 * 1024;
+    config.max_transfer_bytes = bytes as u64;
+    config.repair_overhead = 1.0;
+    config.idle_timeout = TEST_TIMEOUT;
+    config.handshake_timeout = TEST_TIMEOUT;
+    config.accept_timeout = TEST_TIMEOUT;
+    config
 }
 
-fn spawn_receiver(
-    dest_dir: PathBuf,
-    recv_cfg: QuicConfig,
-) -> (
-    SocketAddr,
-    mpsc::Receiver<Result<ReceiveReport, QuicTransportError>>,
-    thread::JoinHandle<()>,
-) {
-    let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
-    let (result_tx, result_rx) = mpsc::channel();
-    let handle = thread::spawn(move || {
-        let runtime = RuntimeBuilder::current_thread()
-            .build()
-            .expect("receiver runtime");
-        let result = runtime.block_on(runtime.handle().spawn(async move {
-            let cx = Cx::current().unwrap_or_else(Cx::for_testing);
-            let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
-            let server_endpoint = bind_server_endpoint(&cx, listen).await?;
-            let server_addr = server_endpoint.local_addr();
-            addr_tx.send(server_addr).expect("send receiver address");
-            receive_on_endpoint(
-                &cx,
-                server_endpoint,
-                &dest_dir,
-                &recv_cfg,
-                "atp-quic-server",
-            )
-            .await
-        }));
-        result_tx.send(result).expect("send receiver result");
+/// This test in a process of its own.
+fn this_test() -> Command {
+    let mut command = Command::new(std::env::current_exe().expect("this program"));
+    command.args([
+        "--exact",
+        "--nocapture",
+        "a_receiver_holds_neither_the_file_nor_what_arrives_while_its_disk_stands_still",
+    ]);
+    command
+}
+
+fn send(address: &str) {
+    let source = std::env::var_os(SOURCE).expect("a source");
+    let bytes = std::fs::metadata(&source).expect("the source").len();
+    let mut config = config(usize::try_from(bytes).expect("a size"));
+    config.client_tls = Some(client_tls());
+    let runtime = RuntimeBuilder::current_thread().build().expect("a runtime");
+    let report = print_growth("sender", || {
+        runtime.block_on(async {
+            let cx = Cx::current().expect("a context");
+            let receiver = address.parse().expect("an address");
+            send_path(&cx, receiver, Path::new(&source), config, "atp-quic-client").await
+        })
+    })
+    .expect("the sender");
+    assert_eq!(report.bytes_sent, bytes);
+    assert!(report.symbols_sent > 0, "the file went as a stream");
+    assert!(report.receipt.committed && report.receipt.sha_ok && report.receipt.merkle_ok);
+}
+
+/// Receives one file from a sender that it starts itself.
+fn receive(case: &str) {
+    let numbers: Vec<usize> = case
+        .split(' ')
+        .map(|number| number.parse().expect("a number"))
+        .collect();
+    let [bytes, stall_ms, waiting] = numbers[..] else {
+        panic!("{RECEIVER}={case}");
+    };
+    let stall = Duration::from_millis(stall_ms as u64);
+    let folder = tempfile::Builder::new()
+        .prefix("atp_quic_mem_")
+        .tempdir()
+        .expect("create the folder of the test");
+    // A receiver refuses a destination behind a symbolic link.
+    let root = folder.path().canonicalize().expect("resolve the folder");
+    let (source, inbox) = (root.join("big.bin"), root.join("inbox"));
+    std::fs::create_dir(&inbox).expect("create the inbox");
+    write_payload_streaming(&source, bytes);
+    let mut config = config(bytes);
+    config.server_tls = Some(server_tls());
+
+    // Both belong to this thread, which `block_on` drives the receive on.
+    set_receiver_staging_stalls_for_testing(Duration::ZERO, stall, Duration::ZERO);
+    set_receiver_waiting_symbol_limit_for_testing(waiting);
+    let started = Instant::now();
+    let (report, mut sender) = print_growth("receiver", || {
+        let runtime = RuntimeBuilder::current_thread().build().expect("a runtime");
+        runtime.block_on(async {
+            let cx = Cx::current().expect("a context");
+            let listen = "127.0.0.1:0".parse().unwrap();
+            let endpoint = bind_server_endpoint(&cx, listen).await.expect("bind");
+            let sender = this_test()
+                .env_remove(RECEIVER)
+                .env(SENDER, endpoint.local_addr().to_string())
+                .env(SOURCE, &source)
+                .spawn()
+                .expect("start the sender");
+            let report =
+                receive_on_endpoint(&cx, endpoint, &inbox, &config, "atp-quic-server").await;
+            (report, sender)
+        })
     });
-    let addr = addr_rx
-        .recv_timeout(HARNESS_TIMEOUT)
-        .expect("receiver bound address");
-    (addr, result_rx, handle)
+    let ended = sender.wait().expect("the sender ends");
+    let report = report.expect("the receiver");
+    assert!(ended.success(), "the sender: {ended}");
+    assert!(
+        started.elapsed() >= stall,
+        "the disk never stood still for {stall:?}"
+    );
+    assert!(report.committed);
+    assert_eq!(report.bytes_received, bytes as u64);
+    assert!(
+        files_are_identical(&source, &inbox.join("big.bin")),
+        "the committed file must match the source"
+    );
 }
 
-fn spawn_sender(
-    addr: SocketAddr,
-    source: PathBuf,
-    send_cfg: QuicConfig,
-) -> (
-    mpsc::Receiver<Result<SendReport, QuicTransportError>>,
-    thread::JoinHandle<()>,
-) {
-    let (result_tx, result_rx) = mpsc::channel();
-    let handle = thread::spawn(move || {
-        let runtime = RuntimeBuilder::current_thread()
-            .build()
-            .expect("sender runtime");
-        let result = runtime.block_on(runtime.handle().spawn(async move {
-            let cx = Cx::current().unwrap_or_else(Cx::for_testing);
-            send_path(&cx, addr, &source, send_cfg, "atp-quic-client").await
-        }));
-        result_tx.send(result).expect("send sender result");
-    });
-    (result_rx, handle)
-}
-
-fn recv_transfer_result<T>(
-    label: &'static str,
-    rx: mpsc::Receiver<Result<T, QuicTransportError>>,
-) -> Result<T, QuicTransportError> {
-    rx.recv_timeout(HARNESS_TIMEOUT)
-        .unwrap_or_else(|err| panic!("{label} did not finish within {HARNESS_TIMEOUT:?}: {err}"))
+/// By how much a receiver of its own grew, where the system tells it.
+fn growth_of_a_receiver(bytes: usize, stall_ms: usize, waiting: usize) -> Option<usize> {
+    let done = this_test()
+        .env(RECEIVER, format!("{bytes} {stall_ms} {waiting}"))
+        .output()
+        .expect("start the receiver");
+    let text = String::from_utf8_lossy(&done.stdout);
+    assert!(
+        done.status.success(),
+        "{bytes} bytes, {stall_ms} ms, {waiting} bytes may wait: {}\n{text}\n{}",
+        done.status,
+        String::from_utf8_lossy(&done.stderr)
+    );
+    let (_, rest) = text.split_once("the receiver grew by ")?;
+    let growth = rest.split_whitespace().next()?.parse().ok()?;
+    println!("{bytes} bytes, {stall_ms} ms, {waiting} bytes may wait: grew by {growth} bytes");
+    Some(growth)
 }
 
 #[test]
-fn real_udp_quic_large_file_is_byte_identical_and_bounded_memory() {
-    let root = unique_tmp("large");
-    let src_dir = root.join("src");
-    let dst_dir = root.join("dst");
-    std::fs::create_dir_all(&src_dir).expect("create src dir");
-    std::fs::create_dir_all(&dst_dir).expect("create dst dir");
-
-    let source = src_dir.join("big.bin");
-    write_payload_streaming(&source, TRANSFER_BYTES);
-    let baseline_rss = peak_rss_bytes();
-
-    let (send_cfg, recv_cfg) = config_pair(0xB05);
-    let (addr, recv_rx, receiver) = spawn_receiver(dst_dir.clone(), recv_cfg);
-    let (send_rx, sender) = spawn_sender(addr, source.clone(), send_cfg);
-    let send = recv_transfer_result("sender", send_rx);
-    let recv = recv_transfer_result("receiver", recv_rx);
-    sender.join().expect("sender thread");
-    receiver.join().expect("receiver thread");
-
-    let (send, recv) = match (send, recv) {
-        (Ok(send), Ok(recv)) => (send, recv),
-        (send, recv) => panic!("bounded-memory QUIC transfer failed: send={send:?}, recv={recv:?}"),
-    };
-    let after_rss = peak_rss_bytes();
-
-    assert!(recv.committed);
-    assert_eq!(send.bytes_sent, TRANSFER_BYTES as u64);
-    assert_eq!(recv.bytes_received, TRANSFER_BYTES as u64);
-    assert!(send.receipt.committed && send.receipt.sha_ok && send.receipt.merkle_ok);
-
-    let committed = dst_dir.join("big.bin");
-    assert!(
-        files_are_identical(&source, &committed),
-        "committed QUIC payload must match source"
-    );
-
-    if let (Some(before), Some(after)) = (baseline_rss, after_rss) {
-        let growth = after.saturating_sub(before);
-        println!(
-            "atp_quic_bounded_memory rss: before_bytes={before} after_bytes={after} \
-             growth_bytes={growth} ceiling_bytes={PEAK_RSS_GROWTH_CEILING} \
-             transfer_bytes={TRANSFER_BYTES}"
-        );
-        assert!(
-            growth < PEAK_RSS_GROWTH_CEILING,
-            "peak RSS grew by {growth} bytes during a {TRANSFER_BYTES}-byte QUIC transfer \
-             (before {before}, after {after}, ceiling {PEAK_RSS_GROWTH_CEILING}); \
-             transport_quic must stream blocks and staged output instead of buffering the object"
-        );
+fn a_receiver_holds_neither_the_file_nor_what_arrives_while_its_disk_stands_still() {
+    if let Ok(address) = std::env::var(SENDER) {
+        return send(&address);
+    }
+    if let Ok(case) = std::env::var(RECEIVER) {
+        return receive(&case);
     }
 
-    let _ = root;
+    // Every transfer has processes of its own, so both can run at the same time.
+    let growth = thread::scope(|scope| {
+        [(24 * MIB, 5_000), (96 * MIB, 15_000)]
+            .map(|(bytes, stall_ms)| {
+                scope.spawn(move || growth_of_a_receiver(bytes, stall_ms, WAITING))
+            })
+            .map(|receiver| receiver.join().expect("a transfer"))
+    });
+    let [Some(small), Some(large)] = growth else {
+        println!("this system does not tell the memory of a process; only the files were compared");
+        return;
+    };
+    let most = WAITING + ALLOWANCE;
+    assert!(small <= most, "24 MiB, 5 s: grew by {small} bytes");
+    assert!(large <= most, "96 MiB, 15 s: grew by {large} bytes");
 }

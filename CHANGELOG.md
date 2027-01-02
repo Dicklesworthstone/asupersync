@@ -26,6 +26,12 @@ artifacts.
     receipt, which names every path, can be sent. Until now a long target path could make a transfer
     fail after its files were published. The donors of a bonded transfer then get the receipt
     without the paths. v0.4.3 to v0.7.0 have the same code.
+  - **ATP over QUIC: a limit in bytes for symbols that wait (`asupersync-bi2462.353`)**: while the
+    disk of a receiver stood still, up to 65,536 symbols could wait in memory, whatever their size.
+    With symbols of 15 KiB that is almost 1 GB per transfer. Now at most 96 MiB wait, and the sender
+    repeats what found no room. Symbols that fit into an Ethernet packet, the default, never reach
+    this limit. `NativeQuicConnection::pending_datagram_bytes` is new. v0.4.3 to v0.7.0 have the
+    limit by number only.
   - **A timer no longer waits for the next other timer (`asupersync-bi2462.356`)**: on a runtime with
     two or more workers, a sleep of 1 ms could last until the next other timer of the runtime, a time
     limit of a minute for example. An idle worker decided how long to block before it had the

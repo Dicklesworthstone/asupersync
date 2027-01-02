@@ -349,6 +349,60 @@ mod tests {
         });
     }
 
+    /// br-asupersync-bi2462.353: while the disk stands still, symbols wait up to a number of bytes.
+    /// Then the socket is left alone until the decoder has made room, and the sender still hears
+    /// from this side.
+    #[test]
+    fn waiting_symbols_stay_within_their_bytes_over_real_udp() {
+        const LIMIT: usize = 1 << 20;
+        const ROUND: usize = 100_000;
+
+        async fn round(cx: &Cx, sender: &mut SegmentingPeer, receiver: &mut SegmentingPeer) {
+            let symbols = (0..ROUND / 1000).map(|_| Bytes::from(vec![7; 1000]));
+            sender.link.conn.send_datagram_batch(cx, symbols).unwrap();
+            sender.link.flush(cx).await.unwrap();
+            // What a receiver does every 200 ms while it saves.
+            emit_keep_alive(cx, &mut receiver.link, &mut receiver.control)
+                .await
+                .unwrap();
+        }
+
+        within_a_minute(async {
+            let cx = Cx::for_testing();
+            // In the second case the peer's packets are larger than this side expects.
+            for (limit, small_envelope) in [(LIMIT, false), (LIMIT, true), (usize::MAX, false)] {
+                let [mut sender, mut receiver] = SegmentingPeer::pair(&cx).await;
+                let packet = receiver.link.max_app_payload;
+                receiver.link.waiting_symbol_limit = limit;
+                if small_envelope {
+                    receiver.link.max_app_payload = 1200;
+                }
+                for _ in 0..40 {
+                    round(&cx, &mut sender, &mut receiver).await;
+                }
+                let waiting = receiver.link.conn.pending_datagram_bytes();
+                if limit == usize::MAX {
+                    // The control: so much arrives if nothing stops it.
+                    assert!(waiting > 2 * LIMIT, "only {waiting} bytes arrived");
+                    continue;
+                }
+                assert!(
+                    (LIMIT - packet..=LIMIT).contains(&waiting),
+                    "small envelope {small_envelope}: {waiting} bytes wait"
+                );
+
+                let grace = Duration::from_millis(20);
+                sender.link.pump_inbound_for(&cx, grace).await.unwrap();
+                round(&cx, &mut sender, &mut receiver).await;
+                assert!(sender.link.pump_inbound_for(&cx, grace).await.unwrap() > 0);
+
+                while receiver.link.conn.recv_datagram().is_some() {}
+                round(&cx, &mut sender, &mut receiver).await;
+                assert!(receiver.link.conn.pending_datagram_bytes() > 0);
+            }
+        });
+    }
+
     /// Neither side fills the path with a message of megabytes that nobody answers.
     #[test]
     fn unanswered_control_bytes_stay_within_their_window_over_real_udp() {
@@ -3035,6 +3089,37 @@ mod tests {
         let default_limit = inbound_udp_packet_receive_limit(4096, default_frames);
         assert!(default_limit > 0);
         assert!(default_limit.saturating_mul(default_frames) <= 4096);
+    }
+
+    /// The limit in bytes changes nothing for symbols of the usual size: the places in the queue run
+    /// out first, however full it is.
+    #[test]
+    fn symbols_of_the_usual_size_never_meet_the_limit_in_bytes() {
+        let places = established_native_test_conn().inbound_datagram_capacity();
+        for loss in [0.0, 0.05] {
+            for symbol_size in [
+                super::super::DEFAULT_SYMBOL_SIZE,
+                super::super::QUIC_DEFAULT_SYMBOL_SIZE,
+            ] {
+                let config = QuicConfig {
+                    symbol_size,
+                    round0_loss_target: loss,
+                    ..QuicConfig::default()
+                };
+                let packet = one_rtt_max_payload_for_udp_packet(udp_packet_cap_for_config(&config));
+                let frame_len =
+                    symbol_datagram_frame_len(symbol_size, super::super::ENVELOPE_HEADER_LEN);
+                let frames = coalesced_datagram_frames_per_packet(packet, frame_len);
+                for waiting in (0..places).step_by(997).chain([places]) {
+                    let by_places = inbound_udp_packet_receive_limit(places - waiting, frames);
+                    let room = MAX_WAITING_SYMBOL_BYTES - waiting * config.max_datagram_size;
+                    assert!(
+                        room / packet >= by_places,
+                        "{waiting} symbols of {symbol_size} bytes wait, packets of {packet}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

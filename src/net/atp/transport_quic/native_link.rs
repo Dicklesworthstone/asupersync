@@ -566,6 +566,16 @@ const INBOUND_PUMP_BATCH: usize = 512;
 /// F1.1 drain-until-empty behavior for ordinary bursts while bounding a single
 /// turn under sustained peer flooding.
 const INBOUND_PUMP_MAX_DRAIN_BATCHES: usize = 64;
+/// How many bytes of symbols may wait for the decoder. While the disk stands
+/// still, the receiver goes on reading its socket, and the queue of the
+/// connection only counts symbols, whatever their size. At this limit the
+/// socket is left alone until the decoder has made room. The kernel then drops
+/// what does not fit, and the sender repairs it.
+///
+/// This is 1.5 KiB for each of the 65,536 places in that queue. Symbols that
+/// travel in ordinary Ethernet packets run out of places first, so only
+/// configurations with larger ones ever meet this limit.
+const MAX_WAITING_SYMBOL_BYTES: usize = 96 * 1024 * 1024;
 /// Receiver symbol batches fed before giving the UDP socket another immediate
 /// drain chance. Keeping this at one prevents a full userspace DATAGRAM queue
 /// from monopolizing the receive task while the kernel socket buffer is filling.
@@ -1015,7 +1025,7 @@ async fn receiver_member_path_delay_for_testing(_cx: &Cx) {}
 enum StagingStep {
     /// The destination and the staging directory, before the first byte.
     Prepare,
-    /// A chunk of the source stream.
+    /// A chunk of the source stream or a decoded block of symbols.
     Write,
     /// The flush behind the last byte.
     Flush,
@@ -1029,9 +1039,10 @@ std::thread_local! {
 
 /// Test hook (br-asupersync-bi2462.308): the disk stands still once under a receive on this thread.
 ///
-/// The next preparation of a destination takes `prepare` longer, the next write of a source stream's
-/// chunk to its staging file `write`, and the next flush of the staging files `flush`. Each applies
-/// once. Drive the receive on the calling thread, as `block_on` does; other threads are unaffected.
+/// The next preparation of a destination takes `prepare` longer, the next write to a staging file (a
+/// chunk of the source stream or a decoded block) `write`, and the next flush of the staging files
+/// `flush`. Each applies once. Drive the receive on the calling thread, as `block_on` does; other
+/// threads are unaffected.
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-internals")))]
 pub fn set_receiver_staging_stalls_for_testing(
     prepare: Duration,
@@ -1056,6 +1067,33 @@ async fn receiver_staging_stall_for_testing(cx: &Cx, step: StagingStep) {
 #[cfg(not(all(not(target_arch = "wasm32"), any(test, feature = "test-internals"))))]
 #[allow(clippy::unused_async)]
 async fn receiver_staging_stall_for_testing(_cx: &Cx, _step: StagingStep) {}
+
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-internals")))]
+std::thread_local! {
+    static WAITING_SYMBOL_LIMIT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_WAITING_SYMBOL_BYTES) };
+}
+
+/// Test hook (br-asupersync-bi2462.353): a receive that starts on this thread lets at most `bytes`
+/// of symbols wait for the decoder instead of 96 MiB.
+///
+/// A test can then reach the limit with a small file, and with `usize::MAX` it sees what happens
+/// without one. Drive the receive on the calling thread, as `block_on` does; other threads are
+/// unaffected.
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-internals")))]
+pub fn set_receiver_waiting_symbol_limit_for_testing(bytes: usize) {
+    WAITING_SYMBOL_LIMIT.with(|limit| limit.set(bytes));
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-internals")))]
+fn waiting_symbol_limit() -> usize {
+    WAITING_SYMBOL_LIMIT.with(std::cell::Cell::get)
+}
+
+#[cfg(not(all(not(target_arch = "wasm32"), any(test, feature = "test-internals"))))]
+const fn waiting_symbol_limit() -> usize {
+    MAX_WAITING_SYMBOL_BYTES
+}
 
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-internals")))]
 std::thread_local! {
@@ -2280,6 +2318,16 @@ fn datagram_frame_count(frames: &[QuicFrame]) -> usize {
         .count()
 }
 
+fn datagram_payload_bytes(frames: &[QuicFrame]) -> usize {
+    frames
+        .iter()
+        .map(|frame| match frame {
+            QuicFrame::Datagram { data } => data.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
 fn frames_require_quic_recovery_in_flight(frames: &[QuicFrame]) -> bool {
     frames.iter().any(|frame| {
         frame_is_ack_eliciting_for_recovery(frame) && !matches!(frame, QuicFrame::Datagram { .. })
@@ -3336,6 +3384,8 @@ pub struct QuicLink {
     /// Expected upper bound on ATP symbol DATAGRAM frames one received UDP
     /// packet may enqueue before the symbol decoder gets a turn to drain them.
     max_datagram_frames_per_packet: usize,
+    /// How many bytes of symbols may wait for the decoder.
+    waiting_symbol_limit: usize,
     /// Auth-posture-aware symbol DATAGRAM frame width used to align paced
     /// sender flushes to full protected packets.
     max_symbol_frames_per_packet: usize,
@@ -3847,11 +3897,17 @@ impl QuicLink {
             })
     }
 
+    /// How many more packets the queue of symbols surely has room for, in
+    /// places and in bytes.
     fn inbound_receive_packet_limit(&self) -> usize {
+        let room = self
+            .waiting_symbol_limit
+            .saturating_sub(self.conn.pending_datagram_bytes());
         inbound_udp_packet_receive_limit(
             self.conn.inbound_datagram_remaining_capacity(),
             self.max_datagram_frames_per_packet,
         )
+        .min(room / self.max_app_payload.max(1))
     }
 
     fn queue_received_packets(&mut self, packets: impl IntoIterator<Item = ReceivedPacket>) {
@@ -5727,14 +5783,22 @@ impl QuicLink {
         let decoded_frames = &packet.frames;
         let required_datagram_slots = datagram_frame_count(decoded_frames);
         let available_datagram_slots = self.conn.inbound_datagram_remaining_capacity();
+        // The pump leaves room for whole packets of this link's own envelope.
+        // A peer with a larger one can still send more than that.
+        let required_datagram_bytes = datagram_payload_bytes(decoded_frames);
+        let too_many_bytes = self
+            .conn
+            .pending_datagram_bytes()
+            .saturating_add(required_datagram_bytes)
+            > self.waiting_symbol_limit;
         // Under symbol-queue pressure, shed only this packet's DATAGRAM frames
         // (RFC 9221 receivers may drop datagrams under resource pressure, and
         // ATP's fountain-coded symbols are redundant by design) while the
         // ACK/STREAM frames keep flowing. Parking the whole packet instead
         // would head-of-line block the reliable source stream behind a full
         // symbol queue and stall the transfer.
-        let shed_datagram_frames =
-            required_datagram_slots > 0 && available_datagram_slots < required_datagram_slots;
+        let shed_datagram_frames = required_datagram_slots > 0
+            && (available_datagram_slots < required_datagram_slots || too_many_bytes);
         let kept_frames: Vec<QuicFrame>;
         let process_frames: &[QuicFrame] = if shed_datagram_frames {
             if cx.trace_buffer().is_some() {
@@ -5742,15 +5806,22 @@ impl QuicLink {
                 let required_text = required_datagram_slots.to_string();
                 let available_text = available_datagram_slots.to_string();
                 let pending_datagrams_text = self.conn.pending_datagram_count().to_string();
+                let pending_bytes_text = self.conn.pending_datagram_bytes().to_string();
                 let pending_received_packets_text = self.pending_inbound_packets().to_string();
+                let reason = if too_many_bytes {
+                    "shed_datagram_frames_too_many_bytes"
+                } else {
+                    "shed_datagram_frames_insufficient_slots"
+                };
                 cx.trace_with_fields(
                     "atp_quic.receive.datagram_queue_backpressure",
                     &[
-                        ("reason", "shed_datagram_frames_insufficient_slots"),
+                        ("reason", reason),
                         ("packet_number", packet_number_text.as_str()),
                         ("required_datagram_slots", required_text.as_str()),
                         ("available_datagram_slots", available_text.as_str()),
                         ("pending_datagrams", pending_datagrams_text.as_str()),
+                        ("pending_datagram_bytes", pending_bytes_text.as_str()),
                         (
                             "pending_received_packets",
                             pending_received_packets_text.as_str(),
@@ -6056,6 +6127,7 @@ impl QuicLink {
         let datagram_capacity = self.conn.inbound_datagram_capacity();
         let remaining_capacity = self.conn.inbound_datagram_remaining_capacity();
         let pending_datagrams_text = pending_datagrams.to_string();
+        let pending_bytes_text = self.conn.pending_datagram_bytes().to_string();
         let datagram_capacity_text = datagram_capacity.to_string();
         let remaining_capacity_text = remaining_capacity.to_string();
         let packets_processed_text = packets_processed.to_string();
@@ -6066,6 +6138,7 @@ impl QuicLink {
             &[
                 ("pending_datagrams", pending_datagrams_text.as_str()),
                 ("reorder_occupancy", pending_datagrams_text.as_str()),
+                ("pending_datagram_bytes", pending_bytes_text.as_str()),
                 ("inbound_datagram_capacity", datagram_capacity_text.as_str()),
                 (
                     "inbound_datagram_available",
@@ -7240,6 +7313,7 @@ fn link_from_handshake(
         clock: 0,
         max_app_payload,
         max_datagram_frames_per_packet,
+        waiting_symbol_limit: waiting_symbol_limit(),
         max_symbol_frames_per_packet,
         spray_max_datagram_frames_per_packet: max_symbol_frames_per_packet,
         max_spray_symbols_per_flush: config.max_spray_symbols_per_flush.max(1),
@@ -12698,12 +12772,12 @@ async fn write_completed_native_blocks(
                 ))
             })?;
         let write_started = Instant::now(); // ubs:ignore - monotonic staging timing, not crypto randomness
-        keep_peer_alive_while(
-            cx,
-            link,
-            control,
-            staged_entry.write_block(entry, block.sbn, &block.data, config),
-        )
+        keep_peer_alive_while(cx, link, control, async {
+            receiver_staging_stall_for_testing(cx, StagingStep::Write).await;
+            staged_entry
+                .write_block(entry, block.sbn, &block.data, config)
+                .await
+        })
         .await?;
         intake_stats.record_staging_write(write_started.elapsed(), block.data.len());
         quic_rqtrace!(

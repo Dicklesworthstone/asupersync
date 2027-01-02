@@ -813,6 +813,8 @@ pub struct NativeQuicConnection {
     /// receive drops so survivors already accepted by the queue remain
     /// available to the decoder.
     inbound_datagrams: VecDeque<Bytes>,
+    /// Payload bytes in `inbound_datagrams`.
+    inbound_datagram_bytes: usize,
     /// Total DATAGRAM frames accepted into the receive queue.
     datagrams_received: u64,
     /// Total inbound DATAGRAM payloads dropped before enqueue because the
@@ -863,6 +865,9 @@ const DEFAULT_MAX_REMOTE_STREAMS: u64 = 128;
 /// remaining DATAGRAM slots divided by the expected symbol frames per UDP packet,
 /// so this larger no-evict envelope lets the receiver drain full UDP batches
 /// from the kernel instead of self-backpressuring after a short burst.
+///
+/// The count says nothing about memory when datagrams are large. The native ATP
+/// link therefore also limits `pending_datagram_bytes`.
 const MAX_INBOUND_DATAGRAMS: usize = 65_536;
 
 // NOTE (oh6gm2 flush-efficiency, 2026-07-07): replacing the per-frame
@@ -995,6 +1000,7 @@ impl NativeQuicConnection {
             internal_retransmission_tracking: true,
             in_flight_retransmittable_frames: std::array::from_fn(|_| BTreeMap::new()),
             inbound_datagrams: VecDeque::new(),
+            inbound_datagram_bytes: 0,
             datagrams_received: 0,
             datagrams_dropped_on_receive: 0,
             inbound_datagram_waiter: None,
@@ -4252,6 +4258,7 @@ impl NativeQuicConnection {
             accepted_bytes = accepted_bytes.saturating_add(data.len());
             self.inbound_datagrams.push_back(data.clone());
         }
+        self.inbound_datagram_bytes = self.inbound_datagram_bytes.saturating_add(accepted_bytes);
         if accept > 0 {
             self.datagrams_received = self
                 .datagrams_received
@@ -4307,7 +4314,9 @@ impl NativeQuicConnection {
     /// Returns `None` when no datagram is currently available; it does not
     /// block, so a higher-level `poll_recv_datagram` can layer a waker on top.
     pub fn recv_datagram(&mut self) -> Option<Bytes> {
-        self.inbound_datagrams.pop_front()
+        let datagram = self.inbound_datagrams.pop_front()?;
+        self.inbound_datagram_bytes = self.inbound_datagram_bytes.saturating_sub(datagram.len());
+        Some(datagram)
     }
 
     /// Receive up to `max_datagrams` decoded DATAGRAM payloads into `out`.
@@ -4324,7 +4333,7 @@ impl NativeQuicConnection {
         let take = max_datagrams.min(self.inbound_datagrams.len());
         out.reserve(take);
         for _ in 0..take {
-            if let Some(datagram) = self.inbound_datagrams.pop_front() {
+            if let Some(datagram) = self.recv_datagram() {
                 out.push_back(datagram);
             }
         }
@@ -4353,7 +4362,7 @@ impl NativeQuicConnection {
             return Poll::Ready(Err(err));
         }
 
-        if let Some(datagram) = self.inbound_datagrams.pop_front() {
+        if let Some(datagram) = self.recv_datagram() {
             return Poll::Ready(Ok(datagram));
         }
 
@@ -4381,6 +4390,17 @@ impl NativeQuicConnection {
     #[must_use]
     pub fn pending_datagram_count(&self) -> usize {
         self.inbound_datagrams.len()
+    }
+
+    /// Payload bytes of the inbound DATAGRAMs currently buffered for the
+    /// application.
+    ///
+    /// The queue itself is limited by [`Self::inbound_datagram_capacity`], a
+    /// number of payloads. A transport driver that has to limit memory can stop
+    /// reading its socket when these bytes reach a limit of its own.
+    #[must_use]
+    pub fn pending_datagram_bytes(&self) -> usize {
+        self.inbound_datagram_bytes
     }
 
     /// Maximum inbound DATAGRAM payloads buffered before newly-arrived payloads

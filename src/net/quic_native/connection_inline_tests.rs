@@ -4556,6 +4556,31 @@ fn poll_recv_datagram_preserves_buffered_fifo_after_connection_close() {
 }
 
 #[test]
+fn pending_datagram_bytes_follow_every_way_out_of_the_queue() {
+    let cx = test_cx();
+    let mut conn = established_conn();
+    let frames: Vec<_> = [1, 20, 300, 0, 4_000]
+        .map(|len| QuicFrame::Datagram {
+            data: Bytes::from(vec![7; len]),
+        })
+        .into();
+    conn.process_datagram_frame_run(&cx, &frames, PacketNumberSpace::ApplicationData)
+        .unwrap();
+    assert_eq!(conn.pending_datagram_bytes(), 4_321);
+
+    assert_eq!(conn.recv_datagram().unwrap().len(), 1);
+    assert_eq!(conn.pending_datagram_bytes(), 4_320);
+    let mut batch = VecDeque::new();
+    assert_eq!(conn.recv_datagram_batch(3, &mut batch), 3);
+    assert_eq!(conn.pending_datagram_bytes(), 4_000);
+    let mut task_cx = TaskContext::from_waker(Waker::noop());
+    assert!(conn.poll_recv_datagram(&cx, &mut task_cx).is_ready());
+    assert_eq!(conn.pending_datagram_bytes(), 0);
+    assert_eq!(conn.recv_datagram(), None);
+    assert_eq!(conn.pending_datagram_bytes(), 0);
+}
+
+#[test]
 fn inbound_datagram_queue_drops_new_overflow_without_evicting_survivors() {
     let cx = test_cx();
     let mut conn = established_conn();
@@ -4589,6 +4614,7 @@ fn inbound_datagram_queue_drops_new_overflow_without_evicting_survivors() {
     )
     .expect("full inbound datagram queue treats new payload as counted loss");
     assert_eq!(conn.pending_datagram_count(), MAX_INBOUND_DATAGRAMS);
+    assert_eq!(conn.pending_datagram_bytes(), MAX_INBOUND_DATAGRAMS);
     assert_eq!(conn.datagrams_received(), MAX_INBOUND_DATAGRAMS as u64);
     assert_eq!(conn.datagrams_dropped_on_receive(), 1);
 
