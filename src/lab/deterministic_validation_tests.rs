@@ -368,15 +368,15 @@ fn test_scenario_invariants_validation() {
     let invariant_array = invariants.as_array().unwrap();
 
     // Should contain essential invariants
-    let invariant_strings: Vec<String> = invariant_array
+    let invariant_strings: Vec<&str> = invariant_array
         .iter()
-        .map(|v| v.as_str().unwrap().to_string())
+        .map(|v| v.as_str().unwrap())
         .collect();
 
-    assert!(invariant_strings.contains(&"quiescence".to_string()));
-    assert!(invariant_strings.contains(&"losers_drained".to_string()));
-    assert!(invariant_strings.contains(&"no_obligation_leaks".to_string()));
-    assert!(invariant_strings.contains(&"deterministic_replay".to_string()));
+    assert!(invariant_strings.contains(&"quiescence"));
+    assert!(invariant_strings.contains(&"losers_drained"));
+    assert!(invariant_strings.contains(&"no_obligation_leaks"));
+    assert!(invariant_strings.contains(&"deterministic_replay"));
 
     // All invariants should be valid strings
     for invariant in &invariant_strings {

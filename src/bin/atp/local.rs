@@ -16,22 +16,26 @@ mod atp_local_watch;
 #[derive(Subcommand)]
 pub(super) enum LocalCommand {
     /// Plan or apply persistent synchronization between two local directories.
-    LocalSync(atp_local_sync::LocalSyncArgs),
+    #[command(name = "local-sync")]
+    Sync(atp_local_sync::LocalSyncArgs),
     /// Review and apply an authoritative local directory mirror with retained originals.
-    LocalMirror(atp_local_mirror::MirrorArgs),
+    #[command(name = "local-mirror")]
+    Mirror(atp_local_mirror::MirrorArgs),
     /// Review and restore originals retained by local synchronization or mirroring.
-    LocalRecover(atp_local_recover::RecoverArgs),
+    #[command(name = "local-recover")]
+    Recover(atp_local_recover::RecoverArgs),
     /// Watch local directories and optionally apply a finite number of settled changes.
-    LocalWatch(atp_local_watch::LocalWatchArgs),
+    #[command(name = "local-watch")]
+    Watch(atp_local_watch::LocalWatchArgs),
 }
 
 pub(super) fn run(command: &LocalCommand) -> std::process::ExitCode {
     let mut output = Output::new(OutputFormat::Json);
     let result = match command {
-        LocalCommand::LocalSync(args) => atp_local_sync::run(args, &mut output),
-        LocalCommand::LocalMirror(args) => atp_local_mirror::run_mirror(args, &mut output),
-        LocalCommand::LocalRecover(args) => atp_local_recover::run(args, &mut output),
-        LocalCommand::LocalWatch(args) => atp_local_watch::run(args, &mut output),
+        LocalCommand::Sync(args) => atp_local_sync::run(args, &mut output),
+        LocalCommand::Mirror(args) => atp_local_mirror::run_mirror(args, &mut output),
+        LocalCommand::Recover(args) => atp_local_recover::run(args, &mut output),
+        LocalCommand::Watch(args) => atp_local_watch::run(args, &mut output),
     };
 
     // A refused or partial apply may already have emitted a recovery receipt.

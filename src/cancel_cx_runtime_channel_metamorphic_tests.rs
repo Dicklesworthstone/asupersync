@@ -146,7 +146,7 @@ impl MockSymbolCancelRequest {
 
     pub fn cancel_repeated(&self, times: u32) -> bool {
         // Idempotent: multiple cancellations = single cancellation
-        if times > 0 { self.cancel() } else { false }
+        times > 0 && self.cancel()
     }
 }
 
