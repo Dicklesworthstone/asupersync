@@ -18,6 +18,21 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **Kafka: a scoped consumer that leaves its group enrolls no more offsets
+    (`asupersync-bi2462.115`)**: a `ConsumerGroupMetadata` that the body of
+    `KafkaConsumer::spawn_scoped` had handed out stayed valid while the member was leaving its
+    group, which can take five seconds. `send_offsets_to_transaction` now refuses it from the moment
+    the member starts to leave, with "consumer is closed". Before, the broker refused the offsets
+    later, so nothing was lost. v0.6.0 to v0.7.0 have the old order.
+  - **A waker that panics no longer costs an `mpsc` receiver its message (`asupersync-7l3xma`)**: a
+    receive takes a message and then wakes a waiting sender. If the waker of that sender panicked,
+    the message was gone with the panic. The receiver now gets it. Dropping a receiver still wakes
+    every waiting sender, and if several wakers panic it reports the first panic. Affected: v0.7.0.
+  - **Written down late: since v0.6.0 `ContentAddressedChunkStore::contains` is true only for stored
+    chunks (`asupersync-gn9i1t`)**: up to v0.5.0 it was also true for a content id of which only
+    verified coverage was recorded. `contains_coverage`, new in v0.6.0, answers that. Code that asks
+    whether a receiver already has some content has to call `contains_coverage`. No behaviour
+    changes now.
   - **SQLite: a failed COMMIT gives up its locks at once
     (`asupersync-sqlite-pool-audit-r10-dj4uhx`)**: when COMMIT fails, because another connection
     still reads or a deferred foreign key has no parent, SQLite keeps the transaction open. `commit`,
@@ -1421,6 +1436,18 @@ artifacts.
   `_with_cancellation`, find possible conflicts without running anything.
   Input, random values and the times at which timers fired are not recorded; see
   [the replay guide](docs/replay-debugging.md#production-schedule-projection-what-a-production-trace-can-re-drive).
+- **A native runtime that runs only while you drive it (`asupersync-7b7b15`).**
+  `RuntimeBuilder::caller_driven()` starts no worker thread. Tasks, timers and
+  I/O go on only inside `Runtime::pump(max_steps)`, `block_on` or a root drain;
+  only the blocking pool, if you use it, has threads of its own. A program with
+  its own event loop can call `pump` once per turn, and a test can advance a
+  `VirtualClock` and call `process_timers()` without a worker that takes the
+  timers first. `RuntimeBuilder::current_thread()` behaves as before; its
+  documentation now names that race. The README has a section about host loops.
+- **`#[lab_test(auto_advance)]` (`asupersync-ltp1do`).** When the lab is idle,
+  virtual time moves on to the next timer or simulated I/O event, so a test body
+  can simply `sleep`. A run that ends unfinished because nobody moved the clock
+  now says so in its failure, with the time of the next event.
 
 ### Transaction Semantics
 
