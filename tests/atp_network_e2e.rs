@@ -49,6 +49,8 @@ const END_TO_END: &str = "between-alice-and-bob-atpnet-5c2e81";
 /// Names the directory of a scenario to the host of its services.
 const HOST: &str = "ASUP_ATPNET_HOST";
 const CHUNK: usize = 16 * 1024;
+/// Where Linux keeps files in memory.
+const MEMORY: &str = "/dev/shm";
 /// For a process that should have ended long ago.
 const PATIENT: Duration = Duration::from_secs(300);
 
@@ -393,7 +395,17 @@ struct Scene {
 impl Scene {
     /// `letter` is what the donor has.
     fn start(letter: &[u8]) -> Self {
-        let dir = TempDir::new().unwrap();
+        Self::start_in(TempDir::new().unwrap(), letter)
+    }
+
+    /// With every file in memory, where the system has a place for that. A time limit then holds
+    /// for the services, and not for the disk of this computer.
+    fn start_in_memory(letter: &[u8]) -> Self {
+        let dir = TempDir::new_in(MEMORY).or_else(|_| TempDir::new());
+        Self::start_in(dir.unwrap(), letter)
+    }
+
+    fn start_in(dir: TempDir, letter: &[u8]) -> Self {
         let root = dir.path().canonicalize().unwrap();
         for name in ["home", "keys", "files", "accepted", "relay"] {
             fs::create_dir(root.join(name)).unwrap();
@@ -1916,9 +1928,11 @@ fn e2e_atpnet_04_callers_get_only_what_they_may_have() {
     twenty_at_once(&mut run, &scene);
     a_token_without_its_phrase(&mut run, &scene);
     paths_out_of_the_roots(&mut run, &scene);
-    a_cancel_while_it_runs(&mut run, &scene);
+    let in_memory = Scene::start_in_memory(b"not used here");
+    a_cancel_while_it_runs(&mut run, &in_memory);
     run.step("all", "nothing is left", move || {
         scene.close();
+        in_memory.close();
         Value::Null
     });
     run.end();
@@ -2106,6 +2120,8 @@ struct SlowWay {
     address: String,
     /// How many bytes took it, in both directions together.
     passed: Arc<AtomicU64>,
+    /// While this is set, nothing gets through.
+    blocked: Arc<AtomicBool>,
 }
 
 impl SlowWay {
@@ -2113,8 +2129,10 @@ impl SlowWay {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let passed = Arc::new(AtomicU64::new(0));
+        let blocked = Arc::new(AtomicBool::new(false));
         let service = service.to_owned();
         let count = Arc::clone(&passed);
+        let closed = Arc::clone(&blocked);
         thread::spawn(move || {
             for caller in listener.incoming().map_while(Result::ok) {
                 // While the service is away, the way ends here.
@@ -2124,10 +2142,14 @@ impl SlowWay {
                 let up = (caller.try_clone().unwrap(), service.try_clone().unwrap());
                 for (mut from, mut to) in [up, (service, caller)] {
                     let count = Arc::clone(&count);
+                    let closed = Arc::clone(&closed);
                     thread::spawn(move || {
                         let mut part = [0_u8; 8 * 1024];
                         while let Ok(read @ 1..) = from.read(&mut part) {
                             thread::sleep(Duration::from_millis(25));
+                            while closed.load(Ordering::Relaxed) {
+                                thread::sleep(Duration::from_millis(5));
+                            }
                             if to.write_all(&part[..read]).is_err() {
                                 break;
                             }
@@ -2139,7 +2161,11 @@ impl SlowWay {
                 }
             }
         });
-        Self { address, passed }
+        Self {
+            address,
+            passed,
+            blocked,
+        }
     }
 
     /// Waits until a good part of a file is on its way.
@@ -2155,13 +2181,13 @@ impl SlowWay {
 fn a_cancel_while_it_runs(steps: &mut Run, scene: &Scene) {
     const SOON: Duration = Duration::from_secs(1);
     let source = scene.file("long.bin", &content(7, 4 * 1024 * 1024));
-    let way = SlowWay::to(scene.data()).address;
+    let way = SlowWay::to(scene.data());
     let (peer, token) = PEERS[0];
     let service = scene.sending();
     let client = AtpTransferClient::new(service, peer, token);
     steps.step("transfer-control", "a cancel while the file runs", || {
         let (answer, took, outcome, chunks) = thread::scope(|scope| {
-            let sending = scope.spawn(|| start_transfer(service, "long", &source, &way));
+            let sending = scope.spawn(|| start_transfer(service, "long", &source, &way.address));
             // It has to be on its way. That the service says so in time is a part of the test.
             let began = Instant::now();
             let chunks = loop {
@@ -2192,9 +2218,13 @@ fn a_cancel_while_it_runs(steps: &mut Run, scene: &Scene) {
                 reason: "changed my mind".to_owned(),
                 force: false,
             };
+            // The receiver cannot be told now. A service that waits for the end of the transfer gives
+            // it a second for that, and then its own answer is late.
+            way.blocked.store(true, Ordering::Relaxed);
             let asked = Instant::now();
             let answer = client.call("stop", &cancel);
             let took = asked.elapsed();
+            way.blocked.store(false, Ordering::Relaxed);
             (answer, took, sending.join().unwrap(), chunks)
         });
         let ControlResponse::Cancel(cancelled) = answer.unwrap() else {
@@ -2208,7 +2238,8 @@ fn a_cancel_while_it_runs(steps: &mut Run, scene: &Scene) {
         assert!(there.is_empty(), "it was published");
         let took = u64::try_from(took.as_millis()).unwrap();
         json!({ "transfer_id": "long", "stage": "in_progress", "chunk_count": chunks,
-            "answer_ms": took, "error_code": error })
+            "answer_ms": took, "error_code": error,
+            "files_in_memory": scene.root.starts_with(MEMORY) })
     });
 }
 
@@ -2307,7 +2338,17 @@ fn besieged(service: &str, honest: impl FnOnce() -> Duration) -> Value {
         let began = Instant::now();
         let took = honest();
         for (number, mut stream) in silent.iter().chain(slow).enumerate() {
-            match stream.read(&mut [0]) {
+            let waiting = Instant::now();
+            let end = loop {
+                match stream.read(&mut [0]) {
+                    // A signal ends a read that has a time limit. The limit stays the same.
+                    Err(error)
+                        if error.kind() == ErrorKind::Interrupted
+                            && waiting.elapsed() < Duration::from_secs(20) => {}
+                    end => break end,
+                }
+            };
+            match end {
                 Ok(0) => {}
                 Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
                 other => panic!("bad connection {number} is still there: {other:?}"),
