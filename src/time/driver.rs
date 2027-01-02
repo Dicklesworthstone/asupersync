@@ -736,6 +736,16 @@ impl<T: TimeSource> TimerDriver<T> {
         deadline
     }
 
+    /// The deadline that a poller which is about to block must not sleep past.
+    /// It is never later than [`Self::next_deadline`], and earlier if a timer
+    /// was cancelled or has fired since that was asked. Unlike it, this drops
+    /// no wakers and so runs no foreign code.
+    fn observed_deadline(&self) -> Option<Time> {
+        let _wheel = self.wheel.lock();
+        let deadline = self.observed_deadline.load(Ordering::Relaxed);
+        (deadline != u64::MAX).then(|| Time::from_nanos(deadline))
+    }
+
     /// Processes all expired timers, calling their wakers.
     ///
     /// Returns the number of timers fired.
@@ -908,6 +918,7 @@ impl<T: TimeSource + std::fmt::Debug + 'static> TimerDriverApi for TimerDriver<T
 trait NativeTimerDriverApi: TimerDriverApi {
     fn register_deadline_reactor(&self, reactor: Weak<dyn Reactor>);
     fn register_deadline_notifier(&self, notifier: Weak<dyn Fn() + Send + Sync>);
+    fn observed_deadline(&self) -> Option<Time>;
 }
 
 impl<T: TimeSource + std::fmt::Debug + 'static> NativeTimerDriverApi for TimerDriver<T> {
@@ -917,6 +928,10 @@ impl<T: TimeSource + std::fmt::Debug + 'static> NativeTimerDriverApi for TimerDr
 
     fn register_deadline_notifier(&self, notifier: Weak<dyn Fn() + Send + Sync>) {
         Self::register_deadline_notifier(self, notifier);
+    }
+
+    fn observed_deadline(&self) -> Option<Time> {
+        Self::observed_deadline(self)
     }
 }
 
@@ -1083,6 +1098,11 @@ impl TimerDriverHandle {
     #[must_use]
     pub fn next_deadline(&self) -> Option<Time> {
         self.inner.next_deadline()
+    }
+
+    /// See `TimerDriver::observed_deadline`.
+    pub(crate) fn observed_deadline(&self) -> Option<Time> {
+        self.inner.observed_deadline()
     }
 
     /// Processes all expired timers, calling their wakers.

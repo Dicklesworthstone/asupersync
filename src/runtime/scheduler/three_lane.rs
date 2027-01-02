@@ -490,13 +490,16 @@ enum StandbyExit {
     Left,
 }
 
-/// Points in the standby loop where a test can land a concurrent release.
+/// Points where a test can land what another worker does at that moment: a
+/// release in the standby loop, or a whole turn before a reactor election.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StandbyPoint {
     /// It read `is_polling == true` and has not stored WAITING yet.
     SawTurn,
     /// It decided to leave and has not stored NONE yet.
     BeforeLeave,
+    /// An idle worker is about to try to become the poller.
+    BeforeElection,
 }
 
 #[cfg(test)]
@@ -506,7 +509,7 @@ thread_local! {
 }
 
 /// Installs (or with `None` removes) this thread's standby test hook.
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[cfg(test)]
 pub(crate) fn set_standby_test_hook(hook: Option<Box<dyn FnMut(StandbyPoint)>>) {
     STANDBY_TEST_HOOK.with(|slot| *slot.borrow_mut() = hook);
 }
@@ -6703,8 +6706,12 @@ impl ThreeLaneWorker {
             return true;
         }
         let now = self.current_scheduler_time();
-        next_deadline.is_some_and(|deadline| deadline <= now)
-            || !self.fast_queue.is_empty()
+        next_deadline.is_some_and(|deadline| deadline <= now) || self.has_queued_work(now)
+    }
+
+    /// Whether a queue that this worker dispatches from holds work.
+    fn has_queued_work(&self, now: Time) -> bool {
+        !self.fast_queue.is_empty()
             || !self.global_ready_buffer.is_empty()
             || self.global.has_cancel_work()
             || self.global.has_ready_work()
@@ -6798,21 +6805,30 @@ impl ThreeLaneWorker {
         }
     }
 
-    /// `quick_poll` (GH#58, idle-return mode) turns the reactor without
-    /// blocking so already-arrived readiness becomes runnable work. A
-    /// `wait_cap` bounds how long the turn may block: the LIFO watcher's next
-    /// look (GH #84).
-    fn drive_io_phase(&self, quick_poll: bool, wait_cap: Option<Duration>) -> IoPhaseOutcome {
-        let Some(io) = &self.io_driver else {
-            return IoPhaseOutcome::NoProgress;
-        };
+    /// How long this worker, now the poller, may block in the reactor.
+    ///
+    /// Decided only after the election: a wake ends just the turn that
+    /// receives it. Work, a stop request or an earlier timer that arrived
+    /// before the election may have had its wake taken by another worker's
+    /// turn, and that worker, a follower now, leaves shared timers to this
+    /// one (br-asupersync-bi2462.356). Nothing here runs foreign code, which
+    /// could hold up the reactor for every worker.
+    fn idle_io_timeout(
+        &self,
+        quick_poll: bool,
+        wait_cap: Option<Duration>,
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Option<Duration> {
+        if quick_poll {
+            return Some(Duration::ZERO);
+        }
 
         let now = self.current_scheduler_time();
         let local_deadline = self.local.lock().next_deadline();
         let timer_deadline = self
             .timer_driver
             .as_ref()
-            .and_then(TimerDriverHandle::next_deadline);
+            .and_then(TimerDriverHandle::observed_deadline);
         let global_deadline = self.global.peek_earliest_deadline();
 
         let next_deadline = [timer_deadline, local_deadline, global_deadline]
@@ -6835,38 +6851,56 @@ impl ThreeLaneWorker {
         // next request could wait for the full idle I/O timeout before the
         // scheduler loop revisits admission. Obligation posts left over from
         // this worker's own polls woke nobody, so they count as work too.
-        let io_timeout = if quick_poll {
-            Some(Duration::ZERO)
-        } else {
-            select_io_poll_timeout(
-                timeout,
-                self.fast_queue.is_empty(),
-                self.pending_cancel_dispatch_ready.load(Ordering::Acquire)
-                    || self.prepared_cleanup_retirements_queued()
-                    || self.heap_retirements_queued()
-                    || self
-                        .spawn_mailbox
-                        .as_ref()
-                        .is_some_and(|mailbox| !mailbox.is_empty())
-                    || self.obligation_posts_queued(),
-            )
-        };
-        let io_timeout = match (io_timeout, wait_cap) {
+        let io_timeout = select_io_poll_timeout(
+            timeout,
+            self.fast_queue.is_empty(),
+            self.shutdown.load(Ordering::Acquire) || should_stop() || self.has_queued_work(now),
+        );
+        match (io_timeout, wait_cap) {
             (Some(timeout), Some(cap)) => Some(timeout.min(cap)),
             (None, cap) => cap,
             (timeout, None) => timeout,
+        }
+    }
+
+    /// `quick_poll` (GH#58, idle-return mode) turns the reactor without
+    /// blocking so already-arrived readiness becomes runnable work. A
+    /// `wait_cap` bounds how long the turn may block: the LIFO watcher's next
+    /// look (GH #84). With `should_stop` true the turn does not block.
+    fn drive_io_phase(
+        &self,
+        quick_poll: bool,
+        wait_cap: Option<Duration>,
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> IoPhaseOutcome {
+        let Some(io) = &self.io_driver else {
+            return IoPhaseOutcome::NoProgress;
         };
 
         if self.shutdown.load(Ordering::Acquire) {
             return IoPhaseOutcome::NoProgress;
         }
 
+        // The exact next deadline, asked before the election because it can
+        // drop the wakers of cancelled timers. The poller then only needs the
+        // driver's bound, which every timer registered from here on lowers.
+        if let Some(timer) = &self.timer_driver {
+            let _ = timer.next_deadline();
+        }
+        standby_test_point(StandbyPoint::BeforeElection);
         // This worker has nothing else to run, so the first task the turn wakes
         // is kept for it instead of unparking another worker and re-arming the
         // reactor (br-asupersync-issue65-criticisms-kpmoy5.1.11). A kept wake
         // always reports Progress, so the loop dispatches it before parking.
+        let mut io_timeout = None;
         let turn = IdleReactorTurn::enter(&self.coordinator);
-        let turned = io.try_turn_with(io_timeout, |_, _| {});
+        let turned = io.try_turn_deciding(
+            || {
+                io_timeout = self.idle_io_timeout(quick_poll, wait_cap, should_stop);
+                io_timeout
+            },
+            |_, _| {},
+        );
         let kept_a_wake = IdleReactorTurn::kept_a_wake();
         drop(turn);
         match turned {
@@ -7061,8 +7095,11 @@ impl ThreeLaneWorker {
 
             // PHASE 5: Drive I/O (Leader/Follower pattern).
             self.busy_turns_since_io = 0;
-            let io_phase =
-                self.drive_io_phase(return_when_idle, lifo_idle.wait_cap(lifo_watch_nanos()));
+            let io_phase = self.drive_io_phase(
+                return_when_idle,
+                lifo_idle.wait_cap(lifo_watch_nanos()),
+                should_stop,
+            );
             // Include a successful zero-timeout miss: runnable work can race
             // the idle probe. Only a follower knows another poller owns I/O.
             left_reactor =

@@ -18,6 +18,12 @@ artifacts.
 ## Version Timeline
 
 - **Unreleased (post-v0.7.0)**:
+  - **A timer no longer waits for the next other timer (`asupersync-bi2462.356`)**: on a runtime with
+    two or more workers, a sleep of 1 ms could last until the next other timer of the runtime, a time
+    limit of a minute for example. An idle worker decided how long to block before it had the
+    reactor, and another worker could take the wake for an earlier timer in between. A task pinned to
+    that worker, a stop request and shutdown could be late in the same way. The worker now decides
+    once it has the reactor. v0.5.0 to v0.7.0 have the same code.
   - **Multipart: a cancelled request stops its upload (`asupersync-bi2462.204.2`)**: if a request
     was cancelled while its handler read a form, `StreamingMultipart` returned the right error, but
     the server took the body for one that the handler had dropped, and went on reading for up to 8

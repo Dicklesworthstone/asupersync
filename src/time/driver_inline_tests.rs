@@ -65,6 +65,31 @@ fn timer_publication_wakes_shared_reactors_only_for_earlier_deadlines() {
     assert!(second.check_and_clear_wake());
 }
 
+/// A poller asks for the exact deadline, then blocks no longer than this
+/// bound: a timer registered in between lowers it, a cancelled one may keep it
+/// too low until the exact deadline is asked again, and it is never too high.
+#[test]
+fn observed_deadline_is_never_later_than_the_next_timer() {
+    let driver = TimerDriver::new();
+    assert_eq!(driver.observed_deadline(), None);
+    let far = driver.register(Time::from_secs(60), futures_waker());
+    assert_eq!(driver.next_deadline(), Some(Time::from_secs(60)));
+    assert_eq!(driver.observed_deadline(), Some(Time::from_secs(60)));
+
+    let near = driver.register(Time::from_secs(1), futures_waker());
+    assert_eq!(driver.observed_deadline(), Some(Time::from_secs(1)));
+    driver.register(Time::from_secs(90), futures_waker());
+    assert_eq!(driver.observed_deadline(), Some(Time::from_secs(1)));
+
+    assert!(driver.cancel(&near));
+    assert_eq!(driver.observed_deadline(), Some(Time::from_secs(1)));
+    assert_eq!(driver.next_deadline(), Some(Time::from_secs(60)));
+    assert_eq!(driver.observed_deadline(), Some(Time::from_secs(60)));
+
+    driver.update(&far, Time::from_secs(2), futures_waker());
+    assert_eq!(driver.observed_deadline(), Some(Time::from_secs(2)));
+}
+
 #[test]
 fn delayed_horizon_wake_cannot_complete_rearmed_sleep() {
     use crate::time::Sleep;

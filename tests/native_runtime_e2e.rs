@@ -4066,3 +4066,212 @@ mod rt13_callbacks_e2e {
         );
     }
 }
+
+/// E2E-RT-19. Two workers go idle, and between them a short sleep begins. Before the repair, the
+/// first one had decided how long to block before the sleep began, and entered the reactor after
+/// the second one's turn had taken the wake for it. The sleep then lasted until the next other timer.
+///
+/// The waker of a cancelled timer holds the first worker: the timer driver drops it while that
+/// worker looks up the next deadline on its way into the reactor.
+mod rt19_idle_worker_and_new_timer_e2e {
+    use super::Scenario;
+    use asupersync::Cx;
+    use asupersync::runtime::RuntimeBuilder;
+    use asupersync::runtime::reactor::{Events, Interest, Reactor, Source, Token, create_reactor};
+    use asupersync::time::sleep;
+    use std::future::{Future, poll_fn};
+    use std::pin::pin;
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::task::{Poll, Wake, Waker};
+    use std::thread::ThreadId;
+    use std::time::{Duration, Instant};
+
+    const RT_19: Scenario = Scenario {
+        id: "E2E-RT-19",
+        bead: "asupersync-bi2462.356",
+    };
+    const NEAR: Duration = Duration::from_millis(200);
+    const FAR: Duration = Duration::from_secs(20);
+    /// Between the two, far from both.
+    const LATE: Duration = Duration::from_secs(10);
+    /// Beyond the 24 hours after which the timer wheel keeps a cancelled timer until somebody asks
+    /// for the next deadline.
+    const CANCELLED: Duration = Duration::from_hours(48);
+    const STEP_LIMIT: Duration = Duration::from_secs(5);
+
+    #[derive(Default)]
+    struct Stage {
+        /// The worker that is held on its way into the reactor.
+        held: Option<ThreadId>,
+        /// The sleeping task, from its first poll until a turn of the other worker has ended.
+        sleeper: Option<Waker>,
+        released: bool,
+        /// How long the held worker then asked the reactor to block.
+        blocks_for: Option<Duration>,
+    }
+
+    #[derive(Default)]
+    struct Script {
+        stage: Mutex<Stage>,
+        changed: Condvar,
+    }
+
+    impl Script {
+        fn change<T>(&self, change: impl FnOnce(&mut Stage) -> T) -> T {
+            let result = change(&mut self.stage.lock().unwrap());
+            self.changed.notify_all();
+            result
+        }
+
+        fn wait<T>(&self, mut find: impl FnMut(&Stage) -> Option<T>) -> Option<T> {
+            let mut found = None;
+            let stage = self.stage.lock().unwrap();
+            let waited = self.changed.wait_timeout_while(stage, STEP_LIMIT, |stage| {
+                found = find(stage);
+                found.is_none()
+            });
+            drop(waited.unwrap());
+            found
+        }
+    }
+
+    struct HoldsItsWorker(Arc<Script>);
+
+    #[allow(clippy::manual_noop_waker)] // its Drop holds the worker
+    impl Wake for HoldsItsWorker {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for HoldsItsWorker {
+        fn drop(&mut self) {
+            let worker = std::thread::current().id();
+            self.0.change(|stage| stage.held = Some(worker));
+            self.0.wait(|stage| stage.released.then_some(()));
+        }
+    }
+
+    /// The platform's reactor, with a look at who enters and leaves it.
+    struct Watched {
+        inner: Arc<dyn Reactor>,
+        script: Arc<Script>,
+    }
+
+    impl Reactor for Watched {
+        fn register(
+            &self,
+            source: &dyn Source,
+            token: Token,
+            interest: Interest,
+        ) -> std::io::Result<()> {
+            self.inner.register(source, token, interest)
+        }
+
+        fn modify(&self, token: Token, interest: Interest) -> std::io::Result<()> {
+            self.inner.modify(token, interest)
+        }
+
+        fn deregister(&self, token: Token) -> std::io::Result<()> {
+            self.inner.deregister(token)
+        }
+
+        fn poll(&self, events: &mut Events, timeout: Option<Duration>) -> std::io::Result<usize> {
+            let worker = std::thread::current().id();
+            self.script.change(|stage| {
+                if stage.released && stage.held == Some(worker) && stage.blocks_for.is_none() {
+                    stage.blocks_for = Some(timeout.unwrap_or(Duration::MAX));
+                }
+            });
+            let result = self.inner.poll(events, timeout);
+            // This turn has taken every wake that was sent before it ended.
+            if let Some(sleeper) = self.script.change(|stage| stage.sleeper.take()) {
+                sleeper.wake();
+            }
+            result
+        }
+
+        fn wake(&self) -> std::io::Result<()> {
+            self.inner.wake()
+        }
+
+        fn registration_count(&self) -> usize {
+            self.inner.registration_count()
+        }
+    }
+
+    /// How long a sleep of `NEAR` took, and how long the held worker asked to block meanwhile.
+    fn sleep_beside_a_held_worker() -> (Duration, Option<Duration>) {
+        let script = Arc::new(Script::default());
+        let runtime = RuntimeBuilder::multi_thread()
+            .worker_threads(2)
+            .with_reactor(Arc::new(Watched {
+                inner: create_reactor().unwrap(),
+                script: Arc::clone(&script),
+            }))
+            .build()
+            .unwrap();
+
+        let holder = Waker::from(Arc::new(HoldsItsWorker(Arc::clone(&script))));
+        drop(runtime.handle().spawn(async move {
+            let timers = Cx::current().unwrap().timer_driver().unwrap();
+            let _ = timers.register(timers.now() + FAR, Waker::noop().clone());
+            let cancelled = timers.register(timers.now() + CANCELLED, holder);
+            assert!(timers.cancel(&cancelled));
+        }));
+        let held = script.wait(|stage| stage.held);
+        assert!(held.is_some(), "no worker asked for the next deadline");
+
+        let (sender, receiver) = mpsc::channel();
+        let steps = Arc::clone(&script);
+        drop(runtime.handle().spawn(async move {
+            let cx = Cx::current().unwrap();
+            let started = Instant::now();
+            let mut near = pin!(sleep(cx.now(), NEAR));
+            let mut waits_for_the_turn = false;
+            let mut released = false;
+            poll_fn(|context| {
+                let slept = near.as_mut().poll(context);
+                if !waits_for_the_turn {
+                    waits_for_the_turn = true;
+                    steps.change(|stage| stage.sleeper = Some(context.waker().clone()));
+                    return Poll::Pending;
+                }
+                if !released && steps.change(|stage| stage.sleeper.is_none()) {
+                    // The other worker is here, so the held one finds the reactor free.
+                    released = true;
+                    steps.change(|stage| stage.released = true);
+                    steps.wait(|stage| stage.blocks_for);
+                }
+                slept
+            })
+            .await;
+            let _ = sender.send(started.elapsed());
+        }));
+        let took = receiver.recv_timeout(FAR + LATE).unwrap_or(Duration::MAX);
+        let blocks_for = script.change(|stage| {
+            stage.released = true;
+            stage.blocks_for
+        });
+        (took, blocks_for)
+    }
+
+    #[test]
+    fn a_new_timer_is_on_time_beside_a_worker_that_goes_idle() {
+        for run in 1..=5 {
+            let started = Instant::now();
+            let (took, blocks_for) = sleep_beside_a_held_worker();
+            let observed = format!("took {took:.2?}, the held worker blocks for {blocks_for:.2?}");
+            println!("run {run}: {observed}");
+            RT_19.row(
+                "sleep of 200 ms",
+                2,
+                "on time",
+                if took < LATE { "on time" } else { "late" },
+                started,
+            );
+            assert!(took >= NEAR, "{observed}");
+            assert!(took < LATE, "{observed}");
+            let blocks_for = blocks_for.expect("the held worker did not enter the reactor");
+            assert!(blocks_for <= NEAR, "{observed}");
+        }
+    }
+}

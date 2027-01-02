@@ -1075,6 +1075,26 @@ impl IoDriverHandle {
     pub fn try_turn_with<F>(
         &self,
         timeout: Option<Duration>,
+        on_event: F,
+    ) -> io::Result<Option<usize>>
+    where
+        F: FnMut(&Event, Option<Interest>),
+    {
+        self.try_turn_deciding(|| timeout, on_event)
+    }
+
+    /// [`Self::try_turn_with`] whose timeout is decided once this thread is
+    /// the poller.
+    ///
+    /// A wake ends only the turn that receives it. A thread that looks at its
+    /// queues and timers before the election can lose the wake for something
+    /// newer to another thread's turn, and would then block past it. `timeout`
+    /// sees everything whose wake an earlier turn took, and every later wake
+    /// ends this turn. It runs without the driver lock, and not at all if
+    /// another thread is polling.
+    pub(crate) fn try_turn_deciding<F>(
+        &self,
+        timeout: impl FnOnce() -> Option<Duration>,
         mut on_event: F,
     ) -> io::Result<Option<usize>>
     where
@@ -1092,6 +1112,7 @@ impl IoDriverHandle {
 
             let mut guard = PollingGuard::new(self, events, true);
 
+            let timeout = timeout();
             let poll_result = self.reactor.poll(guard.events_mut(), timeout);
 
             let (wakers, event_data) = {

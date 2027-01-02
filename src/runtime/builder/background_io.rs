@@ -28,21 +28,31 @@ pub(super) fn run(
                 // TimerDriver retires its timer entries before waking outside
                 // the wheel lock. One hostile Waker cannot strand this pump.
                 let _ = timer.process_timers();
+                // Asked before the election, as the scheduler's idle worker
+                // does: this can drop the wakers of cancelled timers.
+                let _ = timer.next_deadline();
             }
             if shutdown.load(Ordering::Acquire) {
                 return (Ok(None), Duration::ZERO);
             }
-            let timeout = timers
-                .as_ref()
-                .and_then(|timer| {
-                    timer
-                        .next_deadline()
-                        .map(|deadline| Duration::from_nanos(deadline.duration_since(timer.now())))
-                })
-                .map_or(MAX_POLL_WAIT, |wait| wait.min(MAX_POLL_WAIT));
+            let mut timeout = Duration::ZERO;
             // Cloning the runtime's handle preserves its poll election. A
             // scheduler worker already driving I/O remains the sole poller.
-            (io.try_turn_with(Some(timeout), |_, _| {}), timeout)
+            let turned = io.try_turn_deciding(
+                || {
+                    timeout = timers
+                        .as_ref()
+                        .and_then(|timer| {
+                            timer.observed_deadline().map(|deadline| {
+                                Duration::from_nanos(deadline.duration_since(timer.now()))
+                            })
+                        })
+                        .map_or(MAX_POLL_WAIT, |wait| wait.min(MAX_POLL_WAIT));
+                    Some(timeout)
+                },
+                |_, _| {},
+            );
+            (turned, timeout)
         }));
 
         let pause = match turn {

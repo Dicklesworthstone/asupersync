@@ -97,13 +97,147 @@ fn a_poll_error_is_not_a_follower_and_releases_the_election() {
     let worker = scheduler.take_workers().remove(0);
     for _ in 0..3 {
         assert_eq!(
-            worker.drive_io_phase(false, None),
+            worker.drive_io_phase(false, None, &mut || false),
             IoPhaseOutcome::PollError
         );
         assert!(!io.is_polling());
     }
     assert_eq!(reactor.polls.load(Ordering::Relaxed), 3);
     assert_eq!(io.poll_error_count(), 3);
+}
+
+/// Holds one wake like a kernel backend and gives it to the next turn, whoever
+/// drives it. A turn without one notes how long it would block, and returns.
+#[derive(Default)]
+struct OneWakeReactor {
+    awake: AtomicBool,
+    waits: Mutex<Vec<Option<Duration>>>,
+}
+
+impl Reactor for OneWakeReactor {
+    fn register(&self, _: &dyn Source, _: Token, _: Interest) -> io::Result<()> {
+        Ok(())
+    }
+    fn modify(&self, _: Token, _: Interest) -> io::Result<()> {
+        Ok(())
+    }
+    fn deregister(&self, _: Token) -> io::Result<()> {
+        Ok(())
+    }
+    fn poll(&self, events: &mut Events, timeout: Option<Duration>) -> io::Result<usize> {
+        events.clear();
+        if !self.awake.swap(false, Ordering::SeqCst) {
+            self.waits.lock().push(timeout);
+        }
+        Ok(0)
+    }
+    fn wake(&self) -> io::Result<()> {
+        self.awake.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    fn registration_count(&self) -> usize {
+        0
+    }
+}
+
+/// br-asupersync-bi2462.356: an idle worker had chosen to block until the next
+/// timer, a minute away. Before it entered the reactor something newer came,
+/// and another worker's turn took the wake for it. The idle worker slept the
+/// minute, and the other one, a follower now, left the new timer to it.
+#[test]
+fn an_idle_worker_does_not_block_past_what_came_before_its_election() {
+    use crate::time::VirtualClock;
+
+    let minute = Duration::from_secs(60);
+    for (arrival, longest) in [
+        ("nothing", minute),
+        ("an earlier timer", Duration::from_millis(1)),
+        ("a task of this worker", Duration::ZERO),
+        ("a stop request", Duration::ZERO),
+        ("shutdown", Duration::ZERO),
+    ] {
+        let reactor = Arc::new(OneWakeReactor::default());
+        let io = IoDriverHandle::new(reactor.clone());
+        let timers = TimerDriverHandle::with_virtual_clock(Arc::new(VirtualClock::new()));
+        let mut state = RuntimeState::new();
+        state.set_io_driver(io.clone());
+        state.set_timer_driver(timers.clone());
+        let state = Arc::new(ContendedMutex::new("runtime_state", state));
+        let mut scheduler = ThreeLaneScheduler::new(1, &state);
+        let worker = scheduler.take_workers().remove(0);
+        let _ = timers.register(Time::from_secs(60), Waker::noop().clone());
+        // That timer sent a wake as well. Only a turn takes all of it: the
+        // driver keeps its own copy, and with one left it would not block.
+        assert!(reactor.awake.load(Ordering::SeqCst), "the timer's wake");
+        let turn = io.try_turn_with(Some(Duration::ZERO), |_, _| {});
+        assert_eq!(turn.expect("the turn that takes it"), Some(0));
+        assert!(reactor.waits.lock().is_empty(), "it had the timer's wake");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_now = stop.clone();
+        let (peer, peer_io) = (reactor.clone(), io.clone());
+        let (coordinator, shutdown) = (worker.coordinator.clone(), worker.shutdown.clone());
+        let own_tasks = worker.local_ready.clone();
+        set_standby_test_hook(Some(Box::new(move |point| {
+            assert_eq!(point, StandbyPoint::BeforeElection);
+            match arrival {
+                "an earlier timer" => {
+                    let _ = timers.register(Time::from_millis(1), Waker::noop().clone());
+                }
+                "a task of this worker" => {
+                    own_tasks.lock().push_back(TaskId::new_for_test(7, 0));
+                    coordinator.wake_worker(0);
+                }
+                "a stop request" => {
+                    stop_now.store(true, Ordering::Release);
+                    coordinator.wake_worker(0);
+                }
+                "shutdown" => {
+                    shutdown.store(true, Ordering::Release);
+                    coordinator.wake_all();
+                }
+                _ => return,
+            }
+            assert!(peer.awake.load(Ordering::SeqCst), "{arrival} sent a wake");
+            let turn = peer_io.try_turn_with(Some(Duration::ZERO), |_, _| {});
+            assert_eq!(turn.expect("the other worker's turn"), Some(0));
+            assert!(!peer.awake.load(Ordering::SeqCst), "that turn took it");
+        })));
+        worker.drive_io_phase(false, None, &mut || stop.load(Ordering::Acquire));
+        set_standby_test_hook(None);
+
+        let waits = reactor.waits.lock().clone();
+        assert_eq!(waits.len(), 1, "one turn without a wake: {waits:?}");
+        let wait = waits[0].expect("a bounded wait");
+        assert!(wait <= longest, "{arrival}: would block for {wait:?}");
+        assert!(arrival != "nothing" || wait == minute, "{wait:?}");
+        assert!(!io.is_polling());
+    }
+}
+
+#[test]
+fn only_the_poller_decides_how_long_to_block() {
+    let reactor = Arc::new(OneWakeReactor::default());
+    let io = IoDriverHandle::new(reactor.clone());
+    let turned = io.try_turn_deciding(
+        || {
+            assert!(io.is_polling());
+            let other = io.try_turn_deciding(|| panic!("a follower was asked"), |_, _| {});
+            assert_eq!(other.expect("a follower's try"), None);
+            Some(Duration::from_millis(3))
+        },
+        |_, _| {},
+    );
+    assert_eq!(turned.expect("the poller's turn"), Some(0));
+    assert_eq!(*reactor.waits.lock(), [Some(Duration::from_millis(3))]);
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        io.try_turn_deciding(|| panic!("no answer"), |_, _| {})
+    }));
+    assert!(panicked.is_err());
+    assert!(!io.is_polling(), "a panic gives the role back");
+    let next = io.try_turn_with(Some(Duration::ZERO), |_, _| {});
+    assert_eq!(next.expect("the next turn"), Some(0));
 }
 
 #[test]
