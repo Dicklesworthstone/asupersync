@@ -27,7 +27,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WATCHDOG: Duration = Duration::from_secs(10);
 const AUTHORIZATION: &str = "Bearer private-http2-websocket-token";
@@ -401,7 +401,7 @@ fn handler_that_never_returns_after_a_clean_close_is_cancelled_after_the_drain_g
     native(|driver, owner| async move {
         let (entered, mut entering) = oneshot::channel();
         let entered = Arc::new(Mutex::new(Some(entered)));
-        let cancelled = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(Mutex::new(None::<Instant>));
         let observed_cancelled = Arc::clone(&cancelled);
         let handler = move |request: StreamingServerRequest| {
             assert_request(&request, "http", "/stay");
@@ -420,7 +420,8 @@ fn handler_that_never_returns_after_a_clean_close_is_cancelled_after_the_drain_g
                         let (_never, mut waiting) = oneshot::channel::<()>();
                         assert!(waiting.recv(&cx).await.is_err());
                         assert!(cx.is_cancel_requested());
-                        cancelled.fetch_add(1, Ordering::SeqCst);
+                        let earlier = cancelled.lock().unwrap().replace(Instant::now());
+                        assert!(earlier.is_none());
                         Ok(receipt)
                     })
                     .unwrap()
@@ -442,9 +443,17 @@ fn handler_that_never_returns_after_a_clean_close_is_cancelled_after_the_drain_g
                 .await
                 .unwrap();
                 let request = entering.recv(&controls.driver).await.unwrap();
+                // The client hangs up after this, and the grace begins then.
+                let closing = Instant::now();
                 socket.finish(&owner).await.unwrap();
                 wait_retired(&request, &controls.in_flight).await;
-                assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+                let cancelled = cancelled.lock().unwrap().expect("a cancelled handler");
+                let waited = cancelled.duration_since(closing);
+                let grace = configuration().listener.request_drain_grace;
+                assert!(
+                    waited >= grace,
+                    "cancelled after {waited:?}, before the grace of {grace:?} was over"
+                );
             },
         )
         .await;
