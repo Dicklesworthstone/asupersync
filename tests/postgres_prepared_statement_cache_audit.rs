@@ -9,7 +9,7 @@
 //! repeated SQL strings, providing significant performance benefits.
 //!
 //! Run with:
-//!     rch exec -- env REAL_PG_TESTS=true POSTGRES_URL=postgres://postgres:postgres@localhost:5432/postgres CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_postgres_prepared_cache_audit cargo test --features postgres --test postgres_prepared_statement_cache_audit
+//!     REAL_POSTGRES_TESTS=true POSTGRES_URL=postgres://postgres:postgres@localhost:5432/postgres scripts/ci/run_real_server_suite.sh postgres_prepared_statement_cache_audit --features postgres
 
 #![cfg(feature = "postgres")]
 #![allow(
@@ -27,46 +27,38 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 struct RealPgConfig {
     url: String,
-    enabled: bool,
-    reason: Option<String>,
 }
 
 impl RealPgConfig {
+    /// Panics with the setting that is missing or refused: a test that was
+    /// asked for never passes without its server.
     fn from_env() -> Self {
         let url = std::env::var("POSTGRES_URL")
             .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/postgres".to_string());
         let allow_remote =
             std::env::var("ALLOW_NON_LOCALHOST_POSTGRES").unwrap_or_default() == "true";
-        let real_pg_tests = std::env::var("REAL_PG_TESTS").unwrap_or_default() == "true";
-        let real_postgres_tests =
-            std::env::var("REAL_POSTGRES_TESTS").unwrap_or_default() == "true";
-        let toggle = real_pg_tests || real_postgres_tests;
+        let toggle = std::env::var("REAL_POSTGRES_TESTS").unwrap_or_default() == "true";
         let node_env = std::env::var("NODE_ENV").unwrap_or_default();
 
         let host_looks_local = postgres_url_host_is_local(&url);
         let url_lc = url.to_ascii_lowercase();
         let looks_prod = url_lc.contains("prod") || url_lc.contains("production");
 
-        let reason = if !toggle {
-            Some("REAL_PG_TESTS or REAL_POSTGRES_TESTS not set to 'true'".into())
-        } else if node_env == "production" {
-            Some("BLOCKED: NODE_ENV=production".into())
-        } else if looks_prod {
-            Some("BLOCKED: POSTGRES_URL looks like production (redacted)".into())
-        } else if !host_looks_local && !allow_remote {
-            Some(
-                "BLOCKED: non-localhost POSTGRES_URL without ALLOW_NON_LOCALHOST_POSTGRES=true (redacted)"
-                    .into(),
-            )
-        } else {
-            None
-        };
+        assert!(
+            toggle,
+            "this test needs PostgreSQL: set REAL_POSTGRES_TESTS=true and POSTGRES_URL"
+        );
+        assert!(node_env != "production", "BLOCKED: NODE_ENV=production");
+        assert!(
+            !looks_prod,
+            "BLOCKED: POSTGRES_URL looks like production (redacted)"
+        );
+        assert!(
+            host_looks_local || allow_remote,
+            "BLOCKED: non-localhost POSTGRES_URL without ALLOW_NON_LOCALHOST_POSTGRES=true (redacted)"
+        );
 
-        Self {
-            url,
-            enabled: toggle && reason.is_none(),
-            reason,
-        }
+        Self { url }
     }
 }
 
@@ -78,23 +70,6 @@ fn postgres_url_host_is_local(url: &str) -> bool {
         }
         Err(_) => false,
     }
-}
-
-fn skip_if_disabled(cfg: &RealPgConfig, test_name: &str) -> bool {
-    if !cfg.enabled {
-        let reason = cfg.reason.as_deref().unwrap_or("disabled");
-        eprintln!(
-            r#"{{"ts":{},"event":"test_skipped","test":"{}","reason":"{}"}}"#,
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0),
-            test_name,
-            reason
-        );
-        return true;
-    }
-    false
 }
 
 fn unwrap_pg<T>(outcome: Outcome<T, PgError>, op: &str) -> T {
@@ -163,14 +138,11 @@ fn postgres_prepared_statement_cache_audit_localhost_gate_rejects_prefix_spoofin
 }
 
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_prepared_statement_cache_audit"]
 fn postgres_prepared_statement_cache_reuse_audit() {
     println!("=== POSTGRESQL PREPARED STATEMENT CACHE REUSE AUDIT ===");
 
-    let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(&cfg, "postgres_prepared_statement_cache_reuse_audit") {
-        return;
-    }
-    let url = cfg.url;
+    let url = RealPgConfig::from_env().url;
 
     run_test_with_cx(|cx| async move {
         let mut conn = unwrap_pg(PgConnection::connect(&cx, &url).await, "connect");
@@ -237,14 +209,11 @@ fn postgres_prepared_statement_cache_reuse_audit() {
 }
 
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_prepared_statement_cache_audit"]
 fn postgres_prepared_statement_cache_eviction_audit() {
     println!("\n=== POSTGRESQL PREPARED STATEMENT CACHE EVICTION AUDIT ===");
 
-    let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(&cfg, "postgres_prepared_statement_cache_eviction_audit") {
-        return;
-    }
-    let url = cfg.url;
+    let url = RealPgConfig::from_env().url;
 
     run_test_with_cx(|cx| async move {
         let mut conn = unwrap_pg(PgConnection::connect(&cx, &url).await, "connect");

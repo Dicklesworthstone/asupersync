@@ -4,9 +4,9 @@
 //! server deduplication semantics that the client-side code cannot prove. It
 //! now pins the client-owned contract: stream configs encode
 //! `duplicate_window` in nanoseconds, `Nats-Msg-Id` is the dedup header, and
-//! PubAck parsing preserves the server's `duplicate` flag. Exact expiration
-//! behavior remains server-owned and belongs in a live JetStream conformance
-//! harness.
+//! PubAck parsing preserves the server's `duplicate` flag. Expiration is up to
+//! the server: `jetstream_real_message_id_is_free_again_after_the_window` in
+//! `tests/integration/jetstream_real_server.rs` checks it against a live one.
 
 #![cfg(test)]
 
@@ -264,30 +264,4 @@ fn audit_jetstream_boundary_model_is_server_owned() {
     );
 
     test_complete("audit_jetstream_boundary_model_is_server_owned");
-}
-
-/// AUDIT: Integration test structure for real JetStream boundary testing
-///
-/// Provides the framework for testing actual boundary behavior against a real
-/// NATS JetStream server. This test is skipped by default but can be enabled
-/// for full compliance verification.
-#[test]
-#[ignore = "requires real NATS server - enable for full boundary compliance audit"]
-fn audit_jetstream_real_server_boundary_behavior() {
-    // This test would connect to a real NATS server and verify:
-    // 1. Create stream with small dedup window (e.g., 100ms)
-    // 2. Publish message with ID "test-boundary-msg"
-    // 3. Wait exactly 100ms (the configured window expiration point)
-    // 4. Publish same message ID again
-    // 5. Record whether the server returns duplicate=true or false at expiry
-    // 6. Wait 1ms more (outside the configured window)
-    // 7. Publish same message ID again
-    // 8. Verify server returns duplicate=false outside the configured window
-
-    init_test("audit_jetstream_real_server_boundary_behavior");
-
-    // Test harness would go here - requires NATS_TEST_URL environment
-    // See existing integration tests in the same file for pattern
-
-    test_complete("audit_jetstream_real_server_boundary_behavior");
 }

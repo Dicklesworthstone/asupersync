@@ -1754,7 +1754,7 @@ jobs:
           set -euo pipefail
           RCH_BIN="${RCH_BIN:-$HOME/.local/bin/rch}"
           "$RCH_BIN" exec -- env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-            cargo test -p asupersync --test lab_tla_export_tlc_e2e -- --nocapture
+            cargo test -p asupersync --test lab_tla_export_tlc_e2e -- --include-ignored --nocapture
 
   test:
     name: Test Suite
@@ -1891,10 +1891,10 @@ jobs:
           fi
           "$RCH_BIN" exec -- env CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rch_target_ci_doctest" cargo test --doc "${feature_args[@]}"
 
-  # Real-server suites (br-asupersync-gap-real-server-ci-aoovsx). Every suite
-  # below skips cleanly without its REAL_* toggle, so until this job existed no
-  # workflow ever exercised the PostgreSQL/MySQL/Redis/NATS/Kafka clients
-  # against a real server. Servers run as plain docker containers on the runner
+  # Real-server suites (br-asupersync-gap-real-server-ci-aoovsx). A plain test
+  # run ignores every suite below, so until this job existed no workflow ever
+  # exercised the PostgreSQL/MySQL/Redis/NATS/Kafka clients against a real
+  # server. Servers run as plain docker containers on the runner
   # (GitHub `services:` cannot pass command-line flags such as `-js`), cargo
   # runs on the runner next to them via the CI rch fallback, and
   # scripts/ci/run_real_server_suite.sh fails closed on skips and zero-test runs.
@@ -2003,6 +2003,12 @@ jobs:
           REDIS_URL: redis://127.0.0.1:6379
           CARGO_TARGET_DIR: ${{ env.REAL_SERVERS_TARGET_DIR }}
         run: scripts/ci/run_real_server_suite.sh e2e_redis --features postgres,mysql
+
+      - name: Redis library tests
+        env:
+          REDIS_URL: redis://127.0.0.1:6379
+          CARGO_TARGET_DIR: ${{ env.REAL_SERVERS_TARGET_DIR }}
+        run: scripts/ci/run_real_server_suite.sh lib:test_real_redis --features postgres,mysql
 
       - name: NATS real-server suite
         env:

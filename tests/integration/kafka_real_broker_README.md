@@ -29,7 +29,7 @@ Substitute-broker tests would pass while these real-world scenarios fail in prod
 cargo +nightly -Zscript scripts/provision_kafka_test_env.rs --setup-docker
 
 # 2. Run real broker tests
-rch exec -- env REAL_KAFKA_TESTS=true CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_kafka_real_broker cargo test --features kafka --test kafka_real_broker -- --nocapture
+REAL_KAFKA_TESTS=true scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka
 
 # 3. Clean up
 cargo +nightly -Zscript scripts/provision_kafka_test_env.rs --stop-docker
@@ -42,8 +42,15 @@ If you have an existing Kafka broker:
 ```bash
 export REAL_KAFKA_TESTS=true
 export KAFKA_BOOTSTRAP_SERVERS=your-broker:9092
-rch exec -- env REAL_KAFKA_TESTS=true KAFKA_BOOTSTRAP_SERVERS=your-broker:9092 CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_kafka_real_broker cargo test --features kafka --test kafka_real_broker
+scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka
 ```
+
+Without `KAFKA_BOOTSTRAP_SERVERS` the tests use `localhost:29092`. The script
+does not send the address to a remote RCH worker, because an address can hold a
+password. There the tests look for a broker on the worker itself.
+
+A plain `cargo test` ignores the tests that need a broker. Asked for without
+`REAL_KAFKA_TESTS=true`, they fail and say so.
 
 ## Test Coverage
 
@@ -137,14 +144,17 @@ All tests emit structured JSON logs for CI analysis:
 ### Parsing Test Results
 
 ```bash
-# Run tests with JSON output
-rch exec -- env REAL_KAFKA_TESTS=true CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_kafka_real_broker cargo test --features kafka --test kafka_real_broker 2>&1 | grep '{' | jq
+# Run the tests once and keep the output
+REAL_KAFKA_TESTS=true scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka 2>&1 | tee kafka_real_broker.log
+
+# All JSON lines
+grep '^{' kafka_real_broker.log | jq
 
 # Extract only failures
-rch exec -- env REAL_KAFKA_TESTS=true CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_kafka_real_broker cargo test --features kafka --test kafka_real_broker 2>&1 | grep '{' | jq 'select(.event == "assertion" and .matches == false)'
+grep '^{' kafka_real_broker.log | jq 'select(.event == "assertion" and .matches == false)'
 
-# Performance analysis
-rch exec -- env REAL_KAFKA_TESTS=true CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_kafka_real_broker cargo test --features kafka --test kafka_real_broker 2>&1 | grep '{' | jq 'select(.event == "kafka_operation")' | jq -s 'group_by(.operation) | map({operation: .[0].operation, count: length})'
+# Count the operations
+grep '^{' kafka_real_broker.log | jq 'select(.event == "kafka_operation")' | jq -s 'group_by(.operation) | map({operation: .[0].operation, count: length})'
 ```
 
 ## Safety Guards
@@ -184,14 +194,11 @@ let batch = factory.create_batch_messages(100, "orders");
   run: cargo +nightly -Zscript scripts/provision_kafka_test_env.rs --setup-docker
 
 - name: Run Real Broker Tests
-  run: rch exec -- env REAL_KAFKA_TESTS=true CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_kafka_real_broker cargo test --features kafka --test kafka_real_broker -- --nocapture
+  # Fails on a failed, ignored or missing test.
+  run: scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka
   env:
+    REAL_KAFKA_TESTS: "true"
     RUST_LOG: info
-
-- name: Parse Test Results
-  run: |
-    # Extract structured logs and validate no assertion failures
-    rch exec -- env REAL_KAFKA_TESTS=true CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_kafka_real_broker cargo test --features kafka --test kafka_real_broker 2>&1 | grep '{' | jq -e 'select(.event == "assertion" and .matches == false) | length == 0'
 
 - name: Cleanup
   if: always()
@@ -202,7 +209,7 @@ let batch = factory.create_batch_messages(100, "orders");
 
 ### Common Issues
 
-**1. "Real broker not available"**
+**1. "this test needs a Kafka broker", or no connection to it**
 ```bash
 # Check environment status
 cargo +nightly -Zscript scripts/provision_kafka_test_env.rs --check
@@ -231,7 +238,7 @@ cargo +nightly -Zscript scripts/provision_kafka_test_env.rs --setup-docker
 ```bash
 # Enable detailed Kafka logging
 export RUST_LOG=kafka=debug
-rch exec -- env REAL_KAFKA_TESTS=true RUST_LOG=kafka=debug CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_kafka_real_broker cargo test --features kafka --test kafka_real_broker -- --nocapture
+REAL_KAFKA_TESTS=true scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka
 
 # Check Docker container health
 docker ps | grep kafka
@@ -291,7 +298,7 @@ Real broker tests also serve as performance baselines:
 | Consumer poll | < 100ms p95 | 5000 msg/sec |
 | Transaction commit | < 500ms p95 | 100 tx/sec |
 
-Use structured logs to extract timing data:
+Use the structured logs of a run (see above) to extract timing data:
 ```bash
-rch exec -- env REAL_KAFKA_TESTS=true CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_kafka_real_broker cargo test --features kafka --test kafka_real_broker 2>&1 | grep kafka_operation | jq '.duration_ms' | sort -n
+grep '^{' kafka_real_broker.log | jq 'select(.event == "test_end") | .duration_ms' | sort -n
 ```

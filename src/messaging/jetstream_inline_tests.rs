@@ -6190,13 +6190,13 @@ impl JetStreamTestHarness {
     }
 
     fn get_test_nats_url() -> String {
-        std::env::var("NATS_TEST_URL").unwrap_or_else(|_| "nats://localhost:4222".to_string())
+        std::env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_string())
     }
 
     async fn connect_client(&self, cx: &Cx) -> NatsClient {
         NatsClient::connect(cx, &self.nats_url)
             .await
-            .expect("connect NATS_TEST_URL JetStream server")
+            .expect("connect NATS_URL JetStream server")
     }
 
     fn track_stream(&mut self, name: &str) {
@@ -6263,7 +6263,7 @@ fn create_test_consumer_config(test_name: &str) -> ConsumerConfig {
 // Run with: cargo test -- --ignored
 // Or set up CI to run integration tests against a test NATS instance.
 
-#[ignore = "requires real NATS server - run with NATS_TEST_URL"]
+#[ignore = "requires real NATS server - run with NATS_URL"]
 #[test]
 fn test_jetstream_consumer_pull_real_server() {
     run_test_with_cx(|cx| async move {
@@ -6320,7 +6320,7 @@ fn test_jetstream_consumer_pull_real_server() {
     });
 }
 
-#[ignore = "requires real NATS server - run with NATS_TEST_URL"]
+#[ignore = "requires real NATS server - run with NATS_URL"]
 #[test]
 fn test_jetstream_message_ack_nack_real_server() {
     run_test_with_cx(|cx| async move {
@@ -6547,7 +6547,7 @@ mod jetstream_ack_timeout_redelivery_audit {
     }
 }
 
-#[ignore = "requires real NATS server - run with NATS_TEST_URL"]
+#[ignore = "requires real NATS server - run with NATS_URL"]
 #[test]
 fn test_jetstream_publish_with_deduplication() {
     run_test_with_cx(|cx| async move {
@@ -6584,7 +6584,7 @@ fn test_jetstream_publish_with_deduplication() {
     });
 }
 
-#[ignore = "requires real NATS server - run with NATS_TEST_URL"]
+#[ignore = "requires real NATS server - run with NATS_URL"]
 #[test]
 fn test_jetstream_consumer_timeout_behavior() {
     run_test_with_cx(|cx| async move {
@@ -6628,7 +6628,7 @@ fn test_jetstream_consumer_timeout_behavior() {
     });
 }
 
-#[ignore = "requires real NATS server - run with NATS_TEST_URL"]
+#[ignore = "requires real NATS server - run with NATS_URL"]
 #[test]
 fn test_jetstream_connection_failure_recovery() {
     run_test_with_cx(|cx| async move {

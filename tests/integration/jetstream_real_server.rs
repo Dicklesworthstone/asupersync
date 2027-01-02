@@ -3,7 +3,7 @@
 //! Bead: br-asupersync-vkoobf
 //!
 //! Run with:
-//!     rch exec -- env REAL_NATS_TESTS=true cargo test --test jetstream_real_server -- --nocapture
+//!     REAL_NATS_TESTS=true NATS_SERVER_BIN=pinned scripts/ci/run_real_server_suite.sh jetstream_real_server
 //!
 //! Behavior:
 //! - If `NATS_URL` is set, connect to that broker after localhost / production
@@ -11,7 +11,7 @@
 //! - Otherwise, if `nats-server` is available on `PATH` (or via
 //!   `NATS_SERVER_BIN`), auto-start a local `nats-server -js` fixture.
 //! - `NATS_SERVER_BIN=pinned` downloads the pinned release and checks its digest.
-//! - If neither is available, the tests skip cleanly.
+//! - If neither is available, the tests fail and say what is missing.
 //!
 //! Production safety guards block:
 //!  * `NODE_ENV=production`
@@ -48,52 +48,53 @@ static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
 struct RealJetStreamConfig {
     external_url: Option<String>,
     nats_server_bin: Option<String>,
-    enabled: bool,
-    reason: Option<String>,
 }
 
 impl RealJetStreamConfig {
+    /// Panics with the setting that is missing or refused. A test that needs
+    /// the server is ignored in a plain run; one that was asked for never
+    /// passes without it.
     fn from_env() -> Self {
         let external_url = std::env::var("NATS_URL").ok();
         let toggle = std::env::var("REAL_NATS_TESTS").unwrap_or_default() == "true";
         let allow_remote = std::env::var("ALLOW_NON_LOCALHOST_NATS").unwrap_or_default() == "true";
         let node_env = std::env::var("NODE_ENV").unwrap_or_default();
-        let nats_server_bin = resolve_nats_server_bin();
 
-        let reason = if !toggle {
-            Some("REAL_NATS_TESTS not set to 'true' — running unit-only".to_string())
-        } else if node_env == "production" {
-            Some("BLOCKED: NODE_ENV=production".to_string())
-        } else if let Some(url) = &external_url {
+        assert!(
+            toggle,
+            "this test needs NATS with JetStream: set REAL_NATS_TESTS=true and NATS_URL or NATS_SERVER_BIN"
+        );
+        assert!(node_env != "production", "BLOCKED: NODE_ENV=production");
+
+        if let Some(url) = &external_url {
             let url_lc = url.to_ascii_lowercase();
             let host_looks_local = url_lc.contains("://127.0.0.1")
                 || url_lc.contains("://localhost")
                 || url_lc.contains("://[::1]");
             let looks_prod = url_lc.contains("prod") || url_lc.contains("production");
 
-            if looks_prod {
-                Some(format!("BLOCKED: NATS_URL looks like production: {url}"))
-            } else if !host_looks_local && !allow_remote {
-                Some(format!(
-                    "BLOCKED: non-localhost NATS_URL without ALLOW_NON_LOCALHOST_NATS=true: {url}"
-                ))
-            } else {
-                None
-            }
-        } else if nats_server_bin.is_none() {
-            Some(
-                "REAL_NATS_TESTS=true but neither NATS_URL nor nats-server binary is available"
-                    .to_string(),
-            )
-        } else {
-            None
-        };
+            assert!(
+                !looks_prod,
+                "BLOCKED: NATS_URL looks like production (redacted)"
+            );
+            assert!(
+                host_looks_local || allow_remote,
+                "BLOCKED: non-localhost NATS_URL without ALLOW_NON_LOCALHOST_NATS=true (redacted)"
+            );
+            return Self {
+                external_url,
+                nats_server_bin: None,
+            };
+        }
 
+        let nats_server_bin = resolve_nats_server_bin();
+        assert!(
+            nats_server_bin.is_some(),
+            "this test needs NATS: NATS_URL is not set, and neither NATS_SERVER_BIN nor PATH has a nats-server"
+        );
         Self {
             external_url,
             nats_server_bin,
-            enabled: toggle && reason.is_none(),
-            reason,
         }
     }
 }
@@ -271,21 +272,6 @@ fn wait_for_local_server(child: &mut Child, port: u16) -> Result<(), String> {
     }
 }
 
-fn skip_if_disabled(cfg: &RealJetStreamConfig, test_name: &str) -> bool {
-    if !cfg.enabled {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let reason = cfg.reason.as_deref().unwrap_or("disabled");
-        eprintln!(
-            r#"{{"ts":{ts},"event":"test_skipped","test":"{test_name}","reason":"{reason}"}}"#
-        );
-        return true;
-    }
-    false
-}
-
 fn unique_name(prefix: &str) -> String {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -396,11 +382,9 @@ fn parse_ack_reply_sequence(reply_subject: &str) -> u64 {
 }
 
 #[test]
+#[ignore = "needs NATS; run scripts/ci/run_real_server_suite.sh jetstream_real_server"]
 fn jetstream_real_create_consumer_pull_ack_roundtrip() {
     let cfg = RealJetStreamConfig::from_env();
-    if skip_if_disabled(&cfg, "jetstream_real_create_consumer_pull_ack_roundtrip") {
-        return;
-    }
 
     let log = Arc::new(JetStreamTestLogger::new(
         "jetstream_real",
@@ -533,14 +517,9 @@ fn jetstream_real_create_consumer_pull_ack_roundtrip() {
 }
 
 #[test]
+#[ignore = "needs NATS; run scripts/ci/run_real_server_suite.sh jetstream_real_server"]
 fn jetstream_real_durable_consumer_redelivers_after_reconnect_without_ack() {
     let cfg = RealJetStreamConfig::from_env();
-    if skip_if_disabled(
-        &cfg,
-        "jetstream_real_durable_consumer_redelivers_after_reconnect_without_ack",
-    ) {
-        return;
-    }
 
     let log = Arc::new(JetStreamTestLogger::new(
         "jetstream_real",
@@ -703,14 +682,9 @@ fn jetstream_real_durable_consumer_redelivers_after_reconnect_without_ack() {
 }
 
 #[test]
+#[ignore = "needs NATS; run scripts/ci/run_real_server_suite.sh jetstream_real_server"]
 fn jetstream_real_deliver_by_start_sequence_matches_raw_nats_first_delivery_tick135() {
     let cfg = RealJetStreamConfig::from_env();
-    if skip_if_disabled(
-        &cfg,
-        "jetstream_real_deliver_by_start_sequence_matches_raw_nats_first_delivery_tick135",
-    ) {
-        return;
-    }
 
     let log = Arc::new(JetStreamTestLogger::new(
         "jetstream_real",
@@ -940,14 +914,9 @@ fn jetstream_real_deliver_by_start_sequence_matches_raw_nats_first_delivery_tick
 }
 
 #[test]
+#[ignore = "needs NATS; run scripts/ci/run_real_server_suite.sh jetstream_real_server"]
 fn jetstream_real_deliver_by_start_time_matches_raw_nats_first_delivery_tick137() {
     let cfg = RealJetStreamConfig::from_env();
-    if skip_if_disabled(
-        &cfg,
-        "jetstream_real_deliver_by_start_time_matches_raw_nats_first_delivery_tick137",
-    ) {
-        return;
-    }
 
     let log = Arc::new(JetStreamTestLogger::new(
         "jetstream_real",
@@ -1166,13 +1135,11 @@ fn jetstream_real_deliver_by_start_time_matches_raw_nats_first_delivery_tick137(
 /// a real JetStream server. An unrelated subject advances the stream revision
 /// without advancing the target subject revision.
 #[test]
+#[ignore = "needs NATS; run scripts/ci/run_real_server_suite.sh jetstream_real_server"]
 fn jetstream_real_stored_message_read_modify_write() {
     use asupersync::messaging::jetstream::{JsError, PublishOptions};
 
     let cfg = RealJetStreamConfig::from_env();
-    if skip_if_disabled(&cfg, "jetstream_real_stored_message_read_modify_write") {
-        return;
-    }
     let log = Arc::new(JetStreamTestLogger::new(
         "jetstream_real",
         "jetstream_real_stored_message_read_modify_write",
@@ -1303,6 +1270,107 @@ fn jetstream_real_stored_message_read_modify_write() {
             .expect("delete fixture stream");
         second.client().close(&cx).await.expect("close second writer");
         first.client().close(&cx).await.expect("close first writer");
+    });
+    log.end("pass");
+}
+
+/// The server remembers a message id for the stream's window: within it a
+/// second publish is a duplicate of the first, after it the id is free again.
+#[test]
+#[ignore = "needs NATS; run scripts/ci/run_real_server_suite.sh jetstream_real_server"]
+fn jetstream_real_message_id_is_free_again_after_the_window() {
+    const WINDOW: Duration = Duration::from_secs(5);
+
+    let cfg = RealJetStreamConfig::from_env();
+    let log = Arc::new(JetStreamTestLogger::new(
+        "jetstream_real",
+        "jetstream_real_message_id_is_free_again_after_the_window",
+    ));
+    let local_server = cfg
+        .external_url
+        .is_none()
+        .then(|| {
+            LocalJetStreamServer::start(
+                cfg.nats_server_bin.as_deref().expect("nats-server binary"),
+                &log,
+            )
+        })
+        .transpose()
+        .expect("start local nats-server");
+    let url = local_server.as_ref().map_or_else(
+        || cfg.external_url.clone().expect("external URL"),
+        |server| server.url.clone(),
+    );
+    let stream = unique_stream_name("jetstream_window");
+    let subject = unique_subject("window");
+
+    run_runtime("jetstream-real-window", async move {
+        let cx = Cx::current().expect("runtime task context");
+        let mut js =
+            JetStreamContext::new(NatsClient::connect(&cx, &url).await.expect("connect client"));
+        js.create_stream(
+            &cx,
+            StreamConfig::new(&stream)
+                .subjects(&[&subject])
+                .storage(StorageType::Memory)
+                .max_messages(64)
+                .duplicate_window(WINDOW),
+        )
+        .await
+        .expect("create stream");
+
+        let before = Instant::now();
+        let first = js
+            .publish_with_id(&cx, &subject, "order-1", b"first")
+            .await
+            .expect("first publish");
+        assert!(!first.duplicate);
+        let repeated = js
+            .publish_with_id(&cx, &subject, "order-1", b"repeated")
+            .await
+            .expect("publish within the window");
+        assert!(
+            repeated.duplicate,
+            "the same id {:?} after the first publish, window {WINDOW:?}",
+            before.elapsed()
+        );
+        assert_eq!(repeated.seq, first.seq);
+
+        let accepted = loop {
+            asupersync::time::sleep(asupersync::time::wall_now(), Duration::from_millis(100)).await;
+            let ack = js
+                .publish_with_id(&cx, &subject, "order-1", b"after the window")
+                .await
+                .expect("publish after the window");
+            if !ack.duplicate {
+                break ack;
+            }
+            assert_eq!(ack.seq, first.seq);
+            assert!(
+                before.elapsed() < WINDOW * 6,
+                "the id is still taken after {:?}, window {WINDOW:?}",
+                before.elapsed()
+            );
+        };
+        assert!(
+            before.elapsed() >= WINDOW,
+            "the id was free after {:?}, window {WINDOW:?}",
+            before.elapsed()
+        );
+        assert_eq!(accepted.seq, first.seq + 1);
+        let stored = js
+            .get_message(&cx, &stream, accepted.seq)
+            .await
+            .expect("read the second message")
+            .expect("the second message is stored");
+        assert_eq!(stored.payload, b"after the window");
+        let info = js.get_stream(&cx, &stream).await.expect("stream info");
+        assert_eq!(info.state.messages, 2, "a duplicate must not be stored");
+
+        js.delete_stream(&cx, &stream)
+            .await
+            .expect("delete fixture stream");
+        js.client().close(&cx).await.expect("close client");
     });
     log.end("pass");
 }

@@ -7,7 +7,7 @@
 //! Run locally via:
 //! - `./scripts/test_redis_e2e.sh`
 //!
-//! The tests in this module skip when `REDIS_URL` is not set.
+//! They are ignored in a plain run and fail without `REDIS_URL`.
 
 use asupersync::cx::Cx;
 use asupersync::messaging::RedisClient;
@@ -19,20 +19,12 @@ fn init_redis_test(test_name: &str) {
     crate::test_phase!(test_name);
 }
 
-fn redis_url() -> Option<String> {
-    std::env::var("REDIS_URL").ok()
-}
-
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis"]
 fn redis_e2e_get_set_incr_and_pipeline() {
     init_redis_test("redis_e2e_get_set_incr_and_pipeline");
 
-    let Some(url) = redis_url() else {
-        tracing::info!(
-            "REDIS_URL not set; skipping Redis E2E test (run ./scripts/test_redis_e2e.sh)"
-        );
-        return;
-    };
+    let url = crate::redis_url();
 
     futures_lite::future::block_on(async move {
         let cx: Cx = Cx::for_testing();

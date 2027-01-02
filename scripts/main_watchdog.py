@@ -2980,7 +2980,7 @@ PERIODIC_LANES = (
         min_passed=6,
     ),
     # The NATS and JetStream clients against a real nats-server; the worker downloads the pinned release once and checks
-    # its digest. Without REAL_NATS_TESTS nine of these tests pass without a server (bi2462.204.1).
+    # its digest. A plain run ignores all of them; without REAL_NATS_TESTS each fails and names it (bi2462.258).
     Periodic(
         "nats-server",
         (
@@ -2991,7 +2991,7 @@ PERIODIC_LANES = (
         dt.timedelta(days=7),
         "test",
         expected_targets=NATS_SUITES,
-        min_passed=11,
+        min_passed=12,
     ),
     # The same server in the conformance suite: fan-out, queue groups, and a durable JetStream consumer with every kind of
     # acknowledgement. A plain run of that suite ignores this test (i74f9h.4).

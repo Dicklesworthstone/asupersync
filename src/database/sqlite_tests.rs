@@ -5653,62 +5653,18 @@ mod tests {
     }
 
     // ========================================================================
-    // REAL DATABASE INTEGRATION TESTS (Live Fixture Testing Pattern)
+    // LARGER IN-MEMORY DATABASES
     // ========================================================================
     //
-    // These tests replace tempfile-based testing with real database integration
-    // following the real-service E2E testing pattern.
-    //
-    // **Setup:**
-    // 1. Uses real SQLite databases with transaction rollback isolation
-    // 2. Structured JSON-line logging for CI parsing
-    // 3. Production safety guards and environment checks
-    // 4. Realistic data factories for comprehensive testing
-    //
-    // **Benefits over tempfile-based tests:**
-    // - Tests real database behavior under load
-    // - Transaction rollback provides perfect isolation
-    // - Structured logging enables CI analysis
-    // - Realistic data scenarios catch edge cases
-    // - No filesystem cleanup required
+    // SQLite needs no server, so these tests always run. Each has a database in
+    // memory of its own, fills several tables in one transaction and logs every
+    // step as a JSON line.
 
     mod real_database_integration {
         use super::*;
         use crate::test_utils::run_test_with_cx;
         use crate::sync::atomic::{AtomicU32, Ordering};
         use std::time::Instant;
-
-        /// Real SQLite integration test configuration with production safety guards
-        struct RealSqliteConfig {
-            database_path: String,
-            enabled: bool,
-            reason: Option<String>,
-        }
-
-        impl RealSqliteConfig {
-            fn new() -> Self {
-                let enabled = std::env::var("REAL_SQLITE_TESTS").unwrap_or_default() == "true";
-                let db_path =
-                    std::env::var("SQLITE_TEST_PATH").unwrap_or_else(|_| ":memory:".to_string());
-
-                // Production safety guards (Pattern 4 from testing-perfect-e2e-integration-tests)
-                let reason = if !enabled {
-                    Some("REAL_SQLITE_TESTS not set to 'true'".to_string())
-                } else if std::env::var("NODE_ENV").unwrap_or_default() == "production" {
-                    Some("BLOCKED: NODE_ENV=production".to_string())
-                } else if db_path.contains("prod") || db_path.contains("/var/lib/") {
-                    Some("BLOCKED: Production database path detected".to_string())
-                } else {
-                    None
-                };
-
-                Self {
-                    database_path: db_path,
-                    enabled: enabled && reason.is_none(),
-                    reason,
-                }
-            }
-        }
 
         /// Structured test logger for SQLite integration tests (Pattern 3 from skill)
         #[derive(Debug)]
@@ -5856,42 +5812,18 @@ mod tests {
             }
         }
 
-        fn require_real_sqlite() -> Option<RealSqliteConfig> {
-            let config = RealSqliteConfig::new();
-            if !config.enabled {
-                let reason = config
-                    .reason
-                    .as_deref()
-                    .unwrap_or("Real SQLite testing not available");
-                eprintln!("SKIPPING: {}", reason);
-                return None;
-            }
-            Some(config)
-        }
-
-        /// Test SQLite journal mode transitions with real database (replaces tempfile version)
+        /// A database in memory has no WAL. Asked for it in the middle of a
+        /// transaction, it keeps its mode and its data.
         #[test]
         fn test_real_sqlite_journal_mode_transitions() {
-            let Some(config) = require_real_sqlite() else {
-                return;
-            };
-
             let log = SqliteTestLogger::new("real_sqlite_journal_mode_transitions");
 
             run_test_with_cx(|cx| async move {
                 log.phase("setup");
 
-                // Connect to real SQLite database
-                let conn = if config.database_path == ":memory:" {
-                    match SqliteConnection::open_in_memory(&cx).await {
-                        Outcome::Ok(conn) => conn,
-                        other => panic!("Failed to open in-memory connection: {other:?}"),
-                    }
-                } else {
-                    match SqliteConnection::open(&cx, &config.database_path).await {
-                        Outcome::Ok(conn) => conn,
-                        other => panic!("Failed to open file connection: {other:?}"),
-                    }
+                let conn = match SqliteConnection::open_in_memory(&cx).await {
+                    Outcome::Ok(conn) => conn,
+                    other => panic!("Failed to open in-memory connection: {other:?}"),
                 };
 
                 log.phase("transaction_isolation_setup");
@@ -6020,14 +5952,8 @@ mod tests {
                         let new_mode = rows[0].get_idx(0).unwrap().as_text().unwrap();
                         log.sqlite_operation("set_journal_mode_wal", "success", Some(new_mode));
 
-                        // For file databases, verify WAL mode is actually set
-                        if config.database_path != ":memory:" {
-                            assert!(log.assert_match(
-                                "journal_mode_after_wal",
-                                "wal",
-                                &new_mode.to_lowercase()
-                            ));
-                        }
+                        assert_eq!(initial_mode, "memory");
+                        assert!(log.assert_match("journal_mode_after_wal", "memory", new_mode));
                     }
                     other => panic!("Failed to set WAL mode: {other:?}"),
                 }
@@ -6103,13 +6029,9 @@ mod tests {
             });
         }
 
-        /// Test SQLite concurrent access patterns with real database
+        /// Three transfers in one transaction, each after a check of the balance
         #[test]
         fn test_real_sqlite_concurrent_access_patterns() {
-            let Some(_config) = require_real_sqlite() else {
-                return;
-            };
-
             let log = SqliteTestLogger::new("real_sqlite_concurrent_access");
 
             run_test_with_cx(|cx| async move {
@@ -6279,16 +6201,20 @@ mod tests {
                     other => panic!("Failed to get final balances: {other:?}"),
                 };
 
+                let mut balances = Vec::new();
                 for row in &final_balances {
                     let id = row.get_idx(0).unwrap().as_integer().unwrap();
                     let name = row.get_idx(1).unwrap().as_text().unwrap();
                     let balance = row.get_idx(2).unwrap().as_real().unwrap();
                     log.sqlite_operation(
                         "final_balance",
-                        "verified",
+                        "read",
                         Some(&format!("{} ({}): {}", name, id, balance)),
                     );
+                    balances.push((id, balance));
                 }
+                // 1000 - 100 + 150, 500 + 100 - 200, 750 + 200 - 150
+                assert_eq!(balances, [(1, 1050.0), (2, 400.0), (3, 800.0)]);
 
                 // Verify transfer count
                 let transfer_count = match conn
@@ -6303,7 +6229,7 @@ mod tests {
                     other => panic!("Failed to count transfers: {other:?}"),
                 };
 
-                assert!(transfer_count > 0, "Should have completed transfers");
+                assert_eq!(transfer_count, 3, "every transfer has enough balance");
                 log.sqlite_operation(
                     "transfer_verification",
                     "success",

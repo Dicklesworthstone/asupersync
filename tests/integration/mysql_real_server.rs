@@ -3,7 +3,7 @@
 //! Bead: br-asupersync-yyqs0n
 //!
 //! Run with:
-//!     rch exec -- env REAL_MYSQL_TESTS=true MYSQL_URL=mysql://root:password@localhost:3306/mysql CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_mysql_real_server cargo test --features mysql --test mysql_real_server -- --nocapture
+//!     REAL_MYSQL_TESTS=true MYSQL_URL=mysql://root:password@localhost:3306/mysql scripts/ci/run_real_server_suite.sh mysql_real_server --features mysql
 //!
 //! Production safety guards block:
 //!  * `NODE_ENV=production`
@@ -26,11 +26,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 struct RealMySqlConfig {
     url: String,
-    enabled: bool,
-    reason: Option<String>,
 }
 
 impl RealMySqlConfig {
+    /// Panics with the setting that is missing or refused. A test that needs
+    /// the server is ignored in a plain run; one that was asked for never
+    /// passes without it.
     fn from_env() -> Self {
         let url = std::env::var("MYSQL_URL")
             .unwrap_or_else(|_| "mysql://root:password@localhost:3306/mysql".to_string());
@@ -42,25 +43,21 @@ impl RealMySqlConfig {
         let url_lc = url.to_ascii_lowercase();
         let looks_prod = url_lc.contains("prod") || url_lc.contains("production");
 
-        let reason = if !toggle {
-            Some("REAL_MYSQL_TESTS not set to 'true' — running unit-only".to_string())
-        } else if node_env == "production" {
-            Some("BLOCKED: NODE_ENV=production".to_string())
-        } else if looks_prod {
-            Some(format!("BLOCKED: MYSQL_URL looks like production: {url}"))
-        } else if !host_looks_local && !allow_remote {
-            Some(format!(
-                "BLOCKED: non-localhost MYSQL_URL without ALLOW_NON_LOCALHOST_MYSQL=true: {url}"
-            ))
-        } else {
-            None
-        };
+        assert!(
+            toggle,
+            "this test needs MySQL: set REAL_MYSQL_TESTS=true and MYSQL_URL"
+        );
+        assert!(node_env != "production", "BLOCKED: NODE_ENV=production");
+        assert!(
+            !looks_prod,
+            "BLOCKED: MYSQL_URL looks like production (redacted)"
+        );
+        assert!(
+            host_looks_local || allow_remote,
+            "BLOCKED: non-localhost MYSQL_URL without ALLOW_NON_LOCALHOST_MYSQL=true (redacted)"
+        );
 
-        Self {
-            url,
-            enabled: toggle && reason.is_none(),
-            reason,
-        }
+        Self { url }
     }
 }
 
@@ -133,21 +130,6 @@ impl MySqlTestLogger {
             ],
         );
     }
-}
-
-fn skip_if_disabled(cfg: &RealMySqlConfig, test_name: &str) -> bool {
-    if !cfg.enabled {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let reason = cfg.reason.as_deref().unwrap_or("disabled");
-        eprintln!(
-            r#"{{"ts":{ts},"event":"test_skipped","test":"{test_name}","reason":"{reason}"}}"#
-        );
-        return true;
-    }
-    false
 }
 
 #[test]
@@ -226,11 +208,9 @@ fn unwrap_mysql<T>(outcome: Outcome<T, MySqlError>, op: &str, log: &MySqlTestLog
 }
 
 #[test]
+#[ignore = "needs MySQL; run scripts/ci/run_real_server_suite.sh mysql_real_server"]
 fn mysql_real_ping_query_and_prepared_roundtrip() {
     let cfg = RealMySqlConfig::from_env();
-    if skip_if_disabled(&cfg, "mysql_real_ping_query_and_prepared_roundtrip") {
-        return;
-    }
 
     let log = MySqlTestLogger::new("mysql_real", "mysql_real_ping_query_and_prepared_roundtrip");
 
@@ -323,13 +303,11 @@ fn mysql_real_ping_query_and_prepared_roundtrip() {
 /// Both deferred checkout reset and awaited return release real server state.
 /// MYSQL_URL must select a writable database, as for the other temp-table tests.
 #[test]
+#[ignore = "needs MySQL; run scripts/ci/run_real_server_suite.sh mysql_real_server"]
 fn mysql_real_pool_reset_isolates_borrowers_and_releases_locks_before_awaited_return() {
     use std::time::Duration;
 
     let cfg = RealMySqlConfig::from_env();
-    if skip_if_disabled(&cfg, "mysql_real_pool_reset_isolates_borrowers") {
-        return;
-    }
     let log = MySqlTestLogger::new("mysql_real", "mysql_real_pool_reset_isolates_borrowers");
     run_test_with_cx(|cx| async move {
         let mut options = MySqlConnectOptions::parse(&cfg.url).expect("test MySQL URL");
@@ -591,11 +569,9 @@ fn mysql_real_pool_reset_isolates_borrowers_and_releases_locks_before_awaited_re
 }
 
 #[test]
+#[ignore = "needs MySQL; run scripts/ci/run_real_server_suite.sh mysql_real_server"]
 fn mysql_real_transaction_isolation_and_rollback() {
     let cfg = RealMySqlConfig::from_env();
-    if skip_if_disabled(&cfg, "mysql_real_transaction_isolation_and_rollback") {
-        return;
-    }
 
     let log = MySqlTestLogger::new(
         "mysql_real",
@@ -671,11 +647,9 @@ fn mysql_real_transaction_isolation_and_rollback() {
 }
 
 #[test]
+#[ignore = "needs MySQL; run scripts/ci/run_real_server_suite.sh mysql_real_server"]
 fn mysql_real_read_only_transaction_rejects_mutation() {
     let cfg = RealMySqlConfig::from_env();
-    if skip_if_disabled(&cfg, "mysql_real_read_only_transaction_rejects_mutation") {
-        return;
-    }
 
     let log = MySqlTestLogger::new(
         "mysql_real",
@@ -843,14 +817,9 @@ fn mysql_real_read_only_transaction_rejects_mutation() {
 /// commit modes, or worse, leak into the next caller's query in pool
 /// reuse). A real-server test is the only way to catch that.
 #[test]
+#[ignore = "needs MySQL; run scripts/ci/run_real_server_suite.sh mysql_real_server"]
 fn mysql_real_dropped_transaction_drains_rollback_on_next_op() {
     let cfg = RealMySqlConfig::from_env();
-    if skip_if_disabled(
-        &cfg,
-        "mysql_real_dropped_transaction_drains_rollback_on_next_op",
-    ) {
-        return;
-    }
 
     let log = MySqlTestLogger::new(
         "mysql_real",
@@ -1088,7 +1057,6 @@ fn first_login_over_verified_tls(auth_plugin: &'static str, test: &'static str) 
     use std::time::Duration;
 
     let cfg = RealMySqlConfig::from_env();
-    assert!(cfg.enabled, "real MySQL lane unavailable: {:?}", cfg.reason);
     assert_eq!(
         std::env::var("MYSQL_TLS_CREATE_USER_TESTS").as_deref(),
         Ok("true"),
@@ -1213,7 +1181,6 @@ fn mysql_real_drop_kills_query_observed_in_processlist() {
     use std::time::Duration;
 
     let cfg = RealMySqlConfig::from_env();
-    assert!(cfg.enabled, "real MySQL lane unavailable: {:?}", cfg.reason);
     let mut options = MySqlConnectOptions::parse(&cfg.url).unwrap();
     options.ssl_mode = SslMode::Required;
     options.connect_timeout = Some(Duration::from_secs(5));
@@ -1355,7 +1322,6 @@ fn mysql_real_abandoned_stream_poisons_connection_and_retires_query() {
         (SELECT 1 FROM information_schema.columns LIMIT 200) b";
 
     let cfg = RealMySqlConfig::from_env();
-    assert!(cfg.enabled, "real MySQL lane unavailable: {:?}", cfg.reason);
     let mut options = MySqlConnectOptions::parse(&cfg.url).unwrap();
     options.ssl_mode = SslMode::Required;
     options.connect_timeout = Some(Duration::from_secs(5));
@@ -1454,12 +1420,10 @@ fn mysql_real_abandoned_stream_poisons_connection_and_retires_query() {
 /// run them as given (br-asupersync-bi2462.112), on a connection and inside a
 /// transaction, without changing what the static-SQL methods accept.
 #[test]
+#[ignore = "needs MySQL; run scripts/ci/run_real_server_suite.sh mysql_real_server"]
 fn mysql_real_trusted_sql_runs_statements_the_static_heuristic_refuses() {
     let cfg = RealMySqlConfig::from_env();
     let test_name = "mysql_real_trusted_sql_runs_statements_the_static_heuristic_refuses";
-    if skip_if_disabled(&cfg, test_name) {
-        return;
-    }
     let log = MySqlTestLogger::new("mysql_real", test_name);
 
     run_test_with_cx(|cx| async move {
@@ -1533,12 +1497,10 @@ fn mysql_real_trusted_sql_runs_statements_the_static_heuristic_refuses() {
 /// a transaction; an explicit key reports that key, and a statement that
 /// stores none reports 0.
 #[test]
+#[ignore = "needs MySQL; run scripts/ci/run_real_server_suite.sh mysql_real_server"]
 fn mysql_real_exec_results_carry_the_generated_auto_increment_id() {
     let cfg = RealMySqlConfig::from_env();
     let test_name = "mysql_real_exec_results_carry_the_generated_auto_increment_id";
-    if skip_if_disabled(&cfg, test_name) {
-        return;
-    }
     let log = MySqlTestLogger::new("mysql_real", test_name);
 
     run_test_with_cx(|cx| async move {
@@ -1637,18 +1599,12 @@ fn mysql_real_exec_results_carry_the_generated_auto_increment_id() {
 /// `MYSQL_URL` itself to `mysql://user:password@/db?socket=<path>` runs every
 /// test of this suite over the socket.
 #[test]
+#[ignore = "needs MySQL and MYSQL_SOCKET; run scripts/ci/run_real_server_suite.sh mysql_real_server"]
 fn mysql_real_unix_socket_host_connects_over_the_socket() {
     let cfg = RealMySqlConfig::from_env();
     let test_name = "mysql_real_unix_socket_host_connects_over_the_socket";
-    if skip_if_disabled(&cfg, test_name) {
-        return;
-    }
-    let Ok(socket) = std::env::var("MYSQL_SOCKET") else {
-        eprintln!(
-            r#"{{"suite":"mysql_real","test":"{test_name}","event":"skip","reason":"MYSQL_SOCKET not set"}}"#
-        );
-        return;
-    };
+    let socket = std::env::var("MYSQL_SOCKET")
+        .expect("this test needs the server's socket file: set MYSQL_SOCKET");
     let log = MySqlTestLogger::new("mysql_real", test_name);
 
     // The URL spellings that name a socket.

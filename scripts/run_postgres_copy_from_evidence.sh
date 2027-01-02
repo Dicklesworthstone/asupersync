@@ -102,7 +102,7 @@ scenario_command() {
     local scenario_id="$1"
     case "$scenario_id" in
         POSTGRES-COPY-REAL-SERVER-LIVE)
-            printf '%s REAL_POSTGRES_TESTS=true POSTGRES_URL=<redacted> %s test -p asupersync --test postgres_real_server pg_real_copy_from_chunks_streams_and_recovers --features postgres,test-internals -- --nocapture\n' "$(cargo_env_prefix)" "$CARGO_BIN"
+            printf '%s REAL_POSTGRES_TESTS=true POSTGRES_URL=<redacted> %s test -p asupersync --test postgres_real_server pg_real_copy_from_chunks_streams_and_recovers --features postgres,test-internals -- --include-ignored --nocapture\n' "$(cargo_env_prefix)" "$CARGO_BIN"
             ;;
         POSTGRES-COPY-WIRE-API-LIVE)
             printf '%s %s test -p asupersync --lib copy_from_chunks --features test-internals,postgres -- --nocapture\n' "$(cargo_env_prefix)" "$CARGO_BIN"
@@ -264,7 +264,7 @@ run_rch_command_capture() {
                 ALLOW_NON_LOCALHOST_POSTGRES="${ALLOW_NON_LOCALHOST_POSTGRES:-}" \
                 "$CARGO_BIN" test -p asupersync --test postgres_real_server \
                 pg_real_copy_from_chunks_streams_and_recovers \
-                --features postgres,test-internals -- --nocapture \
+                --features postgres,test-internals -- --include-ignored --nocapture \
                 > "$stdout_path" 2> "$stderr_path"
             ;;
         POSTGRES-COPY-WIRE-API-LIVE)
@@ -317,7 +317,7 @@ run_command_capture() {
                 ALLOW_NON_LOCALHOST_POSTGRES="${ALLOW_NON_LOCALHOST_POSTGRES:-}" \
                 "$CARGO_BIN" test -p asupersync --test postgres_real_server \
                 pg_real_copy_from_chunks_streams_and_recovers \
-                --features postgres,test-internals -- --nocapture \
+                --features postgres,test-internals -- --include-ignored --nocapture \
                 > "$stdout_path" 2> "$stderr_path"
             ;;
         POSTGRES-COPY-WIRE-API-LIVE)

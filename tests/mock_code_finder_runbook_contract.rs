@@ -71,7 +71,7 @@ fn runbook_documents_operator_commands_and_semantics() {
         "python3 scripts/run_mock_code_finder_evidence.py --mode local --artifact-root artifacts/mock-code-finder/asupersync-oelvq2 --run-id local-proof",
         "rch exec -- python3 scripts/run_mock_code_finder_evidence.py --mode rch --artifact-root artifacts/mock-code-finder/asupersync-oelvq2 --run-id rch-proof",
         "python3 scripts/run_mock_code_finder_evidence.py --child asupersync-a45 --mode local --run-id no-mock-rerun",
-        "ASUPERSYNC_POSTGRES_TEST_URL=<redacted>",
+        "REAL_POSTGRES_TESTS=true POSTGRES_URL=<redacted>",
         "first_failure_line",
         "mock-code-finder-aggregate.json",
         "mock-code-finder-aggregate.summary.md",

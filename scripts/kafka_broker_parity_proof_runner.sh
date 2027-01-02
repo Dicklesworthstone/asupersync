@@ -143,6 +143,12 @@ if ! command -v "$RCH_BIN" >/dev/null 2>&1; then
   exit 1
 fi
 
+# The broker lanes run ignored tests, which fail without their broker. The
+# switch goes along with the command, so a remote worker sees it.
+# KAFKA_BOOTSTRAP_SERVERS can hold a password and never becomes part of a
+# command: only a test that runs on this machine sees it.
+BROKER_SWITCH="REAL_KAFKA_TESTS=${REAL_KAFKA_TESTS:-}"
+
 DEFAULT_CMD=(
   env
   RCH_FORCE_REMOTE=1
@@ -180,11 +186,13 @@ KAFKA_CMD=(
   "RUSTFLAGS=-C debuginfo=0"
   "ASUPERSYNC_KAFKA_BROKER_PARITY_PROOF_DIR=$OUT_DIR"
   "ASUPERSYNC_KAFKA_BROKER_PARITY_BEAD_ID=$BEAD_ID"
+  "$BROKER_SWITCH"
   "$CARGO_BIN" test -p asupersync
   --test kafka_real_broker
   --features "test-internals,kafka"
   kafka_broker_parity_real_broker_proof_row
   --
+  --include-ignored
   --nocapture
   --test-threads=1
 )
@@ -203,11 +211,13 @@ OFFSET_ACK_CMD=(
   "RUSTFLAGS=-C debuginfo=0"
   "ASUPERSYNC_KAFKA_BROKER_PARITY_PROOF_DIR=$OUT_DIR"
   "ASUPERSYNC_KAFKA_BROKER_PARITY_BEAD_ID=$BEAD_ID"
+  "$BROKER_SWITCH"
   "$CARGO_BIN" test -p asupersync
   --test kafka_real_broker
   --features "test-internals,kafka"
   kafka_broker_parity_offset_ack_redaction_row
   --
+  --include-ignored
   --nocapture
   --test-threads=1
 )
@@ -226,11 +236,13 @@ RESILIENCE_CMD=(
   "RUSTFLAGS=-C debuginfo=0"
   "ASUPERSYNC_KAFKA_BROKER_PARITY_PROOF_DIR=$OUT_DIR"
   "ASUPERSYNC_KAFKA_BROKER_PARITY_BEAD_ID=$BEAD_ID"
+  "$BROKER_SWITCH"
   "$CARGO_BIN" test -p asupersync
   --test kafka_real_broker
   --features "test-internals,kafka"
   kafka_broker_parity_resilience_taxonomy_row
   --
+  --include-ignored
   --nocapture
   --test-threads=1
 )
@@ -316,16 +328,7 @@ if [ -s "$ROWS_FILE" ]; then
               or .expected_ordering_scope == ""
             )
           )
-          or (
-            .verdict == "skip"
-            and (
-              (.unsupported_reason | type) != "string"
-              or .unsupported_reason == ""
-              or .delivery_status != "not-attempted"
-              or .payload_sha256 != ""
-            )
-          )
-          or (.verdict != "pass" and .verdict != "skip")
+          or .verdict != "pass"
         )
     ]
   ' "$ROWS_FILE")"
@@ -348,22 +351,7 @@ if [ -s "$ROWS_FILE" ]; then
               or .first_failure != ""
             )
           )
-          or (
-            .verdict == "skip"
-            and (
-              .delivery_status != "cancelled-before-send-commit-and-poll"
-              or .cancellation_point != "unavailable-bootstrap-send-before-commit-and-consumer-poll"
-              or (.reconnect_count | type) != "number"
-              or .reconnect_count != 0
-              or .message_count != 0
-              or .ack_count != 0
-              or .consumer_lag != 0
-              or (.unsupported_reason | type) != "string"
-              or .unsupported_reason == ""
-              or .first_failure != ""
-            )
-          )
-          or (.verdict != "pass" and .verdict != "skip")
+          or .verdict != "pass"
         )
     ]
   ' "$ROWS_FILE")"
@@ -381,6 +369,7 @@ VALIDATION_PASSED=false
 if [ "$TEST_STATUS" -eq 0 ] \
   && [ "${#MISSING_SCENARIOS[@]}" -eq 0 ] \
   && [ "$(jq 'length' <<<"$DRIFTS_JSON")" -eq 0 ] \
+  && [ "$(jq 'length' <<<"$SKIPS_JSON")" -eq 0 ] \
   && [ "$(jq 'length' <<<"$MISSING_FIELDS_JSON")" -eq 0 ] \
   && [ "$(jq 'length' <<<"$INVALID_OFFSET_ACK_ROWS_JSON")" -eq 0 ] \
   && [ "$(jq 'length' <<<"$INVALID_RESILIENCE_ROWS_JSON")" -eq 0 ] \

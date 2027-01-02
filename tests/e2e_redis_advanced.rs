@@ -1,9 +1,10 @@
 //! Advanced Redis e2e integration tests against a real broker
 //! (br-asupersync-9gasod, -tqedh0, -osluhp).
 //!
-//! Skip-when-REDIS_URL-not-set pattern, mirroring tests/e2e_redis.rs.
-//! Run with `REDIS_URL=redis://127.0.0.1:6379 cargo test --test
-//! e2e_redis_advanced`. CI without REDIS_URL skips silently.
+//! The tests are ignored in a plain run, like those of tests/e2e_redis.rs.
+//! Run with `REDIS_URL=redis://127.0.0.1:6379
+//! scripts/ci/run_real_server_suite.sh e2e_redis_advanced`; without
+//! REDIS_URL they fail there and name it.
 //!
 //! Coverage areas (closing the gaps the cited beads enumerated):
 //!
@@ -39,17 +40,10 @@ fn init_redis_test(name: &str) {
     test_phase!(name);
 }
 
-fn redis_url_or_skip(name: &str) -> Option<String> {
-    std::env::var("REDIS_URL").map_or_else(
-        |_| {
-            tracing::info!(
-                "REDIS_URL not set; skipping Redis advanced E2E test (run ./scripts/test_redis_e2e.sh)"
-            );
-            test_complete!(name, skipped = true);
-            None
-        },
-        Some,
-    )
+/// A test that needs the server is ignored in a plain run; one that was asked
+/// for never passes without it.
+fn redis_url() -> String {
+    std::env::var("REDIS_URL").expect("this test needs Redis: set REDIS_URL")
 }
 
 fn key_for(test_name: &str, suffix: &str) -> String {
@@ -59,14 +53,13 @@ fn key_for(test_name: &str, suffix: &str) -> String {
 /// WATCH protects the value read on a reserved connection. A competing write
 /// aborts EXEC; a deliberate new attempt can commit on that same connection.
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis_advanced"]
 fn redis_e2e_native_session_watch_conflict_commit_and_drop() {
     use asupersync::runtime::{RootDrainOutcome, RuntimeBuilder};
 
     let name = "redis_e2e_native_session_watch_conflict_commit_and_drop";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
     let key = key_for(name, "value");
     let missing = key_for(name, "missing");
     let nonnumeric = key_for(name, "nonnumeric");
@@ -233,12 +226,11 @@ fn is_empty_or_null(v: &RespValue) -> bool {
 /// payload bytes (RESP3 push frames decoded faithfully, no
 /// truncation, no type loss).
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis_advanced"]
 fn redis_e2e_resp3_push_message_received_via_subscribe() {
     let name = "redis_e2e_resp3_push_message_received_via_subscribe";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
     let chan = key_for(name, "chan");
     let payload = b"resp3-push-payload";
 
@@ -300,12 +292,11 @@ fn redis_e2e_resp3_push_message_received_via_subscribe() {
 /// stream entry ID is returned and a subsequent XREAD from offset 0
 /// produces a non-empty result envelope.
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis_advanced"]
 fn redis_e2e_streams_xadd_xread_roundtrip() {
     let name = "redis_e2e_streams_xadd_xread_roundtrip";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
     let stream = key_for(name, "stream");
 
     futures_lite::future::block_on(async move {
@@ -350,12 +341,11 @@ fn redis_e2e_streams_xadd_xread_roundtrip() {
 /// from `>` returns nothing (entries already delivered to this
 /// consumer). Verifies the per-consumer pending-entry list semantics.
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis_advanced"]
 fn redis_e2e_streams_consumer_group_xreadgroup_pending_lag() {
     let name = "redis_e2e_streams_consumer_group_xreadgroup_pending_lag";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
     let stream = key_for(name, "stream");
     let group = "g1";
     let consumer = "c1";
@@ -451,12 +441,11 @@ fn redis_e2e_streams_consumer_group_xreadgroup_pending_lag() {
 /// Lua EVAL success path: the script `return 'hello'` returns a
 /// bulk-string `hello`.
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis_advanced"]
 fn redis_e2e_lua_eval_returns_value() {
     let name = "redis_e2e_lua_eval_returns_value";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
 
     futures_lite::future::block_on(async move {
         let cx: Cx = Cx::for_testing();
@@ -484,12 +473,11 @@ fn redis_e2e_lua_eval_returns_value() {
 /// original Lua error message MUST reach the caller for
 /// diagnostics.
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis_advanced"]
 fn redis_e2e_lua_eval_error_path_surfaces_redis_error() {
     let name = "redis_e2e_lua_eval_error_path_surfaces_redis_error";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
 
     futures_lite::future::block_on(async move {
         let cx: Cx = Cx::for_testing();
@@ -534,12 +522,11 @@ fn redis_e2e_lua_eval_error_path_surfaces_redis_error() {
 /// regression where cancel quietly stops working is visible in
 /// the log diff even when the assertion at the end remains green.
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis_advanced"]
 fn redis_e2e_cx_cancel_before_pubsub_next_event_returns_cleanly() {
     let name = "redis_e2e_cx_cancel_before_pubsub_next_event_returns_cleanly";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
     let chan = key_for(name, "chan");
 
     futures_lite::future::block_on(async move {
@@ -579,12 +566,11 @@ fn redis_e2e_cx_cancel_before_pubsub_next_event_returns_cleanly() {
 /// NOT panic, MUST NOT hang. Same observe-vs-assert pattern as the
 /// pubsub variant above.
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis_advanced"]
 fn redis_e2e_cx_cancel_before_publish_returns_cleanly() {
     let name = "redis_e2e_cx_cancel_before_publish_returns_cleanly";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
     let chan = key_for(name, "chan");
 
     futures_lite::future::block_on(async move {
@@ -617,12 +603,11 @@ fn redis_e2e_cx_cancel_before_publish_returns_cleanly() {
 /// select rejection) without a packet capture. If they stop being
 /// emitted, this test fires.
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis_advanced"]
 fn redis_e2e_connect_emits_handshake_trace_events() {
     let name = "redis_e2e_connect_emits_handshake_trace_events";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
 
     futures_lite::future::block_on(async move {
         let cx: Cx = Cx::for_testing();
@@ -666,12 +651,11 @@ fn redis_e2e_connect_emits_handshake_trace_events() {
 /// without logical_time can't be causally ordered against other
 /// runtime events, defeating the point of capturing it.
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis_advanced"]
 fn redis_e2e_handshake_trace_events_have_logical_time() {
     let name = "redis_e2e_handshake_trace_events_have_logical_time";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
 
     futures_lite::future::block_on(async move {
         let cx: Cx = Cx::for_testing();
@@ -721,15 +705,14 @@ fn redis_e2e_handshake_trace_events_have_logical_time() {
 /// listens on (`redis-server --unixsocket <path>`); `REDIS_URL` can also be a
 /// `unix://` URL, which runs this whole suite over the socket.
 #[test]
+#[ignore = "needs Redis and REDIS_SOCKET; run scripts/ci/run_real_server_suite.sh e2e_redis_advanced"]
 fn redis_e2e_unix_socket_url_connects_over_the_socket() {
     use asupersync::messaging::redis::RedisConfig;
 
     let name = "redis_e2e_unix_socket_url_connects_over_the_socket";
     init_redis_test(name);
-    let Ok(socket) = std::env::var("REDIS_SOCKET") else {
-        test_complete!(name, skipped = true);
-        return;
-    };
+    let socket = std::env::var("REDIS_SOCKET")
+        .expect("this test needs the server's socket file: set REDIS_SOCKET");
 
     let config =
         RedisConfig::from_url("redis+unix://:s3cret@/var/run/redis.sock?db=3").expect("socket URL");

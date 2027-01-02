@@ -16,17 +16,10 @@ fn init_redis_test(name: &str) {
     test_phase!(name);
 }
 
-fn redis_url_or_skip(name: &str) -> Option<String> {
-    std::env::var("REDIS_URL").map_or_else(
-        |_| {
-            tracing::info!(
-                "REDIS_URL not set; skipping Redis E2E test (run ./scripts/test_redis_e2e.sh)"
-            );
-            test_complete!(name, skipped = true);
-            None
-        },
-        Some,
-    )
+/// A test that needs the server is ignored in a plain run; one that was asked
+/// for never passes without it.
+fn redis_url() -> String {
+    std::env::var("REDIS_URL").expect("this test needs Redis: set REDIS_URL")
 }
 
 fn key_for(test_name: &str, suffix: &str) -> String {
@@ -34,12 +27,11 @@ fn key_for(test_name: &str, suffix: &str) -> String {
 }
 
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis"]
 fn redis_e2e_ping_returns_pong() {
     let name = "redis_e2e_ping_returns_pong";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
 
     futures_lite::future::block_on(async move {
         let cx: Cx = Cx::for_testing();
@@ -57,12 +49,11 @@ fn redis_e2e_ping_returns_pong() {
 }
 
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis"]
 fn redis_e2e_cmd_echo_returns_bulk_string() {
     let name = "redis_e2e_cmd_echo_returns_bulk_string";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
 
     futures_lite::future::block_on(async move {
         let cx: Cx = Cx::for_testing();
@@ -80,12 +71,11 @@ fn redis_e2e_cmd_echo_returns_bulk_string() {
 }
 
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis"]
 fn redis_e2e_set_get_roundtrip() {
     let name = "redis_e2e_set_get_roundtrip";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
     let key = key_for(name, "value");
 
     futures_lite::future::block_on(async move {
@@ -101,12 +91,11 @@ fn redis_e2e_set_get_roundtrip() {
 }
 
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis"]
 fn redis_e2e_get_missing_returns_none() {
     let name = "redis_e2e_get_missing_returns_none";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
     let key = key_for(name, "missing");
 
     futures_lite::future::block_on(async move {
@@ -120,12 +109,11 @@ fn redis_e2e_get_missing_returns_none() {
 }
 
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis"]
 fn redis_e2e_incr_increments_from_zero() {
     let name = "redis_e2e_incr_increments_from_zero";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
     let key = key_for(name, "counter");
 
     futures_lite::future::block_on(async move {
@@ -141,12 +129,11 @@ fn redis_e2e_incr_increments_from_zero() {
 }
 
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis"]
 fn redis_e2e_del_removes_multiple_keys() {
     let name = "redis_e2e_del_removes_multiple_keys";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
     let key1 = key_for(name, "one");
     let key2 = key_for(name, "two");
 
@@ -163,12 +150,11 @@ fn redis_e2e_del_removes_multiple_keys() {
 }
 
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis"]
 fn redis_e2e_expire_existing_and_missing() {
     let name = "redis_e2e_expire_existing_and_missing";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
     let key = key_for(name, "expire");
 
     futures_lite::future::block_on(async move {
@@ -192,12 +178,11 @@ fn redis_e2e_expire_existing_and_missing() {
 }
 
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis"]
 fn redis_e2e_hash_roundtrip_and_delete() {
     let name = "redis_e2e_hash_roundtrip_and_delete";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
     let key = key_for(name, "hash");
     let field = "field";
 
@@ -217,12 +202,11 @@ fn redis_e2e_hash_roundtrip_and_delete() {
 }
 
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis"]
 fn redis_e2e_pipeline_executes_multiple() {
     let name = "redis_e2e_pipeline_executes_multiple";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
 
     futures_lite::future::block_on(async move {
         let cx: Cx = Cx::for_testing();
@@ -256,12 +240,11 @@ fn redis_e2e_pipeline_executes_multiple() {
 }
 
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis"]
 fn redis_e2e_cmd_bytes_binary_echo() {
     let name = "redis_e2e_cmd_bytes_binary_echo";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
 
     futures_lite::future::block_on(async move {
         let cx: Cx = Cx::for_testing();
@@ -283,12 +266,11 @@ fn redis_e2e_cmd_bytes_binary_echo() {
 }
 
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis"]
 fn redis_e2e_transaction_exec_roundtrip() {
     let name = "redis_e2e_transaction_exec_roundtrip";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
     let key = key_for(name, "tx");
 
     futures_lite::future::block_on(async move {
@@ -331,12 +313,11 @@ fn redis_e2e_transaction_exec_roundtrip() {
 }
 
 #[test]
+#[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh e2e_redis"]
 fn redis_e2e_psubscribe_publish_delivers_pattern_message() {
     let name = "redis_e2e_psubscribe_publish_delivers_pattern_message";
     init_redis_test(name);
-    let Some(url) = redis_url_or_skip(name) else {
-        return;
-    };
+    let url = redis_url();
     let channel = key_for(name, "channel");
     let pattern = format!("{channel}*");
 

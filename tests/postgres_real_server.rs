@@ -11,7 +11,7 @@
 //! implementation and a real PostgreSQL server.
 //!
 //! Run with:
-//!     rch exec -- env REAL_POSTGRES_TESTS=true POSTGRES_URL=postgres://postgres:postgres@localhost:5432/postgres CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_postgres_real_server cargo test --features postgres --test postgres_real_server
+//!     REAL_POSTGRES_TESTS=true POSTGRES_URL=postgres://postgres:postgres@localhost:5432/postgres scripts/ci/run_real_server_suite.sh postgres_real_server --features postgres
 //!
 //! Production safety guards block:
 //!  * `NODE_ENV=production`
@@ -45,11 +45,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// production guards.
 struct RealPgConfig {
     url: String,
-    enabled: bool,
-    reason: Option<String>,
 }
 
 impl RealPgConfig {
+    /// Panics with the setting that is missing or refused. A test that needs
+    /// the server is ignored in a plain run; one that was asked for never
+    /// passes without it.
     fn from_env() -> Self {
         let url = std::env::var("POSTGRES_URL")
             .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/postgres".to_string());
@@ -62,26 +63,21 @@ impl RealPgConfig {
         let url_lc = url.to_ascii_lowercase();
         let looks_prod = url_lc.contains("prod") || url_lc.contains("production");
 
-        let reason = if !toggle {
-            Some("REAL_POSTGRES_TESTS not set to 'true' — running unit-only".into())
-        } else if node_env == "production" {
-            Some("BLOCKED: NODE_ENV=production".into())
-        } else if looks_prod {
-            Some("BLOCKED: POSTGRES_URL looks like production (redacted)".into())
-        } else if !host_looks_local && !allow_remote {
-            Some(
-                "BLOCKED: non-localhost POSTGRES_URL without ALLOW_NON_LOCALHOST_POSTGRES=true (redacted)"
-                    .into(),
-            )
-        } else {
-            None
-        };
+        assert!(
+            toggle,
+            "this test needs PostgreSQL: set REAL_POSTGRES_TESTS=true and POSTGRES_URL"
+        );
+        assert!(node_env != "production", "BLOCKED: NODE_ENV=production");
+        assert!(
+            !looks_prod,
+            "BLOCKED: POSTGRES_URL looks like production (redacted)"
+        );
+        assert!(
+            host_looks_local || allow_remote,
+            "BLOCKED: non-localhost POSTGRES_URL without ALLOW_NON_LOCALHOST_POSTGRES=true (redacted)"
+        );
 
-        Self {
-            url,
-            enabled: toggle && reason.is_none(),
-            reason,
-        }
+        Self { url }
     }
 }
 
@@ -166,25 +162,6 @@ impl PgTestLogger {
     }
 }
 
-/// Skip the test body if the harness is disabled, printing the reason as a
-/// JSON event so CI ingestion stays uniform.
-fn skip_if_disabled(cfg: &RealPgConfig, test_name: &str) -> bool {
-    if !cfg.enabled {
-        let reason = cfg.reason.as_deref().unwrap_or("disabled");
-        eprintln!(
-            r#"{{"ts":{},"event":"test_skipped","test":"{}","reason":"{}"}}"#,
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0),
-            test_name,
-            reason
-        );
-        return true;
-    }
-    false
-}
-
 #[test]
 fn postgres_real_config_localhost_gate_rejects_prefix_spoofing() {
     assert!(postgres_url_host_is_local(
@@ -220,19 +197,13 @@ fn postgres_real_config_localhost_gate_rejects_prefix_spoofing() {
 /// backend's own pg_stat_ssl row must confirm that this session uses TLS.
 #[cfg(feature = "tls")]
 #[test]
+#[ignore = "needs PostgreSQL with TLS and PGSSLROOTCERT; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_private_ca_tls_verification() {
     use asupersync::database::postgres::{PgTlsOptions, PgTlsVerification};
 
     let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(&cfg, "pg_real_private_ca_tls_verification") {
-        return;
-    }
-    let Ok(root_path) = std::env::var("PGSSLROOTCERT") else {
-        eprintln!(
-            r#"{{"event":"test_skipped","test":"pg_real_private_ca_tls_verification","reason":"PGSSLROOTCERT private CA bundle not configured"}}"#
-        );
-        return;
-    };
+    let root_path = std::env::var("PGSSLROOTCERT")
+        .expect("this test needs the server's private CA: set PGSSLROOTCERT");
     let log = PgTestLogger::new("postgres_real", "pg_real_private_ca_tls_verification");
     run_test_with_cx(|cx| async move {
         for mode in [PgTlsVerification::VerifyCa, PgTlsVerification::VerifyFull] {
@@ -297,11 +268,9 @@ fn unwrap_pg<T>(out: Outcome<T, PgError>, log: &PgTestLogger, op: &str) -> T {
 /// verify the parameter-status map was populated by the server. Mock-free
 /// because parameter-status is exclusively driven by the live server.
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_select_one_after_handshake() {
     let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(&cfg, "pg_real_select_one_after_handshake") {
-        return;
-    }
     let log = PgTestLogger::new("postgres_real", "pg_real_select_one_after_handshake");
 
     run_test_with_cx(|cx| async move {
@@ -332,11 +301,9 @@ fn pg_real_select_one_after_handshake() {
 /// BEGIN/SELECT/ROLLBACK isolation — verify the connection is reusable
 /// after a rollback (mock-free; transaction-status byte is server-driven).
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_begin_rollback_isolation() {
     let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(&cfg, "pg_real_begin_rollback_isolation") {
-        return;
-    }
     let log = PgTestLogger::new("postgres_real", "pg_real_begin_rollback_isolation");
 
     run_test_with_cx(|cx| async move {
@@ -384,11 +351,9 @@ fn pg_real_begin_rollback_isolation() {
 /// SQLSTATE. The synthetic-bytes test path can't catch SQLSTATE drift between
 /// the encoder and PostgreSQL's actual emission rules.
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_unique_violation_sqlstate_classification() {
     let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(&cfg, "pg_real_unique_violation_sqlstate_classification") {
-        return;
-    }
     let log = PgTestLogger::new(
         "postgres_real",
         "pg_real_unique_violation_sqlstate_classification",
@@ -462,15 +427,12 @@ fn pg_real_unique_violation_sqlstate_classification() {
     });
 }
 
-/// COPY FROM: drive the public streaming API against a real backend when the
-/// real-server harness is explicitly enabled. The fallback proof script records
-/// a blocked real-server record when this environment is absent.
+/// COPY FROM: drive the public streaming API against a real backend. The proof
+/// script records a blocked real-server record when this environment is absent.
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_copy_from_chunks_streams_and_recovers() {
     let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(&cfg, "pg_real_copy_from_chunks_streams_and_recovers") {
-        return;
-    }
     let log = PgTestLogger::new(
         "postgres_real",
         "pg_real_copy_from_chunks_streams_and_recovers",
@@ -614,14 +576,9 @@ fn pg_real_copy_from_chunks_streams_and_recovers() {
 /// Export text and binary COPY data, drain a partly consumed export, and run a
 /// normal query on the same real PostgreSQL connection afterward.
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_copy_out_streams_and_drains_then_reuses_connection() {
     let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(
-        &cfg,
-        "pg_real_copy_out_streams_and_drains_then_reuses_connection",
-    ) {
-        return;
-    }
     let log = PgTestLogger::new(
         "postgres_real",
         "pg_real_copy_out_streams_and_drains_then_reuses_connection",
@@ -740,6 +697,7 @@ fn pg_real_copy_out_streams_and_drains_then_reuses_connection() {
 /// PostgreSQL's active/PgSleep state before cancellation. The independent
 /// observer must then see the backend stop within two seconds.
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_cancel_in_flight_during_long_query() {
     pg_real_cancel_parked_query("pg_real_cancel_in_flight_during_long_query", false);
 }
@@ -748,6 +706,7 @@ fn pg_real_cancel_in_flight_during_long_query() {
 /// lock. A session-local temporary table keeps the fixture isolated; its
 /// granted RowExclusiveLock is observed directly through pg_locks.
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_cancel_in_flight_releases_update_lock() {
     pg_real_cancel_parked_query("pg_real_cancel_in_flight_releases_update_lock", true);
 }
@@ -828,9 +787,6 @@ async fn pg_cancel_backend_state(
 
 fn pg_real_cancel_parked_query(test_name: &'static str, hold_update_lock: bool) {
     let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(&cfg, test_name) {
-        return;
-    }
     let log = Arc::new(PgTestLogger::new("postgres_real", test_name));
     let runtime = RuntimeBuilder::current_thread()
         .with_reactor(asupersync::runtime::reactor::create_reactor().expect("native reactor"))
@@ -1057,14 +1013,9 @@ fn outcome_label<T>(out: &Outcome<T, PgError>) -> &'static str {
 /// be extended to also assert that connection A observes a
 /// `PgNotification { channel: "events", payload: "hello", process_id: <B's> }`.
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_listen_in_pg_stat_and_notify_succeeds_from_separate_connection_c8fvo3() {
     let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(
-        &cfg,
-        "pg_real_listen_in_pg_stat_and_notify_succeeds_from_separate_connection_c8fvo3",
-    ) {
-        return;
-    }
     let log = PgTestLogger::new(
         "postgres_real",
         "pg_real_listen_in_pg_stat_and_notify_succeeds_from_separate_connection_c8fvo3",
@@ -1185,14 +1136,9 @@ fn pg_real_listen_in_pg_stat_and_notify_succeeds_from_separate_connection_c8fvo3
 /// 2. `pg_prepared_statements` shows exactly one row for the
 ///    connection's prepared statement (server-side proof of reuse).
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_prepare_and_query_prepared_reuse_observed_in_pg_stat_ikskzn() {
     let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(
-        &cfg,
-        "pg_real_prepare_and_query_prepared_reuse_observed_in_pg_stat_ikskzn",
-    ) {
-        return;
-    }
     let log = PgTestLogger::new(
         "postgres_real",
         "pg_real_prepare_and_query_prepared_reuse_observed_in_pg_stat_ikskzn",
@@ -1292,14 +1238,12 @@ fn pg_real_prepare_and_query_prepared_reuse_observed_in_pg_stat_ikskzn() {
 /// re-prepares transparently. The default
 /// manager keeps the session, which the control pass pins as documented.
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_pool_session_reset_isolates_borrowers() {
     use asupersync::database::pool::{AsyncDbPool, DbPoolConfig};
     use asupersync::database::postgres::{PgConnectionManager, ToSql};
 
     let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(&cfg, "pg_real_pool_session_reset_isolates_borrowers") {
-        return;
-    }
     let log = PgTestLogger::new(
         "postgres_real",
         "pg_real_pool_session_reset_isolates_borrowers",
@@ -1422,18 +1366,12 @@ fn pg_real_pool_session_reset_isolates_borrowers() {
 /// `postgres://user:password@/db?host=<dir>` runs every test of this suite
 /// over the socket, the CancelRequest journeys included.
 #[test]
+#[ignore = "needs PostgreSQL and POSTGRES_SOCKET_DIR; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_unix_socket_host_connects_over_the_socket() {
     let cfg = RealPgConfig::from_env();
     let test_name = "pg_real_unix_socket_host_connects_over_the_socket";
-    if skip_if_disabled(&cfg, test_name) {
-        return;
-    }
-    let Ok(dir) = std::env::var("POSTGRES_SOCKET_DIR") else {
-        eprintln!(
-            r#"{{"suite":"postgres_real","test":"{test_name}","event":"skip","reason":"POSTGRES_SOCKET_DIR not set"}}"#
-        );
-        return;
-    };
+    let dir = std::env::var("POSTGRES_SOCKET_DIR")
+        .expect("this test needs the directory of the server's socket: set POSTGRES_SOCKET_DIR");
     let log = PgTestLogger::new("postgres_real", test_name);
 
     // The URL spellings that name a socket directory.
@@ -1480,13 +1418,11 @@ fn pg_real_unix_socket_host_connects_over_the_socket() {
 /// `Vec<T>` from the server's text output, including quoting, NULL elements
 /// and the empty array.
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_arrays_bind_and_decode() {
     use asupersync::database::postgres::ToSql;
 
     let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(&cfg, "pg_real_arrays_bind_and_decode") {
-        return;
-    }
     let log = PgTestLogger::new("postgres_real", "pg_real_arrays_bind_and_decode");
 
     run_test_with_cx(|cx| async move {
@@ -1641,13 +1577,11 @@ fn pg_real_arrays_bind_and_decode() {
 /// Shape and lower bounds survive real parameter binding and row decoding,
 /// including prepared text-family coercion and a three-dimensional literal.
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_shaped_arrays_bind_and_decode() {
     use asupersync::database::postgres::{PgArray, PgArrayDimension, ToSql};
 
     let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(&cfg, "pg_real_shaped_arrays_bind_and_decode") {
-        return;
-    }
     let log = PgTestLogger::new("postgres_real", "pg_real_shaped_arrays_bind_and_decode");
     run_test_with_cx(|cx| async move {
         let mut conn = unwrap_pg(PgConnection::connect(&cx, &cfg.url).await, &log, "connect");
@@ -1741,13 +1675,11 @@ fn pg_real_shaped_arrays_bind_and_decode() {
 /// from the text output in a non-UTC session time zone, and a JSON value binds
 /// into `json` and `jsonb` columns and decodes from both.
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_timestamps_and_json_bind_and_decode() {
     use asupersync::database::postgres::ToSql;
 
     let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(&cfg, "pg_real_timestamps_and_json_bind_and_decode") {
-        return;
-    }
     let log = PgTestLogger::new(
         "postgres_real",
         "pg_real_timestamps_and_json_bind_and_decode",
@@ -1922,13 +1854,11 @@ fn pg_real_timestamps_and_json_bind_and_decode() {
 /// negotiation stays text: the backend send functions return their wire bytes
 /// as bytea, which are then passed to the public binary decoders.
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_binary_string_scalars_and_arrays() {
     use asupersync::database::postgres::{FromSql, PgArray, oid};
 
     let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(&cfg, "pg_real_binary_string_scalars_and_arrays") {
-        return;
-    }
     let log = PgTestLogger::new("postgres_real", "pg_real_binary_string_scalars_and_arrays");
 
     run_test_with_cx(|cx| async move {
@@ -2017,16 +1947,11 @@ fn pg_real_binary_string_scalars_and_arrays() {
 /// unprepared and the prepared path; the same value bound as `&str` is
 /// refused, which is what `Untyped` exists for.
 #[test]
+#[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh postgres_real_server"]
 fn pg_real_untyped_text_binds_where_the_server_infers_the_type() {
     use asupersync::database::postgres::{ToSql, Untyped};
 
     let cfg = RealPgConfig::from_env();
-    if skip_if_disabled(
-        &cfg,
-        "pg_real_untyped_text_binds_where_the_server_infers_the_type",
-    ) {
-        return;
-    }
     let log = PgTestLogger::new(
         "postgres_real",
         "pg_real_untyped_text_binds_where_the_server_infers_the_type",

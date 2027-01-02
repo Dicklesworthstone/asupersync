@@ -11037,11 +11037,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires POSTGRES_NOTIFICATION_TEST_URL pointing to a real PostgreSQL server"]
+    #[ignore = "needs PostgreSQL; run scripts/ci/run_real_server_suite.sh lib:notifications_real_postgres --features postgres"]
     fn notifications_real_postgres_two_connection_listen_notify() {
         use std::time::Duration;
-        let url = std::env::var("POSTGRES_NOTIFICATION_TEST_URL")
-            .expect("POSTGRES_NOTIFICATION_TEST_URL must be explicitly supplied");
+        let url =
+            std::env::var("POSTGRES_URL").expect("this test needs PostgreSQL: set POSTGRES_URL");
         let runtime = crate::runtime::RuntimeBuilder::current_thread()
             .with_reactor(crate::runtime::reactor::create_reactor().expect("native reactor"))
             .build()

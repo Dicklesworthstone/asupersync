@@ -1311,12 +1311,14 @@ lab runtime variants where available.
 
 ### Tests that need a server or a container
 
-A plain `cargo test` starts no container and uses no `sudo`. A test that needs a
-server is either ignored, with a reason that names what it needs, or returns at
-once without its `REAL_*_TESTS` switch, which Cargo counts as passed. Run these
-suites with `scripts/ci/run_real_server_suite.sh`. It includes the ignored
-tests, sends the switches along to an RCH worker, and fails when a suite talked
-to no server:
+A plain `cargo test` starts no container and uses no `sudo`. It ignores a test
+that needs a server, with a reason that names what the test needs. Such a test
+never passes without its server: it fails and names the missing setting. Do not
+write one that returns early instead, because Cargo counts that as passed.
+
+Run these suites with `scripts/ci/run_real_server_suite.sh`. It includes the
+ignored tests, sends the switches along to an RCH worker, and fails when a suite
+talked to no server:
 
 ```bash
 # PostgreSQL and MariaDB in containers. The backoff tests also reset connections
@@ -1332,6 +1334,20 @@ REAL_NATS_TESTS=true NATS_SERVER_BIN=pinned \
 
 `REAL_CONTAINER_TESTS=true` allows `docker run` on the machine where the tests
 run, so with RCH on the worker. Without that switch such a test fails and names it.
+
+Each service has one switch and one address:
+
+| Service | Switch | Address |
+| --- | --- | --- |
+| PostgreSQL | `REAL_POSTGRES_TESTS=true` | `POSTGRES_URL` |
+| MySQL | `REAL_MYSQL_TESTS=true` | `MYSQL_URL` |
+| NATS, JetStream | `REAL_NATS_TESTS=true` | `NATS_URL`, or `NATS_SERVER_BIN=pinned` |
+| Kafka | `REAL_KAFKA_TESTS=true` | `KAFKA_BOOTSTRAP_SERVERS` |
+| Redis | none | `REDIS_URL` |
+| Public DNS resolver | `REAL_DNS_TESTS=true` | `REAL_DNS_NAMESERVER` |
+
+An address can hold a password, so the script never makes it part of a command.
+Only a test that runs on this machine sees it.
 
 ### Native supervision and channel admission
 

@@ -6626,52 +6626,26 @@ mod tests {
     // REAL REDIS INTEGRATION TESTS (Live Testing Pattern)
     // ========================================================================
     //
-    // These tests replace scripted TCP server tests above with real Redis.
-    // connections following the testing-perfect-e2e-integration-tests pattern.
-    // Run with: REAL_REDIS_TESTS=true cargo test -- --nocapture
+    // These tests supplement the scripted TCP server tests above with a real
+    // Redis server. Run with:
+    // REDIS_URL=redis://localhost:6379 scripts/ci/run_real_server_suite.sh lib:test_real_redis
 
-    /// Real Redis test configuration with production safety guards
-    struct RealRedisConfig {
-        host: String,
-        port: u16,
-        enabled: bool,
-        reason: Option<String>,
-    }
-
-    impl RealRedisConfig {
-        fn new() -> Self {
-            let enabled = std::env::var("REAL_REDIS_TESTS").unwrap_or_default() == "true";
-            let redis_url =
-                std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
-
-            let config = RedisConfig::from_url(&redis_url).unwrap_or_else(|_| RedisConfig {
-                host: "localhost".to_string(),
-                port: 6379,
-                ..Default::default()
-            });
-
-            // Production safety guards (Pattern 4 from testing-perfect-e2e-integration-tests)
-            let reason = if !enabled {
-                Some("REAL_REDIS_TESTS not set to 'true'".to_string())
-            } else if config.host.contains("prod") || config.host.contains("production") {
-                Some("BLOCKED: Production Redis URL detected".to_string())
-            } else if std::env::var("NODE_ENV").unwrap_or_default() == "production" {
-                Some("BLOCKED: NODE_ENV=production".to_string())
-            } else {
-                None
-            };
-
-            Self {
-                host: config.host,
-                port: config.port,
-                enabled: enabled && reason.is_none(),
-                reason,
-            }
-        }
-
-        fn url(&self) -> String {
-            format!("redis://{}:{}/0", self.host, self.port)
-        }
+    /// The address of the server. Panics with the setting that is missing or
+    /// refused, and never prints the address: it can hold a password.
+    fn real_redis_url() -> String {
+        let url = std::env::var("REDIS_URL").expect("this test needs Redis: set REDIS_URL");
+        let Ok(config) = RedisConfig::from_url(&url) else {
+            panic!("this test needs Redis: REDIS_URL is not a Redis address");
+        };
+        assert!(
+            !config.host.contains("prod"),
+            "BLOCKED: Production Redis URL detected"
+        );
+        assert!(
+            std::env::var("NODE_ENV").unwrap_or_default() != "production",
+            "BLOCKED: NODE_ENV=production"
+        );
+        url
     }
 
     /// Structured test logger for Redis integration tests (Pattern 3 from skill)
@@ -6753,30 +6727,14 @@ mod tests {
         format!("test:{}:{}:{}", base, timestamp, random)
     }
 
-    fn require_real_redis() -> Option<RealRedisConfig> {
-        let config = RealRedisConfig::new();
-        if !config.enabled {
-            let reason = config
-                .reason
-                .as_deref()
-                .unwrap_or("Real Redis server not available");
-            eprintln!("SKIPPING: {}", reason);
-            return None;
-        }
-        Some(config)
-    }
-
     /// Supplement the deterministic RESP3 ping regression with a real Redis server.
     #[test]
+    #[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh lib:test_real_redis"]
     fn test_real_redis_pubsub_ping_preserves_interleaved_messages() {
-        let Some(config) = require_real_redis() else {
-            return;
-        };
-
+        let redis_url = real_redis_url();
         let log = RedisTestLogger::new("real_redis_pubsub_ping_interleaved");
 
         run_test_with_cx(|cx| async move {
-            let redis_url = config.url();
             let channel_prefix = unique_key_prefix("ping-interleaved");
             let channel = format!("{}:chan", channel_prefix);
 
@@ -6825,15 +6783,12 @@ mod tests {
 
     /// Test Redis pub/sub reconnection with real Redis server (replaces pubsub_reconnect_discards_buffered_events)
     #[test]
+    #[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh lib:test_real_redis"]
     fn test_real_redis_pubsub_reconnect_behavior() {
-        let Some(config) = require_real_redis() else {
-            return;
-        };
-
+        let redis_url = real_redis_url();
         let log = RedisTestLogger::new("real_redis_pubsub_reconnect");
 
         run_test_with_cx(|cx| async move {
-            let redis_url = config.url();
             let channel_prefix = unique_key_prefix("reconnect");
             let channel = format!("{}:events", channel_prefix);
 
@@ -6878,15 +6833,12 @@ mod tests {
 
     /// Test Redis pub/sub cancellation with real Redis (replaces pubsub_cancelled_subscribe_poison_connection)
     #[test]
+    #[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh lib:test_real_redis"]
     fn test_real_redis_pubsub_cancellation_handling() {
-        let Some(config) = require_real_redis() else {
-            return;
-        };
-
+        let redis_url = real_redis_url();
         let log = RedisTestLogger::new("real_redis_pubsub_cancellation");
 
         run_test_with_cx(|cx| async move {
-            let redis_url = config.url();
             let channel_prefix = unique_key_prefix("cancel");
             let channel = format!("{}:test", channel_prefix);
 
@@ -6955,15 +6907,12 @@ mod tests {
 
     /// Test Redis command cancellation with real Redis (replaces cmd_cancellation_discards_pooled_connection)
     #[test]
+    #[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh lib:test_real_redis"]
     fn test_real_redis_command_cancellation_behavior() {
-        let Some(config) = require_real_redis() else {
-            return;
-        };
-
+        let redis_url = real_redis_url();
         let log = RedisTestLogger::new("real_redis_cmd_cancellation");
 
         run_test_with_cx(|cx| async move {
-            let redis_url = config.url();
             let key_prefix = unique_key_prefix("cmd-cancel");
 
             log.phase("setup");
@@ -7028,15 +6977,12 @@ mod tests {
 
     /// Test Redis transaction cancellation with real Redis (replaces transaction_begin_cancellation_discards_pooled_connection)
     #[test]
+    #[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh lib:test_real_redis"]
     fn test_real_redis_transaction_cancellation_behavior() {
-        let Some(config) = require_real_redis() else {
-            return;
-        };
-
+        let redis_url = real_redis_url();
         let log = RedisTestLogger::new("real_redis_transaction_cancellation");
 
         run_test_with_cx(|cx| async move {
-            let redis_url = config.url();
             let key_prefix = unique_key_prefix("tx-cancel");
 
             log.phase("setup");
@@ -7125,15 +7071,12 @@ mod tests {
 
     /// Test Redis transaction queue cancellation (replaces dropped_transaction_queue_future_fails_closed_and_discards_connection)
     #[test]
+    #[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh lib:test_real_redis"]
     fn test_real_redis_transaction_queue_cancellation() {
-        let Some(config) = require_real_redis() else {
-            return;
-        };
-
+        let redis_url = real_redis_url();
         let log = RedisTestLogger::new("real_redis_transaction_queue_cancel");
 
         run_test_with_cx(|cx| async move {
-            let redis_url = config.url();
             let key_prefix = unique_key_prefix("queue-cancel");
 
             log.phase("setup");
@@ -7199,15 +7142,12 @@ mod tests {
 
     /// Test Redis pipeline error handling with real Redis (replaces pipeline_exec_collects_all_results_when_middle_command_errors)
     #[test]
+    #[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh lib:test_real_redis"]
     fn test_real_redis_pipeline_error_collection() {
-        let Some(config) = require_real_redis() else {
-            return;
-        };
-
+        let redis_url = real_redis_url();
         let log = RedisTestLogger::new("real_redis_pipeline_errors");
 
         run_test_with_cx(|cx| async move {
-            let redis_url = config.url();
             let key_prefix = unique_key_prefix("pipeline-err");
 
             log.phase("setup");
@@ -7299,15 +7239,12 @@ mod tests {
 
     /// Test Redis transaction error handling with real Redis (covers the transaction error handling test around line 4063)
     #[test]
+    #[ignore = "needs Redis; run scripts/ci/run_real_server_suite.sh lib:test_real_redis"]
     fn test_real_redis_transaction_error_handling() {
-        let Some(config) = require_real_redis() else {
-            return;
-        };
-
+        let redis_url = real_redis_url();
         let log = RedisTestLogger::new("real_redis_transaction_errors");
 
         run_test_with_cx(|cx| async move {
-            let redis_url = config.url();
             let key_prefix = unique_key_prefix("tx-err");
 
             log.phase("setup");

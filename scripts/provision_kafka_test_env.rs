@@ -287,9 +287,7 @@ services:
                 println!("  export KAFKA_BOOTSTRAP_SERVERS={}", self.bootstrap_servers.join(","));
             }
 
-            println!("  cargo test kafka_real_broker --features kafka -- --nocapture");
-            println!("\nTo run with structured logging:");
-            println!("  REAL_KAFKA_TESTS=true cargo test kafka_real_broker 2>&1 | grep '{{' | jq");
+            println!("  scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka");
         } else {
             println!("\n❌ Kafka test environment is not ready");
 
@@ -369,7 +367,7 @@ fn main() {
             println!("Example workflow:");
             println!("  1. cargo +nightly -Zscript provision_kafka_test_env.rs --setup-docker");
             println!("  2. export REAL_KAFKA_TESTS=true");
-            println!("  3. cargo test kafka_real_broker --features kafka");
+            println!("  3. scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka");
             println!("  4. cargo +nightly -Zscript provision_kafka_test_env.rs --stop-docker");
         }
     }

@@ -7,17 +7,13 @@
 //! rebalance that re-assigns the partition with a fresh offset and
 //! verify the consumer accepts the new ownership.
 //!
-//! # Broker dependency
+//! # No broker needed
 //!
-//! With the `kafka` feature: requires a real Kafka broker reachable
-//! at `KAFKA_BOOTSTRAP` (default `localhost:9092`). Skipped if the
-//! broker is unreachable.
+//! Subscribing and a manual assignment are local to the Kafka client, so
+//! these tests need no server and never skip. What a broker does with the
+//! assignment is the subject of `tests/integration/kafka_real_broker.rs`.
 //!
-//! Without the `kafka` feature: uses the deterministic in-process broker that
-//! ships in `src/messaging/kafka.rs`. Per-test serialisation of the
-//! deterministic broker is handled via a process-wide mutex; this single
-//! integration test stays correct because it does not run in
-//! parallel with other deterministic-broker consumers.
+//! Without the `kafka` feature there is nothing to test here.
 
 #[cfg(feature = "kafka")]
 mod rebalance_lifecycle {
@@ -31,24 +27,15 @@ mod rebalance_lifecycle {
     #[test]
     fn didz98_initial_assignment_reports_no_revocations() {
         run_test_with_cx(|cx| async move {
-            let consumer = match KafkaConsumer::new(ConsumerConfig::default()) {
-                Ok(c) => c,
-                Err(_) => {
-                    eprintln!("didz98: KafkaConsumer::new unavailable — skipping");
-                    return;
-                }
-            };
-            if consumer.subscribe(&cx, &["didz98_topic"]).await.is_err() {
-                eprintln!("didz98: subscribe unavailable (no broker) — skipping");
-                return;
-            }
-            let result = consumer
+            let consumer = KafkaConsumer::new(ConsumerConfig::default()).expect("consumer");
+            consumer
+                .subscribe(&cx, &["didz98_topic"])
+                .await
+                .expect("subscribe");
+            let rebalance = consumer
                 .rebalance(&cx, &[TopicPartitionOffset::new("didz98_topic", 0, 0)])
-                .await;
-            let Ok(rebalance) = result else {
-                eprintln!("didz98: rebalance unavailable — skipping");
-                return;
-            };
+                .await
+                .expect("initial assignment");
             assert_eq!(rebalance.assigned, vec![("didz98_topic".to_string(), 0)]);
             assert!(
                 rebalance.revoked.is_empty(),
@@ -64,21 +51,11 @@ mod rebalance_lifecycle {
     #[test]
     fn didz98_revocation_reports_removed_partition_and_clears_assignment() {
         run_test_with_cx(|cx| async move {
-            let consumer = match KafkaConsumer::new(ConsumerConfig::default()) {
-                Ok(c) => c,
-                Err(_) => {
-                    eprintln!("didz98: KafkaConsumer::new unavailable — skipping");
-                    return;
-                }
-            };
-            if consumer
+            let consumer = KafkaConsumer::new(ConsumerConfig::default()).expect("consumer");
+            consumer
                 .subscribe(&cx, &["didz98_topic_a", "didz98_topic_b"])
                 .await
-                .is_err()
-            {
-                eprintln!("didz98: subscribe unavailable — skipping");
-                return;
-            }
+                .expect("subscribe");
             // Initial assignment: both topics, partition 0.
             let initial = consumer
                 .rebalance(
@@ -126,17 +103,11 @@ mod rebalance_lifecycle {
     #[test]
     fn didz98_re_assignment_after_revocation_succeeds() {
         run_test_with_cx(|cx| async move {
-            let consumer = match KafkaConsumer::new(ConsumerConfig::default()) {
-                Ok(c) => c,
-                Err(_) => {
-                    eprintln!("didz98: KafkaConsumer::new unavailable — skipping");
-                    return;
-                }
-            };
-            if consumer.subscribe(&cx, &["didz98_topic_c"]).await.is_err() {
-                eprintln!("didz98: subscribe unavailable — skipping");
-                return;
-            }
+            let consumer = KafkaConsumer::new(ConsumerConfig::default()).expect("consumer");
+            consumer
+                .subscribe(&cx, &["didz98_topic_c"])
+                .await
+                .expect("subscribe");
             let _ = consumer
                 .rebalance(&cx, &[TopicPartitionOffset::new("didz98_topic_c", 0, 0)])
                 .await

@@ -2,16 +2,16 @@
 //! with TLC (br-asupersync-gap-lean-tla-receipts-48ukyp).
 //!
 //! `LabRunReport::export_tla` had no callers and no exported trace had ever
-//! been fed to TLC. This test runs a small deterministic scenario on
-//! `LabRuntime`, exports the captured trace as a TLA+ behavior module, writes
-//! a TLC configuration that checks the module's three invariants, and runs
-//! TLC on it.
+//! been fed to TLC. These tests run a small deterministic scenario on
+//! `LabRuntime` and export the captured trace as a TLA+ behavior module. One
+//! writes a TLC configuration that checks the module's three invariants, and
+//! runs TLC on it.
 //!
-//! TLC is Java software. The test looks for the jar in
+//! TLC is Java software. That test looks for the jar in
 //! `ASUPERSYNC_TLA2TOOLS_JAR` and `java` in `ASUPERSYNC_JAVA` (default:
-//! `java` on `PATH`). Without the jar it prints a skip reason and returns,
-//! except under `CI=true`, where a missing TLC is a failure: the CI job that
-//! installs Java and the jar must actually run the checker.
+//! `java` on `PATH`). A plain run ignores it; with `--include-ignored` it
+//! fails without the jar, so the CI job that installs Java and the jar really
+//! runs the checker.
 //!
 //! What green proves:
 //! - the export produces a module TLC parses, with `snapshot_count() ==
@@ -115,7 +115,7 @@ fn lab_trace(seed: u64) -> (Vec<TraceEvent>, asupersync::lab::LabRunReport) {
 }
 
 #[test]
-fn lab_trace_exports_to_tla_and_tlc_checks_the_invariants() {
+fn lab_trace_exports_a_module_with_its_invariants() {
     let (events, report) = lab_trace(7);
     assert!(
         events.len() >= 4,
@@ -141,29 +141,28 @@ fn lab_trace_exports_to_tla_and_tlc_checks_the_invariants() {
         events.len() + 1,
         "one state per event plus the initial state"
     );
+}
 
-    let dir = scratch_dir();
-    std::fs::write(dir.join("LabTraceBehavior.tla"), &module.source).expect("write module");
-    std::fs::write(dir.join("LabTraceBehavior.cfg"), tlc_config()).expect("write cfg");
-    eprintln!("exported TLA+ module to {}", dir.display());
-
-    let Some(jar) = std::env::var_os("ASUPERSYNC_TLA2TOOLS_JAR").map(PathBuf::from) else {
-        let in_ci = std::env::var("CI").map(|v| v == "true").unwrap_or(false);
-        assert!(
-            !in_ci,
-            "CI=true but ASUPERSYNC_TLA2TOOLS_JAR is unset; the TLC job must install tla2tools.jar"
-        );
-        eprintln!(
-            "SKIP TLC: ASUPERSYNC_TLA2TOOLS_JAR not set (module written to {})",
-            dir.display()
-        );
-        return;
-    };
+#[test]
+#[ignore = "needs Java and tla2tools.jar: set ASUPERSYNC_TLA2TOOLS_JAR and run with -- --include-ignored"]
+fn tlc_checks_the_invariants_of_an_exported_lab_trace() {
+    let jar = std::env::var_os("ASUPERSYNC_TLA2TOOLS_JAR")
+        .map(PathBuf::from)
+        .expect("this test needs TLC: set ASUPERSYNC_TLA2TOOLS_JAR to tla2tools.jar");
     assert!(
         jar.is_file(),
         "ASUPERSYNC_TLA2TOOLS_JAR must point at tla2tools.jar: {jar:?}"
     );
     let java = std::env::var("ASUPERSYNC_JAVA").unwrap_or_else(|_| "java".to_string());
+
+    let (events, report) = lab_trace(7);
+    let module = report
+        .export_tla(&events, "LabTraceBehavior")
+        .expect("non-empty trace exports a module");
+    let dir = scratch_dir();
+    std::fs::write(dir.join("LabTraceBehavior.tla"), &module.source).expect("write module");
+    std::fs::write(dir.join("LabTraceBehavior.cfg"), tlc_config()).expect("write cfg");
+    eprintln!("exported TLA+ module to {}", dir.display());
 
     let run = run_tlc(&java, &jar, &dir, "LabTraceBehavior");
     assert!(

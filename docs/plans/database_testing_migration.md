@@ -40,7 +40,8 @@ docker run -d --name postgres-test \
   postgres:15
 
 # Run the migration tests
-rch exec -- env REAL_PG_TESTS=true POSTGRES_URL=postgres://postgres:postgres@localhost:5432/postgres CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_database_testing_migration_docs cargo test --features postgres --test postgres_make_test_connection_migration
+REAL_POSTGRES_TESTS=true POSTGRES_URL=postgres://postgres:postgres@localhost:5432/postgres \
+  scripts/ci/run_real_server_suite.sh postgres_make_test_connection_migration --features postgres
 ```
 
 ### MySQL Real Database Tests
@@ -53,7 +54,8 @@ docker run -d --name mysql-test \
   mysql:8.0
 
 # Run the migration tests
-rch exec -- env REAL_MYSQL_TESTS=true MYSQL_URL=mysql://root:password@localhost:3306/mysql CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_database_testing_migration_docs cargo test --features mysql --test mysql_make_test_connection_migration
+REAL_MYSQL_TESTS=true MYSQL_URL=mysql://root:password@localhost:3306/mysql \
+  scripts/ci/run_real_server_suite.sh mysql_make_test_connection_migration --features mysql
 ```
 
 ## Production Safety Guards
@@ -63,8 +65,8 @@ Both test suites include hard production guards:
 - **`NODE_ENV=production`** - Tests are blocked completely
 - **Production URLs** - URLs containing "prod" or "production" are rejected
 - **Remote hosts** - Non-localhost URLs require explicit `ALLOW_NON_LOCALHOST_POSTGRES=true` / `ALLOW_NON_LOCALHOST_MYSQL=true`
-- **Environment gates** - Tests only run when `REAL_PG_TESTS=true` / `REAL_MYSQL_TESTS=true`
-- **Redacted skip logs** - Blocked `POSTGRES_URL` / `MYSQL_URL` values are never printed to CI logs
+- **Environment gates** - A plain run ignores the tests. Asked for without `REAL_POSTGRES_TESTS=true` / `REAL_MYSQL_TESTS=true`, they fail and name it
+- **Redacted failures** - Blocked `POSTGRES_URL` / `MYSQL_URL` values are never printed to CI logs
 
 ## Test Structure and Logging
 

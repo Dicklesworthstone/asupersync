@@ -3,15 +3,15 @@
 //! Bead: br-asupersync-shyxh0
 //!
 //! Run with:
-//!     rch exec -- env REAL_NATS_TESTS=true NATS_URL=nats://127.0.0.1:4222 CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_nats_real_server cargo test --test nats_real_server -- --nocapture
+//!     REAL_NATS_TESTS=true NATS_SERVER_BIN=pinned scripts/ci/run_real_server_suite.sh nats_real_server
 //!
 //! Behavior:
-//! - If `NATS_TEST_URL` or `NATS_URL` is set, connect to that broker after
-//!   localhost / production safety checks.
+//! - If `NATS_URL` is set, connect to that broker after localhost / production
+//!   safety checks.
 //! - Otherwise, if `nats-server` is available on `PATH` (or via
 //!   `NATS_SERVER_BIN`), auto-start a local `nats-server` fixture.
 //! - `NATS_SERVER_BIN=pinned` downloads the pinned release and checks its digest.
-//! - If neither is available, the tests skip cleanly.
+//! - If neither is available, the tests fail and say what is missing.
 //!
 //! Production safety guards block:
 //!  * `NODE_ENV=production`
@@ -43,54 +43,53 @@ static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
 struct RealNatsConfig {
     external_url: Option<String>,
     nats_server_bin: Option<String>,
-    enabled: bool,
-    reason: Option<String>,
 }
 
 impl RealNatsConfig {
+    /// Panics with the setting that is missing or refused. A test that needs
+    /// the server is ignored in a plain run; one that was asked for never
+    /// passes without it.
     fn from_env() -> Self {
-        let external_url = std::env::var("NATS_TEST_URL")
-            .ok()
-            .or_else(|| std::env::var("NATS_URL").ok());
+        let external_url = std::env::var("NATS_URL").ok();
         let toggle = std::env::var("REAL_NATS_TESTS").unwrap_or_default() == "true";
         let allow_remote = std::env::var("ALLOW_NON_LOCALHOST_NATS").unwrap_or_default() == "true";
         let node_env = std::env::var("NODE_ENV").unwrap_or_default();
-        let nats_server_bin = resolve_nats_server_bin();
 
-        let reason = if !toggle {
-            Some("REAL_NATS_TESTS not set to 'true' — running unit-only".to_string())
-        } else if node_env == "production" {
-            Some("BLOCKED: NODE_ENV=production".to_string())
-        } else if let Some(url) = &external_url {
+        assert!(
+            toggle,
+            "this test needs NATS: set REAL_NATS_TESTS=true and NATS_URL or NATS_SERVER_BIN"
+        );
+        assert!(node_env != "production", "BLOCKED: NODE_ENV=production");
+
+        if let Some(url) = &external_url {
             let url_lc = url.to_ascii_lowercase();
             let host_looks_local = url_lc.contains("://127.0.0.1")
                 || url_lc.contains("://localhost")
                 || url_lc.contains("://[::1]");
             let looks_prod = url_lc.contains("prod") || url_lc.contains("production");
 
-            if looks_prod {
-                Some(format!("BLOCKED: NATS URL looks like production: {url}"))
-            } else if !host_looks_local && !allow_remote {
-                Some(format!(
-                    "BLOCKED: non-localhost NATS URL without ALLOW_NON_LOCALHOST_NATS=true: {url}"
-                ))
-            } else {
-                None
-            }
-        } else if nats_server_bin.is_none() {
-            Some(
-                "REAL_NATS_TESTS=true but neither NATS_TEST_URL/NATS_URL nor nats-server binary is available"
-                    .to_string(),
-            )
-        } else {
-            None
-        };
+            assert!(
+                !looks_prod,
+                "BLOCKED: NATS_URL looks like production (redacted)"
+            );
+            assert!(
+                host_looks_local || allow_remote,
+                "BLOCKED: non-localhost NATS_URL without ALLOW_NON_LOCALHOST_NATS=true (redacted)"
+            );
+            return Self {
+                external_url,
+                nats_server_bin: None,
+            };
+        }
 
+        let nats_server_bin = resolve_nats_server_bin();
+        assert!(
+            nats_server_bin.is_some(),
+            "this test needs NATS: NATS_URL is not set, and neither NATS_SERVER_BIN nor PATH has a nats-server"
+        );
         Self {
             external_url,
             nats_server_bin,
-            enabled: toggle && reason.is_none(),
-            reason,
         }
     }
 }
@@ -253,21 +252,6 @@ fn wait_for_local_server(child: &mut Child, port: u16) -> Result<(), String> {
     }
 }
 
-fn skip_if_disabled(cfg: &RealNatsConfig, test_name: &str) -> bool {
-    if !cfg.enabled {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let reason = cfg.reason.as_deref().unwrap_or("disabled");
-        eprintln!(
-            r#"{{"ts":{ts},"event":"test_skipped","test":"{test_name}","reason":"{reason}"}}"#
-        );
-        return true;
-    }
-    false
-}
-
 fn start_local_nats_server(
     cfg: &RealNatsConfig,
     log: &NatsTestLogger,
@@ -321,11 +305,9 @@ where
 }
 
 #[test]
+#[ignore = "needs NATS; run scripts/ci/run_real_server_suite.sh nats_real_server"]
 fn nats_real_pub_sub_roundtrip() {
     let cfg = RealNatsConfig::from_env();
-    if skip_if_disabled(&cfg, "nats_real_pub_sub_roundtrip") {
-        return;
-    }
 
     let log = NatsTestLogger::new("nats_real", "nats_real_pub_sub_roundtrip");
     let local_server = start_local_nats_server(&cfg, &log).expect("start local nats-server");
@@ -388,11 +370,9 @@ fn nats_real_pub_sub_roundtrip() {
 }
 
 #[test]
+#[ignore = "needs NATS; run scripts/ci/run_real_server_suite.sh nats_real_server"]
 fn nats_real_request_reply_roundtrip() {
     let cfg = RealNatsConfig::from_env();
-    if skip_if_disabled(&cfg, "nats_real_request_reply_roundtrip") {
-        return;
-    }
 
     let log = NatsTestLogger::new("nats_real", "nats_real_request_reply_roundtrip");
     let local_server = start_local_nats_server(&cfg, &log).expect("start local nats-server");
@@ -464,11 +444,9 @@ fn nats_real_request_reply_roundtrip() {
 }
 
 #[test]
+#[ignore = "needs NATS; run scripts/ci/run_real_server_suite.sh nats_real_server"]
 fn nats_real_queue_group_single_delivery() {
     let cfg = RealNatsConfig::from_env();
-    if skip_if_disabled(&cfg, "nats_real_queue_group_single_delivery") {
-        return;
-    }
 
     let log = NatsTestLogger::new("nats_real", "nats_real_queue_group_single_delivery");
     let local_server = start_local_nats_server(&cfg, &log).expect("start local nats-server");
@@ -576,14 +554,9 @@ fn nats_real_queue_group_single_delivery() {
 /// roundtrip proof that asupersync's `NatsClient::request` correctly drives
 /// the no-responders path against an actual `nats-server`.
 #[test]
+#[ignore = "needs NATS; run scripts/ci/run_real_server_suite.sh nats_real_server"]
 fn nats_real_request_no_responders_surfaces_503_status_error() {
     let cfg = RealNatsConfig::from_env();
-    if skip_if_disabled(
-        &cfg,
-        "nats_real_request_no_responders_surfaces_503_status_error",
-    ) {
-        return;
-    }
 
     let log = NatsTestLogger::new(
         "nats_real",

@@ -191,6 +191,7 @@ TEST_COMMAND=(
     e2e_redis
     --all-features
     --
+    --include-ignored
     --nocapture
     --test-threads=1
 )

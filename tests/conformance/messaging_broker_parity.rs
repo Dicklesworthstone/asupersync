@@ -8,9 +8,9 @@
 //! A plain `cargo test` ignores the tests that need a broker. Whoever runs them
 //! says where the broker comes from:
 //!
-//! * NATS: `NATS_TEST_URL` of a server with JetStream, or `NATS_SERVER_BIN=pinned`
+//! * NATS: `NATS_URL` of a server with JetStream, or `NATS_SERVER_BIN=pinned`
 //!   (or the path of a `nats-server`), or `REAL_CONTAINER_TESTS=true`
-//! * Redis: `REDIS_TEST_URL`, or `REAL_CONTAINER_TESTS=true`
+//! * Redis: `REDIS_URL`, or `REAL_CONTAINER_TESTS=true`
 //!
 //! A test that was asked for fails without its broker. It never passes without one.
 //!
@@ -344,7 +344,7 @@ mod nats_mod {
     }
 
     fn nats_endpoint() -> NatsEndpoint {
-        if let Some(url) = supplied("NATS_TEST_URL") {
+        if let Some(url) = supplied("NATS_URL") {
             return NatsEndpoint {
                 redacted_url: redact_nats_url(&url),
                 auth_mode: nats_auth_mode(&url),
@@ -364,7 +364,7 @@ mod nats_mod {
         } else {
             containers::require(
                 containers::CONTAINERS,
-                "needs NATS_TEST_URL or NATS_SERVER_BIN=pinned, or starts a container",
+                "needs NATS_URL or NATS_SERVER_BIN=pinned, or starts a container",
             );
             let container = Container::run("nats-parity", &["-P"], "nats:2-alpine", &["-js"]);
             (container.port(4222), None, Some(container))
@@ -513,7 +513,7 @@ mod nats_mod {
     /// The client refuses a name outside the grammar of the protocol before it writes it. A space
     /// in a subject would turn the rest into an argument, a line break into a command of its own.
     #[test]
-    #[ignore = "needs a NATS server: NATS_SERVER_BIN=pinned, NATS_TEST_URL or REAL_CONTAINER_TESTS=true, and -- --include-ignored"]
+    #[ignore = "needs a NATS server: NATS_SERVER_BIN=pinned, NATS_URL or REAL_CONTAINER_TESTS=true, and -- --include-ignored"]
     fn nats_names_outside_the_grammar_never_reach_the_broker() {
         let endpoint = nats_endpoint();
 
@@ -578,7 +578,7 @@ mod nats_mod {
     }
 
     #[test]
-    #[ignore = "needs a NATS server: NATS_SERVER_BIN=pinned, NATS_TEST_URL or REAL_CONTAINER_TESTS=true, and -- --include-ignored"]
+    #[ignore = "needs a NATS server: NATS_SERVER_BIN=pinned, NATS_URL or REAL_CONTAINER_TESTS=true, and -- --include-ignored"]
     fn nats_and_jetstream_real_broker_parity() {
         let suite = "nats_jetstream_broker_parity";
         let nats_expected = "fanout subscribers each receive every payload; queue group delivers \
@@ -962,7 +962,7 @@ mod redis_mod {
     }
 
     fn redis_endpoint() -> RedisEndpoint {
-        if let Some(url) = supplied("REDIS_TEST_URL") {
+        if let Some(url) = supplied("REDIS_URL") {
             return RedisEndpoint {
                 redacted_url: redact_redis_url(&url),
                 auth_mode: redis_auth_mode(&url),
@@ -973,7 +973,7 @@ mod redis_mod {
 
         containers::require(
             containers::CONTAINERS,
-            "needs REDIS_TEST_URL, or starts a container",
+            "needs REDIS_URL, or starts a container",
         );
         let container = Container::run(
             "redis-parity",
@@ -1106,7 +1106,7 @@ mod redis_mod {
     /// client surface can speak and parse real RESP3 wire replies instead
     /// of carrying a dead shortcut assertion in the conformance suite.
     #[test]
-    #[ignore = "needs a Redis server: REDIS_TEST_URL or REAL_CONTAINER_TESTS=true, and -- --include-ignored"]
+    #[ignore = "needs a Redis server: REDIS_URL or REAL_CONTAINER_TESTS=true, and -- --include-ignored"]
     fn redis_hello3_vendor_shape() {
         let endpoint = redis_endpoint();
 
@@ -1173,10 +1173,10 @@ mod redis_mod {
     /// reply shape which the asupersync client does support.
     ///
     /// True conformance requires a Redis broker. The test uses
-    /// `REDIS_TEST_URL` when supplied, otherwise it starts `redis:7-alpine`
+    /// `REDIS_URL` when supplied, otherwise it starts `redis:7-alpine`
     /// if `REAL_CONTAINER_TESTS=true` allows that. Without a broker it fails.
     #[test]
-    #[ignore = "needs a Redis server: REDIS_TEST_URL or REAL_CONTAINER_TESTS=true, and -- --include-ignored"]
+    #[ignore = "needs a Redis server: REDIS_URL or REAL_CONTAINER_TESTS=true, and -- --include-ignored"]
     fn redis_pubsub_fanout_to_multiple_subscribers_real_broker() {
         let suite = "redis_pubsub_fanout";
         let expected_result = "four payloads delivered once to both subscribers in publish order; \

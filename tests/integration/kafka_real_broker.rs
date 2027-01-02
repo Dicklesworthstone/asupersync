@@ -1,8 +1,8 @@
 //! Real Kafka broker integration tests - no in-memory broker substitutes.
 //!
 //! These tests require a real Kafka broker running with specific configuration.
-//! Run with:
-//! `rch exec -- env REAL_KAFKA_TESTS=true CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_kafka_real_broker cargo test --features kafka --test kafka_real_broker -- --nocapture`
+//! A plain run ignores them. Run with:
+//! `REAL_KAFKA_TESTS=true scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka`
 
 #![cfg(all(test, debug_assertions))] // allow_insecure_transport_for_testing is debug-only
 
@@ -25,38 +25,34 @@ use std::time::Duration;
 /// Real-broker test configuration
 struct RealBrokerConfig {
     bootstrap_servers: Vec<String>,
-    enabled: bool,
-    reason: Option<String>,
 }
 
 impl RealBrokerConfig {
-    fn new() -> Self {
-        let enabled = std::env::var("REAL_KAFKA_TESTS").unwrap_or_default() == "true";
+    /// Panics with the setting that is missing or refused: a test that was
+    /// asked for never passes without its broker.
+    fn from_env() -> Self {
+        let toggle = std::env::var("REAL_KAFKA_TESTS").unwrap_or_default() == "true";
+        let node_env = std::env::var("NODE_ENV").unwrap_or_default();
         let bootstrap_servers: Vec<String> = std::env::var("KAFKA_BOOTSTRAP_SERVERS")
             .unwrap_or_else(|_| "localhost:29092".to_string())
             .split(',')
             .map(str::to_string)
             .collect();
 
+        assert!(
+            toggle,
+            "this test needs a Kafka broker: set REAL_KAFKA_TESTS=true and KAFKA_BOOTSTRAP_SERVERS"
+        );
         // Production safety guards
-        let reason = if !enabled {
-            Some("REAL_KAFKA_TESTS not set to 'true'".to_string())
-        } else if bootstrap_servers
-            .iter()
-            .any(|item| item == "prod-kafka.company.com:9092")
-        {
-            Some("BLOCKED: Production Kafka URL detected".to_string())
-        } else if std::env::var("NODE_ENV").unwrap_or_default() == "production" {
-            Some("BLOCKED: NODE_ENV=production".to_string())
-        } else {
-            None
-        };
+        assert!(
+            !bootstrap_servers
+                .iter()
+                .any(|item| item == "prod-kafka.company.com:9092"),
+            "BLOCKED: Production Kafka URL detected"
+        );
+        assert!(node_env != "production", "BLOCKED: NODE_ENV=production");
 
-        Self {
-            bootstrap_servers,
-            enabled: enabled && reason.is_none(),
-            reason,
-        }
+        Self { bootstrap_servers }
     }
 }
 
@@ -322,19 +318,6 @@ impl KafkaMessageFactory {
 
         (key, payload)
     }
-}
-
-fn require_real_broker() -> Option<RealBrokerConfig> {
-    let config = RealBrokerConfig::new();
-    if !config.enabled {
-        let reason = config
-            .reason
-            .as_deref()
-            .unwrap_or("Real Kafka broker not available");
-        eprintln!("SKIPPING: {}", reason);
-        return None;
-    }
-    Some(config)
 }
 
 /// Generate unique topic names to avoid cross-test contamination
@@ -675,38 +658,9 @@ fn emit_kafka_broker_parity_roundtrip_proof_row(
     expected_result: &str,
     pass_actual_result: &str,
 ) -> Result<(), String> {
-    let config = RealBrokerConfig::new();
+    let config = RealBrokerConfig::from_env();
     let redacted_servers = redacted_bootstrap_servers(&config.bootstrap_servers);
     let topic = unique_topic(topic_prefix);
-
-    if !config.enabled {
-        let unsupported_reason = config
-            .reason
-            .as_deref()
-            .unwrap_or("real Kafka broker unavailable");
-        emit_kafka_broker_proof_row(
-            scenario_id,
-            "unavailable",
-            redacted_servers,
-            &topic,
-            0,
-            0,
-            0,
-            None,
-            None,
-            "not-attempted",
-            "",
-            "topic-partition-offset",
-            0,
-            "broker-availability",
-            expected_result,
-            "deterministic skip because broker configuration is unavailable",
-            unsupported_reason,
-            "skip",
-            "",
-        );
-        return Ok(());
-    }
 
     let outcome_slot = Arc::new(Mutex::new(None));
     let result_slot = Arc::clone(&outcome_slot);
@@ -783,6 +737,7 @@ fn emit_kafka_broker_parity_roundtrip_proof_row(
 }
 
 #[test]
+#[ignore = "needs a Kafka broker; run scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka"]
 fn kafka_broker_parity_real_broker_proof_row() -> Result<(), String> {
     emit_kafka_broker_parity_roundtrip_proof_row(
         "kafka-producer-consumer-roundtrip",
@@ -794,6 +749,7 @@ fn kafka_broker_parity_real_broker_proof_row() -> Result<(), String> {
 }
 
 #[test]
+#[ignore = "needs a Kafka broker; run scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka"]
 fn kafka_broker_parity_offset_ack_redaction_row() -> Result<(), String> {
     emit_kafka_broker_parity_roundtrip_proof_row(
         "kafka-producer-consumer-offset-ack-redaction",
@@ -802,6 +758,12 @@ fn kafka_broker_parity_offset_ack_redaction_row() -> Result<(), String> {
         "real broker producer metadata matches consumed partition/offset, payload digest is emitted, bootstrap credentials are redacted, and offset commit is observed",
         "message reached broker, payload digest was emitted without raw payload, and consumed offset was explicitly committed",
     )
+}
+
+/// The classification needs no broker, so a plain run checks it.
+#[test]
+fn kafka_resilience_error_taxonomy_holds_without_a_broker() -> Result<(), String> {
+    assert_kafka_resilience_error_taxonomy()
 }
 
 fn assert_kafka_resilience_error_taxonomy() -> Result<(), String> {
@@ -929,27 +891,9 @@ async fn run_kafka_resilience_cancellation_probe(
 async fn run_kafka_resilience_proof(
     cx: &asupersync::cx::Cx,
     unavailable_bootstrap_servers: Vec<String>,
-    recovery_bootstrap_servers: Option<Vec<String>>,
+    recovery_bootstrap_servers: Vec<String>,
     recovery_topic: &str,
 ) -> Result<KafkaResilienceProofOutcome, String> {
-    let Some(recovery_bootstrap_servers) = recovery_bootstrap_servers else {
-        assert_kafka_resilience_error_taxonomy()?;
-        return Ok(KafkaResilienceProofOutcome {
-            message_count: 0,
-            ack_count: 0,
-            consumer_lag: 0,
-            partition: None,
-            offset: None,
-            delivery_status: "skipped-real-broker-prerequisites-unavailable".to_string(),
-            payload_sha256: String::new(),
-            expected_ordering_scope: "not-applicable".to_string(),
-            reconnect_count: 0,
-            actual_result:
-                "real broker resilience proof skipped because broker prerequisites are unavailable; Kafka error taxonomy checked locally"
-                    .to_string(),
-        });
-    };
-
     let cancellation_result =
         run_kafka_resilience_cancellation_probe(cx, unavailable_bootstrap_servers).await?;
 
@@ -975,18 +919,11 @@ async fn run_kafka_resilience_proof(
 }
 
 #[test]
+#[ignore = "needs a Kafka broker; run scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka"]
 fn kafka_broker_parity_resilience_taxonomy_row() -> Result<(), String> {
-    let config = RealBrokerConfig::new();
+    let config = RealBrokerConfig::from_env();
     let unavailable_bootstrap_servers = vec!["127.0.0.1:1".to_string()];
-    let recovery_bootstrap_servers = if config.enabled {
-        Some(config.bootstrap_servers.clone())
-    } else {
-        None
-    };
-    let unsupported_reason = config
-        .reason
-        .as_deref()
-        .unwrap_or("real Kafka broker unavailable");
+    let recovery_bootstrap_servers = config.bootstrap_servers.clone();
     let redacted_servers = json!({
         "unavailable_probe": redacted_bootstrap_servers(&unavailable_bootstrap_servers),
         "recovery_broker": redacted_bootstrap_servers(&config.bootstrap_servers)
@@ -1019,7 +956,7 @@ fn kafka_broker_parity_resilience_taxonomy_row() -> Result<(), String> {
     .ok_or_else(|| "Kafka resilience proof did not record an outcome".to_string())?;
 
     match result {
-        Ok(outcome) if config.enabled => {
+        Ok(outcome) => {
             emit_kafka_broker_proof_row(
                 "kafka-reconnect-cancellation-error-taxonomy",
                 "unknown",
@@ -1039,30 +976,6 @@ fn kafka_broker_parity_resilience_taxonomy_row() -> Result<(), String> {
                 &outcome.actual_result,
                 "",
                 "pass",
-                "",
-            );
-            Ok(())
-        }
-        Ok(outcome) => {
-            emit_kafka_broker_proof_row(
-                "kafka-reconnect-cancellation-error-taxonomy",
-                "unavailable",
-                redacted_servers,
-                &topic,
-                outcome.message_count,
-                outcome.ack_count,
-                outcome.consumer_lag,
-                outcome.partition,
-                outcome.offset,
-                &outcome.delivery_status,
-                &outcome.payload_sha256,
-                &outcome.expected_ordering_scope,
-                outcome.reconnect_count,
-                "unavailable-bootstrap-send-before-commit-and-consumer-poll",
-                expected_result,
-                &outcome.actual_result,
-                unsupported_reason,
-                "skip",
                 "",
             );
             Ok(())
@@ -1095,10 +1008,9 @@ fn kafka_broker_parity_resilience_taxonomy_row() -> Result<(), String> {
 }
 
 #[test]
+#[ignore = "needs a Kafka broker; run scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka"]
 fn test_real_broker_producer_send_and_metadata() {
-    let Some(config) = require_real_broker() else {
-        return;
-    };
+    let config = RealBrokerConfig::from_env();
 
     let log = KafkaTestLogger::new("real_broker_producer_send");
 
@@ -1170,10 +1082,9 @@ fn test_real_broker_producer_send_and_metadata() {
 }
 
 #[test]
+#[ignore = "needs a Kafka broker; run scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka"]
 fn test_real_broker_consumer_producer_round_trip() {
-    let Some(config) = require_real_broker() else {
-        return;
-    };
+    let config = RealBrokerConfig::from_env();
 
     let log = KafkaTestLogger::new("real_broker_round_trip");
 
@@ -1314,10 +1225,9 @@ fn test_real_broker_consumer_producer_round_trip() {
 }
 
 #[test]
+#[ignore = "needs a Kafka broker; run scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka"]
 fn test_real_broker_transaction_exactly_once() {
-    let Some(config) = require_real_broker() else {
-        return;
-    };
+    let config = RealBrokerConfig::from_env();
 
     let log = KafkaTestLogger::new("real_broker_transactions");
 
@@ -1410,6 +1320,7 @@ fn test_real_broker_transaction_exactly_once() {
 
 #[cfg(feature = "kafka")]
 #[test]
+#[ignore = "needs a Kafka broker; run scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka"]
 fn test_real_broker_transaction_offsets_survive_restart_and_abort() {
     use asupersync::messaging::kafka::{TransactionalConfig, TransactionalProducer};
     use asupersync::messaging::kafka_consumer::IsolationLevel;
@@ -1427,9 +1338,7 @@ fn test_real_broker_transaction_offsets_survive_restart_and_abort() {
         }
     }
 
-    let Some(config) = require_real_broker() else {
-        return;
-    };
+    let config = RealBrokerConfig::from_env();
     let log = KafkaTestLogger::new("real_broker_transaction_offsets");
     run_test_with_cx(|cx| async move {
         let input = unique_topic("test-offset-input");
@@ -1624,6 +1533,7 @@ fn test_real_broker_transaction_offsets_survive_restart_and_abort() {
 /// This observes tombstone records; it does not wait for background compaction.
 #[cfg(feature = "kafka")]
 #[test]
+#[ignore = "needs a Kafka broker; run scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka"]
 fn test_real_broker_nullable_transaction_tombstones_and_offset_resume() {
     use asupersync::messaging::kafka::{TransactionalConfig, TransactionalProducer};
     use asupersync::messaging::kafka_consumer::{IsolationLevel, NullableConsumerRecord};
@@ -1648,9 +1558,7 @@ fn test_real_broker_nullable_transaction_tombstones_and_offset_resume() {
         }
     }
 
-    let Some(config) = require_real_broker() else {
-        return;
-    };
+    let config = RealBrokerConfig::from_env();
     let log = KafkaTestLogger::new("real_broker_nullable_transaction_tombstones");
     run_test_with_cx(|cx| async move {
         let topic = unique_topic("nullable-tombstone-transactions");
@@ -1835,10 +1743,9 @@ fn test_real_broker_nullable_transaction_tombstones_and_offset_resume() {
 }
 
 #[test]
+#[ignore = "needs a Kafka broker; run scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka"]
 fn test_real_broker_consumer_group_rebalancing() {
-    let Some(config) = require_real_broker() else {
-        return;
-    };
+    let config = RealBrokerConfig::from_env();
 
     let log = KafkaTestLogger::new("real_broker_rebalancing");
 
@@ -1969,10 +1876,9 @@ fn test_real_broker_consumer_group_rebalancing() {
 }
 
 #[test]
+#[ignore = "needs a Kafka broker; run scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka"]
 fn test_real_broker_network_failure_recovery() {
-    let Some(config) = require_real_broker() else {
-        return;
-    };
+    let config = RealBrokerConfig::from_env();
 
     let log = KafkaTestLogger::new("real_broker_network_failure");
 
@@ -2070,10 +1976,9 @@ fn test_real_broker_network_failure_recovery() {
 /// Test payment message delivery with real broker (no StubBroker allowed).
 /// This test ensures critical financial messages are never lost due to substituted-broker semantics.
 #[test]
+#[ignore = "needs a Kafka broker; run scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka"]
 fn test_real_broker_payment_message_delivery() {
-    let Some(config) = require_real_broker() else {
-        return;
-    };
+    let config = RealBrokerConfig::from_env();
 
     let log = KafkaTestLogger::new("real_broker_payment_delivery");
 
@@ -2240,10 +2145,9 @@ fn test_real_broker_payment_message_delivery() {
 /// add a `force_uncommitted: true` opt-in for callers who want the
 /// current "discard pending positions" semantics.
 #[test]
+#[ignore = "needs a Kafka broker; run scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka"]
 fn test_real_broker_close_without_commit_loses_positions() {
-    let Some(config) = require_real_broker() else {
-        return;
-    };
+    let config = RealBrokerConfig::from_env();
 
     let log = KafkaTestLogger::new("real_broker_close_without_commit_z9ka3u");
 
@@ -2378,10 +2282,9 @@ fn test_real_broker_close_without_commit_loses_positions() {
 /// example a panicking test) never returned. The drop runs on its own thread
 /// here so a regression shows up as a timeout instead of a hung suite.
 #[test]
+#[ignore = "needs a Kafka broker; run scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka"]
 fn test_real_broker_drop_subscribed_consumer_without_close_does_not_hang() {
-    let Some(config) = require_real_broker() else {
-        return;
-    };
+    let config = RealBrokerConfig::from_env();
     let log = KafkaTestLogger::new("real_broker_drop_without_close");
     run_test_with_cx(|cx| async move {
         let topic = unique_topic("test-drop-without-close");
@@ -2454,12 +2357,11 @@ fn test_real_broker_drop_subscribed_consumer_without_close_does_not_hang() {
 /// reads back as cooperative outside the callback, and leaving the group on
 /// `close()` is an incremental revoke.
 #[test]
+#[ignore = "needs a Kafka broker; run scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka"]
 fn test_real_broker_cooperative_sticky_takes_the_incremental_assignment_path() {
     use asupersync::messaging::kafka_consumer::KafkaRebalanceProtocol;
 
-    let Some(config) = require_real_broker() else {
-        return;
-    };
+    let config = RealBrokerConfig::from_env();
     let log = KafkaTestLogger::new("real_broker_cooperative_sticky");
     run_test_with_cx(|cx| async move {
         let topic = unique_topic("test-cooperative-sticky");
@@ -2546,10 +2448,9 @@ fn test_real_broker_cooperative_sticky_takes_the_incremental_assignment_path() {
 /// under `cooperative-sticky`: the incremental revoke that leaving the group
 /// triggers is drained in normal polling mode, so the drop still finishes.
 #[test]
+#[ignore = "needs a Kafka broker; run scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka"]
 fn test_real_broker_drop_subscribed_cooperative_consumer_without_close_does_not_hang() {
-    let Some(config) = require_real_broker() else {
-        return;
-    };
+    let config = RealBrokerConfig::from_env();
     let log = KafkaTestLogger::new("real_broker_drop_without_close_cooperative");
     run_test_with_cx(|cx| async move {
         let topic = unique_topic("test-drop-without-close-coop");
@@ -2618,10 +2519,9 @@ fn test_real_broker_drop_subscribed_cooperative_consumer_without_close_does_not_
 }
 
 #[test]
+#[ignore = "needs a Kafka broker; run scripts/ci/run_real_server_suite.sh kafka_real_broker --features kafka"]
 fn test_real_broker_never_created_topic_reports_transient_error() {
-    let Some(config) = require_real_broker() else {
-        return;
-    };
+    let config = RealBrokerConfig::from_env();
     let log = KafkaTestLogger::new("real_broker_transient_error");
     run_test_with_cx(|cx| async move {
         let topic = unique_topic("test-never-created");

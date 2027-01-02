@@ -3,7 +3,7 @@
 //! Bead: br-asupersync-3t9amh
 //!
 //! Run with:
-//!     rch exec -- env REAL_DNS_TESTS=true CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_dns_real_upstream cargo test --test dns_real_upstream -- --nocapture
+//!     REAL_DNS_TESTS=true scripts/ci/run_real_server_suite.sh dns_real_upstream
 //!
 //! Optional environment:
 //!     REAL_DNS_NAMESERVER=1.1.1.1
@@ -22,32 +22,25 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct RealDnsConfig {
     nameserver: SocketAddr,
-    enabled: bool,
-    reason: Option<String>,
 }
 
 impl RealDnsConfig {
+    /// Panics with the setting that is missing or refused: a test that was
+    /// asked for never passes without its resolver.
     fn from_env() -> Self {
         let raw_nameserver =
             std::env::var("REAL_DNS_NAMESERVER").unwrap_or_else(|_| "1.1.1.1".to_string());
-        let enabled = std::env::var("REAL_DNS_TESTS").unwrap_or_default() == "true";
+        let toggle = std::env::var("REAL_DNS_TESTS").unwrap_or_default() == "true";
         let node_env = std::env::var("NODE_ENV").unwrap_or_default();
 
-        let parsed = parse_nameserver(&raw_nameserver);
-        let reason = if !enabled {
-            Some("REAL_DNS_TESTS not set to 'true' — running unit-only".to_string())
-        } else if node_env == "production" {
-            Some("BLOCKED: NODE_ENV=production".to_string())
-        } else if let Err(err) = &parsed {
-            Some(err.clone())
-        } else {
-            None
-        };
+        assert!(
+            toggle,
+            "this test asks a public DNS resolver: set REAL_DNS_TESTS=true"
+        );
+        assert!(node_env != "production", "BLOCKED: NODE_ENV=production");
 
         Self {
-            nameserver: parsed.unwrap_or_else(|_| SocketAddr::from(([1, 1, 1, 1], 53))),
-            enabled: enabled && reason.is_none(),
-            reason,
+            nameserver: parse_nameserver(&raw_nameserver).unwrap_or_else(|error| panic!("{error}")),
         }
     }
 }
@@ -123,27 +116,10 @@ impl DnsTestLogger {
     }
 }
 
-fn skip_if_disabled(cfg: &RealDnsConfig, test_name: &str) -> bool {
-    if !cfg.enabled {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let reason = cfg.reason.as_deref().unwrap_or("disabled");
-        eprintln!(
-            r#"{{"ts":{ts},"event":"test_skipped","test":"{test_name}","reason":"{reason}"}}"#
-        );
-        return true;
-    }
-    false
-}
-
 #[test]
+#[ignore = "asks a public DNS resolver; run scripts/ci/run_real_server_suite.sh dns_real_upstream"]
 fn dns_real_upstream_public_resolver_roundtrip() {
     let cfg = RealDnsConfig::from_env();
-    if skip_if_disabled(&cfg, "dns_real_upstream_public_resolver_roundtrip") {
-        return;
-    }
 
     let log = DnsTestLogger::new("dns_real", "dns_real_upstream_public_resolver_roundtrip");
     let resolver = Resolver::with_config(ResolverConfig {

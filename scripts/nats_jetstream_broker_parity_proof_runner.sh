@@ -180,7 +180,7 @@ download_nats_server() {
 }
 
 prepare_nats_server() {
-  if [[ -n "${NATS_TEST_URL:-}" || -n "${NATS_URL:-}" ]]; then
+  if [[ -n "${NATS_URL:-}" ]]; then
     echo "nats_proof_broker_source[$label]=external_url"
     return 0
   fi
@@ -234,6 +234,7 @@ env \
     --test "$target" \
     --features test-internals \
     -- \
+    --include-ignored \
     --nocapture \
     --test-threads=1
 REMOTE_SCRIPT
@@ -290,21 +291,6 @@ run_cargo_test() {
 test_result_for() {
   local test_name="$1"
   local suite="$2"
-  local skip_reason
-
-  skip_reason="$(jq -Rr --arg test "$test_name" '
-    def event_object:
-      (fromjson? // empty),
-      (capture("(?<json>\\{.*\\})")? | .json | fromjson? // empty);
-    event_object | objects
-    | select(.event == "test_skipped" and .test == $test)
-    | .reason
-  ' "$LOG_FILE" | tail -n 1)"
-
-  if [[ -n "$skip_reason" ]]; then
-    printf 'skip\t%s' "$skip_reason"
-    return
-  fi
 
   if jq -Rr --arg suite "$suite" --arg test "$test_name" '
     def event_object:
@@ -318,7 +304,7 @@ test_result_for() {
     return
   fi
 
-  printf 'fail\tmissing pass or skip marker for %s' "$test_name"
+  printf 'fail\tmissing pass marker for %s' "$test_name"
 }
 
 emit_row() {
@@ -346,12 +332,6 @@ emit_row() {
       ack_count="$expected_ack_count"
       unsupported_reason=""
       ;;
-    skip)
-      actual_result="broker unavailable or disabled"
-      first_failure=""
-      message_count=0
-      ack_count=0
-      ;;
     *)
       actual_result="missing passing broker proof"
       first_failure="$unsupported_reason"
@@ -375,7 +355,7 @@ emit_row() {
     --argjson consumer_lag "$expected_lag" \
     --argjson reconnect_count "$reconnect_count" \
     --arg cancellation_point "$cancellation_point" \
-    --arg expected_result "real broker pass or explicit unavailable-broker skip" \
+    --arg expected_result "real broker pass" \
     --arg actual_result "$actual_result" \
     --arg artifact_path "$REPORT_FILE" \
     --arg unsupported_reason "$unsupported_reason" \
@@ -406,8 +386,8 @@ emit_row() {
 
 RUN_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 GIT_SHA="$(git rev-parse --short HEAD 2>/dev/null || printf 'unknown')"
-CONNECTION_URI_REDACTED="$(redact_uri "${NATS_TEST_URL:-${NATS_URL:-nats://127.0.0.1:4222}}")"
-AUTH_MODE="$(auth_mode "${NATS_TEST_URL:-${NATS_URL:-}}")"
+CONNECTION_URI_REDACTED="$(redact_uri "${NATS_URL:-nats://127.0.0.1:4222}")"
+AUTH_MODE="$(auth_mode "${NATS_URL:-}")"
 BROKER_VERSION="$(broker_version)"
 REAL_NATS_TESTS_MODE="${REAL_NATS_TESTS:-auto}"
 NATS_PROOF_AUTO_BROKER_MODE="${NATS_PROOF_AUTO_BROKER:-true}"
@@ -464,7 +444,8 @@ if [[ "$NATS_STATUS" -eq 0 ]] \
   && [[ "$ROW_COUNT" -eq "${#EXPECTED_SCENARIOS[@]}" ]] \
   && [[ "$(jq 'length' <<<"$MISSING_SCENARIOS_JSON")" -eq 0 ]] \
   && [[ "$(jq 'length' <<<"$MISSING_FIELDS_JSON")" -eq 0 ]] \
-  && [[ "$(jq 'length' <<<"$DRIFTS_JSON")" -eq 0 ]]; then
+  && [[ "$(jq 'length' <<<"$DRIFTS_JSON")" -eq 0 ]] \
+  && [[ "$(jq 'length' <<<"$SKIPS_JSON")" -eq 0 ]]; then
   VALIDATION_PASSED=true
 fi
 

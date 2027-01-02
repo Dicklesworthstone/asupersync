@@ -38,7 +38,8 @@ Default child lanes:
 | `STUB_SCAN_ARTIFACT_PATH_ROOT` | `asupersync-a45` no-mock policy lane | Path root used by `scripts/scan_stubs.sh` when emitting scan artifacts. |
 | `RUN_ID` | All aggregate children | Stable run identifier for a proof attempt. |
 | `CI` | CI mode | Set to `true` by `--ci` mode. |
-| `ASUPERSYNC_POSTGRES_TEST_URL` | PostgreSQL real-server lane | Optional live PostgreSQL connection string for real-server COPY FROM proof. |
+| `REAL_POSTGRES_TESTS` | PostgreSQL real-server lane | Set to `true` to run the real-server COPY FROM proof. |
+| `POSTGRES_URL` | PostgreSQL real-server lane | Live PostgreSQL connection string for that proof. |
 
 Evidence artifacts may name required environment keys, but must never capture
 secret values. The validator rejects secret-looking strings such as
@@ -114,7 +115,7 @@ The PostgreSQL proof lane is `asupersync-zftrj9` and the child script is
 Use a live server when possible:
 
 ```bash
-ASUPERSYNC_POSTGRES_TEST_URL=<redacted> \
+REAL_POSTGRES_TESTS=true POSTGRES_URL=<redacted> \
   python3 scripts/run_mock_code_finder_evidence.py \
   --child asupersync-zftrj9 \
   --mode local \
