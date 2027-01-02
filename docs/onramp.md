@@ -59,8 +59,13 @@ spawns every member through that scope and drains collected members:
 cargo run --example onramp_level2
 ```
 
-The default scope policy is `FailFast`. The policy controls how sibling
-outcomes aggregate; it does not turn a task into detached work.
+The default scope policy is `FailFast`, but a scope's policy is only a type
+marker: when a task of the scope fails, its siblings keep running. To cancel
+them, choose one of these:
+- `JoinSet::try_join_all` cancels the other members of the set when one fails.
+- `cx.open_policy_region(spec, policy, limit)` opens a child region that applies
+  its policy. With `FailFast` a failing member cancels its siblings, also while
+  the owner waits for something else. With `CollectAll` they keep running.
 
 This API intentionally does not hide a new child-region allocation:
 `cx.scope()` and `cx.scope_with_budget(...)` refer to the current region. Code
