@@ -440,6 +440,9 @@ impl ResponsivenessEntry {
 /// proof that cancellation never works: it means this implementation provides
 /// no uniform finite bound for the requested boundary.
 ///
+/// The table is a declaration. No primitive reads it, and nothing enforces a
+/// bound at run time. The tests hold it against the real primitives.
+///
 /// ```
 /// use asupersync::{Budget, Cx};
 /// use asupersync::cancel::{ResponsivenessGoal, ResponsivenessQuery, ResponsivenessRegistry};
